@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../domain/anime_models.dart';
 import 'app_design.dart';
+import 'poster_image_provider.dart';
 
 /// Whether a subject's rating deserves pixels. Backend fallbacks emit a
 /// uniform 10.0 with no vote count; those placeholders stay hidden.
@@ -478,17 +479,19 @@ class _RetryingNetworkImageState extends State<_RetryingNetworkImage> {
     final safeIndex = _index.clamp(0, widget.urls.length - 1);
     final url = widget.urls[safeIndex];
     final hasFallback = safeIndex < widget.urls.length - 1;
-    return Image.network(
-      url,
+    return Image(
+      image: ResizeImage.resizeIfNeeded(
+        widget.cacheWidth,
+        widget.cacheHeight,
+        createPosterImageProvider(
+          url,
+          allowHtmlFallback: widget.allowHtmlFallback,
+        ),
+      ),
       key: ValueKey(url),
       fit: widget.fit,
       alignment: widget.alignment,
       filterQuality: FilterQuality.low,
-      cacheWidth: widget.cacheWidth,
-      cacheHeight: widget.cacheHeight,
-      webHtmlElementStrategy: widget.allowHtmlFallback
-          ? WebHtmlElementStrategy.fallback
-          : WebHtmlElementStrategy.never,
       frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
         if (wasSynchronouslyLoaded) return child;
         if (frame == null) {
@@ -819,6 +822,19 @@ List<String> _sizedPosterCandidates(String value, int? targetPixelWidth) {
               path: uri.path.replaceFirst(coverSize, '/cover/$alternate/'),
             )
             .toString(),
+      );
+    }
+  } else if (host == 'image.tmdb.org' && !uri.hasQuery) {
+    // w500 is used for both posters and portraits; w185 works for both.
+    final path = uri.path;
+    if (path.startsWith('/t/p/w500/') && width <= 185) {
+      candidates.add(
+        uri.replace(path: path.replaceFirst('/w500/', '/w185/')).toString(),
+      );
+    } else if (path.startsWith('/t/p/w1280/') && width <= 780) {
+      final size = width <= 300 ? 'w300' : 'w780';
+      candidates.add(
+        uri.replace(path: path.replaceFirst('/w1280/', '/$size/')).toString(),
       );
     }
   } else if (host == 'static.tvmaze.com') {

@@ -260,6 +260,63 @@ void main() {
     },
   );
   test(
+    'cache separates episode duration and retries transient lookup failures',
+    () async {
+      final lengths = <String>[];
+      var officialCalls = 0;
+      final repo = EpisodeSkipRepository(
+        client: MockClient((r) async {
+          if (r.url.host == 'api.zeluna.top') {
+            officialCalls++;
+            lengths.add(r.url.queryParameters['episode_length']!);
+            if (officialCalls == 1) return http.Response('', 503);
+            return json({
+              'found': true,
+              'segments': [
+                {'type': 'op', 'start': 153, 'end': 243},
+              ],
+            });
+          }
+          if (r.url.host == 'graphql.anilist.co') {
+            return http.Response('', 503);
+          }
+          fail('unexpected host ${r.url.host}');
+        }),
+      );
+      addTearDown(repo.dispose);
+
+      expect(
+        await repo.load(
+          subject: subject,
+          episodeNumber: 3,
+          duration: duration,
+          services: services,
+        ),
+        isEmpty,
+      );
+      expect(
+        await repo.load(
+          subject: subject,
+          episodeNumber: 3,
+          duration: duration,
+          services: services,
+        ),
+        [mark(op, 153, 243, online)],
+      );
+      expect(
+        await repo.load(
+          subject: subject,
+          episodeNumber: 3,
+          duration: sec(1400),
+          services: services,
+        ),
+        [mark(op, 153, 243, online)],
+      );
+      expect(officialCalls, 3);
+      expect(lengths, ['1500', '1500', '1400']);
+    },
+  );
+  test(
     'fallback matches title and year, shares MAL lookup across episodes, caches each episode',
     () async {
       final calls = <String>[];

@@ -193,6 +193,54 @@ List<SkipSegment> analyzeDanmakuSkipSegments(
   return mergeSkipSegments(result, episodeDuration: duration);
 }
 
+final class _EpisodeSkipCacheKey {
+  const _EpisodeSkipCacheKey({
+    required this.subjectKey,
+    required this.episodeNumber,
+    required this.durationSeconds,
+    required this.backendEnabled,
+    required this.backendEndpoint,
+  });
+
+  final String subjectKey;
+  final int episodeNumber;
+  final int durationSeconds;
+  final bool backendEnabled;
+  final String backendEndpoint;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _EpisodeSkipCacheKey &&
+      other.subjectKey == subjectKey &&
+      other.episodeNumber == episodeNumber &&
+      other.durationSeconds == durationSeconds &&
+      other.backendEnabled == backendEnabled &&
+      other.backendEndpoint == backendEndpoint;
+
+  @override
+  int get hashCode => Object.hash(
+    subjectKey,
+    episodeNumber,
+    durationSeconds,
+    backendEnabled,
+    backendEndpoint,
+  );
+}
+
+final class _MalLookupResult {
+  const _MalLookupResult(this.id, {this.cacheable = true});
+
+  final int? id;
+  final bool cacheable;
+}
+
+final class _SkipLookupResult {
+  const _SkipLookupResult(this.segments, {this.cacheable = true});
+
+  final List<SkipSegment> segments;
+  final bool cacheable;
+}
+
 class EpisodeSkipRepository {
   EpisodeSkipRepository({http.Client? client})
     : _client =
@@ -201,8 +249,8 @@ class EpisodeSkipRepository {
             NetworkRequestPolicy.forService(NetworkServiceKind.metadataApi),
           );
   final http.Client _client;
-  final _episodes = <(String, int), Future<List<SkipSegment>>>{};
-  final _malIds = <String, Future<int?>>{};
+  final _episodes = <_EpisodeSkipCacheKey, Future<_SkipLookupResult>>{};
+  final _malIds = <String, Future<_MalLookupResult>>{};
   void dispose() => _client.close();
 
   Future<List<SkipSegment>> load({
@@ -210,10 +258,21 @@ class EpisodeSkipRepository {
     required int episodeNumber,
     required Duration duration,
     required ExternalServiceSettings services,
-  }) => _episodes.putIfAbsent((
-    subject.identityKey,
-    episodeNumber,
-  ), () => _lookup(subject, episodeNumber, duration, services));
+  }) async {
+    final key = _EpisodeSkipCacheKey(
+      subjectKey: subject.identityKey,
+      episodeNumber: episodeNumber,
+      durationSeconds: duration.inSeconds,
+      backendEnabled: services.playbackBackendEnabled,
+      backendEndpoint: services.playbackBackendEndpoint.trim(),
+    );
+    final result = await _episodes.putIfAbsent(
+      key,
+      () => _lookup(subject, episodeNumber, duration, services),
+    );
+    if (!result.cacheable) _episodes.remove(key);
+    return result.segments;
+  }
 
   Future<Map<String, dynamic>?> _json(
     Future<http.Response> Function() request,
@@ -229,7 +288,7 @@ class EpisodeSkipRepository {
     }
   }
 
-  Future<List<SkipSegment>> _lookup(
+  Future<_SkipLookupResult> _lookup(
     AnimeSubject subject,
     int episode,
     Duration duration,
@@ -259,29 +318,38 @@ class EpisodeSkipRepository {
           _decodeSegments(rows, official: true),
           episodeDuration: duration,
         );
-        if (segments.isNotEmpty) return segments;
+        if (segments.isNotEmpty) return _SkipLookupResult(segments);
       }
     }
-    final mal = await _malIds.putIfAbsent(
+    final malResult = await _malIds.putIfAbsent(
       subject.identityKey,
       () => _findMal(subject),
     );
-    if (mal == null) return const [];
+    if (!malResult.cacheable) _malIds.remove(subject.identityKey);
+    final mal = malResult.id;
+    if (mal == null) {
+      return _SkipLookupResult(const [], cacheable: malResult.cacheable);
+    }
     final uri = Uri.https('api.aniskip.com', '/v2/skip-times/$mal/$episode', {
       'types': ['op', 'ed', 'mixed-op', 'mixed-ed', 'recap'],
       'episodeLength': '${duration.inSeconds}',
     });
     final data = await _json(() => _client.get(uri));
+    if (data == null) {
+      return const _SkipLookupResult([], cacheable: false);
+    }
     if (data case {'results': List rows} when data['found'] != false) {
-      return mergeSkipSegments(
-        _decodeSegments(rows, official: false),
-        episodeDuration: duration,
+      return _SkipLookupResult(
+        mergeSkipSegments(
+          _decodeSegments(rows, official: false),
+          episodeDuration: duration,
+        ),
       );
     }
-    return const [];
+    return const _SkipLookupResult([], cacheable: true);
   }
 
-  Future<int?> _findMal(AnimeSubject subject) async {
+  Future<_MalLookupResult> _findMal(AnimeSubject subject) async {
     const query =
         r'query ($search: String!) { Page(page: 1, perPage: 10) { media(search: $search, type: ANIME) { idMal title { native romaji english } startDate { year } episodes } } }';
     final names = {subject.originalTitle.trim(), subject.title.trim()}
@@ -331,13 +399,13 @@ class EpisodeSkipRepository {
         if (scores.isNotEmpty) {
           final best = scores.values.reduce(math.max);
           final ids = scores.keys.where((id) => scores[id] == best);
-          if (ids.length == 1) return ids.single;
+          if (ids.length == 1) return _MalLookupResult(ids.single);
         }
       } else {
-        return null;
+        return const _MalLookupResult(null, cacheable: false);
       }
     }
-    return null;
+    return const _MalLookupResult(null);
   }
 }
 

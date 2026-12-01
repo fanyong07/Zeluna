@@ -1,5 +1,6 @@
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/shared_ui/poster_card.dart';
+import 'package:anime/src/shared_ui/poster_image_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -148,7 +149,7 @@ void main() {
 
     final image = tester.widget<Image>(find.byType(Image));
     final provider = image.image as ResizeImage;
-    final network = provider.imageProvider as NetworkImage;
+    final network = provider.imageProvider as PosterImageProvider;
     expect(
       network.url,
       'https://lain.bgm.tv/r/400/pic/cover/l/27/ff/377130_wDU1x.jpg',
@@ -178,6 +179,21 @@ void main() {
       'https://s4.anilist.co/file/anilistcdn/media/anime/cover/medium/demo.jpg',
     );
     expect(anilist.last, contains('/cover/large/'));
+  });
+
+  test('small TMDB portraits and banners keep their original as fallback', () {
+    const base = 'https://image.tmdb.org/t/p';
+    expect(posterImageCandidates('$base/w500/a.jpg', targetPixelWidth: 160), [
+      '$base/w185/a.jpg',
+      '$base/w500/a.jpg',
+    ]);
+    expect(posterImageCandidates('$base/w1280/b.jpg', targetPixelWidth: 700), [
+      '$base/w780/b.jpg',
+      '$base/w1280/b.jpg',
+    ]);
+    expect(posterImageCandidates('$base/w1280/b.jpg', targetPixelWidth: 1000), [
+      '$base/w1280/b.jpg',
+    ]);
   });
 
   test('web candidates use same-origin proxy for images without CORS', () {

@@ -126,8 +126,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   bool _pipActive = false;
   bool get _inPipMode => _pipActive && !_pipController.isWindows;
   final _skipController = EpisodeSkipController();
-  final _autoSkippedSegmentKeys = <(int, SkipSegmentType)>{};
-  final _ignoredSegmentKeys = <(int, SkipSegmentType)>{};
+  final _autoSkippedSegmentKeys = <(String, SkipSegmentType)>{};
+  final _ignoredSegmentKeys = <(String, SkipSegmentType)>{};
   bool _requestedOnlineSkips = false;
   Duration _lineResumePosition = Duration.zero;
   Tracks _tracks = const Tracks();
@@ -1036,7 +1036,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                               onSkip: _skipManually,
                               onIgnoreSkip: (segment) => setState(
                                 () => _ignoredSegmentKeys.add((
-                                  _episode.id,
+                                  _episode.identityKey(
+                                    subjectKey:
+                                        widget.request.subject.identityKey,
+                                  ),
                                   segment.type,
                                 )),
                               ),
@@ -2087,14 +2090,20 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     final active = _skipController.activeSegmentAt(_position);
     if (active == null ||
         active.end - _position < const Duration(milliseconds: 1500) ||
-        _ignoredSegmentKeys.contains((_episode.id, active.type))) {
+        _ignoredSegmentKeys.contains((
+          _episode.identityKey(subjectKey: widget.request.subject.identityKey),
+          active.type,
+        ))) {
       return null;
     }
     return active;
   }
 
   void _skipManually(SkipSegment segment) {
-    _autoSkippedSegmentKeys.add((_episode.id, segment.type));
+    _autoSkippedSegmentKeys.add((
+      _episode.identityKey(subjectKey: widget.request.subject.identityKey),
+      segment.type,
+    ));
     if (segment.isTerminalEnding(_duration) && _canPlayNextEpisode) {
       unawaited(_playNextEpisode());
     } else {
@@ -2111,7 +2120,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       return;
     }
     for (final s in _skipController.segments) {
-      final key = (_episode.id, s.type);
+      final key = (
+        _episode.identityKey(subjectKey: widget.request.subject.identityKey),
+        s.type,
+      );
       if (!s.contains(_position) ||
           s.end - _position < const Duration(seconds: 2) ||
           _ignoredSegmentKeys.contains(key) ||
