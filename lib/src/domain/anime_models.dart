@@ -1138,6 +1138,7 @@ class MiscSettings {
     this.keepScreenOn = true,
     this.saveCrashLog = true,
     this.bangumiAutoSyncProgress = false,
+    this.safeMode = true,
   });
 
   final bool autoCheckUpdates;
@@ -1145,6 +1146,7 @@ class MiscSettings {
   final bool keepScreenOn;
   final bool saveCrashLog;
   final bool bangumiAutoSyncProgress;
+  final bool safeMode;
 
   MiscSettings copyWith({
     bool? autoCheckUpdates,
@@ -1152,6 +1154,7 @@ class MiscSettings {
     bool? keepScreenOn,
     bool? saveCrashLog,
     bool? bangumiAutoSyncProgress,
+    bool? safeMode,
   }) {
     return MiscSettings(
       autoCheckUpdates: autoCheckUpdates ?? this.autoCheckUpdates,
@@ -1160,6 +1163,7 @@ class MiscSettings {
       saveCrashLog: saveCrashLog ?? this.saveCrashLog,
       bangumiAutoSyncProgress:
           bangumiAutoSyncProgress ?? this.bangumiAutoSyncProgress,
+      safeMode: safeMode ?? this.safeMode,
     );
   }
 
@@ -1169,6 +1173,7 @@ class MiscSettings {
     'keepScreenOn': keepScreenOn,
     'saveCrashLog': saveCrashLog,
     'bangumiAutoSyncProgress': bangumiAutoSyncProgress,
+    'safeMode': safeMode,
   };
 
   factory MiscSettings.fromJson(Map<String, dynamic> json) {
@@ -1178,6 +1183,7 @@ class MiscSettings {
       keepScreenOn: json['keepScreenOn'] as bool? ?? true,
       saveCrashLog: json['saveCrashLog'] as bool? ?? true,
       bangumiAutoSyncProgress: json['bangumiAutoSyncProgress'] == true,
+      safeMode: json['safeMode'] as bool? ?? true,
     );
   }
 }

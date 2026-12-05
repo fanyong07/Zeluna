@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
+import '../core/safety/content_safety.dart';
 import '../domain/anime_models.dart';
 import '../domain/subject_content_type.dart';
 import '../rules/rule_models.dart';
@@ -294,6 +295,7 @@ bool isAnimeResourceCollectionRule(RulePlugin rule) {
   final id = rule.id.trim().toLowerCase();
   if (id.contains(':tvbox:') ||
       id.contains(':maccms:') ||
+      id.contains(':moontv:') ||
       id.contains('maccms') ||
       id.contains('tvbox') ||
       id.contains('lunatv')) {
@@ -301,6 +303,7 @@ bool isAnimeResourceCollectionRule(RulePlugin rule) {
   }
   final group = rule.groupId.trim().toLowerCase();
   if (group.contains('lunatv') ||
+      group.contains('moontv') ||
       group.contains('tvbox') ||
       group.contains('maccms')) {
     return true;
@@ -330,6 +333,7 @@ class RulePlaybackSourceRepository
         _defaultProgressiveDiscoveryRuleTimeout,
     Duration progressiveVerificationRuleTimeout = _expandedRuleTimeout,
     String cacheNamespace = 'shared',
+    this.safeMode = true,
   }) : assert(progressiveDiscoveryTimeSlice > Duration.zero),
        assert(progressiveVerificationTimeSlice > Duration.zero),
        assert(progressiveDiscoveryRuleTimeout > Duration.zero),
@@ -353,6 +357,27 @@ class RulePlaybackSourceRepository
   final Duration _progressiveDiscoveryRuleTimeout;
   final Duration _progressiveVerificationRuleTimeout;
   final String _cacheNamespace;
+  final bool safeMode;
+
+  List<RulePlugin> _eligiblePlaybackRules(
+    AnimeSubject subject,
+    RuleContentType type,
+  ) {
+    final rules = _repository.playbackRulesFor(_ruleState, type);
+    if (safeMode) {
+      return rules
+          .where((rule) => !ContentSafety.isAdultRule(rule))
+          .toList(growable: false);
+    }
+    // Even with Safe Mode OFF, avoid wasting mainstream anime/series/movie
+    // lookup slots on AV-only stations unless the subject itself is adult/NSFW.
+    if (!ContentSafety.isAdultSubject(subject)) {
+      return rules
+          .where((rule) => !ContentSafety.isAdultRule(rule))
+          .toList(growable: false);
+    }
+    return rules;
+  }
 
   static final RulePlaybackResolver _sharedResolver = RulePlaybackResolver();
   static final LinkedHashMap<String, _CachedRuleLookup> _ruleLookupCache =
@@ -378,9 +403,10 @@ class RulePlaybackSourceRepository
     final provider = providerId.trim();
     if (provider.isEmpty) return false;
     final type = _contentTypeFor(subject);
-    return _repository
-        .playbackRulesFor(_ruleState, type)
-        .any((rule) => rule.id == provider);
+    return _eligiblePlaybackRules(
+      subject,
+      type,
+    ).any((rule) => rule.id == provider);
   }
 
   @override
@@ -406,7 +432,7 @@ class RulePlaybackSourceRepository
     if (cancellationToken?.isCancelled ?? false) return const [];
     final type = _contentTypeFor(subject);
     final rules = _selectLookupRules(
-      _repository.playbackRulesFor(_ruleState, type),
+      _eligiblePlaybackRules(subject, type),
       expandAll: expandAll,
       contentType: type,
     );
@@ -443,7 +469,7 @@ class RulePlaybackSourceRepository
     if (cancellationToken?.isCancelled ?? false) return const [];
     final type = _contentTypeFor(subject);
     final rules = _selectLookupRules(
-      _repository.playbackRulesFor(_ruleState, type),
+      _eligiblePlaybackRules(subject, type),
       expandAll: expandAll,
       preferredProviderId: preferredProviderId,
       contentType: type,
@@ -483,10 +509,10 @@ class RulePlaybackSourceRepository
     if (provider.isEmpty) return const [];
     final type = _contentTypeFor(subject);
     final rules = _selectLookupRules(
-      _repository
-          .playbackRulesFor(_ruleState, type)
-          .where((rule) => rule.id == provider)
-          .toList(growable: false),
+      _eligiblePlaybackRules(
+        subject,
+        type,
+      ).where((rule) => rule.id == provider).toList(growable: false),
       expandAll: false,
       contentType: type,
     );
@@ -527,8 +553,7 @@ class RulePlaybackSourceRepository
     final excludedProvider = excludedProviderId.trim();
     final type = _contentTypeFor(subject);
     final rules = _selectLookupRules(
-      _repository
-          .playbackRulesFor(_ruleState, type)
+      _eligiblePlaybackRules(subject, type)
           .where(
             (rule) => excludedProvider.isEmpty || rule.id != excludedProvider,
           )
@@ -580,7 +605,7 @@ class RulePlaybackSourceRepository
     Future<void> run() async {
       try {
         final type = _contentTypeFor(subject);
-        final enabledRules = _repository.playbackRulesFor(_ruleState, type);
+        final enabledRules = _eligiblePlaybackRules(subject, type);
         final allRules = _boundProgressiveLookupRules(
           _selectLookupRules(enabledRules, expandAll: true, contentType: type),
           contentType: type,
@@ -1051,15 +1076,16 @@ class RulePlaybackSourceRepository
       return Future.value(const <PlaybackLine>[]);
     }
     if (_ruleContainsPrivateCredentials(rule)) {
-      return _resolver
-          .resolveRule(
-            rule: rule,
-            subject: subject,
-            episode: episode,
-            verifyPlayable: verifyPlayable,
-            cancellationToken: cancellationToken,
-          )
-          .catchError((Object _) => const <PlaybackLine>[]);
+      return RulePlaybackResolver.runWithSafeMode(
+        safeMode,
+        () => _resolver.resolveRule(
+          rule: rule,
+          subject: subject,
+          episode: episode,
+          verifyPlayable: verifyPlayable,
+          cancellationToken: cancellationToken,
+        ),
+      ).catchError((Object _) => const <PlaybackLine>[]);
     }
     final cacheGeneration = _runtimeCacheGeneration;
     final now = DateTime.now();
@@ -1100,57 +1126,60 @@ class RulePlaybackSourceRepository
 
     final stopwatch = Stopwatch()..start();
     late final Future<List<PlaybackLine>> lookup;
-    lookup = _resolver
-        .resolveRule(
-          rule: rule,
-          subject: subject,
-          episode: episode,
-          verifyPlayable: verifyPlayable,
-          cancellationToken: cancellationToken,
-        )
-        .then((lines) {
-          stopwatch.stop();
-          final immutableLines = List<PlaybackLine>.unmodifiable(
-            _withFallbackLatency(lines, stopwatch.elapsed),
-          );
-          if (cacheGeneration != _runtimeCacheGeneration ||
-              lookupRefreshGeneration != _ruleForceRefreshGeneration ||
-              (cancellationToken?.isCancelled ?? false)) {
-            return immutableLines;
-          }
-          final available = immutableLines.any((line) => line.available);
-          _rememberRuleHealth(rule, available, stopwatch.elapsed);
-          final completedAt = DateTime.now();
-          final cacheExpiresAt = _boundedRuleCacheExpiry(
-            immutableLines,
-            completedAt.add(
-              available ? _availableRuleCacheTtl : _unavailableRuleCacheTtl,
-            ),
-          );
-          if (cacheExpiresAt.isAfter(completedAt)) {
-            _storeCachedRuleLookup(
-              cacheKey,
-              immutableLines,
-              cacheExpiresAt,
-              successfulCacheKey: successfulCacheKey,
-            );
-            if (available && successfulCacheKey != cacheKey) {
-              _storeCachedRuleLookup(
-                successfulCacheKey,
-                immutableLines,
-                cacheExpiresAt,
-                successfulCacheKey: successfulCacheKey,
+    lookup =
+        RulePlaybackResolver.runWithSafeMode(
+              safeMode,
+              () => _resolver.resolveRule(
+                rule: rule,
+                subject: subject,
+                episode: episode,
+                verifyPlayable: verifyPlayable,
+                cancellationToken: cancellationToken,
+              ),
+            )
+            .then((lines) {
+              stopwatch.stop();
+              final immutableLines = List<PlaybackLine>.unmodifiable(
+                _withFallbackLatency(lines, stopwatch.elapsed),
               );
-            }
-          }
-          return immutableLines;
-        })
-        .catchError((Object _) => const <PlaybackLine>[])
-        .whenComplete(() {
-          if (identical(_inFlightRuleLookups[inFlightKey], lookup)) {
-            _inFlightRuleLookups.remove(inFlightKey);
-          }
-        });
+              if (cacheGeneration != _runtimeCacheGeneration ||
+                  lookupRefreshGeneration != _ruleForceRefreshGeneration ||
+                  (cancellationToken?.isCancelled ?? false)) {
+                return immutableLines;
+              }
+              final available = immutableLines.any((line) => line.available);
+              _rememberRuleHealth(rule, available, stopwatch.elapsed);
+              final completedAt = DateTime.now();
+              final cacheExpiresAt = _boundedRuleCacheExpiry(
+                immutableLines,
+                completedAt.add(
+                  available ? _availableRuleCacheTtl : _unavailableRuleCacheTtl,
+                ),
+              );
+              if (cacheExpiresAt.isAfter(completedAt)) {
+                _storeCachedRuleLookup(
+                  cacheKey,
+                  immutableLines,
+                  cacheExpiresAt,
+                  successfulCacheKey: successfulCacheKey,
+                );
+                if (available && successfulCacheKey != cacheKey) {
+                  _storeCachedRuleLookup(
+                    successfulCacheKey,
+                    immutableLines,
+                    cacheExpiresAt,
+                    successfulCacheKey: successfulCacheKey,
+                  );
+                }
+              }
+              return immutableLines;
+            })
+            .catchError((Object _) => const <PlaybackLine>[])
+            .whenComplete(() {
+              if (identical(_inFlightRuleLookups[inFlightKey], lookup)) {
+                _inFlightRuleLookups.remove(inFlightKey);
+              }
+            });
     _inFlightRuleLookups[inFlightKey] = lookup;
     return lookup;
   }
@@ -1509,7 +1538,8 @@ class RulePlaybackSourceRepository
     required bool verifyPlayable,
   }) {
     final verification = verifyPlayable ? 'verified' : 'unverified';
-    return '$_cacheNamespace|${identityHashCode(_resolver)}|$verification|'
+    final safety = safeMode ? 'safe' : 'unrestricted';
+    return '$_cacheNamespace|${identityHashCode(_resolver)}|$verification|$safety|'
         '${_ruleConfigDigest(rule)}|${rule.id}|${rule.version}|'
         '${rule.updatedAt.microsecondsSinceEpoch}|${rule.engine}|'
         '${rule.baseUrl}|${rule.searchUrl}|${subject.source}|${subject.id}|'
@@ -1530,7 +1560,8 @@ class RulePlaybackSourceRepository
     required bool verifyPlayable,
   }) {
     final verification = verifyPlayable ? 'verified' : 'unverified';
-    return '$_cacheNamespace|${identityHashCode(_resolver)}|$verification|'
+    final safety = safeMode ? 'safe' : 'unrestricted';
+    return '$_cacheNamespace|${identityHashCode(_resolver)}|$verification|$safety|'
         'successful|${_ruleConfigDigest(rule)}|${rule.id}|${rule.version}|'
         '${rule.updatedAt.microsecondsSinceEpoch}|${rule.engine}|'
         '${rule.baseUrl}|${rule.searchUrl}|${subject.source}|${subject.id}|'

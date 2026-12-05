@@ -93,7 +93,12 @@ class ZelunaBackendCatalogRepository {
   Future<CatalogPageResult> queryAnimeCatalog(
     CatalogQuery query, {
     String? cursor,
-  }) => _publicBangumiCatalog().queryCatalog(query, cursor: cursor);
+    bool includeNsfw = false,
+  }) => _publicBangumiCatalog().queryCatalog(
+    query,
+    cursor: cursor,
+    includeNsfw: includeNsfw,
+  );
 
   Future<CatalogPageResult> queryCatalog(
     CatalogQuery query, {

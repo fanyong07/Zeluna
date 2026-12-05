@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import '../core/identity/stable_identity.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
+import '../core/safety/content_safety.dart';
 import '../domain/episode_matching.dart';
 import '../domain/anime_models.dart';
 import '../domain/subject_content_type.dart';
@@ -45,6 +46,7 @@ class LocalMacCmsPlayback {
     required PlaybackLine source,
     required AnimeSubject subject,
     required AnimeEpisode episode,
+    bool safeMode = true,
     RulePlaybackCancellationToken? cancellationToken,
   }) async {
     final endpoint = Uri.tryParse(descriptor['endpoint']?.toString() ?? '');
@@ -62,13 +64,30 @@ class LocalMacCmsPlayback {
         !const SourceUriPolicy().isAllowed(endpoint)) {
       throw StateError('本机查询配置不在允许范围内');
     }
+    if (safeMode && ContentSafety.isAdultHost(endpoint.toString())) {
+      return [
+        _status(
+          source,
+          episode,
+          PlaybackDiscoveryStatus.sourceDisabled,
+          '安全模式下已屏蔽成人源',
+        ),
+      ];
+    }
     final token = RulePlaybackCancellationToken();
     final unregisterParent = cancellationToken?.register(token.cancel);
     final unregisterClient = token.register(() {
       if (_ownsClient) _client.close();
     });
     try {
-      return await _lookup(endpoint, source, subject, episode, token).timeout(
+      return await _lookup(
+        endpoint,
+        source,
+        subject,
+        episode,
+        token,
+        safeMode: safeMode,
+      ).timeout(
         lookupBudget,
         onTimeout: () {
           final cancelledByUser = cancellationToken?.isCancelled == true;
@@ -96,8 +115,9 @@ class LocalMacCmsPlayback {
     PlaybackLine source,
     AnimeSubject subject,
     AnimeEpisode episode,
-    RulePlaybackCancellationToken cancellationToken,
-  ) async {
+    RulePlaybackCancellationToken cancellationToken, {
+    bool safeMode = true,
+  }) async {
     bool cancelled() => cancellationToken.isCancelled;
     try {
       if (cancelled()) return const [];
@@ -111,7 +131,7 @@ class LocalMacCmsPlayback {
         );
         if (cancelled()) return const [];
         for (final item in items) {
-          if (!_matches(item, subject)) continue;
+          if (!_matches(item, subject, safeMode: safeMode)) continue;
           matched = item;
           break;
         }
@@ -135,7 +155,10 @@ class LocalMacCmsPlayback {
           );
           if (cancelled()) return const [];
           matched =
-              details.where((i) => _matches(i, subject)).firstOrNull ?? matched;
+              details
+                  .where((i) => _matches(i, subject, safeMode: safeMode))
+                  .firstOrNull ??
+              matched;
         }
       }
       final candidates = _candidates(
@@ -214,7 +237,12 @@ String _titleKey(String title) => title.toLowerCase().replaceAll(
   '',
 );
 
-bool _matches(Map<String, dynamic> item, AnimeSubject subject) {
+bool _matches(
+  Map<String, dynamic> item,
+  AnimeSubject subject, {
+  bool safeMode = true,
+}) {
+  if (safeMode && ContentSafety.isAdultMacCmsItem(item)) return false;
   final title = _titleKey(item['vod_name']?.toString() ?? '');
   if (title.isEmpty ||
       !{

@@ -22,6 +22,7 @@ import '../shared_ui/app_interactions.dart';
 import '../shared_ui/app_navigation.dart';
 import '../shared_ui/poster_card.dart';
 import '../sources/external_source_adapters.dart';
+import '../sources/maccms_catalog_service.dart';
 import 'catalog_controller.dart';
 import 'subject_playability.dart';
 import 'search_ranking.dart';
@@ -594,10 +595,24 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
     );
   }
 
+  bool? _lastSafeMode;
+
   @override
   Widget build(BuildContext context) {
     return AsyncAnimeGate(
       builder: (context, state) {
+        final safeMode = state.misc.safeMode;
+        if (_lastSafeMode != null && _lastSafeMode != safeMode) {
+          _lastSafeMode = safeMode;
+          if (safeMode && _type == '里番') {
+            _type = '全部';
+          }
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _reloadSubjects();
+          });
+        } else {
+          _lastSafeMode = safeMode;
+        }
         return AppChrome(
           active: _active,
           searchController: _searchController,
@@ -684,7 +699,7 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
                             language: _language,
                             year: _year,
                             playbackFilter: _playbackFilter,
-                            typeValues: _typeValues,
+                            typeValues: _typeValuesFor(safeMode: safeMode),
                             languageValues: _languageValues,
                             onTypeChanged: (value) =>
                                 _changeFilters(() => _type = value),
@@ -828,9 +843,9 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
     };
   }
 
-  List<String> get _typeValues {
+  List<String> _typeValuesFor({required bool safeMode}) {
     return switch (widget.kind) {
-      MetadataHubKind.anime => const [
+      MetadataHubKind.anime => [
         '全部',
         '动画',
         '奇幻',
@@ -839,6 +854,7 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
         '科幻',
         '校园',
         '音乐',
+        if (!safeMode) '里番',
       ],
       MetadataHubKind.series => const [
         '全部',
@@ -1548,6 +1564,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   SubjectContentType? _scope;
   late final TextEditingController _queryController;
   late String _keyword;
+  bool? _lastSafeMode;
 
   @override
   void initState() {
@@ -1570,11 +1587,36 @@ class _SearchPageState extends ConsumerState<SearchPage> {
 
   Future<_SearchPageData> _load() async {
     final controller = ref.read(animeControllerProvider.notifier);
+    final safeMode = controller.isSafeMode;
     final subjectsFuture = controller.search(_keyword);
     final torrentsFuture = controller.searchTorrentResources(_keyword);
+    final macCmsFuture = controller
+        .searchMacCmsSources(_keyword, adultOnly: false, maxRules: 8, limit: 24)
+        .onError((_, _) => const <MacCmsVodItem>[]);
+    final adultMacCmsFuture = safeMode
+        ? Future.value(const <MacCmsVodItem>[])
+        : controller
+              .searchMacCmsSources(
+                _keyword,
+                adultOnly: true,
+                maxRules: 10,
+                limit: 30,
+              )
+              .onError((_, _) => const <MacCmsVodItem>[]);
     final subjects = await subjectsFuture;
     final torrents = await torrentsFuture;
-    return _SearchPageData(subjects: subjects, torrents: torrents);
+    final macCmsItems = await macCmsFuture;
+    final adultMacCmsItems = await adultMacCmsFuture;
+    return _SearchPageData(
+      subjects: subjects,
+      torrents: torrents,
+      macCmsSubjects: macCmsItems
+          .map((item) => item.toSubject())
+          .toList(growable: false),
+      adultMacCmsSubjects: adultMacCmsItems
+          .map((item) => item.toSubject())
+          .toList(growable: false),
+    );
   }
 
   @override
@@ -1598,6 +1640,17 @@ class _SearchPageState extends ConsumerState<SearchPage> {
 
   @override
   Widget build(BuildContext context) {
+    final safeMode =
+        ref.watch(
+          animeControllerProvider.select((async) => async.value?.misc.safeMode),
+        ) ??
+        true;
+    if (_lastSafeMode != null && _lastSafeMode != safeMode) {
+      _lastSafeMode = safeMode;
+      _search = _load();
+    } else {
+      _lastSafeMode = safeMode;
+    }
     return AppChrome(
       active: ChromeDestination.anime,
       title: '搜索：$_keyword',
@@ -1607,9 +1660,6 @@ class _SearchPageState extends ConsumerState<SearchPage> {
         MaterialPageRoute(builder: (context) => DetailPage(subject: subject)),
       ),
       onBack: () => safeNavigateBack(context),
-      // _SearchRightRail is gone: its "热门搜索" panel was the current keyword
-      // plus five hardcoded words, and its "类型筛选" chips had no onTap. Real
-      // search history exists (searchHistoryStore) if this rail is ever rebuilt.
       child: FutureBuilder<_SearchPageData>(
         future: _search,
         builder: (context, snapshot) {
@@ -1623,6 +1673,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
             data: snapshot.data!,
             keyword: _keyword,
             scope: _scope,
+            safeMode: safeMode,
             onScopeChanged: (value) => setState(() => _scope = value),
             onOpenSubject: (subject) => Navigator.of(context).push(
               MaterialPageRoute(
@@ -1631,6 +1682,9 @@ class _SearchPageState extends ConsumerState<SearchPage> {
             ),
             onOpenTorrent: (resource) =>
                 _openTorrentResource(context, resource),
+            onOpenBrowse: ({bool adult = false}) => context.push(
+              adult ? '/sources/browse?adult=1' : '/sources/browse',
+            ),
           );
         },
       ),
@@ -1639,10 +1693,17 @@ class _SearchPageState extends ConsumerState<SearchPage> {
 }
 
 class _SearchPageData {
-  const _SearchPageData({required this.subjects, required this.torrents});
+  const _SearchPageData({
+    required this.subjects,
+    required this.torrents,
+    this.macCmsSubjects = const [],
+    this.adultMacCmsSubjects = const [],
+  });
 
   final List<AnimeSubject> subjects;
   final SourceAdapterBatch<TorrentResource> torrents;
+  final List<AnimeSubject> macCmsSubjects;
+  final List<AnimeSubject> adultMacCmsSubjects;
 }
 
 class _SearchResultBody extends StatelessWidget {
@@ -1650,17 +1711,21 @@ class _SearchResultBody extends StatelessWidget {
     required this.data,
     required this.keyword,
     required this.scope,
+    required this.safeMode,
     required this.onScopeChanged,
     required this.onOpenSubject,
     required this.onOpenTorrent,
+    required this.onOpenBrowse,
   });
 
   final _SearchPageData data;
   final String keyword;
   final SubjectContentType? scope;
+  final bool safeMode;
   final ValueChanged<SubjectContentType?> onScopeChanged;
   final ValueChanged<AnimeSubject> onOpenSubject;
   final ValueChanged<TorrentResource> onOpenTorrent;
+  final void Function({bool adult}) onOpenBrowse;
 
   @override
   Widget build(BuildContext context) {
@@ -1674,6 +1739,14 @@ class _SearchResultBody extends StatelessWidget {
       data.subjects.where((item) => !item.source.startsWith('m3u-channel:')),
       scope: scope,
     );
+    final macCmsSubjects = scope == null
+        ? data.macCmsSubjects
+        : data.macCmsSubjects
+              .where((item) => subjectMatchesContentType(item, scope!))
+              .toList(growable: false);
+    final adultMacCmsSubjects = safeMode || scope != null
+        ? const <AnimeSubject>[]
+        : data.adultMacCmsSubjects;
     final torrents = scope == null
         ? data.torrents.items
         : const <TorrentResource>[];
@@ -1682,6 +1755,7 @@ class _SearchResultBody extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(24, 10, 8, 2),
         child: Wrap(
           spacing: 8,
+          runSpacing: 8,
           children: [
             for (final option in _searchScopeOptions)
               FilterChip(
@@ -1689,11 +1763,20 @@ class _SearchResultBody extends StatelessWidget {
                 selected: scope == option.$1,
                 onSelected: (_) => onScopeChanged(option.$1),
               ),
+            ActionChip(
+              avatar: const Icon(Icons.video_collection_outlined, size: 16),
+              label: Text(safeMode ? '浏览采集片库' : '采集片库 / 成人里番'),
+              onPressed: () => onOpenBrowse(adult: !safeMode),
+            ),
           ],
         ),
       ),
     );
-    if (mediaSubjects.isEmpty && liveSubjects.isEmpty && torrents.isEmpty) {
+    if (mediaSubjects.isEmpty &&
+        macCmsSubjects.isEmpty &&
+        adultMacCmsSubjects.isEmpty &&
+        liveSubjects.isEmpty &&
+        torrents.isEmpty) {
       return CustomScrollView(
         slivers: [
           scopeChips,
@@ -1733,6 +1816,34 @@ class _SearchResultBody extends StatelessWidget {
             padding: const EdgeInsets.fromLTRB(24, 0, 0, 0),
             sliver: _SubjectGridSliver(
               subjects: mediaSubjects,
+              onOpen: onOpenSubject,
+            ),
+          ),
+        ],
+        if (macCmsSubjects.isNotEmpty) ...[
+          const _SearchSectionHeader(
+            icon: Icons.rss_feed_rounded,
+            title: '采集源直连',
+            subtitle: '来自已启用的内置与自定义采集源，打开后可直接播放',
+          ),
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(24, 0, 0, 0),
+            sliver: _SubjectGridSliver(
+              subjects: macCmsSubjects,
+              onOpen: onOpenSubject,
+            ),
+          ),
+        ],
+        if (adultMacCmsSubjects.isNotEmpty) ...[
+          const _SearchSectionHeader(
+            icon: Icons.shield_moon_outlined,
+            title: '成人 / 里番采集源',
+            subtitle: '安全模式已关闭，来自成人与里番采集源的直连结果',
+          ),
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(24, 0, 0, 0),
+            sliver: _SubjectGridSliver(
+              subjects: adultMacCmsSubjects,
               onOpen: onOpenSubject,
             ),
           ),

@@ -94,6 +94,7 @@ List<String> catalogGenreAliases(String genre) => switch (genre) {
   '犯罪' => const ['犯罪', 'crime'],
   '校园' => const ['校园', 'school'],
   '音乐' => const ['音乐', 'music'],
+  '里番' => const ['里番', '裡番', 'hentai', 'r18', 'nsfw'],
   _ => [genre],
 };
 

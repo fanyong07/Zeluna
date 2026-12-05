@@ -6,11 +6,14 @@ import 'package:http/http.dart' as http;
 
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
+import 'bundled_moontv_sources.dart';
 import 'rule_models.dart';
 
 final bundledCommunitySubscriptionRepositoryProvider =
     Provider<BundledCommunitySubscriptionRepository>(
-      (ref) => BundledCommunitySubscriptionRepository(),
+      (ref) => BundledCommunitySubscriptionRepository(
+        includeLocalBuiltInCatalog: true,
+      ),
     );
 
 const _managedInternalUrlPrefix = 'zeluna://managed/';
@@ -94,8 +97,9 @@ List<RulePlugin> visibleUserRules(
       .toList(growable: false);
 }
 
-/// Current minimum revision expected from the remote rule bootstrap endpoint.
-const currentCommunitySubscriptionSeedVersion = 3;
+/// Current minimum revision expected from the rule bootstrap seed (including
+/// Zeluna's built-in curated MoonTV MacCMS catalog).
+const currentCommunitySubscriptionSeedVersion = 4;
 
 class BundledCommunitySubscriptionSeed {
   const BundledCommunitySubscriptionSeed({
@@ -190,16 +194,43 @@ class BundledCommunitySubscriptionRepository {
     http.Client? client,
     this.timeout = const Duration(seconds: 6),
     this.bootstrapPath = '/api/v3/rules/bootstrap',
+    this.includeLocalBuiltInCatalog = false,
   }) : _client = client;
 
   final http.Client? _client;
   final Duration timeout;
   final String bootstrapPath;
+  final bool includeLocalBuiltInCatalog;
   final Map<String, BundledCommunitySubscriptionSeed> _cachedByBaseUrl = {};
 
   /// Whether [SourceController.loadForAccount] should wait on [loadSeed]
   /// even if the account already cached an earlier seed revision.
   bool get alwaysFetchOnStartup => false;
+
+  BundledCommunitySubscriptionSeed _withLocalBuiltInCatalog(
+    BundledCommunitySubscriptionSeed remote,
+  ) {
+    if (!includeLocalBuiltInCatalog) return remote;
+    final builtIn = builtInMoonTvSubscriptionBundle();
+    final hasBuiltIn = remote.bundles.any(
+      (bundle) =>
+          _normalizeSubscriptionUrl(bundle.sourceUrl) ==
+          _normalizeSubscriptionUrl(builtIn.sourceUrl),
+    );
+    final mergedBundles = hasBuiltIn
+        ? remote.bundles
+        : List<RuleImportBundle>.unmodifiable([...remote.bundles, builtIn]);
+    final effectiveVersion =
+        remote.version >= currentCommunitySubscriptionSeedVersion
+        ? remote.version
+        : currentCommunitySubscriptionSeedVersion;
+    return BundledCommunitySubscriptionSeed(
+      version: effectiveVersion,
+      generatedAt: remote.generatedAt ?? DateTime.utc(2026, 12, 6),
+      bundles: mergedBundles,
+      includeOptionalBuiltInRules: remote.includeOptionalBuiltInRules,
+    );
+  }
 
   Future<BundledCommunitySubscriptionSeed> loadSeed({
     String? backendBaseUrl,
@@ -211,7 +242,9 @@ class BundledCommunitySubscriptionRepository {
       '',
     );
     if (normalizedBase.isEmpty) {
-      return const BundledCommunitySubscriptionSeed.empty();
+      return _withLocalBuiltInCatalog(
+        const BundledCommunitySubscriptionSeed.empty(),
+      );
     }
     if (!forceRefresh) {
       final cached = _cachedByBaseUrl[normalizedBase];
@@ -219,7 +252,9 @@ class BundledCommunitySubscriptionRepository {
     }
     final uri = Uri.tryParse('$normalizedBase$bootstrapPath');
     if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
-      return const BundledCommunitySubscriptionSeed.empty();
+      return _withLocalBuiltInCatalog(
+        const BundledCommunitySubscriptionSeed.empty(),
+      );
     }
     final effectiveClient = client ?? _client;
     final ownedClient = effectiveClient == null;
@@ -233,16 +268,24 @@ class BundledCommunitySubscriptionRepository {
           .get(uri, headers: const {'Accept': 'application/json'})
           .timeout(timeout);
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        return const BundledCommunitySubscriptionSeed.empty();
+        return _withLocalBuiltInCatalog(
+          const BundledCommunitySubscriptionSeed.empty(),
+        );
       }
       final body = utf8.decode(response.bodyBytes, allowMalformed: false);
-      final seed = await compute(_parseBundledCommunitySubscriptionSeed, body);
+      final remote = await compute(
+        _parseBundledCommunitySubscriptionSeed,
+        body,
+      );
+      final seed = _withLocalBuiltInCatalog(remote);
       if (!seed.isEmpty) {
         _cachedByBaseUrl[normalizedBase] = seed;
       }
       return seed;
     } catch (_) {
-      return const BundledCommunitySubscriptionSeed.empty();
+      return _withLocalBuiltInCatalog(
+        const BundledCommunitySubscriptionSeed.empty(),
+      );
     } finally {
       if (ownedClient) activeClient.close();
     }

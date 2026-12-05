@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
+import '../core/safety/content_safety.dart';
 import '../domain/anime_models.dart';
 import 'chinese_text.dart';
 
@@ -580,8 +581,10 @@ class BangumiMetadataRepository {
   Future<CatalogPageResult> queryCatalog(
     CatalogQuery query, {
     String? cursor,
+    bool includeNsfw = false,
   }) async {
     final latest = query.sort == CatalogSortMode.latest;
+    final hentaiGenre = includeNsfw && query.genre == '里番';
     // Bangumi has no language field in search. Country tags are useful index
     // hints, followed by an untagged scan so hints never limit completeness.
     final languageTags = switch (query.language) {
@@ -626,7 +629,7 @@ class BangumiMetadataRepository {
       var hasMore = false;
       // Search only accepts heat/rank/score, never a made-up "date" sort.
       // Date ordering comes from the browse endpoint, walking years backwards.
-      final genres = query.genre == '全部' || query.genre == '动画'
+      final genres = query.genre == '全部' || query.genre == '动画' || hentaiGenre
           ? <String?>[null]
           : query.genre == '喜剧'
           ? <String?>['喜剧', '搞笑']
@@ -664,7 +667,10 @@ class BangumiMetadataRepository {
                               : 'heat',
                           'filter': {
                             'type': [2],
-                            'nsfw': false,
+                            if (!includeNsfw)
+                              'nsfw': false
+                            else if (hentaiGenre)
+                              'nsfw': true,
                             if (genre != null || languageTag != null)
                               'tag': [?genre, ?languageTag],
                             if (query.year != null)
@@ -694,8 +700,19 @@ class BangumiMetadataRepository {
                     : offset + data.length < total));
       }
       for (final raw in rawItems) {
-        if (raw['nsfw'] == true) continue;
-        final subject = _subjectFromJson(raw);
+        final isNsfwItem = raw['nsfw'] == true;
+        if (!includeNsfw && isNsfwItem) continue;
+        if (hentaiGenre && !isNsfwItem) continue;
+        var subject = _subjectFromJson(raw);
+        if (isNsfwItem && !ContentSafety.isAdultSubject(subject)) {
+          subject = subject.copyWith(
+            tags: [
+              ...subject.tags,
+              const AnimeTag(name: '里番'),
+            ],
+          );
+        }
+        if (!includeNsfw && ContentSafety.isAdultSubject(subject)) continue;
         if (subject.id <= 0 ||
             subject.title.trim().isEmpty ||
             !query.matches(subject, now: now, matchGenre: false)) {
@@ -703,7 +720,10 @@ class BangumiMetadataRepository {
         }
         // Search has already matched the complete tag index. For date-browse,
         // use all raw tags, not the shortened labels shown on poster cards.
-        if (latest && query.genre != '全部' && query.genre != '动画') {
+        if (latest &&
+            query.genre != '全部' &&
+            query.genre != '动画' &&
+            !hentaiGenre) {
           final labels = [
             ..._stringList(raw['meta_tags']),
             if (raw['tags'] is List)
@@ -788,6 +808,7 @@ class BangumiMetadataRepository {
     int offset = 0,
   }) async {
     final requestLimit = limit.clamp(1, _subjectPageSize).toInt();
+    final includeNsfw = filters['nsfw'] == true;
     final uri = Uri.parse(
       '$_baseUrl/v0/search/subjects',
     ).replace(queryParameters: {'limit': '$requestLimit', 'offset': '$offset'});
@@ -800,11 +821,25 @@ class BangumiMetadataRepository {
     final json = _decodeResponse(response);
     final data = json['data'];
     if (data is! List) return const [];
-    return data
-        .whereType<Map>()
-        .map((item) => _subjectFromJson(item.cast<String, dynamic>()))
-        .where((item) => item.title.trim().isNotEmpty)
-        .toList();
+    final subjects = <AnimeSubject>[];
+    for (final raw in data.whereType<Map>()) {
+      final map = raw.cast<String, dynamic>();
+      final isNsfwItem = map['nsfw'] == true;
+      if (!includeNsfw && isNsfwItem) continue;
+      var subject = _subjectFromJson(map);
+      if (isNsfwItem && !ContentSafety.isAdultSubject(subject)) {
+        subject = subject.copyWith(
+          tags: [
+            ...subject.tags,
+            const AnimeTag(name: '里番'),
+          ],
+        );
+      }
+      if (!includeNsfw && ContentSafety.isAdultSubject(subject)) continue;
+      if (subject.title.trim().isEmpty) continue;
+      subjects.add(subject);
+    }
+    return subjects;
   }
 
   Future<List<AnimeSubject>> _searchSubjectPages({

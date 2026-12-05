@@ -11,6 +11,7 @@ import 'package:xpath_selector_html_parser/xpath_selector_html_parser.dart';
 import '../core/identity/stable_identity.dart';
 import '../core/network/media_request_headers.dart';
 import '../core/network/network_http_client.dart';
+import '../core/safety/content_safety.dart';
 import '../domain/episode_matching.dart';
 import '../domain/anime_models.dart';
 import '../playback/catalog_short_clip.dart';
@@ -45,12 +46,16 @@ part 'playback_resolver/tvbox_api.dart';
 
 final Object _rulePlaybackResolveContextKey = Object();
 final Object _drpyPublicMediaProbeKey = Object();
+final Object _rulePlaybackSafeModeKey = Object();
 
 RulePageRequestScope? get _activeRulePlaybackResolveContext =>
     Zone.current[_rulePlaybackResolveContextKey] as RulePageRequestScope?;
 
 bool get _requiresDrpyPublicMediaProbe =>
     Zone.current[_drpyPublicMediaProbeKey] == true;
+
+bool get _effectiveRulePlaybackSafeMode =>
+    (Zone.current[_rulePlaybackSafeModeKey] as bool?) ?? true;
 
 class RulePlaybackResolver {
   RulePlaybackResolver({
@@ -350,6 +355,11 @@ class RulePlaybackResolver {
     }
   }
 
+  static Future<T> runWithSafeMode<T>(
+    bool safeMode,
+    Future<T> Function() action,
+  ) => runZoned(action, zoneValues: {_rulePlaybackSafeModeKey: safeMode});
+
   Future<List<PlaybackLine>> resolveRule({
     required RulePlugin rule,
     required AnimeSubject subject,
@@ -358,6 +368,10 @@ class RulePlaybackResolver {
     RulePlaybackCancellationToken? cancellationToken,
   }) async {
     if (cancellationToken?.isCancelled ?? false) return const [];
+    final safeMode = _effectiveRulePlaybackSafeMode;
+    if (safeMode && ContentSafety.isAdultRule(rule)) {
+      return [_unavailableLine(rule, subject, episode, '安全模式下已屏蔽成人源。')];
+    }
     final resolveContext = RulePageRequestScope(cancellationToken, rule: rule);
     return runZoned(() async {
       if (rule.requiresManualVerification || rule.unsupportedReason != null) {
@@ -422,6 +436,7 @@ class RulePlaybackResolver {
             episode,
             started,
             verifyPlayable: verifyPlayable,
+            safeMode: safeMode,
           ),
           'tvbox-xml-api' => await _resolveTvBoxXmlApi(
             client,
@@ -430,6 +445,7 @@ class RulePlaybackResolver {
             episode,
             started,
             verifyPlayable: verifyPlayable,
+            safeMode: safeMode,
           ),
           'animeko-web-selector' => await _resolveAnimekoWebSelector(
             client,

@@ -19,6 +19,7 @@ import '../profile/profile_page.dart';
 import '../rules/rule_plugin_page.dart';
 import '../settings/settings_page.dart';
 import '../settings/bangumi_sync_page.dart';
+import '../sources/maccms_browse_page.dart';
 import '../sources/media_library_page.dart';
 import '../shared_ui/app_chrome.dart';
 import '../shared_ui/app_interactions.dart';
@@ -212,6 +213,14 @@ final routerProvider = Provider<GoRouter>((ref) {
       parentNavigatorKey: rootNavigatorKey,
       redirect: (context, state) => kIsWeb ? '/settings' : null,
       builder: (context, state) => const MediaLibraryPage(),
+    ),
+    GoRoute(
+      path: '/sources/browse',
+      parentNavigatorKey: rootNavigatorKey,
+      builder: (context, state) => MacCmsBrowsePage(
+        initialAdultTab: state.uri.queryParameters['adult'] == '1',
+        initialRuleId: state.uri.queryParameters['ruleId'],
+      ),
     ),
     GoRoute(
       path: '/player',

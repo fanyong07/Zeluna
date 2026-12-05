@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:http/http.dart' as http;
 
 import '../core/identity/stable_identity.dart';
+import '../core/safety/content_safety.dart';
 import '../data/playback_prefetch_cache.dart';
 import '../data/playback_source_repository.dart';
 import '../data/zeluna_backend_playback_repository.dart';
@@ -10,6 +11,7 @@ import '../domain/anime_models.dart';
 import '../rules/rule_models.dart';
 import '../rules/rule_playback_resolver.dart';
 import '../settings/settings_controller.dart';
+import '../sources/maccms_catalog_service.dart';
 import '../sources/media_library_adapter.dart';
 import 'local_route_ranker.dart';
 
@@ -17,6 +19,11 @@ typedef PlaybackBackendRepositoryFactory =
     PlaybackSourceRepository? Function(ExternalServiceSettings services);
 typedef PlaybackRuleRepositoryFactory =
     PlaybackSourceRepository Function(RulePluginState ruleState);
+typedef DirectSubjectPlaybackLinesLoader =
+    Future<List<PlaybackLine>> Function(
+      AnimeSubject subject,
+      AnimeEpisode episode,
+    );
 typedef PlaybackLineVerifier =
     Future<PlaybackLine> Function(
       PlaybackLine line, {
@@ -234,6 +241,7 @@ final class PlaybackDiscoveryController {
     required PlaybackContextGuard isContextCurrent,
     required void Function() clearRuleRuntimeCaches,
     MediaLibraryAdapter? mediaLibrary,
+    DirectSubjectPlaybackLinesLoader? directSubjectLines,
     http.Client Function()? createStartupProbeClient,
     DateTime Function()? now,
     Duration interactivePreferredHeadStart = const Duration(milliseconds: 750),
@@ -250,6 +258,7 @@ final class PlaybackDiscoveryController {
        _isContextCurrent = isContextCurrent,
        _clearRuleRuntimeCaches = clearRuleRuntimeCaches,
        _mediaLibrary = mediaLibrary,
+       _directSubjectLines = directSubjectLines,
        _createStartupProbeClient = createStartupProbeClient,
        _now = now ?? DateTime.now,
        _interactivePreferredHeadStart = interactivePreferredHeadStart,
@@ -269,6 +278,7 @@ final class PlaybackDiscoveryController {
   final PlaybackContextGuard _isContextCurrent;
   final void Function() _clearRuleRuntimeCaches;
   final MediaLibraryAdapter? _mediaLibrary;
+  final DirectSubjectPlaybackLinesLoader? _directSubjectLines;
   final http.Client Function()? _createStartupProbeClient;
   final DateTime Function() _now;
   final Duration _interactivePreferredHeadStart;
@@ -296,6 +306,7 @@ final class PlaybackDiscoveryController {
   ExternalServiceSettings _services = const ExternalServiceSettings();
   RulePluginState _ruleState = const RulePluginState();
   List<LibraryEntry> _history = const <LibraryEntry>[];
+  bool _safeMode = true;
 
   String? get accountId => _accountId;
   int get contextVersion => _contextVersion;
@@ -308,6 +319,7 @@ final class PlaybackDiscoveryController {
     required ExternalServiceSettings services,
     required RulePluginState ruleState,
     required List<LibraryEntry> history,
+    bool safeMode = true,
   }) {
     _ensureNotDisposed();
     _invalidateScope();
@@ -316,7 +328,17 @@ final class PlaybackDiscoveryController {
     _services = services;
     _ruleState = ruleState;
     _history = List<LibraryEntry>.unmodifiable(history);
+    _safeMode = safeMode;
     _loaded = true;
+  }
+
+  void applySafeMode(bool safeMode, {required int contextVersion}) {
+    final scope = _scope();
+    if (scope.contextVersion != contextVersion) return;
+    if (_safeMode == safeMode) return;
+    _safeMode = safeMode;
+    _invalidateAsyncWork();
+    _retireRuleRuntimeScope();
   }
 
   void applyServices(
@@ -399,6 +421,14 @@ final class PlaybackDiscoveryController {
   }) async {
     final scope = _scope();
     if (cancellationToken?.isCancelled ?? false) return const [];
+    if (_safeMode && ContentSafety.isAdultSubject(subject)) return const [];
+    final directLoader = _directSubjectLines;
+    if (directLoader != null && MacCmsCatalogService.isMacCmsSubject(subject)) {
+      final directLines = await directLoader(subject, episode);
+      return _isCurrent(scope) && cancellationToken?.isCancelled != true
+          ? directLines
+          : const [];
+    }
     final preferred = preferredProviderId?.trim();
     Future<List<PlaybackLine>> discoverOnline(
       RulePlaybackCancellationToken? token,
@@ -534,13 +564,21 @@ final class PlaybackDiscoveryController {
   Future<List<PlaybackLine>> downloadLinesForEpisode(
     AnimeSubject subject,
     AnimeEpisode episode,
-  ) => _linesForEpisodeWithoutPreference(
-    _scope(),
-    subject,
-    episode,
-    expandAll: true,
-    forceRefresh: false,
-  );
+  ) async {
+    final scope = _scope();
+    if (_safeMode && ContentSafety.isAdultSubject(subject)) return const [];
+    final directLoader = _directSubjectLines;
+    if (directLoader != null && MacCmsCatalogService.isMacCmsSubject(subject)) {
+      return directLoader(subject, episode);
+    }
+    return _linesForEpisodeWithoutPreference(
+      scope,
+      subject,
+      episode,
+      expandAll: true,
+      forceRefresh: false,
+    );
+  }
 
   Future<List<PlaybackLine>> _rankInteractiveCandidates(
     _PlaybackDiscoveryScope scope,
@@ -1194,6 +1232,27 @@ final class PlaybackDiscoveryController {
   }) async* {
     final scope = _scope();
     final token = cancellationToken ?? RulePlaybackCancellationToken();
+    if (_safeMode && ContentSafety.isAdultSubject(subject)) {
+      yield const PlaybackLineLookupUpdate(
+        lines: <PlaybackLine>[],
+        completedRules: 1,
+        totalRules: 1,
+        phase: PlaybackLineLookupPhase.complete,
+      );
+      return;
+    }
+    final directLoader = _directSubjectLines;
+    if (directLoader != null && MacCmsCatalogService.isMacCmsSubject(subject)) {
+      final directLines = await directLoader(subject, episode);
+      if (!_isCurrent(scope) || token.isCancelled) return;
+      yield PlaybackLineLookupUpdate(
+        lines: directLines,
+        completedRules: 1,
+        totalRules: 1,
+        phase: PlaybackLineLookupPhase.complete,
+      );
+      return;
+    }
     final backendLines = await _backendLinesForEpisode(
       scope,
       subject,
