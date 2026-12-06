@@ -353,7 +353,7 @@ final class SourceController {
     final cutoff = _now().subtract(_subscriptionRefreshInterval);
     final repositories = [
       for (final record in _snapshot.rulePlugins.repositories)
-        if (_isRemoteHttpRepositoryUrl(record.url) &&
+        if (record.url.trim().isNotEmpty &&
             (!dueOnly ||
                 (record.autoRefresh && !record.importedAt.isAfter(cutoff))))
           record,
@@ -990,11 +990,6 @@ final class SourceController {
       throw const AccountException('账号已切换，请在当前账号下重新操作');
     }
   }
-}
-
-bool _isRemoteHttpRepositoryUrl(String value) {
-  final trimmed = value.trim().toLowerCase();
-  return trimmed.startsWith('http://') || trimmed.startsWith('https://');
 }
 
 Map<String, bool> _enabledOverridesFromJson(Object? value) {

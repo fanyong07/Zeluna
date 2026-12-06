@@ -28,8 +28,6 @@ import '../rules/rule_playback_resolver.dart';
 import '../rules/rule_plugin_repository.dart';
 import '../rules/tvbox_xbpq_hydrator.dart';
 import '../sources/external_source_adapters.dart';
-import '../sources/maccms_catalog_bridge.dart';
-import '../sources/maccms_catalog_service.dart';
 import '../sources/media_library_adapter.dart';
 import '../sources/source_catalog_models.dart';
 import '../sources/source_catalog_repository.dart';
@@ -53,8 +51,6 @@ import 'search_history_store.dart';
 import 'tmdb_credential_store.dart';
 import 'zeluna_backend_catalog_repository.dart';
 import 'zeluna_backend_playback_repository.dart';
-export '../sources/maccms_catalog_bridge.dart'
-    show macCmsCatalogServiceProvider, AnimeControllerSafeModeAndMacCms;
 
 export '../sources/source_controller.dart' show RuleRepositoryRefreshResult;
 export '../playback/playback_discovery_controller.dart'
@@ -655,7 +651,6 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       isContextCurrent: _accounts.isContextCurrent,
       clearRuleRuntimeCaches: playbackResolver.resetExecutionScope,
       mediaLibrary: ref.read(mediaLibraryAdapterProvider),
-      directSubjectLines: directMacCmsPlaybackLines,
       createStartupProbeClient: createTrustedMediaProbeHttpClient,
     );
     playbackDiscovery.loadForAccount(
@@ -664,17 +659,51 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       services: services,
       ruleState: sourceSnapshot.rulePlugins,
       history: librarySnapshot.history,
-      safeMode: settingsSnapshot.misc.safeMode,
     );
     final bangumiRepository = ref.read(bangumiMetadataRepositoryProvider);
-    _catalogController = SafeCatalogBridge.createCatalogController(
-      controller: this,
+    _catalogController = CatalogController(
       storage: HiveCatalogStorage(_library),
       publishSnapshot: _publishCatalogSnapshot,
-      backendFor: _backendCatalogRepositoryFor,
-      bangumiRepository: bangumiRepository,
-      currentServices: () => _settingsDomain.snapshot.services,
-      fallbackDetail: _fallbackDetail,
+      search: (query, settings) async {
+        final repository = _backendCatalogRepositoryFor(settings);
+        return repository == null ? const [] : repository.search(query);
+      },
+      loadHome: (type, settings) async {
+        final repository = _backendCatalogRepositoryFor(settings);
+        return repository == null ? const [] : repository.home(type);
+      },
+      loadCandidates: (type, settings) async {
+        final repository = _backendCatalogRepositoryFor(settings);
+        return repository == null
+            ? const <CatalogCandidate>[]
+            : repository.homeCandidates(type);
+      },
+      loadSchedule: () => bangumiRepository.withPublicCatalogFallback(
+        () => bangumiRepository.weeklySchedule(strict: true),
+        _backendCatalogRepositoryFor(
+          _settingsDomain.snapshot.services,
+        )?.weeklySchedule,
+        preferRelay: true,
+      ),
+      loadQuery: (query, settings, cursor) async {
+        if (query.contentType == SubjectContentType.anime) {
+          final backend = _backendCatalogRepositoryFor(settings);
+          return bangumiRepository.withPublicCatalogFallback(
+            () => bangumiRepository.queryCatalog(query, cursor: cursor),
+            backend == null
+                ? null
+                : () => backend.queryAnimeCatalog(query, cursor: cursor),
+            preferRelay: true,
+          );
+        }
+        final repository = _backendCatalogRepositoryFor(settings);
+        if (repository == null) throw StateError('片库服务未连接');
+        return repository.queryCatalog(query, cursor: cursor);
+      },
+      loadDetail: (subject, settings) async {
+        final repository = _backendCatalogRepositoryFor(settings);
+        return await repository?.detail(subject) ?? _fallbackDetail(subject);
+      },
       enrichDetail: (bundle, _) => _enrichSparseDetail(bundle),
       prefetchPlayback: (subject, episodes) {
         if (_settingsDomain.snapshot.playback.rememberLine) {
@@ -766,25 +795,6 @@ class AnimeController extends AsyncNotifier<AnimeState> {
 
   Future<List<AnimeSubject>> search(String keyword) =>
       _catalogDomain.search(keyword);
-
-  bool get isSafeMode =>
-      state.value?.misc.safeMode ??
-      _settingsController?.snapshot.misc.safeMode ??
-      true;
-  MacCmsCatalogService get macCmsCatalogService =>
-      ref.read(macCmsCatalogServiceProvider);
-  RulePluginState get currentRulePlugins =>
-      state.value?.rulePlugins ??
-      _sourceController?.snapshot.rulePlugins ??
-      const RulePluginState();
-  RulePluginRepository currentRuleRepository() =>
-      _ruleRepositoryFor(currentRulePlugins);
-  Future<void> setSafeMode(bool enabled) {
-    final current = state.value?.misc ?? _settingsDomain.snapshot.misc;
-    return current.safeMode == enabled
-        ? Future<void>.value()
-        : updateMisc(current.copyWith(safeMode: enabled));
-  }
 
   Future<SourceAdapterBatch<TorrentResource>> searchTorrentResources(
     String keyword,
@@ -1396,7 +1406,6 @@ class AnimeController extends AsyncNotifier<AnimeState> {
         repository: _ruleRepositoryFor(value),
         ruleState: value,
         resolver: ref.read(rulePlaybackResolverProvider),
-        safeMode: isSafeMode,
       );
 
   Future<bool> toggleFavorite(AnimeSubject subject) =>
@@ -1524,7 +1533,6 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       services: settingsSnapshot.services,
       ruleState: sourceSnapshot.rulePlugins,
       history: librarySnapshot.history,
-      safeMode: settingsSnapshot.misc.safeMode,
     );
     final catalogLoad = await _catalogDomain.loadForAccount(
       accountId: accountId,
@@ -1546,7 +1554,6 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     }
     ref.read(m3uSourceAdapterProvider).clearCache();
     ref.read(torrentSourceAdapterProvider).clearCache();
-    ref.read(macCmsCatalogServiceProvider).clearCache();
     ref.read(danmakuRepositoryProvider).invalidate();
     ref.read(sourceRuleBridgeProvider).xbpqHydrator?.clearCache();
     state = AsyncData(
@@ -1621,7 +1628,6 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     final recommendationModeChanged =
         current.homePreferences.personalizedRecommendations !=
         snapshot.homePreferences.personalizedRecommendations;
-    final safeModeChanged = current.misc.safeMode != snapshot.misc.safeMode;
     state = AsyncData(
       current.copyWith(
         settings: snapshot.playback,
@@ -1632,15 +1638,6 @@ class AnimeController extends AsyncNotifier<AnimeState> {
         services: snapshot.services,
       ),
     );
-    if (safeModeChanged) {
-      SafeCatalogBridge.onSafeModeChanged(
-        snapshot.misc.safeMode,
-        _accountContextVersion,
-        _playbackDiscoveryController,
-        macCmsCatalogService,
-        _catalogController,
-      );
-    }
     if (recommendationModeChanged) {
       _recommendationNonce = 0;
       _lastServedRecommendationFingerprint = null;

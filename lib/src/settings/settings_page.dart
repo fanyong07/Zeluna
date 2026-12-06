@@ -12,7 +12,6 @@ import '../player/anime4k_shader_manager.dart';
 import '../player/playback_line_display.dart';
 import '../player/sleep_timer_controller.dart';
 import '../shared_ui/app_chrome.dart';
-import '../shared_ui/safe_mode_toggle.dart';
 import '../shared_ui/settings_ui.dart';
 import '../shared_ui/app_navigation.dart';
 
@@ -92,15 +91,8 @@ class SettingsHubPage extends ConsumerWidget {
             icon: Icons.rss_feed_rounded,
             accent: scheme.primary,
             title: '扩展来源',
-            value: '内置与自定义规则',
+            value: '自定义规则',
             onTap: () => context.push('/profile/rules'),
-          ),
-          _SettingsHubTile(
-            icon: Icons.video_collection_outlined,
-            accent: AppColors.cyan,
-            title: '采集片库',
-            value: state.misc.safeMode ? '常规影视直连' : '常规 · 成人与里番',
-            onTap: () => context.push('/sources/browse'),
           ),
           _SettingsHubTile(
             icon: Icons.dns_outlined,
@@ -126,12 +118,10 @@ class SettingsHubPage extends ConsumerWidget {
               if (!compact) ...[
                 const SectionTitle(
                   title: '设置中心',
-                  subtitle: '主题配色、播放偏好、扩展来源与安全模式统一管理',
+                  subtitle: '主题配色、播放偏好、扩展来源与弹幕统一管理',
                 ),
                 const SizedBox(height: 16),
               ],
-              SafeModeSettingsCard(safeMode: state.misc.safeMode),
-              const SizedBox(height: 12),
               LayoutBuilder(
                 builder: (context, constraints) {
                   if (compact) {
@@ -301,10 +291,6 @@ class _SettingsHubRail extends StatelessWidget {
               _SettingsHubRailLine(
                 label: '在线内容',
                 value: state.services.playbackBackendEnabled ? '已连接' : '未连接',
-              ),
-              _SettingsHubRailLine(
-                label: '安全模式',
-                value: state.misc.safeMode ? '已开启' : '已关闭',
               ),
               _SettingsHubRailLine(
                 label: '下载任务',

@@ -10,7 +10,6 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
     AnimeEpisode episode,
     Stopwatch started, {
     required bool verifyPlayable,
-    bool safeMode = true,
   }) async {
     return _resolveTvBoxApi(
       client,
@@ -21,7 +20,6 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
       apiLabel: 'JSON',
       decodeItems: (text) => _tvBoxItems(jsonDecode(text)),
       verifyPlayable: verifyPlayable,
-      safeMode: safeMode,
     );
   }
 
@@ -32,7 +30,6 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
     AnimeEpisode episode,
     Stopwatch started, {
     required bool verifyPlayable,
-    bool safeMode = true,
   }) async {
     return _resolveTvBoxApi(
       client,
@@ -43,7 +40,6 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
       apiLabel: 'XML',
       decodeItems: _tvBoxXmlItems,
       verifyPlayable: verifyPlayable,
-      safeMode: safeMode,
     );
   }
 
@@ -56,7 +52,6 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
     required String apiLabel,
     required List<Map<String, dynamic>> Function(String) decodeItems,
     required bool verifyPlayable,
-    bool safeMode = true,
   }) async {
     final endpoint = Uri.tryParse(rule.baseUrl.trim());
     if (endpoint == null || !endpoint.hasScheme || endpoint.host.isEmpty) {
@@ -80,7 +75,6 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
             searchUri,
             preference++,
             decodeItems,
-            safeMode: safeMode,
           ),
         );
       }
@@ -114,7 +108,6 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
               ],
               subject,
               0,
-              safeMode: safeMode,
             );
             if (matched == null) continue;
             item = matched.value;
@@ -188,9 +181,8 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
     Uri endpoint,
     Uri searchUri,
     int preference,
-    List<Map<String, dynamic>> Function(String) decodeItems, {
-    bool safeMode = true,
-  }) async {
+    List<Map<String, dynamic>> Function(String) decodeItems,
+  ) async {
     try {
       final items = decodeItems(
         await _get(
@@ -199,7 +191,7 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
           _headers(rule: rule, referer: endpoint.toString()),
         ),
       );
-      return _rankBestTvBoxItem(items, subject, preference, safeMode: safeMode);
+      return _rankBestTvBoxItem(items, subject, preference);
     } catch (_) {
       // TVBox 聚合接口格式并不完全一致，单个查询失败时让其他查询继续。
       return null;
@@ -362,9 +354,8 @@ String _xmlChildText(XmlElement parent, List<String> names) {
 _RankedResult<Map<String, dynamic>>? _rankBestTvBoxItem(
   List<Map<String, dynamic>> items,
   AnimeSubject subject,
-  int preference, {
-  bool safeMode = true,
-}) {
+  int preference,
+) {
   if (items.isEmpty) return null;
   var best = items.first;
   var bestScore = -1;
@@ -374,7 +365,7 @@ _RankedResult<Map<String, dynamic>>? _rankBestTvBoxItem(
         item['name']?.toString() ??
         item['title']?.toString() ??
         '';
-    final score = _tvBoxMatchScore(item, title, subject, safeMode: safeMode);
+    final score = _tvBoxMatchScore(item, title, subject);
     if (score > bestScore) {
       best = item;
       bestScore = score;
@@ -391,10 +382,8 @@ _RankedResult<Map<String, dynamic>>? _rankBestTvBoxItem(
 int _tvBoxMatchScore(
   Map<String, dynamic> item,
   String title,
-  AnimeSubject subject, {
-  bool safeMode = true,
-}) {
-  if (safeMode && ContentSafety.isAdultMacCmsItem(item)) return 0;
+  AnimeSubject subject,
+) {
   final score = _matchScore(title, subject);
   final targetType = subjectContentTypeOf(subject);
   if (targetType == SubjectContentType.anime) return score;

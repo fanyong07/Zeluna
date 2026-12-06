@@ -20,7 +20,6 @@ import '../shared_ui/app_chrome.dart';
 import '../shared_ui/app_interactions.dart';
 import '../shared_ui/app_navigation.dart';
 import '../shared_ui/poster_card.dart';
-import '../shared_ui/safe_mode_toggle.dart';
 import '../shared_ui/settings_ui.dart';
 import '../shared_ui/danmaku_display_controls.dart';
 import '../sync/sync_controller.dart';
@@ -2515,15 +2514,6 @@ class MiscSettingsPage extends ConsumerWidget {
             children: [
               SettingsCard(
                 children: [
-                  SettingsSwitchRow(
-                    title: '安全模式',
-                    subtitle: settings.safeMode
-                        ? '已开启：不加载成人采集源、里番及伦理分类内容'
-                        : '已关闭：允许加载成人采集源、里番及伦理分类内容',
-                    value: settings.safeMode,
-                    onChanged: (value) =>
-                        toggleSafeModeWithConfirmation(context, ref, value),
-                  ),
                   SettingsSwitchRow(
                     title: '播放时保持屏幕常亮',
                     subtitle: '播放期间屏幕不会自动息屏',

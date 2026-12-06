@@ -9,7 +9,6 @@ import 'package:http/http.dart' as http;
 import '../core/identity/stable_identity.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
-import '../core/safety/content_safety.dart';
 import 'csp_rule_support.dart';
 import 'rule_models.dart';
 
@@ -731,14 +730,8 @@ class RuleImporter {
         map,
         supportsDirectLookup: isJsonApi || isXmlApi || isDrpy || isAndroidCsp,
       );
-      final siteName = (map['name'] ?? map['key'] ?? 'TVBox 规则').toString();
-      final isAdultSite =
-          map['adult'] == true ||
-          ContentSafety.isAdultHost(api) ||
-          ContentSafety.isAdultCategoryLabel(siteName);
       final rawConfig = <String, dynamic>{
         'site': map,
-        if (isAdultSite) 'adult': true,
         if (isDrpy) ...{
           'sourceUrl': sourceUrl,
           'runtimeUrl': drpyRuntimeUrl,
@@ -793,7 +786,6 @@ class RuleImporter {
             if (isXbpq) 'XBPQ',
             if (isDrpy) 'drpy2',
             if (isAndroidCsp) 'Android CSP',
-            if (isAdultSite) '成人',
           ],
           'rawConfig': rawConfig,
           'unsupportedReason': ?cspUnsupportedReason,

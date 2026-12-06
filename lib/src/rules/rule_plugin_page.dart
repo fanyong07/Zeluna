@@ -8,7 +8,6 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../app/anime_app.dart';
 import '../core/identity/stable_identity.dart';
-import '../core/safety/content_safety.dart';
 import '../data/anime_controller.dart';
 import '../shared_ui/app_chrome.dart';
 import '../shared_ui/app_navigation.dart';
@@ -44,7 +43,6 @@ class RuleManagementPage extends ConsumerStatefulWidget {
 class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
   final Set<RuleContentType> _expandedGroups = <RuleContentType>{};
   final Set<RuleContentType> _refreshingGroups = <RuleContentType>{};
-  bool _adultGroupExpanded = false;
 
   Future<void> _refreshGroup(RuleContentType type) async {
     if (_refreshingGroups.contains(type)) return;
@@ -60,35 +58,20 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
   Widget build(BuildContext context) {
     return AsyncAnimeGate(
       builder: (context, state) {
-        final safeMode = state.misc.safeMode;
         final repository = RulePluginRepository(
           extraRules: state.rulePlugins.customRules,
         );
-        final visibleAllRules = ContentSafety.filterRules(
-          visibleUserRules(
-            repository.allRules,
-            repositories: state.rulePlugins.repositories,
-          ),
-          safeMode: safeMode,
+        final visibleAllRules = visibleUserRules(
+          repository.allRules,
+          repositories: state.rulePlugins.repositories,
         );
         final visibleRepositories = visibleUserRuleRepositories(
           state.rulePlugins.repositories,
         );
-        final installed = ContentSafety.filterRules(
-          visibleUserRules(
-            repository.installedRules(state.rulePlugins),
-            repositories: state.rulePlugins.repositories,
-          ),
-          safeMode: safeMode,
+        final installed = visibleUserRules(
+          repository.installedRules(state.rulePlugins),
+          repositories: state.rulePlugins.repositories,
         );
-        final regularInstalled = installed
-            .where((rule) => !ContentSafety.isAdultRule(rule))
-            .toList(growable: false);
-        final adultInstalled = safeMode
-            ? const <RulePlugin>[]
-            : installed
-                  .where(ContentSafety.isAdultRule)
-                  .toList(growable: false);
         final executableInstalled = installed
             .where((rule) => rule.canResolveNatively)
             .toList(growable: false);
@@ -137,7 +120,7 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
         );
         final rulesByType = <RuleContentType, List<RulePlugin>>{
           for (final type in RuleContentType.values)
-            type: regularInstalled
+            type: installed
                 .where((rule) => rule.contentType == type)
                 .toList(growable: false),
         };
@@ -176,8 +159,6 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
                         catalogPlaybackCount:
                             state.sourceCatalog.activePlaybackRuleCount,
                         repositoryCount: visibleRepositories.length + 1,
-                        safeMode: safeMode,
-                        onOpenBrowse: () => context.push('/sources/browse'),
                         onOpenRepository: () =>
                             context.push('/profile/rules/repository'),
                         onEnableAll: allInstalledEnabled && allCatalogEnabled
@@ -334,59 +315,6 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
                       ),
                   const SliverToBoxAdapter(child: SizedBox(height: 14)),
                 ],
-              if (!safeMode && adultInstalled.isNotEmpty) ...[
-                SliverPadding(
-                  padding: horizontalPadding,
-                  sliver: SliverToBoxAdapter(
-                    child: _AdultRuleGroupHeader(
-                      rules: adultInstalled,
-                      state: state.rulePlugins,
-                      expanded: _adultGroupExpanded,
-                      onToggleExpanded: () => setState(
-                        () => _adultGroupExpanded = !_adultGroupExpanded,
-                      ),
-                      onBrowseAdult: () =>
-                          context.push('/sources/browse?adult=1'),
-                      onSetEnabled: (rules, enabled) => ref
-                          .read(animeControllerProvider.notifier)
-                          .setInstalledRulePluginsEnabled(
-                            rules.map((rule) => rule.id),
-                            enabled,
-                          ),
-                    ),
-                  ),
-                ),
-                if (_adultGroupExpanded)
-                  SliverPadding(
-                    padding: EdgeInsets.fromLTRB(
-                      horizontalPadding.left,
-                      10,
-                      horizontalPadding.right,
-                      0,
-                    ),
-                    sliver: SliverList.builder(
-                      itemCount: adultInstalled.length,
-                      itemBuilder: (_, index) {
-                        final rule = adultInstalled[index];
-                        return _InstalledRuleRow(
-                          rule: rule,
-                          enabled: state.rulePlugins.isEnabled(rule.id),
-                          onToggle: (value) => _toggleRulePluginWithApproval(
-                            context,
-                            ref,
-                            state.rulePlugins,
-                            rule,
-                            value,
-                          ),
-                          onRemove: () => ref
-                              .read(animeControllerProvider.notifier)
-                              .uninstallRulePlugin(rule.id),
-                        );
-                      },
-                    ),
-                  ),
-                const SliverToBoxAdapter(child: SizedBox(height: 14)),
-              ],
               const SliverPadding(padding: EdgeInsets.only(bottom: 120)),
             ],
           ),
@@ -410,26 +338,19 @@ class _RuleRepositoryPageState extends ConsumerState<RuleRepositoryPage> {
   Widget build(BuildContext context) {
     return AsyncAnimeGate(
       builder: (context, state) {
-        final safeMode = state.misc.safeMode;
         final repository = RulePluginRepository(
           extraRules: state.rulePlugins.customRules,
         );
-        final visibleAllRules = ContentSafety.filterRules(
-          visibleUserRules(
-            repository.allRules,
-            repositories: state.rulePlugins.repositories,
-          ),
-          safeMode: safeMode,
+        final visibleAllRules = visibleUserRules(
+          repository.allRules,
+          repositories: state.rulePlugins.repositories,
         );
         final visibleRepositories = visibleUserRuleRepositories(
           state.rulePlugins.repositories,
         );
-        final rules = ContentSafety.filterRules(
-          visibleUserRules(
-            repository.rulesFor(_type),
-            repositories: state.rulePlugins.repositories,
-          ),
-          safeMode: safeMode,
+        final rules = visibleUserRules(
+          repository.rulesFor(_type),
+          repositories: state.rulePlugins.repositories,
         );
         final compact = MediaQuery.sizeOf(context).width < 760;
         final topActions = _RuleTopActions(
@@ -536,8 +457,6 @@ class _RuleHero extends StatelessWidget {
     required this.playbackCount,
     required this.catalogPlaybackCount,
     required this.repositoryCount,
-    required this.safeMode,
-    required this.onOpenBrowse,
     required this.onOpenRepository,
     required this.onEnableAll,
     required this.onDisableAll,
@@ -549,8 +468,6 @@ class _RuleHero extends StatelessWidget {
   final int playbackCount;
   final int catalogPlaybackCount;
   final int repositoryCount;
-  final bool safeMode;
-  final VoidCallback onOpenBrowse;
   final VoidCallback onOpenRepository;
   final VoidCallback? onEnableAll;
   final VoidCallback? onDisableAll;
@@ -569,7 +486,6 @@ class _RuleHero extends StatelessWidget {
             icon: Icons.extension_outlined,
             subtitle:
                 '番剧、电视剧、电影分开管理 · $repositoryCount 个合集'
-                '${safeMode ? ' · 安全模式已开启' : ' · 安全模式已关闭'}'
                 '${catalogPlaybackCount > 0 ? ' · 已自动启用 $catalogPlaybackCount 个来源' : ''}',
           ),
           const SizedBox(height: 16),
@@ -588,11 +504,6 @@ class _RuleHero extends StatelessWidget {
             runSpacing: 10,
             children: [
               FilledButton.icon(
-                onPressed: onOpenBrowse,
-                icon: const Icon(Icons.video_collection_outlined, size: 18),
-                label: const Text('浏览采集片库'),
-              ),
-              FilledButton.tonalIcon(
                 onPressed: onOpenRepository,
                 icon: const Icon(Icons.inventory_2_outlined, size: 18),
                 label: const Text('打开来源合集'),
@@ -782,107 +693,6 @@ List<_AutomaticRulePackageGroup> _groupAutomaticRulePackages(
         ),
       ),
   ];
-}
-
-class _AdultRuleGroupHeader extends StatelessWidget {
-  const _AdultRuleGroupHeader({
-    required this.rules,
-    required this.state,
-    required this.expanded,
-    required this.onToggleExpanded,
-    required this.onBrowseAdult,
-    required this.onSetEnabled,
-  });
-
-  final List<RulePlugin> rules;
-  final RulePluginState state;
-  final bool expanded;
-  final VoidCallback onToggleExpanded;
-  final VoidCallback onBrowseAdult;
-  final Future<void> Function(List<RulePlugin> rules, bool enabled)
-  onSetEnabled;
-
-  @override
-  Widget build(BuildContext context) {
-    final executableRules = rules
-        .where((rule) => rule.canResolveNatively)
-        .toList(growable: false);
-    final enabledCount = executableRules
-        .where((rule) => state.isEnabled(rule.id))
-        .length;
-    final allEnabled =
-        executableRules.isNotEmpty && enabledCount == executableRules.length;
-
-    Widget expandButton() => IconButton(
-      key: const ValueKey('ruleGroupExpand:adult'),
-      tooltip: expanded ? '收起成人采集源' : '展开成人采集源',
-      onPressed: onToggleExpanded,
-      icon: AnimatedRotation(
-        turns: expanded ? 0.5 : 0,
-        duration: const Duration(milliseconds: 180),
-        child: const Icon(Icons.keyboard_arrow_down_rounded),
-      ),
-    );
-
-    final browseButton = OutlinedButton.icon(
-      onPressed: onBrowseAdult,
-      icon: const Icon(Icons.video_collection_outlined, size: 18),
-      label: const Text('进入片库'),
-    );
-    final toggleButton = FilledButton.tonalIcon(
-      key: const ValueKey('ruleGroupToggle:adult'),
-      onPressed: executableRules.isEmpty
-          ? null
-          : () => onSetEnabled(executableRules, !allEnabled),
-      icon: Icon(
-        allEnabled ? Icons.toggle_off_outlined : Icons.toggle_on_outlined,
-        size: 19,
-      ),
-      label: Text(allEnabled ? '全部关闭' : '全部开启'),
-    );
-
-    return AppPanel(
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final heading = SectionTitle(
-            title: '成人 / 里番采集源',
-            subtitle:
-                '${rules.length} 个已安装 · $enabledCount/${executableRules.length} 个已开启 · 仅在安全模式关闭时显示',
-          );
-          if (constraints.maxWidth < 720) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Expanded(child: heading),
-                    expandButton(),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Wrap(
-                  alignment: WrapAlignment.end,
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [browseButton, toggleButton],
-                ),
-              ],
-            );
-          }
-          return Row(
-            children: [
-              Expanded(child: heading),
-              browseButton,
-              const SizedBox(width: 8),
-              toggleButton,
-              const SizedBox(width: 4),
-              expandButton(),
-            ],
-          );
-        },
-      ),
-    );
-  }
 }
 
 class _InstalledRuleGroupHeader extends StatelessWidget {
