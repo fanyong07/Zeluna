@@ -2246,7 +2246,17 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   void _checkPlaybackStall() {
+    final backup =
+        _buffering &&
+            _currentSettings.autoSwitchLine &&
+            _firstFrameTraceOpenSerial == _openLineSerial
+        ? _nextPlayableLine()
+        : null;
     if (!_recoveryController.shouldRecoverFromStall(
+      hasVerifiedBackup:
+          backup != null &&
+          backup.clientVerified &&
+          playbackLineCanStartImmediately(backup),
       recoveryBlocked:
           !mounted ||
           _leaving ||
@@ -2392,10 +2402,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             (selected != null && _failedLineIds.contains(selected.id));
         final target = currentFailed
             ? _lineController.nextPlayableLine(
-                    currentLine: selected,
-                    lines: available,
-                  ) ??
-                  _preferredPlayableLine(available)
+                currentLine: selected,
+                lines: available,
+              )
             : !_isPlayableLine(selected)
             ? _preferredPlayableLine(available)
             : selected;
@@ -2699,8 +2708,31 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         ),
         onFirstFrame: (snapshot) =>
             _confirmNativeFirstFrame(snapshot: snapshot),
+        onNeedsBackup: () {
+          if (!_canRecoverAutomatically(recoveryEpoch) ||
+              !_appInForeground ||
+              !_currentSettings.autoSwitchLine ||
+              widget.request.offlineOnly ||
+              !_usesProgressiveRuleLookup(widget.request.subject) ||
+              _lineScanInProgress ||
+              _hasExpandedLineLookup) {
+            return;
+          }
+          unawaited(_prepareSingleBackupLine());
+        },
         onTimeout: (event) {
           final hardTimedOut = event.phase == NativeStartupTimeoutPhase.hard;
+          _playbackTrace.record(
+            'native_startup_timeout',
+            fields: {
+              'phase': event.phase.name,
+              'has_alternative': event.hasAlternative,
+              'has_video_size': (_player.state.videoParams.w ?? 0) > 0,
+              'has_duration': _player.state.duration > Duration.zero,
+              'has_position': _player.state.position > Duration.zero,
+              'buffering': _player.state.buffering,
+            },
+          );
           _sessionController.dispatch(
             hardTimedOut
                 ? PlaybackSessionEvent.hardTimeout(

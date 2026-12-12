@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
 import '../accounts/local_account_repository.dart';
+import '../core/identity/stable_identity.dart';
 import '../data/chinese_text.dart';
 import '../domain/anime_models.dart';
 import '../domain/subject_content_type.dart';
@@ -142,6 +143,9 @@ final class CatalogController {
   static const _homeFeedCacheVersion = 6;
   static const _homeFeedCacheTtl = Duration(hours: 6);
   static const _metadataCacheVersion = 14;
+  static final _hashedWorkKey = RegExp(
+    '^work:$stableIdentityVersion:[0-9a-f]{64}\$',
+  );
   static const _metadataCacheLimit = 1200;
   static const _metadataCacheTtl = Duration(hours: 8);
   static const _sparseMetadataCacheTtl = Duration(minutes: 30);
@@ -715,9 +719,13 @@ final class CatalogController {
         final subject = AnimeSubject.fromJson(raw.cast<String, dynamic>());
         if (subject.title.trim().isEmpty) continue;
         final rawRanking = index < rankings.length ? rankings[index] : null;
+        final workKey = rawRanking is Map ? rawRanking['workKey'] : null;
         candidates.add(
           CatalogCandidate(
             subject: subject,
+            workKey: workKey is String && _hashedWorkKey.hasMatch(workKey)
+                ? workKey
+                : null,
             evidence: rawRanking is Map
                 ? CatalogRankingEvidence.fromJson(
                     rawRanking.cast<String, dynamic>(),
@@ -814,7 +822,14 @@ final class CatalogController {
           .map((item) => item.subject.toJson())
           .toList(growable: false),
       'rankings': bounded
-          .map((item) => item.evidence.toJson())
+          .map(
+            (item) => {
+              ...item.evidence.toJson(),
+              // Persist the identity, never raw provider IDs or custom keys.
+              if (_hashedWorkKey.hasMatch(item.workKey))
+                'workKey': item.workKey,
+            },
+          )
           .toList(growable: false),
     };
   }

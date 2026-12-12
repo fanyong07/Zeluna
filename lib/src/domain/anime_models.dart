@@ -649,6 +649,7 @@ class AnimeHomeFeed {
     required this.tags,
     this.seriesHighlights = const [],
     this.movieHighlights = const [],
+    this.hiddenBannerSubjectKeys = const {},
   });
 
   final AnimeSubject hero;
@@ -659,6 +660,15 @@ class AnimeHomeFeed {
   final List<AnimeTag> tags;
   final List<AnimeSubject> seriesHighlights;
   final List<AnimeSubject> movieHighlights;
+
+  // Account-specific display state. Do not serialize it into catalog caches.
+  final Set<String> hiddenBannerSubjectKeys;
+
+  Iterable<AnimeSubject> get visiblePicks sync* {
+    if (recommended.isEmpty) return;
+    yield hero;
+    yield* recommended;
+  }
 
   Map<String, dynamic> toJson() => {
     'hero': hero.toJson(),
@@ -766,6 +776,20 @@ class LibraryEntry {
   /// "finished" (near-complete positions are dropped on save).
   final int positionSeconds;
   final int durationSeconds;
+
+  /// A provider may replace a temporary episode id with its official id.
+  bool matchesEpisode(AnimeEpisode candidate) {
+    final stored = episode;
+    if (stored == null) return false;
+    final key = subject.identityKey;
+    return stored.identityKey(subjectKey: key) ==
+        candidate.identityKey(subjectKey: key);
+  }
+
+  Duration resumePositionFor(AnimeEpisode candidate) =>
+      positionSeconds > 0 && matchesEpisode(candidate)
+      ? Duration(seconds: positionSeconds)
+      : Duration.zero;
 
   String get title => episode == null
       ? subject.title

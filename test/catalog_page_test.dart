@@ -822,6 +822,25 @@ void main() {
     expect(find.text('Inception'), findsWidgets);
   });
 
+  testWidgets(
+    'empty personalized picks do not show the catalog fallback hero',
+    (tester) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            animeControllerProvider.overrideWith(_ExhaustedPicksController.new),
+          ],
+          child: const AnimeApp(),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('暂时没有新的推荐，试试下拉刷新'), findsOneWidget);
+      expect(find.text('查看详情'), findsNothing);
+      expect(find.text('新番更新'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('home hero starts with the feed-selected subject', (
     tester,
   ) async {
@@ -2268,6 +2287,20 @@ class _PrefetchedLineAnimeController extends _FakeAnimeController {
   }) {
     return _prefetchedLine;
   }
+}
+
+class _ExhaustedPicksController extends _FakeAnimeController {
+  @override
+  Future<AnimeState> build() async => AnimeState(
+    homeFeed: const AnimeHomeFeed(
+      hero: _subject,
+      recent: [_subject],
+      recommended: [],
+      index: [_subject],
+      categories: [],
+      tags: [],
+    ),
+  );
 }
 
 class _FeedSelectedHeroAnimeController extends _FakeAnimeController {

@@ -1,5 +1,6 @@
 import 'package:anime/src/data/playback_prefetch_cache.dart';
 import 'package:anime/src/domain/anime_models.dart';
+import 'package:anime/src/domain/client_media_resolver.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -48,6 +49,41 @@ void main() {
     now = now.add(const Duration(seconds: 2));
     expect(cache.read('episode:1'), isNull);
   });
+
+  test(
+    'cached direct routes do not hide pending chapter tasks or make them playable',
+    () {
+      final cache = PlaybackPrefetchCache(now: () => now);
+      final descriptor = ClientMediaResolverDescriptor.fromJson({
+        'kind': 'kazumi_page_v1',
+        'page_url': 'https://chapter.example/episode-1',
+        'rule_id': 'series',
+        'page_hosts': ['chapter.example'],
+        'media_hosts': ['video.example'],
+      })!;
+      final chapter = PlaybackLine(
+        id: 'client-resolver:episode-1',
+        episodeId: 1,
+        providerId: 'crawler.kazumi',
+        providerName: 'Chapter',
+        title: 'Chapter 1',
+        quality: '',
+        format: 'auto',
+        clientResolver: descriptor,
+        requiresClientProbe: true,
+        publicHttpOnly: true,
+        expiresAt: now.add(const Duration(seconds: 40)),
+      );
+      final primary = line(id: 'primary', url: 'https://video.example/1.m3u8');
+      cache.write('episode:1', [primary, chapter]);
+      final hit = cache.read('episode:1')!;
+      expect(hit, [same(primary), same(chapter)]);
+      expect(hit.last.available, isFalse);
+      expect(hit.last.url, isNull);
+      now = now.add(const Duration(seconds: 30));
+      expect(cache.read('episode:1'), [same(primary)]);
+    },
+  );
 
   test('expired or non-media rows are never handed to the player', () {
     final cache = PlaybackPrefetchCache(now: () => now);
@@ -106,6 +142,27 @@ void main() {
     expect(cache.read('episode:1'), isNull);
     expect(cache.read('episode:2'), isNotNull);
     expect(cache.read('episode:3'), isNotNull);
+  });
+
+  test('a strict preflight does not evict a still usable startup line', () {
+    final cache = PlaybackPrefetchCache(now: () => now);
+    final short = line(
+      id: 'short',
+      url: 'https://cdn.example/soon.m3u8',
+      expiresAt: now.add(const Duration(seconds: 40)),
+    );
+    final long = line(id: 'long', url: 'https://cdn.example/later.m3u8');
+    cache.write('one', [short]);
+    cache.write('two', [short, long]);
+    const threshold = Duration(minutes: 1);
+    expect(cache.read('one', minValidity: threshold), isNull);
+    expect(cache.read('two', minValidity: threshold), [long]);
+    expect(cache.read('one'), [short]);
+    expect(cache.read('two'), [short, long]);
+    now = now.add(const Duration(seconds: 40));
+    expect(cache.read('one', minValidity: Duration.zero), isNull);
+    expect(cache.read('two', minValidity: Duration.zero), [long]);
+    expect(cache.length, 1);
   });
 
   group('next-episode warmup bundles', () {

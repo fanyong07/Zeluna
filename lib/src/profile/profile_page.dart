@@ -3113,7 +3113,7 @@ Future<void> _playDownloadTask(
       .where(
         (entry) =>
             sameSubjectIdentity(entry.subject, task.subject) &&
-            entry.episode?.id == task.episode.id,
+            entry.matchesEpisode(task.episode),
       )
       .firstOrNull;
   if (!context.mounted ||
@@ -3128,7 +3128,8 @@ Future<void> _playDownloadTask(
       episode: task.episode,
       initialLine: line,
       offlineOnly: true,
-      resumePosition: _resumePositionFor(historyEntry, task.episode),
+      resumePosition:
+          historyEntry?.resumePositionFor(task.episode) ?? Duration.zero,
     ),
   );
 }
@@ -3201,6 +3202,8 @@ Future<void> _playEntry(BuildContext context, LibraryEntry entry) async {
     } else if (episode.id < 0 && entry.subject.source == 'bangumi') {
       final number = episode.number;
       episode = episodes.where((e) => e.number == number).firstOrNull;
+    } else {
+      episode = episodes.where(entry.matchesEpisode).firstOrNull ?? episode;
     }
   } on AccountException {
     return;
@@ -3228,16 +3231,9 @@ Future<void> _playEntry(BuildContext context, LibraryEntry entry) async {
       subject: entry.subject,
       episodes: episodes.isEmpty ? [episode] : episodes,
       episode: episode,
-      resumePosition: _resumePositionFor(entry, episode),
+      resumePosition: entry.resumePositionFor(episode),
     ),
   );
-}
-
-Duration _resumePositionFor(LibraryEntry? entry, AnimeEpisode episode) {
-  if (entry?.episode?.id != episode.id || (entry?.positionSeconds ?? 0) <= 0) {
-    return Duration.zero;
-  }
-  return Duration(seconds: entry!.positionSeconds);
 }
 
 void _openDetail(BuildContext context, AnimeSubject subject) {

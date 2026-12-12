@@ -557,6 +557,17 @@ void main() {
     () {
       for (final line in [
         _line('stale', serverVerified: true, cacheState: 'stale'),
+        _line(
+          'legacy-stale',
+          providerId: 'zeluna:legacy',
+          serverVerified: true,
+          cacheState: 'stale',
+        ),
+        _line(
+          'legacy-probe',
+          providerId: 'zeluna:legacy',
+          requiresClientProbe: true,
+        ),
         _line('needs-client', serverVerified: true, requiresClientProbe: true),
       ]) {
         expect(playbackLineCanStartImmediately(line), isFalse);
@@ -1055,6 +1066,39 @@ void main() {
       ),
       isFalse,
     );
+  });
+
+  test('early recovery needs real starvation and a checked backup', () {
+    bool recover({
+      bool ready = true,
+      bool buffering = true,
+      bool foreground = true,
+      int stallMs = 3000,
+      int aheadMs = 0,
+      int sinceLast = 20,
+      int position = 60,
+    }) => playbackShouldRecoverFromStall(
+      appInForeground: foreground,
+      playing: true,
+      buffering: buffering,
+      loading: false,
+      playbackFailed: false,
+      position: Duration(seconds: position),
+      duration: const Duration(minutes: 20),
+      buffer: Duration(seconds: position, milliseconds: aheadMs),
+      stalledFor: Duration(milliseconds: stallMs),
+      sinceLastRecovery: Duration(seconds: sinceLast),
+      hasVerifiedBackup: ready,
+    );
+    expect(recover(), isTrue);
+    expect(recover(stallMs: 2999), isFalse);
+    expect(recover(ready: false), isFalse);
+    expect(recover(buffering: false), isFalse);
+    expect(recover(aheadMs: 1500), isFalse);
+    expect(recover(foreground: false), isFalse);
+    expect(recover(sinceLast: 4), isFalse);
+    expect(recover(position: 1), isFalse);
+    expect(recover(position: 1198), isFalse);
   });
 
   test(

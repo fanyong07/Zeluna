@@ -3,6 +3,23 @@ import 'package:anime/src/domain/anime_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('extensionless MPEGURL streams enter only the HLS queue', () {
+    const line = PlaybackLine(
+      id: 'hls',
+      episodeId: 1,
+      providerId: 'one',
+      providerName: 'One',
+      title: 'HLS',
+      quality: 'auto',
+      format: 'application/vnd.apple.mpegurl',
+      url: 'https://cdn.example/play',
+      available: true,
+    );
+    expect(isSegmentedDownloadLine(line), isTrue);
+    expect(singleFileDownloadCandidates([line]), isEmpty);
+    expect(hlsDownloadCandidates([line]), [line]);
+  });
+
   test('single-file download candidates prefer direct media and skip HLS', () {
     final lines = singleFileDownloadCandidates(const [
       PlaybackLine(

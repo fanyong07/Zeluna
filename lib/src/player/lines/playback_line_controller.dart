@@ -1,4 +1,5 @@
 import '../../domain/anime_models.dart';
+import '../../playback/playback_request_identity.dart';
 import '../playback_line_display.dart';
 
 /// Owns mutable line-selection state and all asynchronous lookup handles.
@@ -53,20 +54,27 @@ final class PlaybackLineController {
     required PlaybackLine? currentLine,
     required List<PlaybackLine> lines,
   }) {
-    final currentId = currentLine?.id;
-    final candidates = playablePlaybackLinesInSourceOrder(lines)
-        .where(
-          (line) => line.id != currentId && !failedLineIds.contains(line.id),
-        )
-        .toList(growable: false);
+    final blocked = [
+      ?currentLine,
+      if (failedLineIds.isNotEmpty)
+        ...lines.where((line) => failedLineIds.contains(line.id)),
+    ];
+    final candidates = playablePlaybackLinesInSourceOrder(lines).where(
+      (line) => !blocked.any((item) => playbackRepeatsMediaRequest(item, line)),
+    );
     // Source order is retained within each group. A backup already checked on
     // this network should not wait behind stale server-only candidates.
+    PlaybackLine? fallback;
+    PlaybackLine? ready;
     for (final line in candidates) {
-      if (line.clientVerified && playbackLineCanStartImmediately(line)) {
-        return line;
-      }
+      fallback ??= line;
+      if (!playbackLineCanStartImmediately(line)) continue;
+      if (line.clientVerified) return line;
+      ready ??= line;
     }
-    return candidates.isEmpty ? null : candidates.first;
+    // A fresh server result can start now; only recheck a stale route when
+    // there is no immediately usable alternative.
+    return ready ?? fallback;
   }
 
   List<PlaybackLine> preserveLoadedLineIfProbeDisagrees({

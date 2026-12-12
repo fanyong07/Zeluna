@@ -1,11 +1,13 @@
 import '../domain/anime_models.dart';
 import '../playback/local_route_ranker.dart';
+import '../playback/playback_request_identity.dart';
 import '../sources/media_library_adapter.dart';
 
 enum PlaybackLineValidationAction { keep, open, stop }
 
 const playbackLineFailureThreshold = 2;
 const playbackStallDetectionWindow = Duration(seconds: 5);
+const playbackReadyBackupStallWindow = Duration(seconds: 3);
 const playbackStallRecoveryCooldown = Duration(seconds: 8);
 const playbackStallBufferThreshold = Duration(seconds: 2);
 const playbackBackupProbeDelay = Duration(seconds: 12);
@@ -38,13 +40,13 @@ bool playbackShouldRecoverFromStall({
   required Duration buffer,
   required Duration stalledFor,
   required Duration sinceLastRecovery,
+  bool hasVerifiedBackup = false,
 }) {
   if (!appInForeground ||
       !playing ||
       loading ||
       playbackFailed ||
       position <= Duration.zero ||
-      stalledFor < playbackStallDetectionWindow ||
       sinceLastRecovery < playbackStallRecoveryCooldown) {
     return false;
   }
@@ -56,7 +58,18 @@ bool playbackShouldRecoverFromStall({
     position: position,
     buffer: buffer,
   );
-  return buffering || bufferedAhead <= playbackStallBufferThreshold;
+  // Only shorten the wait for actual starvation and a device-checked
+  // alternative. A single route or a normal buffering blip keeps its grace.
+  final readyToSwitch =
+      hasVerifiedBackup &&
+      buffering &&
+      bufferedAhead <= const Duration(milliseconds: 500) &&
+      playbackRecoveryPosition(position) > Duration.zero;
+  final window = readyToSwitch
+      ? playbackReadyBackupStallWindow
+      : playbackStallDetectionWindow;
+  return stalledFor >= window &&
+      (buffering || bufferedAhead <= playbackStallBufferThreshold);
 }
 
 bool playbackShouldPrepareSingleBackup({
@@ -103,30 +116,18 @@ bool playbackLineNeedsPreDisplayVerification(PlaybackLine line) {
   // not through the public HTTP verifier.
   if (line is MediaLibraryPlaybackLine) return false;
   if (!line.available) return false;
-  // Rule resolution and next-episode warmup already verified these requests.
-  // Do not repeat the manifest/segment probe on the first-frame critical path.
-  if (line.clientVerified &&
-      (line.expiresAt == null ||
-          line.expiresAt!.isAfter(
-            DateTime.now().add(const Duration(seconds: 15)),
-          ))) {
+  // A legacy provider label must not override stale evidence, an explicit
+  // client check or an expiring URL. A current device result takes precedence.
+  final expiresAt = line.expiresAt;
+  if (expiresAt != null &&
+      !expiresAt.isAfter(DateTime.now().add(const Duration(seconds: 15)))) {
+    return true;
+  }
+  if (line.clientVerified) return false;
+  if (line.requiresClientProbe || line.cacheState == 'stale') return true;
+  if (line.serverVerified || line.providerId.startsWith('zeluna:')) {
     return false;
   }
-  // Modern backend namespaces also carry explicit server evidence. Fresh
-  // evidence can start playback; stale or client-probe-only routes cannot.
-  if (line.serverVerified &&
-      !line.requiresClientProbe &&
-      line.cacheState != 'stale' &&
-      (line.expiresAt == null ||
-          line.expiresAt!.isAfter(
-            DateTime.now().add(const Duration(seconds: 15)),
-          ))) {
-    return false;
-  }
-  // Zeluna's backend only returns lines after a manifest/segment probe. Doing
-  // the same work again on the client delays first paint and makes cached
-  // playback feel slower than the backend response itself.
-  if (line.providerId.startsWith('zeluna:')) return false;
   final rawUrl = line.url?.trim() ?? '';
   final uri = Uri.tryParse(rawUrl);
   return uri?.scheme.toLowerCase() != 'file';
@@ -536,7 +537,7 @@ PlaybackLine mergePlaybackLineMediaMetadata({
   final currentUrl = current.url?.trim() ?? '';
   if (currentUrl.isEmpty ||
       currentUrl != metadata.url?.trim() ||
-      !_samePlaybackLineHeaders(current.headers, metadata.headers)) {
+      !samePlaybackLineHeaders(current.headers, metadata.headers)) {
     return current;
   }
   final hasCurrentBytes = current.sizeBytes != null && current.sizeBytes! > 0;
@@ -614,14 +615,6 @@ PlaybackLine mergePlaybackLineMediaMetadata({
     available: current.available,
     message: current.message,
   );
-}
-
-bool _samePlaybackLineHeaders(
-  Map<String, String> left,
-  Map<String, String> right,
-) {
-  return left.length == right.length &&
-      left.entries.every((entry) => right[entry.key] == entry.value);
 }
 
 Duration playbackRecoveryPosition(Duration position) {

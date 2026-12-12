@@ -192,7 +192,8 @@ final class LibraryController {
       return false;
     }
     final previous = _entryForSubject(_snapshot.history, subject);
-    final sameEpisode = previous != null && previous.episode?.id == episode?.id;
+    final sameEpisode =
+        previous != null && episode != null && previous.matchesEpisode(episode);
     final entry = LibraryEntry(
       subject: subject,
       episode: episode,
@@ -250,7 +251,7 @@ final class LibraryController {
     final next = _snapshot.history
         .map((item) {
           if (!sameSubjectIdentity(item.subject, subject) ||
-              item.episode?.id != episode.id) {
+              !item.matchesEpisode(episode)) {
             return item;
           }
           updatedEntry = item.copyWith(
@@ -475,71 +476,76 @@ final class LibraryController {
       if (entry.subject.identityKey != record.recordId) {
         throw const FormatException('Remote library identity mismatch.');
       }
+      if (key == 'history') {
+        await _mergeRemoteHistory(scope, entry);
+        return;
+      }
       nextEntries.insert(0, entry);
     }
-    final bounded = nextEntries.take(80).toList(growable: false);
+    // Only history is bounded. A cloud echo must not trim the user's library.
     final next = switch (key) {
-      'favorites' => _snapshot.copyWith(favorites: bounded),
-      'following' => _snapshot.copyWith(following: bounded),
-      'history' => _snapshot.copyWith(history: bounded),
+      'favorites' => _snapshot.copyWith(favorites: nextEntries),
+      'following' => _snapshot.copyWith(following: nextEntries),
+      'history' => _snapshot.copyWith(history: nextEntries),
       _ => throw ArgumentError.value(key, 'key'),
     };
     _publish(scope, next);
-    await _persistEntries(scope, key, bounded);
+    await _persistEntries(scope, key, nextEntries);
   }
 
   Future<void> _applyRemotePlayback(
     _LibraryScope scope,
     CloudSyncRecord record,
   ) async {
-    final subjectJson = record.payload['subject'];
-    final episodeJson = record.payload['episode'];
-    if (subjectJson is! Map || episodeJson is! Map) {
-      throw const FormatException('Remote playback payload is invalid.');
-    }
-    final subject = AnimeSubject.fromJson(subjectJson.cast<String, dynamic>());
-    final episode = AnimeEpisode.fromJson(episodeJson.cast<String, dynamic>());
-    if (episode.identityKey(subjectKey: subject.identityKey) !=
-        record.recordId) {
+    // CloudSyncRecord has already checked the timestamp and payload schema.
+    final entry = LibraryEntry.fromJson(record.payload);
+    final episode = entry.episode;
+    if (episode == null ||
+        episode.identityKey(subjectKey: entry.subject.identityKey) !=
+            record.recordId) {
       throw const FormatException('Remote playback identity mismatch.');
     }
-    final updatedAt = DateTime.tryParse(
-      record.payload['updatedAt']?.toString() ?? '',
+    await _mergeRemoteHistory(
+      scope,
+      entry,
+      positionOnly: true,
+      clearPosition: record.deleted,
     );
-    if (updatedAt == null) {
-      throw const FormatException('Remote playback timestamp is invalid.');
+  }
+
+  // Cloud positions are per episode, but the local continue-watching list is
+  // per subject. Merge both record types by viewing time, not delivery order.
+  Future<void> _mergeRemoteHistory(
+    _LibraryScope scope,
+    LibraryEntry entry, {
+    bool positionOnly = false,
+    bool clearPosition = false,
+  }) async {
+    final key = entry.subject.identityKey;
+    final next = <LibraryEntry>[];
+    LibraryEntry? latest;
+    for (final item in _snapshot.history) {
+      if (item.subject.identityKey != key) {
+        next.add(item);
+      } else if (latest == null || item.updatedAt.isAfter(latest.updatedAt)) {
+        latest = item;
+      }
     }
-    final position = (record.payload['positionSeconds'] as num?)?.toInt() ?? 0;
-    final duration = (record.payload['durationSeconds'] as num?)?.toInt() ?? 0;
-    final next = _snapshot.history.toList(growable: true);
-    final index = next.indexWhere(
-      (item) =>
-          item.episode?.identityKey(subjectKey: item.subject.identityKey) ==
-          record.recordId,
-    );
-    if (record.deleted) {
-      if (index >= 0) {
-        next[index] = next[index].copyWith(
-          positionSeconds: 0,
-          durationSeconds: 0,
-          updatedAt: updatedAt,
+    if (latest != null && latest.updatedAt.isAfter(entry.updatedAt)) return;
+    if (positionOnly) {
+      final sameEpisode =
+          latest != null && latest.matchesEpisode(entry.episode!);
+      if (clearPosition && !sameEpisode) return;
+      if (sameEpisode) {
+        entry = latest.copyWith(
+          updatedAt: entry.updatedAt,
+          positionSeconds: clearPosition ? 0 : entry.positionSeconds,
+          durationSeconds: clearPosition ? 0 : entry.durationSeconds,
         );
       }
-    } else {
-      final entry = LibraryEntry(
-        subject: subject,
-        episode: episode,
-        updatedAt: updatedAt,
-        note: index >= 0 ? next[index].note : '',
-        positionSeconds: position,
-        durationSeconds: duration,
-      );
-      if (index >= 0) {
-        next[index] = entry;
-      } else {
-        next.insert(0, entry);
-      }
     }
+    next.insert(0, entry);
+    next.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
     final bounded = next.take(80).toList(growable: false);
     _publish(scope, _snapshot.copyWith(history: bounded));
     await _persistEntries(scope, 'history', bounded);

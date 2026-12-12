@@ -467,8 +467,16 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
         status: MediaDownloadFileStatus.missing,
       );
     }
-    final bytes = type == FileSystemEntityType.directory
-        ? await _directoryBytes(Directory(file.path))
+    final storagePath = downloadStoragePath(file.path);
+    final isManifest = storagePath != file.path;
+    if (isManifest &&
+        (type != FileSystemEntityType.file || await file.length() == 0)) {
+      return const MediaDownloadVerification(
+        status: MediaDownloadFileStatus.corrupt,
+      );
+    }
+    final bytes = isManifest || type == FileSystemEntityType.directory
+        ? await _directoryBytes(Directory(storagePath))
         : type == FileSystemEntityType.file
         ? await file.length()
         : 0;

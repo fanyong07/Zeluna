@@ -293,6 +293,36 @@ void main() {
     }
   }
 
+  test('partial stale routes still require a device check', () async {
+    final repository = ZelunaBackendPlaybackRepository(
+      baseUrl: 'https://backend.example.com',
+      client: MockClient(
+        (_) async => _jsonResponse([
+          for (final flag in [true, false])
+            {
+              'url': 'https://cdn.example/$flag.m3u8',
+              'source': 'maccms:cached',
+              'available': true,
+              'status': 'server_verified',
+              'discovery_pending': true,
+              if (flag) 'stale': true else 'cache_state': 'stale',
+            },
+        ]),
+      ),
+    );
+    final lines = await repository.linesForEpisodeMode(
+      subject,
+      episode,
+      expandAll: true,
+    );
+    expect(lines, hasLength(2));
+    for (final line in lines) {
+      expect(line.cacheState, 'partial');
+      expect(line.requiresClientProbe, isTrue);
+      expect(line.clientVerified, isFalse);
+    }
+  });
+
   test(
     'partial full response retains routes and explicit non-final cache state',
     () async {

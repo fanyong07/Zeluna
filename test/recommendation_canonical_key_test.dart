@@ -252,4 +252,81 @@ void main() {
     );
     expect(merged.lists.singleWhere((item) => item.provider == 'tmdb').rank, 3);
   });
+
+  test('theatrical anime movies unify across Bangumi and TMDB movie pools', () {
+    final bangumiSpiritedAway = AnimeSubject(
+      id: 311,
+      title: '千与千寻',
+      originalTitle: '千と千尋の神隠し',
+      summary: '',
+      coverUrl: null,
+      bannerUrl: null,
+      date: '2001-07-20',
+      platform: 'TV',
+      language: '日语',
+      region: '日本',
+      status: '',
+      categories: const [AnimeCategory(name: '剧场版')],
+      tags: const [AnimeTag(name: '宫崎骏')],
+      totalEpisodes: 1,
+      source: 'bangumi',
+    );
+    final tmdbSpiritedAway = AnimeSubject(
+      id: 129,
+      title: '千与千寻',
+      originalTitle: '千と千尋の神隠し',
+      summary: '',
+      coverUrl: null,
+      bannerUrl: null,
+      date: '2001-07-20',
+      platform: '电影',
+      language: '日语',
+      region: '日本',
+      status: '',
+      categories: const [AnimeCategory(name: '动画')],
+      tags: const [],
+      totalEpisodes: 1,
+      source: 'tmdb:movie:129',
+    );
+
+    expect(
+      canonicalWorkKey(bangumiSpiritedAway),
+      canonicalWorkKey(tmdbSpiritedAway),
+    );
+  });
+
+  test('canonicalFranchiseKey groups sequels without merging placeholders', () {
+    AnimeSubject titled(int id, String title) => _subject(
+      id: id,
+      title: title,
+      originalTitle: title,
+      date: '2020-01-01',
+      source: 'bangumi',
+    );
+
+    expect(
+      canonicalFranchiseKey(titled(1, 'CLANNAD')),
+      canonicalFranchiseKey(titled(2, 'CLANNAD 〜AFTER STORY〜')),
+    );
+    expect(
+      canonicalFranchiseKey(titled(3, '轻音少女')),
+      canonicalFranchiseKey(titled(4, '轻音少女 第二季')),
+    );
+    expect(
+      canonicalFranchiseKey(titled(5, '赛博朋克：边缘行者')),
+      canonicalFranchiseKey(titled(6, '赛博朋克：边缘行者 2')),
+    );
+    expect(
+      canonicalFranchiseKey(titled(7, '银魂')),
+      canonicalFranchiseKey(titled(8, "银魂'")),
+    );
+    expect(
+      canonicalFranchiseKey(titled(9, '辉夜大小姐想让我告白～天才们的恋爱头脑战～')),
+      canonicalFranchiseKey(titled(10, '辉夜大小姐想让我告白?～天才们的恋爱头脑战～')),
+    );
+    expect(
+      canonicalFranchiseKey(titled(11, 'anime 2')),
+      isNot(canonicalFranchiseKey(titled(12, 'anime 3'))),
+    );
+  });
 }

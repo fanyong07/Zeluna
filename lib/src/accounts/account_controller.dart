@@ -8,6 +8,8 @@ import '../data/search_history_store.dart';
 import '../data/tmdb_credential_store.dart';
 import '../domain/anime_models.dart';
 import '../player/subtitles/subtitle_store.dart';
+import '../recommendations/recommendation_home_composer.dart'
+    show recommendationDailyRotationStorageKey;
 import '../recommendations/recommendation_models.dart'
     show recommendationBehaviorStorageKey, recommendationServedStorageKey;
 import 'cloud_account_repository.dart';
@@ -136,6 +138,7 @@ final class AccountController {
     'feedbacks',
     recommendationBehaviorStorageKey,
     recommendationServedStorageKey,
+    recommendationDailyRotationStorageKey,
     'metadata.cache.home',
   ];
 

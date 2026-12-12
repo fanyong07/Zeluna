@@ -6,6 +6,223 @@ import 'package:anime/src/sync/sync_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'toggling optional history upload does not cancel cloud initialization',
+    () async {
+      final storage = _MemorySyncStorage()
+        ..values['sync.device.v1'] = _deviceId
+        ..values[_stateKey('account-a')] = _state(migrated: true);
+      final transport = _FakeSyncTransport();
+      final controller = _controller(storage: storage, transport: transport);
+      addTearDown(controller.dispose);
+      _load(controller, 'account-a', 1);
+      controller.applyServices(
+        const ExternalServiceSettings(publicCollectionSyncEnabled: false),
+        contextVersion: 1,
+      );
+      await controller.settle();
+      expect(controller.status.phase, SyncPhase.synced);
+      expect(transport.pullCalls, 1);
+    },
+  );
+
+  test(
+    'bootstrap keeps unknown duration history without sending invalid positions',
+    () async {
+      final storage = _MemorySyncStorage()
+        ..values['sync.device.v1'] = _deviceId;
+      final transport = _FakeSyncTransport();
+      final controller = _controller(
+        storage: storage,
+        transport: transport,
+        readSnapshot: () =>
+            SyncLocalSnapshot(history: [_entry.copyWith(durationSeconds: 0)]),
+      );
+      addTearDown(controller.dispose);
+      _load(controller, 'account-a', 1);
+      await controller.settle();
+      expect(controller.status.phase, SyncPhase.synced);
+      final types = transport.pushed
+          .expand((batch) => batch)
+          .map((e) => e.type);
+      expect(types, contains(CloudSyncRecordType.history));
+      expect(types, isNot(contains(CloudSyncRecordType.playbackPosition)));
+    },
+  );
+
+  for (final duplicate in [true, false]) {
+    test(
+      'rejects an invalid acknowledgement batch before applying any record (duplicate=$duplicate)',
+      () async {
+        final a = CloudSyncMutation.library(
+          mutationId: 'sync:v1:$_deviceId:000000000001',
+          type: CloudSyncRecordType.favorite,
+          entry: _entry,
+        );
+        final b = CloudSyncMutation.library(
+          mutationId: 'sync:v1:$_deviceId:000000000002',
+          type: CloudSyncRecordType.following,
+          entry: _entry,
+        );
+        final storage = _MemorySyncStorage()
+          ..values['sync.device.v1'] = _deviceId
+          ..values[_stateKey('account-a')] = _state(
+            migrated: true,
+            counter: 2,
+            queue: [a, b],
+          );
+        final wrong = CloudSyncMutation.library(
+          mutationId: b.mutationId,
+          type: a.type,
+          entry: _entry,
+        );
+        final transport = _FakeSyncTransport()
+          ..pushResults.add(
+            CloudSyncPushResult(
+              acknowledged: [
+                _recordFromMutation(a, 1),
+                _recordFromMutation(duplicate ? a : wrong, 2),
+              ],
+              nextRevision: 2,
+            ),
+          );
+        final applied = <CloudSyncRecord>[];
+        final controller = _controller(
+          storage: storage,
+          transport: transport,
+          applyRecord: (record) async => applied.add(record),
+        );
+        addTearDown(controller.dispose);
+        _load(controller, 'account-a', 1);
+        await controller.settle();
+        expect(applied, isEmpty);
+        expect(_queue(storage, 'account-a'), hasLength(2));
+        expect(_stateJson(storage, 'account-a')['receipts'], isEmpty);
+        expect(controller.status.phase, SyncPhase.error);
+      },
+    );
+  }
+
+  test('late push cannot replay a superseded local edit', () async {
+    final storage = _MemorySyncStorage()
+      ..values['sync.device.v1'] = _deviceId
+      ..values[_stateKey('account-a')] = _state(migrated: true);
+    final gate = Completer<void>();
+    final transport = _FakeSyncTransport()..pushGate = gate;
+    final applied = <CloudSyncRecord>[];
+    final controller = _controller(
+      storage: storage,
+      transport: transport,
+      applyRecord: (record) async => applied.add(record),
+    );
+    addTearDown(controller.dispose);
+    _load(controller, 'account-a', 1);
+    await controller.settle();
+    for (final deleted in [false, true]) {
+      await controller.enqueueLibrary(
+        accountId: 'account-a',
+        contextVersion: 1,
+        type: CloudSyncRecordType.favorite,
+        entry: _entry,
+        deleted: deleted,
+      );
+      if (!deleted) await _waitUntil(() => transport.pushCalls == 1);
+    }
+    gate.complete();
+    await controller.settle();
+    expect(applied.map((record) => record.deleted), [true]);
+    expect(_queue(storage, 'account-a'), isEmpty);
+    expect(_stateJson(storage, 'account-a')['receipts'], hasLength(2));
+  });
+
+  test(
+    'unknown playback duration cannot poison a durable offline queue',
+    () async {
+      final storage = _MemorySyncStorage()
+        ..values['sync.device.v1'] = _deviceId
+        ..values[_stateKey('account-a')] = _state(migrated: true);
+      final first = _controller(
+        storage: storage,
+        transport: _FakeSyncTransport()..unavailable = true,
+      );
+      addTearDown(first.dispose);
+      _load(first, 'account-a', 1);
+      await first.settle();
+      await first.enqueueLibrary(
+        accountId: 'account-a',
+        contextVersion: 1,
+        type: CloudSyncRecordType.favorite,
+        entry: _entry,
+      );
+      await first.enqueuePlaybackPosition(
+        accountId: 'account-a',
+        contextVersion: 1,
+        entry: _entry.copyWith(durationSeconds: 0),
+      );
+      await first.settle();
+      first.dispose();
+      final transport = _FakeSyncTransport();
+      final restarted = _controller(storage: storage, transport: transport);
+      addTearDown(restarted.dispose);
+      _load(restarted, 'account-a', 1);
+      await restarted.settle();
+      expect(restarted.status.phase, SyncPhase.synced);
+      expect(transport.pushed.single.single.type, CloudSyncRecordType.favorite);
+    },
+  );
+
+  for (final savedLocally in [true, false]) {
+    test(
+      'legacy unknown-duration position is retired only with a local copy (saved=$savedLocally)',
+      () async {
+        final position = CloudSyncMutation.playbackPosition(
+          mutationId: 'sync:v1:$_deviceId:000000000001',
+          entry: _entry,
+        );
+        final favorite = CloudSyncMutation.library(
+          mutationId: 'sync:v1:$_deviceId:000000000002',
+          type: CloudSyncRecordType.favorite,
+          entry: _entry,
+        );
+        final state = _state(
+          migrated: true,
+          counter: 2,
+          queue: [position, favorite],
+        );
+        (state['queue'] as List).first['payload'] = {
+          ...position.payload,
+          'durationSeconds': 0,
+        };
+        final storage = _MemorySyncStorage()
+          ..values['sync.device.v1'] = _deviceId
+          ..values[_stateKey('account-a')] = state;
+        final transport = _FakeSyncTransport();
+        final controller = _controller(
+          storage: storage,
+          transport: transport,
+          readSnapshot: () => SyncLocalSnapshot(
+            history: [if (savedLocally) _entry.copyWith(durationSeconds: 0)],
+          ),
+        );
+        addTearDown(controller.dispose);
+        _load(controller, 'account-a', 1);
+        await controller.settle();
+        if (savedLocally) {
+          expect(controller.status.phase, SyncPhase.synced);
+          expect(
+            transport.pushed.single.single.mutationId,
+            favorite.mutationId,
+          );
+          expect(_queue(storage, 'account-a'), isEmpty);
+        } else {
+          expect(controller.status.phase, SyncPhase.error);
+          expect(transport.pushed, isEmpty);
+          expect(_queue(storage, 'account-a'), hasLength(2));
+        }
+      },
+    );
+  }
+
   final remoteCases = <String, CloudSyncRecord>{
     for (final deleted in [false, true])
       deleted ? 'tombstone' : 'favorite': _recordFromMutation(

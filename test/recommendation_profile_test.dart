@@ -1,3 +1,4 @@
+import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/domain/subject_content_type.dart';
 import 'package:anime/src/recommendations/recommendations.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -211,4 +212,138 @@ void main() {
     expect(profile.featureWeights['platform:tv'], 1);
     expect(profile.featureWeights['year:2026'], 1);
   });
+
+  test(
+    'generic TV/region tags do not dilute discriminative genre affinity',
+    () {
+      final now = DateTime.utc(2026, 8, 9);
+      final behaviors = <RecommendationEvent>[
+        for (var i = 0; i < 6; i++)
+          _event(
+            RecommendationEventType.favorite,
+            'sci-$i',
+            now,
+            features: {
+              'tag:tv',
+              'language:日语',
+              'region:日本',
+              if (i < 2) 'category:悬疑',
+              'category:科幻',
+            },
+          ),
+      ];
+      final profile = RecommendationProfile.fromEvents(
+        behaviors: behaviors,
+        served: const [],
+        now: now,
+      );
+
+      final mystery = CatalogCandidate(
+        subject: _animeSubject(1, 'Mystery Show'),
+        workKey: 'mystery',
+        features: const {'tag:tv', 'language:日语', 'region:日本', 'category:悬疑'},
+      );
+      final genericOnly = CatalogCandidate(
+        subject: _animeSubject(2, 'Generic Show'),
+        workKey: 'generic',
+        features: const {'tag:tv', 'language:日语', 'region:日本', 'category:恋爱'},
+      );
+
+      expect(
+        profile.personalizationScore(mystery) -
+            profile.personalizationScore(genericOnly),
+        greaterThan(0.25),
+      );
+    },
+  );
+
+  test('notInterested applies negative taste feedback to dismissed genres', () {
+    final now = DateTime.utc(2026, 8, 9);
+    final profile = RecommendationProfile.fromEvents(
+      behaviors: [
+        _event(
+          RecommendationEventType.favorite,
+          'liked-anime',
+          now,
+          features: const {'category:科幻', 'category:悬疑'},
+        ),
+        _event(
+          RecommendationEventType.notInterested,
+          'dismissed-talk',
+          now,
+          contentType: SubjectContentType.series,
+          features: const {'category:脱口秀', 'category:真人秀'},
+        ),
+      ],
+      served: const [],
+      now: now,
+    );
+
+    final talkShow = CatalogCandidate(
+      subject: _animeSubject(10, 'Another Talk Show'),
+      contentType: SubjectContentType.series,
+      workKey: 'talk-2',
+      features: const {'category:脱口秀', 'category:真人秀'},
+    );
+    final neutralSeries = CatalogCandidate(
+      subject: _animeSubject(11, 'Neutral Series'),
+      contentType: SubjectContentType.series,
+      workKey: 'neutral-series',
+      features: const {'category:历史'},
+    );
+
+    expect(profile.negativeFeatureWeights['category:脱口秀'], greaterThan(0));
+    expect(
+      profile.personalizationScore(talkShow),
+      lessThanOrEqualTo(profile.personalizationScore(neutralSeries)),
+    );
+  });
+
+  test(
+    'servedPenalty strongly cools yesterday items and gradually recovers',
+    () {
+      final now = DateTime.utc(2026, 8, 10, 12);
+      final profile = RecommendationProfile.fromEvents(
+        behaviors: const [],
+        served: [
+          RecommendationServedEvent(
+            workKey: 'yesterday',
+            servedAt: now.subtract(const Duration(days: 1)),
+            contentType: SubjectContentType.anime,
+            surface: 'home',
+          ),
+          RecommendationServedEvent(
+            workKey: 'week-ago',
+            servedAt: now.subtract(const Duration(days: 7)),
+            contentType: SubjectContentType.anime,
+            surface: 'home',
+          ),
+        ],
+        now: now,
+      );
+
+      final yesterdayPenalty = profile.servedPenalty('yesterday', now);
+      final weekAgoPenalty = profile.servedPenalty('week-ago', now);
+      expect(yesterdayPenalty, lessThan(0.45));
+      expect(weekAgoPenalty, greaterThan(yesterdayPenalty + 0.20));
+    },
+  );
 }
+
+AnimeSubject _animeSubject(int id, String title) => AnimeSubject(
+  id: id,
+  title: title,
+  originalTitle: title,
+  summary: '',
+  coverUrl: null,
+  bannerUrl: null,
+  date: '2026-01-01',
+  platform: 'TV',
+  language: '日语',
+  region: '日本',
+  status: '',
+  categories: const [],
+  tags: const [],
+  totalEpisodes: 12,
+  source: 'bangumi',
+);

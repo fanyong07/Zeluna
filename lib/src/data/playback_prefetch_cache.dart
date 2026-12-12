@@ -25,8 +25,10 @@ class PlaybackPrefetchCache {
     _removeExpiredEntries(now);
     final entry = _entries[key];
     if (entry == null) return null;
+    // A warmup needs a longer window than immediate playback. Only evict
+    // truly expired lines; a caller's safety margin applies to this read only.
     final lines = entry.lines
-        .where((line) => _isReusable(line, now, minValidity))
+        .where((line) => line.expiresAt?.isAfter(now) ?? true)
         .toList(growable: false);
     if (lines.isEmpty) {
       _entries.remove(key);
@@ -38,13 +40,18 @@ class PlaybackPrefetchCache {
         expiresAt: entry.expiresAt,
       );
     }
-    return List<PlaybackLine>.unmodifiable(lines);
+    final threshold = now.add(minValidity);
+    final usable = lines.where(
+      (line) => line.expiresAt?.isAfter(threshold) ?? true,
+    );
+    final result = List<PlaybackLine>.unmodifiable(usable);
+    return result.isEmpty ? null : result;
   }
 
   void write(String key, Iterable<PlaybackLine> lines, {Duration? ttl}) {
     final now = _now();
     final reusable = lines
-        .where((line) => _isReusable(line, now, Duration.zero))
+        .where((line) => _isReusable(line, now))
         .toList(growable: false);
     if (reusable.isEmpty) {
       _entries.remove(key);
@@ -72,20 +79,26 @@ class PlaybackPrefetchCache {
     _entries.removeWhere((_, entry) => !entry.expiresAt.isAfter(now));
   }
 
-  static bool _isReusable(
-    PlaybackLine line,
-    DateTime now,
-    Duration minValidity,
-  ) {
+  static bool _isReusable(PlaybackLine line, DateTime now) {
+    final expiresAt = line.expiresAt;
+    if (expiresAt != null && !expiresAt.isAfter(now)) {
+      return false;
+    }
     final rawUrl = line.url?.trim() ?? '';
+    if (rawUrl.isEmpty) {
+      // Preserve an explicit chapter task alongside direct media. It still
+      // needs the scoped resolver and a device probe, never direct playback.
+      return line.clientResolver != null &&
+          line.publicHttpOnly &&
+          line.requiresClientProbe &&
+          !line.available &&
+          !line.serverVerified &&
+          !line.clientVerified;
+    }
     final uri = Uri.tryParse(rawUrl);
     if (uri == null ||
         !uri.hasAuthority ||
         (uri.scheme != 'http' && uri.scheme != 'https')) {
-      return false;
-    }
-    final expiresAt = line.expiresAt;
-    if (expiresAt != null && !expiresAt.isAfter(now.add(minValidity))) {
       return false;
     }
     return line.available ||

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:anime/src/data/anime_controller.dart';
@@ -45,7 +46,13 @@ const playerTestSecondEpisode = AnimeEpisode(
 );
 
 class IsolatedPlayerTestAccount extends AnimeController {
-  IsolatedPlayerTestAccount({this.mediaBase});
+  IsolatedPlayerTestAccount({
+    this.mediaBase,
+    this.autoSwitchLine = false,
+    this.mediaFormat = 'avi',
+  });
+  final String mediaFormat;
+  final bool autoSwitchLine;
   final Uri? mediaBase;
 
   @override
@@ -73,9 +80,9 @@ class IsolatedPlayerTestAccount extends AnimeController {
       providerName: 'Loopback $provider',
       title: 'Generated episode ${episode.number}',
       quality: 'Original',
-      format: 'avi',
+      format: mediaFormat,
       url: mediaBase!
-          .resolve('/episode-${episode.number}-$provider.avi')
+          .resolve('/episode-${episode.number}-$provider.$mediaFormat')
           .toString(),
       available: true,
       clientVerified: true,
@@ -133,11 +140,12 @@ class IsolatedPlayerTestAccount extends AnimeController {
   }
 
   var firstFrames = 0;
+  int? lastDecodedEpisode;
   Duration latestPosition = Duration.zero;
 
   @override
-  Future<AnimeState> build() async => const AnimeState(
-    homeFeed: AnimeHomeFeed(
+  Future<AnimeState> build() async => AnimeState(
+    homeFeed: const AnimeHomeFeed(
       hero: playerTestSubject,
       recent: [],
       recommended: [],
@@ -148,9 +156,9 @@ class IsolatedPlayerTestAccount extends AnimeController {
     settings: PlaybackSettings(
       rememberLine: false,
       autoNext: false,
-      autoSwitchLine: false,
+      autoSwitchLine: autoSwitchLine,
     ),
-    danmaku: DanmakuSettings(enabled: false),
+    danmaku: const DanmakuSettings(enabled: false),
   );
 
   @override
@@ -184,6 +192,7 @@ class IsolatedPlayerTestAccount extends AnimeController {
     AnimeEpisode episode, {
     int? expectedAccountContextVersion,
   }) async {
+    lastDecodedEpisode = episode.id;
     firstFrames++;
   }
 
@@ -216,22 +225,31 @@ class IsolatedPlayerTestAccount extends AnimeController {
 // Exposes only the generated clip on loopback, never a directory or user data.
 // Range requests and media decoding are real; catalogue discovery is isolated.
 class LoopbackPlayerVideo {
-  LoopbackPlayerVideo(this.server);
+  LoopbackPlayerVideo(this.server, this.format);
+  final String format;
   final HttpServer server;
   final requests = <Map<String, Object?>>[];
   Uri get baseUri => Uri.parse('http://127.0.0.1:${server.port}');
 
-  static Future<LoopbackPlayerVideo> start(File clip) async {
+  final _release = Completer<void>();
+  bool primaryBlocked = false;
+
+  static Future<LoopbackPlayerVideo> start(
+    File clip, {
+    int? stallPrimaryAt,
+  }) async {
     final fixture = LoopbackPlayerVideo(
       await HttpServer.bind(InternetAddress.loopbackIPv4, 0),
+      clip.path.endsWith('.mp4') ? 'mp4' : 'avi',
     );
     final size = await clip.length();
     fixture.server.listen((request) async {
       final response = request.response;
       try {
         if (!RegExp(
-              r'^/episode-[12]-(primary|backup)\.avi$',
+              r'^/episode-[12]-(primary|backup)\.(avi|mp4)$',
             ).hasMatch(request.uri.path) ||
+            !request.uri.path.endsWith('.${fixture.format}') ||
             !['GET', 'HEAD'].contains(request.method)) {
           response.statusCode = HttpStatus.notFound;
           await response.close();
@@ -258,7 +276,10 @@ class LoopbackPlayerVideo {
           );
         }
         response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
-        response.headers.contentType = ContentType('video', 'x-msvideo');
+        response.headers.contentType = ContentType(
+          'video',
+          fixture.format == 'mp4' ? 'mp4' : 'x-msvideo',
+        );
         response.contentLength = end - start + 1;
         fixture.requests.add({
           'path': request.uri.path,
@@ -266,6 +287,20 @@ class LoopbackPlayerVideo {
           'status': response.statusCode,
         });
         if (request.method == 'GET') {
+          // Allow AVI index range reads at the end. Only withhold the primary
+          // media body; the backup serves the same complete, seekable clip.
+          if (stallPrimaryAt != null &&
+              request.uri.path.endsWith('-primary.${fixture.format}') &&
+              start < size - 128 * 1024 &&
+              end >= stallPrimaryAt) {
+            if (start < stallPrimaryAt) {
+              await response.addStream(clip.openRead(start, stallPrimaryAt));
+              await response.flush();
+            }
+            fixture.primaryBlocked = true;
+            await fixture._release.future;
+            return;
+          }
           await response.addStream(clip.openRead(start, end + 1));
         }
         await response.close();
@@ -282,5 +317,8 @@ class LoopbackPlayerVideo {
     return fixture;
   }
 
-  Future<void> close() => server.close(force: true);
+  Future<void> close() async {
+    if (!_release.isCompleted) _release.complete();
+    await server.close(force: true);
+  }
 }

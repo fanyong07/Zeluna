@@ -86,6 +86,12 @@ high/index.m3u8
       expect(ranges, ['bytes=0-3', 'bytes=4-7', 'bytes=8-11']);
       final rootManifest = File(result.path!);
       expect(await rootManifest.exists(), isTrue);
+      final verification = await service.verifyFile(
+        result.path,
+        expectedBytes: result.bytes,
+      );
+      expect(verification.status, MediaDownloadFileStatus.valid);
+      expect(verification.bytes, result.bytes);
       final rootPlaylist = await rootManifest.readAsString();
       expect(rootPlaylist, contains('video/index.m3u8'));
       expect(rootPlaylist, isNot(contains('CLOSED-CAPTIONS')));
@@ -110,6 +116,24 @@ high/index.m3u8
           '${videoDirectory.path}${Platform.pathSeparator}segments${Platform.pathSeparator}segment_000001.mp4',
         ).readAsBytes(),
         media.sublist(8, 12),
+      );
+      await File(
+        '${videoDirectory.path}${Platform.pathSeparator}index.m3u8',
+      ).writeAsString('');
+      expect(
+        (await service.verifyFile(
+          result.path,
+          expectedBytes: result.bytes,
+        )).status,
+        MediaDownloadFileStatus.corrupt,
+      );
+      await rootManifest.delete();
+      expect(
+        (await service.verifyFile(
+          result.path,
+          expectedBytes: result.bytes,
+        )).status,
+        MediaDownloadFileStatus.missing,
       );
     },
   );

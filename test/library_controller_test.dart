@@ -8,6 +8,126 @@ import 'package:anime/src/sync/cloud_sync_transport.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'numeric id changes preserve resume while distinct stable keys stay separate',
+    () async {
+      final controller = _controller(_MemoryLibraryStorage());
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(
+        accountId: 'account-a',
+        contextVersion: 1,
+      );
+      final reindexed = AnimeEpisode.fromJson({
+        ..._episode.toJson(subjectKey: _subject.identityKey),
+        'id': 999,
+      });
+      await controller.addHistory(_subject, _episode);
+      await controller.updatePlaybackProgress(
+        _subject,
+        reindexed,
+        position: const Duration(seconds: 120),
+        duration: const Duration(seconds: 600),
+      );
+      await controller.addHistory(_subject, reindexed);
+      expect(controller.snapshot.history.single.positionSeconds, 120);
+      expect(
+        controller.snapshot.history.single.resumePositionFor(_episode),
+        const Duration(seconds: 120),
+      );
+      final other = AnimeEpisode.fromJson({
+        ...reindexed.toJson(),
+        'stableKey': 'other-episode',
+      });
+      expect(
+        controller.snapshot.history.single.resumePositionFor(other),
+        Duration.zero,
+      );
+      await controller.addHistory(_subject, other);
+      expect(controller.snapshot.history.single.positionSeconds, 0);
+    },
+  );
+
+  test(
+    'remote progress keeps a single latest episode and never rewinds on replay',
+    () async {
+      final storage = _MemoryLibraryStorage();
+      final controller = _controller(storage);
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(
+        accountId: 'account-a',
+        contextVersion: 1,
+      );
+      await controller.addHistory(_subject, _episode);
+      final episode2 = AnimeEpisode.fromJson({
+        ..._episode.toJson(),
+        'id': 102,
+        'stableKey': 'episode:2',
+        'number': 2,
+      });
+      final latest = _entry.copyWith(
+        episode: episode2,
+        positionSeconds: 180,
+        durationSeconds: 1200,
+        updatedAt: DateTime.utc(2026, 8, 3),
+      );
+      await controller.applyRemoteRecord(
+        _remote(CloudSyncRecordType.playbackPosition, latest),
+      );
+      expect(controller.snapshot.history, hasLength(1));
+      await controller.applyRemoteRecord(
+        _remote(
+          CloudSyncRecordType.playbackPosition,
+          _entry.copyWith(
+            episode: _episode,
+            positionSeconds: 90,
+            durationSeconds: 1200,
+          ),
+        ),
+      );
+      await controller.applyRemoteRecord(
+        _remote(
+          CloudSyncRecordType.history,
+          _entry.copyWith(episode: _episode),
+        ),
+      );
+      expect(controller.snapshot.history.single.episode?.number, 2);
+      expect(controller.snapshot.history.single.positionSeconds, 180);
+      expect(
+        storage.entriesFor('account-a', 'history').single['positionSeconds'],
+        180,
+      );
+    },
+  );
+
+  for (final type in [
+    CloudSyncRecordType.favorite,
+    CloudSyncRecordType.following,
+  ]) {
+    test(
+      'remote $type does not truncate a collection at the history limit',
+      () async {
+        final storage = _MemoryLibraryStorage();
+        final key = type == CloudSyncRecordType.favorite
+            ? 'favorites'
+            : 'following';
+        storage.values[AccountController.libraryKeyFor('account-a', key)] = [
+          for (var i = 0; i < 81; i++)
+            _entry
+                .copyWith(subject: _subject.copyWith(stableKey: 'distinct:$i'))
+                .toJson(),
+        ];
+        final controller = _controller(storage);
+        addTearDown(controller.dispose);
+        await controller.loadForAccount(
+          accountId: 'account-a',
+          contextVersion: 1,
+        );
+        await controller.applyRemoteRecord(_remote(type, _entry));
+        expect(storage.entriesFor('account-a', key), hasLength(82));
+      },
+    );
+  }
+
   test('first nullable history persists a detail-only entry', () async {
     final storage = _MemoryLibraryStorage();
     final journal = <LibraryEntry>[];
@@ -362,6 +482,21 @@ void main() {
       expect(storage.entriesFor('account-a', 'favorites'), isEmpty);
     },
   );
+}
+
+CloudSyncRecord _remote(CloudSyncRecordType type, LibraryEntry entry) {
+  const id = 'sync:v1:remote-device:00000001';
+  final mutation = type == CloudSyncRecordType.playbackPosition
+      ? CloudSyncMutation.playbackPosition(mutationId: id, entry: entry)
+      : CloudSyncMutation.library(mutationId: id, type: type, entry: entry);
+  return CloudSyncRecord.fromJson({
+    'type': type.wireName,
+    'record_id': mutation.recordId,
+    'payload': mutation.payload,
+    'deleted': false,
+    'client_mutation_id': id,
+    'server_revision': 1,
+  });
 }
 
 LibraryController _controller(_MemoryLibraryStorage storage) =>

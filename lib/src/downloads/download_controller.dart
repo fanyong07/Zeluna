@@ -12,6 +12,8 @@ import '../data/media_download_task.dart';
 import '../domain/anime_models.dart';
 
 abstract interface class DownloadStorage {
+  Iterable<String> get taskKeys;
+
   Object? get(String key);
 
   Future<void> put(String key, Object? value);
@@ -21,6 +23,11 @@ final class HiveDownloadStorage implements DownloadStorage {
   const HiveDownloadStorage(this._box);
 
   final Box<dynamic> _box;
+
+  @override
+  Iterable<String> get taskKeys => _box.keys.whereType<String>().where(
+    (key) => key == 'offlineTasks' || key.endsWith('.offlineTasks'),
+  );
 
   @override
   Object? get(String key) => _box.get(key);
@@ -165,11 +172,14 @@ final class DownloadController {
       return '网页版暂不支持离线下载，请使用桌面或移动客户端';
     }
 
+    final subjectKey = subject.identityKey;
+    final episodeKey = episode.identityKey(subjectKey: subjectKey);
     final existing = _snapshot.tasks
         .where(
           (item) =>
               sameSubjectIdentity(item.subject, subject) &&
-              item.episode.id == episode.id,
+              item.episode.identityKey(subjectKey: item.subject.identityKey) ==
+                  episodeKey,
         )
         .firstOrNull;
     if (existing != null) {
@@ -185,8 +195,6 @@ final class DownloadController {
     }
 
     final timestamp = _now();
-    final subjectKey = subject.identityKey;
-    final episodeKey = episode.identityKey(subjectKey: subjectKey);
     final task = MediaDownloadTask(
       id: stableDownloadTaskKey(subjectKey: subjectKey, episodeKey: episodeKey),
       subject: subject,
@@ -230,17 +238,13 @@ final class DownloadController {
     final entries = await _service.listStorageEntries();
     _ensureScope(scope);
     final bytesByPath = <String, int>{
-      for (final entry in entries) entry.path.trim(): entry.bytes,
+      for (final entry in entries) _storagePathKey(entry.path): entry.bytes,
     };
     final ownedPaths = <String>{};
     final failedPaths = <String>{};
     final byWork = <String, int>{};
     for (final task in _snapshot.tasks) {
-      final taskPaths = <String>{
-        if (task.temporaryPath?.trim().isNotEmpty == true)
-          task.temporaryPath!.trim(),
-        if (task.localPath?.trim().isNotEmpty == true) task.localPath!.trim(),
-      };
+      final taskPaths = _taskStoragePaths(task);
       ownedPaths.addAll(taskPaths);
       if (task.status == MediaDownloadTaskStatus.failed ||
           task.status == MediaDownloadTaskStatus.corrupt) {
@@ -262,14 +266,16 @@ final class DownloadController {
       0,
       (total, path) => total + (bytesByPath[path] ?? 0),
     );
+    final protected = _protectedStoragePaths();
     final orphanedPaths = entries
         .map((entry) => entry.path)
-        .where((path) => !ownedPaths.contains(path.trim()))
+        .where((path) => _canClean(path, protected))
         .toList(growable: false);
     final expiry = _now().subtract(const Duration(days: 7));
     final expiredTemporaryPaths = entries
         .where(
           (entry) =>
+              _canClean(entry.path, protected) &&
               entry.modifiedAt.isBefore(expiry) &&
               _isTemporaryStoragePath(entry.path),
         )
@@ -290,8 +296,51 @@ final class DownloadController {
   /// [storageSnapshot]. No automatic orphan cleanup is performed.
   Future<void> deleteConfirmedStorageEntries(Iterable<String> paths) async {
     final scope = _scope();
-    await _service.deleteFiles(paths);
+    // The dialog can stay open across downloads and account switches. Only
+    // accept exact, still-unowned entries returned by the managed directory.
+    final selected = paths.toSet();
+    final entries = await _service.listStorageEntries();
     _ensureScope(scope);
+    for (final entry in entries) {
+      if (!selected.contains(entry.path)) continue;
+      if (!_canClean(entry.path, _protectedStoragePaths())) continue;
+      await _service.deleteFiles([entry.path]);
+      _ensureScope(scope);
+    }
+  }
+
+  // All accounts and the guest share one directory. Only read ownership
+  // fields, including pre-migration records; never publish other users' tasks.
+  Set<String> _protectedStoragePaths() {
+    final paths = _snapshot.tasks.expand(_taskStoragePaths).toSet();
+    for (final key in _storage.taskKeys) {
+      final rows = _storage.get(key);
+      if (rows is! List) continue;
+      for (final row in rows.whereType<Map>()) {
+        final legacy = row['legacyLocalPaths'];
+        final note = row['note'];
+        for (final path in [
+          row['localPath'],
+          row['temporaryPath'],
+          if (legacy is List) ...legacy,
+          if (note is String && note.startsWith('已下载') && note.contains('\n'))
+            note.split('\n').last,
+        ].whereType<String>()) {
+          if (path.trim().isNotEmpty) paths.add(_storagePathKey(path));
+        }
+      }
+    }
+    return paths;
+  }
+
+  bool _canClean(String path, Set<String> protected) {
+    // A running backend may create a partial before reporting its first path.
+    if (_runs.isNotEmpty) return false;
+    final key = _storagePathKey(path);
+    if (protected.contains(key)) return false;
+    const backup = '.zeluna-replace';
+    return !key.endsWith(backup) ||
+        !protected.contains(key.substring(0, key.length - backup.length));
   }
 
   List<AccountOwnedDownload> ownedDownloads() => List.unmodifiable(
@@ -493,7 +542,9 @@ final class DownloadController {
       task = _task(taskId) ?? task;
       paths.addAll([task.temporaryPath, task.localPath]);
     }
-    final run = _run(scope, taskId);
+    // Retire this generation before publishing removal. A new task with the
+    // same stable id must not adopt the old transfer or its late callbacks.
+    final run = _runs.remove(_runKey(scope, taskId));
     _publish(
       scope,
       DownloadSnapshot(
@@ -506,7 +557,7 @@ final class DownloadController {
 
     Future<void> cleanup() async {
       if (run != null) await run.future;
-      await _service.deleteFiles(paths);
+      await _deleteUnownedFiles(paths);
     }
 
     if (run == null) {
@@ -671,10 +722,12 @@ final class DownloadController {
         final retryTask = _taskForRun(run);
         if (!_canContinue(retryTask)) return;
         await _discardPartialDownload(run, retryTask!);
+        final resetTask = _taskForRun(run);
+        if (!_canContinue(resetTask)) return;
         final delay = _retryDelay(attempt);
         _replaceTask(
           run.scope,
-          retryTask.copyWith(
+          resetTask!.copyWith(
             status: MediaDownloadTaskStatus.resolving,
             updatedAt: _now(),
             message: '线路暂时失败，${delay.inMilliseconds}ms 后重试',
@@ -760,14 +813,14 @@ final class DownloadController {
       );
     } catch (_) {
       if (_taskForRun(run) == null) {
-        await _deleteFilesNotOwnedByCurrentSnapshot(producedPaths);
+        await _deleteUnownedFiles(producedPaths);
       }
       rethrow;
     }
 
     var latest = _taskForRun(run);
     if (latest == null || latest.status == MediaDownloadTaskStatus.cancelled) {
-      await _deleteFilesNotOwnedByCurrentSnapshot({
+      await _deleteUnownedFiles({
         ...producedPaths,
         result.temporaryPath,
         result.path,
@@ -800,7 +853,7 @@ final class DownloadController {
       final verifiedTask = _taskForRun(run);
       if (verifiedTask == null ||
           verifiedTask.status == MediaDownloadTaskStatus.cancelled) {
-        await _deleteFilesNotOwnedByCurrentSnapshot({result.path});
+        await _deleteUnownedFiles({result.path});
         return result;
       }
       if (verifiedTask.status == MediaDownloadTaskStatus.paused) {
@@ -913,16 +966,15 @@ final class DownloadController {
     await _persistNow(run.scope);
   }
 
-  Future<void> _deleteFilesNotOwnedByCurrentSnapshot(Iterable<String?> paths) {
-    final ownedPaths = <String>{
-      for (final task in _snapshot.tasks)
-        if (task.temporaryPath?.trim().isNotEmpty == true)
-          task.temporaryPath!.trim(),
-      for (final task in _snapshot.tasks)
-        if (task.localPath?.trim().isNotEmpty == true) task.localPath!.trim(),
-    };
-    return _service.deleteFiles(
-      paths.where((path) => path == null || !ownedPaths.contains(path.trim())),
+  Future<void> _deleteUnownedFiles(Iterable<String?> paths) async {
+    // A late transfer can finish after an account switch. Wait for its last
+    // progress write, then protect the original owner's resumable files too.
+    await _writeQueue;
+    final owned = _protectedStoragePaths();
+    await _service.deleteFiles(
+      paths.whereType<String>().toSet().where(
+        (path) => !owned.contains(_storagePathKey(path)),
+      ),
     );
   }
 
@@ -1112,7 +1164,12 @@ final class DownloadController {
       if (!_canContinue(_taskForRun(run))) return false;
       final waiter = Completer<void>();
       _slotWaiters.add(waiter);
-      await waiter.future;
+      try {
+        await Future.any([waiter.future, run.stopSignal.future]);
+      } finally {
+        _slotWaiters.remove(waiter);
+      }
+      if (run.stopSignal.isCompleted) return false;
     }
     if (!_canContinue(_taskForRun(run))) return false;
     _activeSlots++;
@@ -1161,8 +1218,10 @@ final class DownloadController {
   String _runKey(_DownloadScope scope, String taskId) =>
       '${scope.epoch}:$taskId';
 
-  String _fileTaskId(_DownloadRun run) =>
-      'download-${stableDigest(run.controlId)}';
+  String _fileTaskId(_DownloadRun run) {
+    final scopedId = '${run.scope.accountId ?? ''}|${run.controlId}';
+    return 'download-${stableDigest(scopedId)}';
+  }
 
   _DownloadScope get _currentScope => _DownloadScope(
     accountId: _accountId,
@@ -1252,6 +1311,25 @@ bool _sameStringMap(Map<String, String> left, Map<String, String> right) {
     if (right[entry.key] != entry.value) return false;
   }
   return true;
+}
+
+Set<String> _taskStoragePaths(MediaDownloadTask task) => {
+  for (final path in [
+    task.localPath,
+    task.temporaryPath,
+    ...task.legacyLocalPaths,
+  ])
+    if (path != null && path.trim().isNotEmpty) _storagePathKey(path),
+};
+
+final _windowsPath = RegExp(r'^[A-Za-z]:[/\\]|^\\\\');
+
+String _storagePathKey(String path) {
+  final storagePath = downloadStoragePath(path);
+  if (_windowsPath.hasMatch(storagePath)) {
+    return storagePath.replaceAll('\\', '/').toLowerCase();
+  }
+  return storagePath;
 }
 
 bool _isTemporaryStoragePath(String path) {

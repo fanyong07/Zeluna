@@ -4,6 +4,58 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   test(
+    'recovery does not retry a failed request under another source label',
+    () {
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+      final primary = _line('primary', 'source-a');
+      final alias = _line(
+        'alias',
+        'source-b',
+        url: primary.url,
+        clientVerified: true,
+      );
+      final backup = _line('backup', 'source-c');
+      final inventory = [primary, alias, backup];
+      expect(
+        controller.nextPlayableLine(currentLine: primary, lines: inventory),
+        same(backup),
+      );
+      controller.markFailure(primary, definitive: true);
+      expect(
+        controller.nextPlayableLine(currentLine: backup, lines: inventory),
+        isNull,
+      );
+      expect(inventory, [primary, alias, backup]);
+    },
+  );
+
+  test(
+    'different request headers and signed URLs remain valid alternatives',
+    () {
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+      final primary = _line('primary', 'source-a');
+      final referer = _line(
+        'ref',
+        'source-b',
+        url: primary.url,
+        headers: const {'Referer': 'https://example.invalid/alternate'},
+      );
+      final signed = _line('signed', 'source-c', url: '${primary.url}?v=2');
+      for (final alternative in [referer, signed]) {
+        expect(
+          controller.nextPlayableLine(
+            currentLine: primary,
+            lines: [primary, alternative],
+          ),
+          same(alternative),
+        );
+      }
+    },
+  );
+
+  test(
     'recovery prefers on-device verified backup before stale server order',
     () {
       final controller = PlaybackLineController();
@@ -17,6 +69,32 @@ void main() {
           lines: [current, stale, checked],
         ),
         same(checked),
+      );
+    },
+  );
+
+  test(
+    'recovery skips a stale route when a fresh backup can open immediately',
+    () {
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+      final current = _line('playing', 'source-a');
+      final stale = _line('stale', 'source-b', cacheState: 'stale');
+      final fresh = _line('fresh', 'source-c', cacheState: 'fresh');
+      expect(
+        controller.nextPlayableLine(
+          currentLine: current,
+          lines: [current, stale, fresh],
+        ),
+        same(fresh),
+      );
+      controller.markFailure(fresh, definitive: true);
+      expect(
+        controller.nextPlayableLine(
+          currentLine: current,
+          lines: [current, stale, fresh],
+        ),
+        same(stale),
       );
     },
   );
@@ -106,6 +184,8 @@ void main() {
 PlaybackLine _line(
   String id,
   String providerId, {
+  String? url,
+  Map<String, String> headers = const {},
   int latencyMs = 30,
   bool available = true,
   bool serverVerified = true,
@@ -119,7 +199,8 @@ PlaybackLine _line(
     providerName: providerId,
     title: id,
     quality: '1080p',
-    url: 'https://example.invalid/$id.m3u8',
+    url: url ?? 'https://example.invalid/$id.m3u8',
+    headers: headers,
     format: 'HLS',
     available: available,
     serverVerified: serverVerified,

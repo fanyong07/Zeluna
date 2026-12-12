@@ -2,6 +2,20 @@ enum MediaDownloadOutcome { completed, paused, cancelled, failed, unsupported }
 
 enum MediaDownloadFileStatus { valid, missing, corrupt }
 
+// Playback opens the root manifest; storage and byte counts refer to its package.
+final _hlsRootManifest = RegExp(
+  r'\.hls[/\\]index\.m3u8$',
+  caseSensitive: false,
+);
+
+String downloadStoragePath(String path) {
+  final value = path.trim();
+  final match = _hlsRootManifest.firstMatch(value);
+  return match == null
+      ? value
+      : value.substring(0, match.start + '.hls'.length);
+}
+
 class MediaDownloadVerification {
   const MediaDownloadVerification({required this.status, this.bytes = 0});
 

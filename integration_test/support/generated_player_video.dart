@@ -2,6 +2,34 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+// Opt into a host-generated fast-start H264 clip for direct MediaCodec
+// output with --dart-define=ZELUNA_QA_H264=true and adb reverse tcp:18764
+// tcp:18764. Only the local test host can supply it; never follow redirects.
+Future<File> prepareLoopbackPlayerVideo(Directory directory) async {
+  if (!const bool.fromEnvironment('ZELUNA_QA_H264')) {
+    return writeGeneratedPlayerTestVideo(directory);
+  }
+  const timeout = Duration(seconds: 15);
+  final client = HttpClient()
+    ..connectionTimeout = timeout
+    ..findProxy = (_) => 'DIRECT';
+  try {
+    final request = await client.get('127.0.0.1', 18764, '/native-h264.mp4');
+    request.followRedirects = false;
+    final response = await request.close().timeout(timeout);
+    if (response.statusCode != HttpStatus.ok ||
+        response.contentLength < 1024 * 1024 ||
+        response.contentLength > 64 * 1024 * 1024) {
+      throw StateError('Missing or invalid local QA H264 clip');
+    }
+    final file = File('${directory.path}/fixture.mp4');
+    await response.timeout(timeout).pipe(file.openWrite());
+    return file;
+  } finally {
+    client.close(force: true);
+  }
+}
+
 // A generated uncompressed AVI using only Dart byte operations. AVI is a
 // supported local-file format; no download, binary fixture or encoder is needed.
 Future<File> writeGeneratedPlayerTestVideo(Directory directory) async {

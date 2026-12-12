@@ -146,7 +146,13 @@ class _Downloads extends AnimeController {
         MediaDownloadTask(
           id: 'task$n',
           subject: _subject,
-          episode: _episodes[n - 1],
+          // The provider can re-index a previously cached episode.
+          episode: n == 3
+              ? AnimeEpisode.fromJson({
+                  ..._episodes[n - 1].toJson(subjectKey: _subject.identityKey),
+                  'id': 999,
+                })
+              : _episodes[n - 1],
           createdAt: DateTime.utc(2026),
           updatedAt: DateTime.utc(2026),
           status: n == 3

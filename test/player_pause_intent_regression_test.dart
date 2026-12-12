@@ -483,6 +483,52 @@ void main() {
     },
   );
 
+  testWidgets(
+    'stalled first open prepares one backup before the hard deadline',
+    (tester) async {
+      final account = _PauseAccount(online: true)..startupBackups = [_backup];
+      final fixture = await _mount(
+        tester,
+        account: account,
+        reachFirstFrame: false,
+      );
+      await tester.pump(const Duration(seconds: 6));
+      expect(account.backupRequests, 0);
+      for (var i = 0; i < 4; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect(account.backupRequests, 1);
+      expect(fixture.engine.opens, hasLength(2));
+      expect(fixture.engine.opens.last.uri, _backup.url);
+      await _expectReadyPlayback(tester, fixture);
+    },
+  );
+
+  for (final mode in ['paused', 'disabled', 'offline', 'empty']) {
+    testWidgets('startup backup lookup respects $mode and never loops', (
+      tester,
+    ) async {
+      final account = _PauseAccount(
+        online: mode != 'offline',
+        autoSwitch: mode != 'disabled',
+      );
+      final fixture = await _mount(
+        tester,
+        account: account,
+        reachFirstFrame: false,
+      );
+      if (mode == 'paused') {
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await tester.pump();
+      }
+      for (var i = 0; i < 11; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect(account.backupRequests, mode == 'empty' ? 1 : 0);
+      expect(fixture.engine.opens, hasLength(1));
+    });
+  }
+
   testWidgets('startup deadline switches to a ready backup without retrying', (
     tester,
   ) async {
@@ -1676,6 +1722,8 @@ class _PauseAccount extends IsolatedPlayerTestAccount {
   Completer<PlaybackLine>? verification;
   RulePlaybackCancellationToken? lastVerificationToken;
   int blockedVerifications = 0;
+  int backupRequests = 0;
+  List<PlaybackLine> startupBackups = const [];
   @override
   Future<AnimeState> build() async => (await super.build()).copyWith(
     misc: MiscSettings(bangumiAutoSyncProgress: syncProgress),
@@ -1715,7 +1763,11 @@ class _PauseAccount extends IsolatedPlayerTestAccount {
     AnimeEpisode episode, {
     required PlaybackLine currentLine,
     RulePlaybackCancellationToken? cancellationToken,
-  }) async => [];
+  }) async {
+    backupRequests++;
+    return startupBackups;
+  }
+
   @override
   Future<PlaybackLine> verifyPlaybackLine(
     PlaybackLine line, {

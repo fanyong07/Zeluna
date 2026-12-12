@@ -2042,10 +2042,7 @@ class _DetailPageState extends ConsumerState<DetailPage> {
             return;
           }
           final resumePosition =
-              historyEntry?.episode?.id == episode.id &&
-                  (historyEntry?.positionSeconds ?? 0) > 0
-              ? Duration(seconds: historyEntry!.positionSeconds)
-              : Duration.zero;
+              historyEntry?.resumePositionFor(episode) ?? Duration.zero;
           context.push(
             '/player',
             extra: PlaySessionRequest(
@@ -2062,10 +2059,11 @@ class _DetailPageState extends ConsumerState<DetailPage> {
         }
 
         AnimeEpisode? continueEpisode() {
-          final watched = historyEntry?.episode;
-          if (watched != null &&
-              bundle.episodes.any((item) => item.id == watched.id)) {
-            return watched;
+          if (historyEntry != null) {
+            final watched = bundle.episodes
+                .where(historyEntry.matchesEpisode)
+                .firstOrNull;
+            if (watched != null) return watched;
           }
           return bundle.episodes.firstOrNull;
         }
@@ -2518,46 +2516,50 @@ class _RecommendTabState extends State<_RecommendTab> {
         controller: _scrollController,
         physics: const AlwaysScrollableScrollPhysics(),
         slivers: [
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(0, 0, 0, 14),
-              child: MouseRegion(
-                onEnter: (_) => _heroHovering = true,
-                onExit: (_) => _heroHovering = false,
-                child: _HeroCarousel(
-                  controller: _heroController,
-                  subjects: heroSubjects,
-                  index: heroIndex,
-                  onChanged: (index) => setState(() => _heroIndex = index),
-                  onOpen: widget.onOpen,
-                  onDotTap: _animateToHero,
+          if (heroSubjects.isNotEmpty)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(0, 0, 0, 14),
+                child: MouseRegion(
+                  onEnter: (_) => _heroHovering = true,
+                  onExit: (_) => _heroHovering = false,
+                  child: _HeroCarousel(
+                    controller: _heroController,
+                    subjects: heroSubjects,
+                    index: heroIndex,
+                    onChanged: (index) => setState(() => _heroIndex = index),
+                    onOpen: widget.onOpen,
+                    onDotTap: _animateToHero,
+                  ),
                 ),
               ),
             ),
-          ),
           SliverToBoxAdapter(
             child: SectionTitle(
               title: '为你推荐',
               icon: Icons.auto_awesome_rounded,
               action: TextButton.icon(
                 key: const ValueKey('rotate-home-recommendations'),
-                onPressed: widget.onRotate,
+                onPressed: recommendations.isEmpty ? null : widget.onRotate,
                 icon: const Icon(Icons.shuffle_rounded, size: 18),
                 label: const Text('换一批'),
               ),
             ),
           ),
           const SliverToBoxAdapter(child: SizedBox(height: 10)),
-          _SubjectGridSliver(
-            subjects: recommendations,
-            onOpen: widget.onOpen,
-            trailingBuilder: widget.personalizedRecommendations
-                ? (subject) => _RecommendationCardMenu(
-                    subject: subject,
-                    onNotInterested: () => _markNotInterested(subject),
-                  )
-                : null,
-          ),
+          if (recommendations.isEmpty)
+            const SliverToBoxAdapter(child: Text('暂时没有新的推荐，试试下拉刷新'))
+          else
+            _SubjectGridSliver(
+              subjects: recommendations,
+              onOpen: widget.onOpen,
+              trailingBuilder: widget.personalizedRecommendations
+                  ? (subject) => _RecommendationCardMenu(
+                      subject: subject,
+                      onNotInterested: () => _markNotInterested(subject),
+                    )
+                  : null,
+            ),
           if (widget.history.isNotEmpty) ...[
             const SliverToBoxAdapter(child: SizedBox(height: 20)),
             SliverToBoxAdapter(
@@ -2583,25 +2585,48 @@ class _RecommendTabState extends State<_RecommendTab> {
   }
 
   List<AnimeSubject> _heroSubjects(AnimeHomeFeed feed) {
-    final candidates = _uniqueSubjectList([
-      feed.hero,
-      ...feed.recommended,
+    if (feed.recommended.isEmpty) return const [];
+    final heroKey = _recommendationCardKey(feed.hero);
+    final leadingRecommendedKeys = feed.recommended
+        .take(8)
+        .map(_recommendationCardKey)
+        .toSet();
+    final auxiliaryPool = _uniqueSubjectList([
       ...feed.recent,
-    ]);
-    final remaining = candidates
+      ...feed.seriesHighlights,
+      ...feed.movieHighlights,
+    ]).where((item) => _recommendationCardKey(item) != heroKey).toList();
+    final distinctAuxiliaryWithBanner = auxiliaryPool
         .where(
           (item) =>
-              _recommendationCardKey(item) != _recommendationCardKey(feed.hero),
+              (item.bannerUrl ?? '').trim().isNotEmpty &&
+              !leadingRecommendedKeys.contains(_recommendationCardKey(item)),
         )
         .toList(growable: false);
-    final withBanners = remaining
+    final fallbackPool = _uniqueSubjectList([
+      ...feed.recommended.skip(8),
+      ...feed.recommended.take(8),
+      ...auxiliaryPool,
+    ]).where((item) => _recommendationCardKey(item) != heroKey).toList();
+    final fallbackWithBanner = fallbackPool
         .where((item) => (item.bannerUrl ?? '').trim().isNotEmpty)
         .toList(growable: false);
-    return [
+    final ordered = _uniqueSubjectList([
       feed.hero,
-      ...withBanners,
-      ...remaining.where((item) => !withBanners.contains(item)),
-    ].take(7).toList(growable: false);
+      ...distinctAuxiliaryWithBanner,
+      ...fallbackWithBanner,
+      ...fallbackPool,
+    ]);
+    return ordered
+        .where(
+          (subject) =>
+              !feed.hiddenBannerSubjectKeys.contains(subject.identityKey) &&
+              !_dismissedRecommendationKeys.contains(
+                _recommendationCardKey(subject),
+              ),
+        )
+        .take(7)
+        .toList(growable: false);
   }
 
   Future<void> _markNotInterested(AnimeSubject subject) async {

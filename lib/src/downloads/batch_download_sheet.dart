@@ -49,14 +49,17 @@ class _BatchSheet extends ConsumerStatefulWidget {
 
 class _BatchSheetState extends ConsumerState<_BatchSheet> {
   late final episodes = widget.bundle.episodes.where(isMainEpisode).toList();
-  final selected = <int>{};
+  final selected = <String>{};
   bool busy = false;
 
-  Map<int, String> blocked(List<MediaDownloadTask> tasks) => {
+  String episodeKey(AnimeEpisode episode) =>
+      episode.identityKey(subjectKey: widget.bundle.subject.identityKey);
+
+  Map<String, String> blocked(List<MediaDownloadTask> tasks) => {
     for (final task in tasks)
       if (sameSubjectIdentity(task.subject, widget.bundle.subject) &&
           (task.isActive || task.isPlayable))
-        task.episode.id: task.isActive ? '下载中' : '已缓存',
+        episodeKey(task.episode): task.isActive ? '下载中' : '已缓存',
   };
 
   Future<void> submit(List<AnimeEpisode> picked) async {
@@ -73,7 +76,7 @@ class _BatchSheetState extends ConsumerState<_BatchSheet> {
             .read(animeControllerProvider)
             .requireValue
             .offlineTasks;
-        if (blocked(tasks).containsKey(episode.id)) continue;
+        if (blocked(tasks).containsKey(episodeKey(episode))) continue;
         await controller.queueOffline(widget.bundle.subject, episode);
         count++;
       }
@@ -97,12 +100,14 @@ class _BatchSheetState extends ConsumerState<_BatchSheet> {
       ),
     );
     final labels = blocked(tasks);
-    final available = episodes.where((e) => !labels.containsKey(e.id));
-    final picked = available.where((e) => selected.contains(e.id)).toList();
+    final available = episodes.where((e) => !labels.containsKey(episodeKey(e)));
+    final picked = available
+        .where((e) => selected.contains(episodeKey(e)))
+        .toList();
     void select(Iterable<AnimeEpisode> items) => setState(() {
       selected
         ..clear()
-        ..addAll(items.map((e) => e.id));
+        ..addAll(items.map(episodeKey));
     });
     final scheme = Theme.of(context).colorScheme;
     return FractionallySizedBox(
@@ -200,10 +205,11 @@ class _BatchSheetState extends ConsumerState<_BatchSheet> {
                 separatorBuilder: (_, _) => const SizedBox(height: 6),
                 itemBuilder: (_, index) {
                   final e = episodes[index];
-                  final label = labels[e.id];
+                  final key = episodeKey(e);
+                  final label = labels[key];
                   final watched = e.number <= widget.lastWatched;
                   final statusText = label ?? (watched ? '已看' : '未缓存');
-                  final isSelected = label == null && selected.contains(e.id);
+                  final isSelected = label == null && selected.contains(key);
                   final statusColor = switch (label) {
                     '已缓存' => const Color(0xFF2E9B63),
                     '下载中' => scheme.primary,
@@ -261,9 +267,9 @@ class _BatchSheetState extends ConsumerState<_BatchSheet> {
                           ? null
                           : (value) => setState(() {
                               if (value!) {
-                                selected.add(e.id);
+                                selected.add(key);
                               } else {
-                                selected.remove(e.id);
+                                selected.remove(key);
                               }
                             }),
                     ),

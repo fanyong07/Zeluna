@@ -48,7 +48,10 @@ final class PlaybackRecoveryController {
 
   void notePlaybackProgress(Duration value) {
     if (_disposed) return;
-    final movedForward = value > _lastProgressPosition;
+    // A starved decoder can still emit tiny timestamp advances. Accumulate
+    // them instead of restarting a five-second watchdog on every clock tick.
+    final movedForward =
+        value - _lastProgressPosition >= const Duration(milliseconds: 250);
     final jumpedBackward =
         _lastProgressPosition - value > const Duration(seconds: 1);
     if (!movedForward && !jumpedBackward) return;
@@ -59,6 +62,7 @@ final class PlaybackRecoveryController {
 
   bool shouldRecoverFromStall({
     required bool recoveryBlocked,
+    bool hasVerifiedBackup = false,
     required bool appInForeground,
     required bool playing,
     required bool buffering,
@@ -106,6 +110,7 @@ final class PlaybackRecoveryController {
       buffer: buffer,
       stalledFor: now.difference(_lastProgressAt),
       sinceLastRecovery: sinceLastRecovery,
+      hasVerifiedBackup: hasVerifiedBackup,
     );
     if (!shouldRecover && !repeatedBuffering) return false;
     _lastStallRecoveryAt = now;

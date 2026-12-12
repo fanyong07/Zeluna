@@ -136,6 +136,40 @@ void main() {
     expect(calls, 2);
   });
 
+  test(
+    'turning public upload off invalidates old work even after re-enabling',
+    () async {
+      final gate = Completer<bool>();
+      var calls = 0;
+      final controller = _controller(
+        activeVersion: () => 1,
+        upload: (_, _, _) {
+          calls++;
+          return gate.future;
+        },
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'account-a', contextVersion: 1);
+      final first = _sync(
+        controller,
+        accountId: 'account-a',
+        contextVersion: 1,
+      );
+      final second = _sync(
+        controller,
+        accountId: 'account-a',
+        contextVersion: 1,
+      );
+      await _waitUntil(() => calls == 1);
+      controller.applyServices(_disabledServices, contextVersion: 1);
+      controller.applyServices(_enabledServices, contextVersion: 1);
+      gate.complete(true);
+      expect(await first, isFalse);
+      expect(await second, isFalse);
+      expect(calls, 1);
+    },
+  );
+
   test('optional upload timeout is isolated from the local mutation', () async {
     final gate = Completer<bool>();
     final controller = _controller(

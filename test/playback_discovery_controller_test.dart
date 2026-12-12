@@ -14,6 +14,179 @@ import 'package:http/testing.dart';
 
 void main() {
   test(
+    'single backup compares requests rather than URL labels alone',
+    () async {
+      final current = _line('main', clientVerified: true);
+      final mirror = _line(
+        'mirror',
+        url: current.url,
+        available: false,
+        requiresClientProbe: true,
+      );
+      final other = _line(
+        'other',
+        url: current.url,
+        headers: const {'Referer': 'https://other.example/'},
+        available: false,
+        requiresClientProbe: true,
+      );
+      final attempts = <String>[];
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            mirror,
+            other,
+          ],
+        ),
+        activeVersion: () => 1,
+        verify:
+            (
+              line, {
+              enrichMetadata = true,
+              forceRefresh = false,
+              cancellationToken,
+            }) async {
+              attempts.add(line.id);
+              return _verified(line);
+            },
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'account-a', contextVersion: 1);
+      final result = await controller.prepareSingleBackupForEpisode(
+        _subject,
+        _episode,
+        currentLine: current,
+      );
+      expect(attempts, ['other']);
+      expect(result.singleWhere((line) => line.available).id, 'other');
+    },
+  );
+
+  test(
+    'single backup collects a later verified route from a partial scan',
+    () async {
+      var polls = 0;
+      final attempts = <String>[];
+      final current = _line('playing', clientVerified: true);
+      final blocked = _line(
+        'blocked',
+        available: false,
+        requiresClientProbe: true,
+        cacheState: 'partial',
+      );
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async {
+            expect(expandAll, isTrue);
+            polls++;
+            return [
+              current,
+              blocked,
+              if (polls > 1)
+                _line('ready', serverVerified: true, cacheState: 'partial'),
+            ];
+          },
+        ),
+        verify:
+            (
+              line, {
+              enrichMetadata = true,
+              forceRefresh = false,
+              cancellationToken,
+            }) async {
+              attempts.add(line.id);
+              return line;
+            },
+        activeVersion: () => 1,
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'account-a', contextVersion: 1);
+      final lines = await controller.prepareSingleBackupForEpisode(
+        _subject,
+        _episode,
+        currentLine: current,
+      );
+      expect(polls, 2);
+      expect(attempts, ['blocked']);
+      expect(lines.singleWhere((l) => l.id == 'ready').available, isTrue);
+      expect(controller.cachedBackendEntries, 0);
+    },
+  );
+
+  test('single backup shares its probe cap across partial replies', () async {
+    var polls = 0;
+    final attempts = <String>[];
+    final controller = _controller(
+      backend: _FakePlaybackRepository(
+        load: (_, _, {required expandAll, cancellationToken}) async {
+          polls++;
+          return [
+            for (var n = 0; n < polls * 2; n++)
+              _line(
+                'blocked-$n',
+                available: false,
+                requiresClientProbe: true,
+                cacheState: 'partial',
+              ),
+          ];
+        },
+      ),
+      verify:
+          (
+            line, {
+            enrichMetadata = true,
+            forceRefresh = false,
+            cancellationToken,
+          }) async {
+            attempts.add(line.id);
+            return line;
+          },
+      activeVersion: () => 1,
+    );
+    addTearDown(controller.dispose);
+    _load(controller, accountId: 'account-a', contextVersion: 1);
+    await controller.prepareSingleBackupForEpisode(
+      _subject,
+      _episode,
+      currentLine: _line('playing'),
+    );
+    expect(polls, 2);
+    expect(attempts, ['blocked-0', 'blocked-1', 'blocked-2']);
+  });
+
+  testWidgets('single backup cancels a pending follow-up on episode change', (
+    tester,
+  ) async {
+    var polls = 0;
+    final token = RulePlaybackCancellationToken();
+    final controller = _controller(
+      backend: _FakePlaybackRepository(
+        load: (_, _, {required expandAll, cancellationToken}) async {
+          polls++;
+          return [
+            _line('playing', serverVerified: true, cacheState: 'partial'),
+          ];
+        },
+      ),
+      backendFullRefreshDelay: const Duration(seconds: 2),
+      activeVersion: () => 1,
+    );
+    addTearDown(controller.dispose);
+    _load(controller, accountId: 'account-a', contextVersion: 1);
+    final result = controller.prepareSingleBackupForEpisode(
+      _subject,
+      _episode,
+      currentLine: _line('playing'),
+      cancellationToken: token,
+    );
+    await tester.pump();
+    token.cancel();
+    await tester.pump(const Duration(seconds: 3));
+    expect(await result, isEmpty);
+    expect(polls, 1);
+  });
+
+  test(
     'quick playback races at most four verified peers, returning the winner without changing its evidence',
     () async {
       final ids = ['slow', 'fast', 'peer-a', 'peer-b', 'fifth', 'ad'];
@@ -298,6 +471,46 @@ void main() {
   );
 
   test(
+    'first play reaches the fifth host even when the first four probes hang',
+    () async {
+      final blocked = Completer<PlaybackLine>();
+      final tokens = <RulePlaybackCancellationToken>[];
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            for (var i = 0; i < 5; i++)
+              _line('host-$i', available: false, requiresClientProbe: true),
+          ],
+        ),
+        activeVersion: () => 1,
+        interactiveProbeBudget: const Duration(milliseconds: 300),
+        verify:
+            (
+              line, {
+              enrichMetadata = true,
+              forceRefresh = false,
+              cancellationToken,
+            }) async {
+              if (line.id == 'host-4') return _verified(line);
+              tokens.add(cancellationToken!);
+              return blocked.future;
+            },
+      );
+      addTearDown(() {
+        controller.dispose();
+        if (!blocked.isCompleted) blocked.complete(_line('late'));
+      });
+      _load(controller, accountId: 'account-a', contextVersion: 1);
+      final result = await controller
+          .linesForEpisode(_subject, _episode)
+          .timeout(const Duration(seconds: 1));
+      expect(result.where((l) => l.available).single.id, 'host-4');
+      expect(tokens, hasLength(4));
+      expect(tokens.every((t) => t.isCancelled), isTrue);
+    },
+  );
+
+  test(
     'background deadline frees four stuck slots and preserves retryable routes',
     () async {
       final gates = <String, Completer<PlaybackLine>>{};
@@ -503,6 +716,55 @@ void main() {
           controller.dispose();
         }
       }
+    },
+  );
+
+  test(
+    'background checks reach independent hosts before duplicate mirrors and optional timing',
+    () async {
+      final calls = <String>[];
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            if (expandAll) ...[
+              for (var i = 0; i < 12; i++)
+                _line(
+                  'already-verified-$i',
+                  serverVerified: true,
+                  cacheState: 'fresh',
+                ),
+              for (var i = 0; i < 14; i++)
+                _line(
+                  'mirror-$i',
+                  url: 'https://slow.example/$i.m3u8',
+                  available: false,
+                  requiresClientProbe: true,
+                ),
+              _line('independent', available: false, requiresClientProbe: true),
+            ],
+          ],
+        ),
+        activeVersion: () => 1,
+        verify:
+            (
+              line, {
+              enrichMetadata = true,
+              forceRefresh = false,
+              cancellationToken,
+            }) async {
+              calls.add(line.id);
+              return line.id == 'independent' ? _verified(line) : line;
+            },
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'a', contextVersion: 1);
+      final last = await controller
+          .lineUpdatesForEpisode(_subject, _episode)
+          .last;
+      expect(calls.length, 12);
+      expect(calls.take(2), ['mirror-0', 'independent']);
+      expect(last.lines.where((line) => line.available), hasLength(13));
+      expect(last.lines, hasLength(27));
     },
   );
 
@@ -996,6 +1258,73 @@ void main() {
         early?.primary.id,
         'ready-next',
         reason: 'a slow backup must not hide a ready next episode',
+      );
+    },
+  );
+
+  for (final remembered in ['zeluna:one', 'zeluna:missing']) {
+    test(
+      'warmup keeps a distinct backup even when only one source responds ($remembered)',
+      () async {
+        final routes = [
+          for (final id in ['first', 'second', 'third'])
+            _line(id, provider: 'zeluna:one', clientVerified: true),
+        ];
+        final controller = _controller(
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async =>
+                routes,
+          ),
+          activeVersion: () => 1,
+        );
+        addTearDown(controller.dispose);
+        _load(controller, accountId: 'account-a', contextVersion: 1);
+        await controller.prefetchPlaybackForEpisode(
+          _subject,
+          _episode,
+          preferredProviderId: remembered,
+        );
+        final bundle = controller.prefetchedWarmupBundleForEpisode(
+          _subject,
+          _episode,
+        );
+        expect(bundle?.allLines, [same(routes.first), same(routes[1])]);
+      },
+    );
+  }
+
+  test(
+    'a raw backend cache hit cannot downgrade an on-device warmup',
+    () async {
+      final server = _line('warm', serverVerified: true, cacheState: 'stale');
+      final local = _verified(server);
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            server,
+          ],
+        ),
+        activeVersion: () => 1,
+        verify:
+            (
+              line, {
+              enrichMetadata = true,
+              forceRefresh = false,
+              cancellationToken,
+            }) async => local,
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'account-a', contextVersion: 1);
+      await controller.prefetchPlaybackForEpisode(_subject, _episode);
+      expect(
+        controller
+            .prefetchedWarmupBundleForEpisode(_subject, _episode)
+            ?.primary,
+        same(local),
+      );
+      expect(
+        controller.prefetchedLineForEpisode(_subject, _episode),
+        same(local),
       );
     },
   );
@@ -2043,6 +2372,65 @@ void main() {
     },
   );
 
+  for (final preferred in <String?>[null, 'zeluna:preferred']) {
+    testWidgets('cold quick reply survives the server budget ($preferred)', (
+      tester,
+    ) async {
+      final reply = Completer<List<PlaybackLine>>();
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) => reply.future,
+        ),
+        activeVersion: () => 1,
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'account-a', contextVersion: 1);
+      final lookup = controller.linesForEpisode(
+        _subject,
+        _episode,
+        preferredProviderId: preferred,
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 7800));
+      final route = _line(
+        'late',
+        provider: 'zeluna:preferred',
+        serverVerified: true,
+      );
+      reply.complete([route]);
+      await tester.pump();
+      expect(await lookup, [route]);
+    });
+  }
+
+  testWidgets('cold quick reply still has a bounded deadline', (tester) async {
+    final reply = Completer<List<PlaybackLine>>();
+    RulePlaybackCancellationToken? request;
+    final controller = _controller(
+      backend: _FakePlaybackRepository(
+        load: (_, _, {required expandAll, cancellationToken}) {
+          request = cancellationToken;
+          return reply.future;
+        },
+      ),
+      activeVersion: () => 1,
+    );
+    addTearDown(controller.dispose);
+    _load(controller, accountId: 'account-a', contextVersion: 1);
+    List<PlaybackLine>? result;
+    final lookup = controller.linesForEpisode(_subject, _episode).then((lines) {
+      result = lines;
+    });
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 10));
+    expect(result, isEmpty);
+    expect(request?.isCancelled, isTrue);
+    reply.complete([_line('late', serverVerified: true)]);
+    await tester.pump();
+    await lookup;
+    expect(controller.cachedBackendEntries, 0);
+  });
+
   test(
     'quick lookup still returns a playable backend line without waiting for rules',
     () async {
@@ -2268,6 +2656,96 @@ void main() {
 
       verification.complete();
       await done;
+    },
+  );
+
+  test('a new partial route is checked before the next full reply', () async {
+    final full = Completer<List<PlaybackLine>>();
+    var calls = 0;
+    final probed = <String>[];
+    final candidate = _line(
+      'early',
+      available: false,
+      requiresClientProbe: true,
+      cacheState: 'partial',
+    );
+    final controller = _controller(
+      backend: _FakePlaybackRepository(
+        load: (_, _, {required expandAll, cancellationToken}) async {
+          if (!expandAll) return [];
+          if (++calls == 1) return [candidate];
+          return full.future;
+        },
+      ),
+      activeVersion: () => 1,
+      verify:
+          (
+            line, {
+            enrichMetadata = true,
+            forceRefresh = false,
+            cancellationToken,
+          }) async {
+            probed.add(line.id);
+            return _verified(line);
+          },
+    );
+    _load(controller, accountId: 'a', contextVersion: 1);
+    final updates = <PlaybackLineLookupUpdate>[];
+    final done = controller
+        .lineUpdatesForEpisode(_subject, _episode)
+        .forEach(updates.add);
+    addTearDown(() async {
+      if (!full.isCompleted) full.complete([]);
+      await done;
+      controller.dispose();
+    });
+    await _waitUntil(
+      () =>
+          calls == 2 &&
+          updates.any((u) => u.lines.any((l) => l.clientVerified)),
+    );
+    expect(full.isCompleted, isFalse);
+    full.complete([
+      _line('early', available: false, requiresClientProbe: true),
+      _line('extra', clientVerified: true),
+    ]);
+    await done;
+    expect(probed, ['early']);
+    expect(
+      updates.last.lines.where((l) => l.available).map((l) => l.id),
+      unorderedEquals(['early', 'extra']),
+    );
+    expect(updates.last.timedOut, isFalse);
+  });
+
+  test(
+    'an empty follow-up is not proof that a pending search is complete',
+    () async {
+      var calls = 0;
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async {
+            if (!expandAll) return [];
+            return switch (++calls) {
+              1 => [
+                _line('early', clientVerified: true, cacheState: 'partial'),
+              ],
+              2 => [],
+              _ => [_line('late', clientVerified: true)],
+            };
+          },
+        ),
+        activeVersion: () => 1,
+        backendFullRefreshAttempts: 3,
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'a', contextVersion: 1);
+      final last = await controller
+          .lineUpdatesForEpisode(_subject, _episode)
+          .last;
+      expect(calls, 3);
+      expect(last.lines.map((l) => l.id), unorderedEquals(['early', 'late']));
+      expect(last.timedOut, isFalse);
     },
   );
 
@@ -4055,6 +4533,7 @@ PlaybackDiscoveryController _controller({
   Duration interactivePreferredHeadStart = const Duration(milliseconds: 750),
   Duration backendFullRefreshDelay = Duration.zero,
   int backendFullRefreshAttempts = 8,
+  Duration interactiveProbeBudget = const Duration(seconds: 12),
   Duration backgroundProbeTimeout = const Duration(seconds: 12),
 }) => PlaybackDiscoveryController(
   backendRepository: (_) => backend,
@@ -4073,6 +4552,7 @@ PlaybackDiscoveryController _controller({
   interactivePreferredHeadStart: interactivePreferredHeadStart,
   backendFullRefreshDelay: backendFullRefreshDelay,
   backendFullRefreshAttempts: backendFullRefreshAttempts,
+  interactiveProbeBudget: interactiveProbeBudget,
   backgroundProbeTimeout: backgroundProbeTimeout,
 );
 
@@ -4292,6 +4772,8 @@ PlaybackLine _verified(PlaybackLine line) => PlaybackLine(
   quality: line.quality,
   format: line.format,
   url: line.url,
+  headers: line.headers,
+  publicHttpOnly: line.publicHttpOnly,
   serverVerified: line.serverVerified,
   cacheState: line.cacheState,
   clientVerified: true,

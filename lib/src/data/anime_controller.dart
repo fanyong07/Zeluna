@@ -409,7 +409,8 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   RecommendationController? _recommendationController;
   PlaybackDiscoveryController? _playbackDiscoveryController;
   SyncController? _syncController;
-  var _recommendationNonce = 0;
+  RecommendationDailyRotationState _dailyRotation =
+      RecommendationDailyRotationState.initial(DateTime.now());
   String? _lastServedRecommendationFingerprint;
   CatalogSnapshot? _lastCatalogPublication;
 
@@ -526,6 +527,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       accountId: activeAccount?.id,
       contextVersion: _accounts.contextVersion,
     );
+    _dailyRotation = _readDailyRotation(activeAccount?.id);
     _settingsController = SettingsController(
       storage: HiveSettingsStorage(_settings),
       publishSnapshot: _publishSettingsSnapshot,
@@ -1234,7 +1236,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       expectedContextVersion: contextVersion,
     );
     if (!isAccountContextCurrent(contextVersion)) return;
-    _recommendationNonce = 0;
+    _resetDailyRotation();
     _lastServedRecommendationFingerprint = null;
     _rebuildRecommendedHome(recordServed: true);
   }
@@ -1253,7 +1255,21 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   }
 
   void rotateRecommendations() {
-    _recommendationNonce++;
+    final current = state.value;
+    final catalog = _catalogController;
+    final now = DateTime.now();
+    final visibleKeys =
+        current?.homeFeed.visiblePicks.map(canonicalWorkKey) ??
+        const <String>[];
+    final eligibleCount = catalog == null
+        ? 0
+        : catalogCandidatesFromSnapshot(catalog.snapshot).length;
+    _dailyRotation = _dailyRotation.advance(
+      now: now,
+      justShownWorkKeys: visibleKeys,
+      totalEligibleCount: eligibleCount,
+    );
+    _persistDailyRotation(_dailyRotation);
     _lastServedRecommendationFingerprint = null;
     _rebuildRecommendedHome(recordServed: true);
   }
@@ -1525,7 +1541,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       accountId: accountId,
       contextVersion: activation.contextVersion,
     );
-    _recommendationNonce = 0;
+    _dailyRotation = _readDailyRotation(accountId);
     _lastServedRecommendationFingerprint = null;
     playbackDiscovery.loadForAccount(
       accountId: accountId,
@@ -1639,7 +1655,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       ),
     );
     if (recommendationModeChanged) {
-      _recommendationNonce = 0;
+      _resetDailyRotation();
       _lastServedRecommendationFingerprint = null;
       _rebuildRecommendedHome(recordServed: true);
     }
@@ -1806,217 +1822,65 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     }
   }
 
-  RecommendationSnapshot _effectiveRecommendationSnapshot(
-    LibrarySnapshot librarySnapshot,
-  ) {
-    final stored = _recommendationDomain.snapshot;
-    final storedPlaybackWorks = stored.behaviors
-        .where(
-          (event) =>
-              event.type == RecommendationEventType.firstFrame ||
-              event.type == RecommendationEventType.effectiveWatch ||
-              event.type == RecommendationEventType.completed,
-        )
-        .map((event) => event.workKey)
-        .toSet();
-    final libraryEvents = <RecommendationEvent>[];
-    void addLibraryEvent(
-      RecommendationEventType type,
-      LibraryEntry entry,
-      String source,
-    ) {
-      final workKey = canonicalWorkKey(entry.subject);
-      libraryEvents.add(
-        RecommendationEvent.forSubject(
-          id: 'recommendation:library:$source:$workKey',
-          type: type,
-          subject: entry.subject,
-          occurredAt: entry.updatedAt,
-          sessionId: source,
-        ),
-      );
-    }
-
-    for (final entry in librarySnapshot.following) {
-      addLibraryEvent(RecommendationEventType.following, entry, 'following');
-    }
-    for (final entry in librarySnapshot.favorites) {
-      addLibraryEvent(RecommendationEventType.favorite, entry, 'favorite');
-    }
-    for (final entry in librarySnapshot.history) {
-      if (storedPlaybackWorks.contains(canonicalWorkKey(entry.subject))) {
-        continue;
-      }
-      addLibraryEvent(RecommendationEventType.firstFrame, entry, 'history');
-    }
-    final now = DateTime.now();
-    final behaviors = <RecommendationEvent>[
-      ...stored.behaviors,
-      ...libraryEvents,
-    ];
-    return RecommendationSnapshot(
-      accountId: stored.accountId,
-      contextVersion: stored.contextVersion,
-      behaviors: behaviors,
-      served: stored.served,
-      profile: RecommendationProfile.fromEvents(
-        behaviors: behaviors,
-        served: stored.served,
-        now: now,
-      ),
-      generatedAt: now,
+  RecommendationDailyRotationState _readDailyRotation(String? accountId) {
+    final key = recommendationScopedStorageKey(
+      accountId,
+      recommendationDailyRotationStorageKey,
+    );
+    return RecommendationDailyRotationState.fromStorage(
+      _library.get(key),
+      now: DateTime.now(),
     );
   }
+
+  void _persistDailyRotation(RecommendationDailyRotationState rotation) {
+    final key = recommendationScopedStorageKey(
+      _recommendationController?.accountId,
+      recommendationDailyRotationStorageKey,
+    );
+    unawaited(_library.put(key, rotation.toJson()).onError((_, _) {}));
+  }
+
+  void _resetDailyRotation() {
+    _dailyRotation = RecommendationDailyRotationState.initial(DateTime.now());
+    final key = recommendationScopedStorageKey(
+      _recommendationController?.accountId,
+      recommendationDailyRotationStorageKey,
+    );
+    unawaited(_library.delete(key).onError((_, _) {}));
+  }
+
+  RecommendationDailyRotationState _currentDailyRotation(DateTime now) {
+    if (_dailyRotation.dayKey != recommendationLocalDayKey(now)) {
+      _dailyRotation = RecommendationDailyRotationState.initial(now);
+    }
+    return _dailyRotation;
+  }
+
+  RecommendationSnapshot _effectiveRecommendationSnapshot(
+    LibrarySnapshot librarySnapshot,
+  ) => buildEffectiveRecommendationSnapshot(
+    stored: _recommendationDomain.snapshot,
+    librarySnapshot: librarySnapshot,
+    now: DateTime.now(),
+  );
 
   AnimeHomeFeed _composeRecommendedHomeFeed(
     CatalogSnapshot catalogSnapshot, {
     required LibrarySnapshot librarySnapshot,
     required HomePreferences preferences,
   }) {
-    final candidates = _catalogCandidates(catalogSnapshot);
-    if (candidates.isEmpty) return catalogSnapshot.homeFeed;
     final now = DateTime.now();
-    RecommendationSnapshot? recommendationSnapshot;
-    late final List<CatalogCandidate> ordered;
-    if (preferences.personalizedRecommendations) {
-      recommendationSnapshot = _effectiveRecommendationSnapshot(
-        librarySnapshot,
-      );
-      final result = rankCatalog(
-        candidates: candidates,
-        snapshot: recommendationSnapshot,
-        now: now,
-        nonce: _recommendationNonce,
-      );
-      ordered = _interleaveRankedCandidates(result);
-    } else {
-      ordered = _pureChartHomepageCandidates(candidates, now: now);
-    }
-    if (ordered.isEmpty) return catalogSnapshot.homeFeed;
-    final recommended = ordered
-        .take(recommendationDefaultTotalSlots)
-        .map((item) => item.subject)
-        .toList(growable: false);
-    final withBanner = ordered.where(
-      (item) => (item.subject.bannerUrl ?? '').trim().isNotEmpty,
+    final rotation = _currentDailyRotation(now);
+    return composeRecommendedHomeFeed(
+      catalogSnapshot: catalogSnapshot,
+      librarySnapshot: librarySnapshot,
+      storedRecommendationSnapshot: _recommendationDomain.snapshot,
+      preferences: preferences,
+      now: now,
+      nonce: rotation.nonce,
+      sessionShownWorkKeys: rotation.shownWorkKeySet,
     );
-    final notRecentlyServed = recommendationSnapshot == null
-        ? withBanner
-        : withBanner.where(
-            (item) => !recommendationSnapshot!.profile.lastServedAt.containsKey(
-              item.workKey,
-            ),
-          );
-    final hero = notRecentlyServed.isNotEmpty
-        ? notRecentlyServed.first.subject
-        : withBanner.isNotEmpty
-        ? withBanner.first.subject
-        : recommended.first;
-    final base = catalogSnapshot.homeFeed;
-    return AnimeHomeFeed(
-      hero: hero,
-      recent: base.recent,
-      recommended: recommended,
-      index: base.index,
-      categories: base.categories,
-      tags: base.tags,
-      seriesHighlights: base.seriesHighlights,
-      movieHighlights: base.movieHighlights,
-    );
-  }
-
-  List<CatalogCandidate> _catalogCandidates(CatalogSnapshot snapshot) {
-    final candidates = <CatalogCandidate>[
-      for (final values in snapshot.homeCandidates.values) ...values,
-    ];
-    if (candidates.isNotEmpty) {
-      return _deduplicateRecommendationCandidates(candidates);
-    }
-    final feed = snapshot.homeFeed;
-    return _deduplicateRecommendationCandidates(
-      <AnimeSubject>[
-        feed.hero,
-        ...feed.recommended,
-        ...feed.index,
-        ...feed.seriesHighlights,
-        ...feed.movieHighlights,
-      ].map((subject) => CatalogCandidate(subject: subject)),
-    );
-  }
-
-  List<CatalogCandidate> _deduplicateRecommendationCandidates(
-    Iterable<CatalogCandidate> candidates,
-  ) {
-    final byKey = <String, CatalogCandidate>{};
-    for (final candidate in candidates) {
-      if (candidate.subject.title.trim().isEmpty) continue;
-      final current = byKey[candidate.workKey];
-      byKey[candidate.workKey] = current == null
-          ? candidate
-          : current.merge(candidate);
-    }
-    return byKey.values.toList(growable: false);
-  }
-
-  List<CatalogCandidate> _interleaveRankedCandidates(
-    RecommendationRankingResult result,
-  ) {
-    final queues = <SubjectContentType, List<CatalogCandidate>>{
-      for (final type in SubjectContentType.values)
-        type: result.byType[type]!
-            .map((item) => item.candidate)
-            .toList(growable: true),
-    };
-    return interleaveRecommendationCandidates(queues, seed: result.seed);
-  }
-
-  List<CatalogCandidate> _pureChartHomepageCandidates(
-    Iterable<CatalogCandidate> candidates, {
-    required DateTime now,
-  }) {
-    final seed = recommendationStableSeed(
-      accountId: _recommendationDomain.accountId,
-      date: now,
-      nonce: _recommendationNonce,
-    );
-    final baseSeed = recommendationStableSeed(
-      accountId: _recommendationDomain.accountId,
-      date: now,
-    );
-    final queues = <SubjectContentType, List<CatalogCandidate>>{};
-    for (final type in SubjectContentType.values) {
-      final values =
-          candidates
-              .where((item) => item.contentType == type)
-              .toList(growable: true)
-            ..sort(comparePopularCatalogCandidates);
-      final chartWindow = values
-          .take(recommendationColdStartQuotaPerType * 3)
-          .toList(growable: false);
-      queues[type] = _rotatingChartSelection(
-        chartWindow,
-        seed: '$baseSeed|${type.name}',
-      );
-    }
-    return interleaveRecommendationCandidates(queues, seed: 'pure:$seed');
-  }
-
-  List<CatalogCandidate> _rotatingChartSelection(
-    List<CatalogCandidate> candidates, {
-    required String seed,
-  }) {
-    if (candidates.length <= recommendationColdStartQuotaPerType) {
-      return candidates.toList(growable: true);
-    }
-    final baseOffset = seed.codeUnits.fold<int>(
-      0,
-      (value, unit) => (value * 31 + unit) & 0x7fffffff,
-    );
-    final offset = (baseOffset + _recommendationNonce * 2) % candidates.length;
-    return <CatalogCandidate>[
-      ...candidates.skip(offset),
-      ...candidates.take(offset),
-    ].take(recommendationColdStartQuotaPerType).toList(growable: true);
   }
 
   Future<List<AnimeSubject>> _catalogSubjects(
@@ -2028,16 +1892,17 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       type,
       waitForRefresh: waitForRefresh,
     );
-    final unique = _deduplicateRecommendationCandidates(candidates);
+    final unique = deduplicateRecommendationCandidates(candidates);
     if (sort == CatalogSortMode.recommended &&
         _personalizedRecommendationsEnabled) {
+      final now = DateTime.now();
       final profile = _effectiveRecommendationSnapshot(_libraryDomain.snapshot);
       final ranked = rankCatalogForType(
         type: type,
         candidates: unique,
         snapshot: profile,
-        now: DateTime.now(),
-        nonce: _recommendationNonce,
+        now: now,
+        nonce: _currentDailyRotation(now).nonce,
         excludeKnownWorks: false,
       );
       final rankedKeys = ranked.map((item) => item.candidate.workKey).toSet();
@@ -2084,24 +1949,22 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     final recommendation = _recommendationController;
     if (current == null || catalog == null || recommendation == null) return;
     final candidates = <String, CatalogCandidate>{
-      for (final item in _catalogCandidates(catalog.snapshot))
+      for (final item in catalogCandidatesFromSnapshot(catalog.snapshot))
         item.workKey: item,
     };
     final visible = <CatalogCandidate>[];
     final seen = <String>{};
-    for (final subject in <AnimeSubject>[
-      current.homeFeed.hero,
-      ...current.homeFeed.recommended,
-    ]) {
+    for (final subject in current.homeFeed.visiblePicks) {
       final key = canonicalWorkKey(subject);
       if (!seen.add(key)) continue;
       visible.add(candidates[key] ?? CatalogCandidate(subject: subject));
     }
     if (visible.isEmpty) return;
     final now = DateTime.now();
+    final rotation = _currentDailyRotation(now);
     final fingerprint =
         '${recommendation.accountId ?? 'guest'}|'
-        '${now.year}-${now.month}-${now.day}|$_recommendationNonce|'
+        '${rotation.dayKey}|${rotation.nonce}|'
         '${visible.map((item) => item.workKey).join(',')}';
     if (_lastServedRecommendationFingerprint == fingerprint) return;
     try {

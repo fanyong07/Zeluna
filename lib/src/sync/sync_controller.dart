@@ -125,6 +125,7 @@ final class SyncController {
   String? _accountId;
   var _contextVersion = 0;
   var _scopeEpoch = 0;
+  var _compatibilityEpoch = 0;
   var _loaded = false;
   var _disposed = false;
   var _cloudReady = false;
@@ -213,7 +214,8 @@ final class SyncController {
         _services.publicCollectionSyncEnabled !=
         services.publicCollectionSyncEnabled;
     _services = services;
-    if (syncEnabledChanged) _scopeEpoch++;
+    // This switch controls only the optional public collection uploader.
+    if (syncEnabledChanged) _compatibilityEpoch++;
   }
 
   Future<bool> enqueueLibrary({
@@ -237,14 +239,17 @@ final class SyncController {
     required String? accountId,
     required int contextVersion,
     required LibraryEntry entry,
-  }) => _enqueueCloudMutation(
-    accountId: accountId,
-    contextVersion: contextVersion,
-    create: (mutationId) => CloudSyncMutation.playbackPosition(
-      mutationId: mutationId,
-      entry: entry,
-    ),
-  );
+  }) {
+    if (!_canSyncPosition(entry)) return Future.value(false);
+    return _enqueueCloudMutation(
+      accountId: accountId,
+      contextVersion: contextVersion,
+      create: (mutationId) => CloudSyncMutation.playbackPosition(
+        mutationId: mutationId,
+        entry: entry,
+      ),
+    );
+  }
 
   Future<bool> enqueueAppearance({
     required String? accountId,
@@ -293,9 +298,11 @@ final class SyncController {
       return Future<bool>.value(false);
     }
     final services = _services;
+    final epoch = _compatibilityEpoch;
+    bool isCurrent() => _isCurrent(scope) && epoch == _compatibilityEpoch;
     final completer = Completer<bool>();
     final operation = _compatibilityQueue.then((_) async {
-      if (!_isCurrent(scope)) {
+      if (!isCurrent()) {
         completer.complete(false);
         return;
       }
@@ -310,7 +317,7 @@ final class SyncController {
         // This optional compatibility side effect is isolated from the durable
         // Zeluna sync protocol and from the already-persisted local mutation.
       }
-      completer.complete(_isCurrent(scope) && acknowledged);
+      completer.complete(isCurrent() && acknowledged);
     });
     _compatibilityQueue = operation.then<void>((_) {}, onError: (_, _) {});
     return completer.future;
@@ -352,7 +359,7 @@ final class SyncController {
     }
     final stored = await _write<bool>(() async {
       if (!_isCurrent(scope) || !_cloudReady) return false;
-      final mutation = create(await _nextMutationId());
+      final mutation = create(_nextMutationIdSync());
       final compacted =
           _persistentState.queue
               .where(
@@ -489,18 +496,27 @@ final class SyncController {
     for (var batch = 0; batch < _maxNetworkBatches; batch++) {
       if (!_isCurrent(scope)) return;
       await _writeQueue;
+      if (!_isCurrent(scope)) return;
       final pending = _persistentState.queue.take(100).toList(growable: false);
       if (pending.isEmpty) return;
       final result = await _cloudTransport!
           .push(pending)
           .timeout(operationTimeout);
       if (!_isCurrent(scope)) return;
-      final expectedIds = pending.map((item) => item.mutationId).toSet();
-      final acknowledged = result.acknowledged
-          .where((item) => expectedIds.contains(item.clientMutationId))
-          .toList(growable: false);
+      final expected = {for (final item in pending) item.mutationId: item};
+      final acknowledged = result.acknowledged;
       if (acknowledged.length != pending.length) {
         throw const CloudSyncProtocolException();
+      }
+      // A merged payload may differ, but every submitted mutation must have
+      // exactly one receipt for its own record before any local side effects.
+      for (final record in acknowledged) {
+        final sent = expected.remove(record.clientMutationId);
+        if (sent == null ||
+            sent.type != record.type ||
+            sent.recordId != record.recordId) {
+          throw const CloudSyncProtocolException();
+        }
       }
       await _applyRecords(scope, acknowledged);
       if (!_isCurrent(scope)) return;
@@ -578,6 +594,16 @@ final class SyncController {
   ) async {
     for (final record in records) {
       if (!_isCurrent(scope)) return;
+      // A user edit made while the request was in flight wins until its own
+      // acknowledgement arrives. Still retire the superseded receipt/cursor.
+      if (_persistentState.queue.any(
+        (item) =>
+            item.type == record.type &&
+            item.recordId == record.recordId &&
+            item.mutationId != record.clientMutationId,
+      )) {
+        continue;
+      }
       await _applyRecord!(record);
     }
   }
@@ -603,9 +629,7 @@ final class SyncController {
     addLibrary(CloudSyncRecordType.favorite, snapshot.favorites);
     addLibrary(CloudSyncRecordType.following, snapshot.following);
     addLibrary(CloudSyncRecordType.history, snapshot.history);
-    for (final entry in snapshot.history.where(
-      (item) => item.episode != null,
-    )) {
+    for (final entry in snapshot.history.where(_canSyncPosition)) {
       final recordId = entry.episode!.identityKey(
         subjectKey: entry.subject.identityKey,
       );
@@ -649,7 +673,11 @@ final class SyncController {
     return mutations;
   }
 
-  Future<String> _nextMutationId() async => _nextMutationIdSync();
+  // The position wire format rejects positive offsets without a duration.
+  // Keep such history locally and sync its position once duration is known.
+  static bool _canSyncPosition(LibraryEntry entry) =>
+      entry.episode != null &&
+      (entry.positionSeconds <= 0 || entry.durationSeconds > 0);
 
   String _nextMutationIdSync() {
     final deviceId = _persistentState.deviceId;
@@ -684,9 +712,15 @@ final class SyncController {
     if (rawQueue is! List || rawReceipts is! List) {
       throw const FormatException('Invalid sync state collections.');
     }
-    final queue = rawQueue
-        .map((item) => CloudSyncMutation.fromJson(_stringMap(item)))
-        .toList(growable: false);
+    final queue = <CloudSyncMutation>[];
+    for (final item in rawQueue) {
+      final row = _stringMap(item);
+      try {
+        queue.add(CloudSyncMutation.fromJson(row));
+      } on FormatException {
+        if (!_hasLocalCopyOfLegacyPosition(row)) rethrow;
+      }
+    }
     final receipts = rawReceipts
         .map((item) => _SyncReceipt.fromJson(_stringMap(item)))
         .toList(growable: false);
@@ -704,6 +738,37 @@ final class SyncController {
           ? receipts
           : receipts.sublist(receipts.length - _maxReceipts),
       lastSyncedAt: syncedAt?.toUtc(),
+    );
+  }
+
+  // Older clients could queue a positive position before the duration was
+  // available. Never discard the sole copy or weaken incoming wire validation.
+  bool _hasLocalCopyOfLegacyPosition(Map<String, dynamic> row) {
+    if (row['type'] != CloudSyncRecordType.playbackPosition.wireName ||
+        row['deleted'] != false) {
+      return false;
+    }
+    final payload = _stringMap(row['payload']);
+    final seconds = payload['positionSeconds'];
+    if (payload['durationSeconds'] != 0 ||
+        payload['completed'] != false ||
+        seconds is! int ||
+        seconds <= 0) {
+      return false;
+    }
+    // Validate the envelope, timestamp and episode identity in isolation.
+    // This temporary copy is never persisted or sent to the server.
+    CloudSyncMutation.fromJson({
+      ...row,
+      'payload': {...payload, 'positionSeconds': 0},
+    });
+    final entry = LibraryEntry.fromJson(payload);
+    return _readLocalSnapshot!().history.any(
+      (local) =>
+          local.subject.identityKey == entry.subject.identityKey &&
+          local.matchesEpisode(entry.episode!) &&
+          local.positionSeconds == seconds &&
+          !local.updatedAt.isBefore(entry.updatedAt),
     );
   }
 

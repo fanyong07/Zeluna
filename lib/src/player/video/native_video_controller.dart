@@ -75,6 +75,11 @@ final class NativeMediaEventGuard {
       buffer: current ? playerState.buffer : Duration.zero,
       buffering: !current || playerState.buffering,
       hasAlternative: hasAlternative,
+      hasVideoMetadata:
+          current &&
+          playerState.duration > Duration.zero &&
+          (playerState.videoParams.w ?? 0) > 0 &&
+          (playerState.videoParams.h ?? 0) > 0,
       decodedFrame: current && decodedFrame,
     );
   }
@@ -260,9 +265,11 @@ final class NativePlaybackStartupSnapshot {
     required this.buffer,
     required this.buffering,
     required this.hasAlternative,
+    this.hasVideoMetadata = false,
     this.decodedFrame = false,
   });
 
+  final bool hasVideoMetadata;
   final bool decodedFrame;
   final bool playing;
   final Duration position;
@@ -295,6 +302,7 @@ final class NativeFirstFrameWatchdog {
     required bool Function() isCurrent,
     required NativePlaybackStartupSnapshot Function() readSnapshot,
     required void Function(NativeStartupTimeoutEvent event) onTimeout,
+    void Function()? onNeedsBackup,
     void Function(NativePlaybackStartupSnapshot snapshot)? onFirstFrame,
     Duration softTimeout = const Duration(seconds: 7),
     Duration hardTimeout = const Duration(seconds: 25),
@@ -307,6 +315,8 @@ final class NativeFirstFrameWatchdog {
     assert(pollInterval > Duration.zero);
     final generation = _generation;
 
+    var requestedBackup = false;
+    var waitedForDecoder = false;
     void check({required bool hardTimedOut}) {
       if (_disposed || generation != _generation) return;
       if (!isCurrent()) {
@@ -332,7 +342,30 @@ final class NativeFirstFrameWatchdog {
             buffering: snapshot.buffering,
             hasAlternative: snapshot.hasAlternative,
           )) {
+        // With no second route the soft deadline used to be a no-op until
+        // the hard timeout. Prepare one alternative, without interrupting a
+        // buffering stream or resetting the original startup deadline.
+        if (!requestedBackup &&
+            !snapshot.hasAlternative &&
+            !snapshot.decodedFrame &&
+            snapshot.position <= Duration.zero &&
+            snapshot.buffer <= Duration.zero) {
+          requestedBackup = true;
+          onNeedsBackup?.call();
+          if (_disposed || generation != _generation) return;
+        }
         _timer = Timer(pollInterval, () => check(hardTimedOut: false));
+        return;
+      }
+      // mpv can leave buffering with known dimensions and duration just
+      // before the first timestamp. Do not discard that open at the exact
+      // transition. Metadata is not a frame and cannot renew this grace.
+      if (!hardTimedOut && snapshot.hasVideoMetadata && !waitedForDecoder) {
+        waitedForDecoder = true;
+        _timer = Timer(
+          const Duration(seconds: 3),
+          () => check(hardTimedOut: false),
+        );
         return;
       }
       cancel();
@@ -762,6 +795,7 @@ final class NativeVideoController {
     required bool Function() isCurrent,
     required NativePlaybackStartupSnapshot Function() readSnapshot,
     required void Function(NativeStartupTimeoutEvent event) onTimeout,
+    void Function()? onNeedsBackup,
     required void Function(NativePlaybackStartupSnapshot snapshot) onFirstFrame,
   }) {
     if (_disposed) return;
@@ -784,6 +818,7 @@ final class NativeVideoController {
     );
     _firstFrameWatchdog.start(
       isCurrent: isCurrent,
+      onNeedsBackup: onNeedsBackup,
       readSnapshot: readSnapshot,
       onTimeout: (event) {
         _decodedFrames.cancel();

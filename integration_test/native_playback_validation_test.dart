@@ -23,6 +23,9 @@ import 'support/isolated_player_environment.dart';
 // external-provider or production-account evidence.
 void main() {
   final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  if (Platform.isAndroid) {
+    binding.framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.fullyLive;
+  }
   testWidgets('native playback controls and rapid episode transitions', (
     tester,
   ) async {
@@ -34,10 +37,14 @@ void main() {
     );
     Hive.init('${directory.path}/hive');
     final fixture = await LoopbackPlayerVideo.start(
-      await writeGeneratedPlayerTestVideo(directory),
+      await prepareLoopbackPlayerVideo(directory),
     );
-    final account = IsolatedPlayerTestAccount(mediaBase: fixture.baseUri);
+    final account = IsolatedPlayerTestAccount(
+      mediaBase: fixture.baseUri,
+      mediaFormat: fixture.format,
+    );
     final evidence = <String, Object?>{
+      'format': fixture.format,
       'platform': Platform.operatingSystem,
       'transport': 'generated_loopback_http_range',
       'storage': 'isolated_temporary_hive',
@@ -145,6 +152,7 @@ void main() {
     }
     evidence['fullscreen_roundtrip'] = true;
 
+    var framesBeforeLastOpen = account.firstFrames;
     for (var round = 0; round < 3; round++) {
       await tapControl('下一集');
       await until(
@@ -153,6 +161,7 @@ void main() {
         ),
         'episode 2 selected, round $round',
       );
+      framesBeforeLastOpen = account.firstFrames;
       await tapControl('上一集');
       await until(
         () => player.state.playlist.medias.any(
@@ -162,10 +171,16 @@ void main() {
       );
     }
     await until(
-      () => player.state.playing && player.state.position.inMilliseconds > 300,
+      () =>
+          account.firstFrames > framesBeforeLastOpen &&
+          account.lastDecodedEpisode == playerTestEpisode.id &&
+          player.state.playing &&
+          !player.state.buffering &&
+          player.state.position.inMilliseconds > 300,
       'final episode still plays after rapid switching',
     );
     evidence['episode_switches'] = 6;
+    evidence['final_decoded_frame'] = true;
     evidence['first_frames_recorded'] = account.firstFrames;
     evidence['http_requests'] = fixture.requests.length;
     evidence['final_playing'] = player.state.playing;

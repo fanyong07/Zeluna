@@ -364,7 +364,12 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
         final cached = json['cached'] == true;
         final stale = json['stale'] == true;
         final rawCacheState = json['cache_state']?.toString().trim() ?? '';
-        final cacheState = json['discovery_pending'] == true
+        // The scan is incomplete and its cached media can be stale at the
+        // same time. Keep polling without losing the device recheck.
+        final pending = json['discovery_pending'] == true;
+        final recheckStale =
+            pending && serverVerified && (stale || rawCacheState == 'stale');
+        final cacheState = pending
             ? 'partial'
             : rawCacheState.isNotEmpty
             ? rawCacheState
@@ -498,7 +503,7 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
             // first-segment validation from the user's own network.
             publicHttpOnly: requiresClientProbe || clientResolver != null,
             serverVerified: serverVerified,
-            requiresClientProbe: requiresClientProbe,
+            requiresClientProbe: requiresClientProbe || recheckStale,
             startupProfile: startupProfile,
             cacheState: cacheState,
             sourceErrorCategory: shortClip ? 'short_clip' : sourceErrorCategory,

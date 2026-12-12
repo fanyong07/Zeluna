@@ -4,6 +4,39 @@ import 'package:anime/src/player/lines/playback_recovery_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  for (final tickMs in [10, 250, 1000]) {
+    test(
+      'watchdog distinguishes tiny clock drift from progress: $tickMs ms/s',
+      () {
+        var now = DateTime.utc(2026, 12, 12);
+        final controller = PlaybackRecoveryController(now: () => now);
+        addTearDown(controller.dispose);
+        var position = const Duration(minutes: 1);
+        controller.resetStallWatchdog(position: position);
+        var recoveries = 0;
+        for (var second = 0; second < 8; second++) {
+          now = now.add(const Duration(seconds: 1));
+          position += Duration(milliseconds: tickMs);
+          controller.notePlaybackProgress(position);
+          if (controller.shouldRecoverFromStall(
+            recoveryBlocked: false,
+            appInForeground: true,
+            playing: true,
+            buffering: true,
+            loading: false,
+            playbackFailed: false,
+            position: position,
+            duration: const Duration(minutes: 20),
+            buffer: position,
+          )) {
+            recoveries++;
+          }
+        }
+        expect(recoveries, tickMs == 10 ? 1 : 0);
+      },
+    );
+  }
+
   test('pause clears accumulated short-buffering recovery pressure', () {
     var now = DateTime.utc(2026, 11, 3);
     final controller = PlaybackRecoveryController(now: () => now);

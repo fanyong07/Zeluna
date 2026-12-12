@@ -28,7 +28,9 @@ import 'support/production_category_player_environment.dart';
 ///   --dart-define=PRODUCTION_CATEGORY_NATIVE_QA=true
 ///   --dart-define=PRODUCTION_CATEGORY_NATIVE_QA_CASES=anime,series,movie
 /// Optional PRODUCTION_CATEGORY_NATIVE_QA_BASE defaults to the public production
-/// endpoint. ZELUNA_NATIVE_QA_HOLD_SECONDS (0..15) lets an external runner capture
+/// endpoint. PRODUCTION_CATEGORY_NATIVE_QA_EPISODE selects an existing anime
+/// or series episode for cold-cache comparisons. Movies always use episode 1.
+/// ZELUNA_NATIVE_QA_HOLD_SECONDS (0..15) lets an external runner capture
 /// the actual painted page at ADAPTER_QA_VISIBLE; this test saves no screenshots.
 /// Canonical subject metadata is input, not a claim of fresh catalogue search.
 /// Backend order is preserved: at most six quick plus six full candidates,
@@ -76,6 +78,14 @@ void main() {
       isTrue,
       reason: 'CASES accepts only anime,series,movie',
     );
+    for (final key in selected) {
+      final sample = _samples[key]!;
+      expect(
+        sample.episodeNumber,
+        inInclusiveRange(1, sample.subject.totalEpisodes),
+        reason: 'QA episode outside the selected sample',
+      );
+    }
     final uri = Uri.tryParse(endpoint);
     expect(
       uri?.scheme == 'https' && uri!.userInfo.isEmpty,
@@ -107,7 +117,7 @@ void main() {
           'stable_id': sample.subject.identityKey,
           'title': sample.subject.title,
           'year': sample.subject.year,
-          'episode': 1,
+          'episode': sample.episodeNumber,
           'candidate_limit': 12,
           'quick_candidate_limit': 6,
           'full_candidate_limit': 6,
@@ -219,6 +229,7 @@ void main() {
               };
               (report['attempts'] as List).add(attempt);
               try {
+                final probeStart = clock.elapsedMilliseconds;
                 final verified = await resolver
                     .verifyPlaybackLine(
                       line: candidate,
@@ -232,6 +243,7 @@ void main() {
                         const Duration(seconds: 23),
                       ),
                     );
+                attempt['probe_ms'] = clock.elapsedMilliseconds - probeStart;
                 attempt['client_verified'] = verified.clientVerified;
                 attempt['available'] = verified.available;
                 attempt['probe_error'] = _probeErrorCode(
@@ -650,16 +662,23 @@ class _CategorySample {
   const _CategorySample(this.key, this.subject);
   final String key;
   final AnimeSubject subject;
+  int get episodeNumber => key == 'movie'
+      ? 1
+      : const int.fromEnvironment(
+          'PRODUCTION_CATEGORY_NATIVE_QA_EPISODE',
+          defaultValue: 1,
+        );
+
   AnimeEpisode get episode => AnimeEpisode(
-    id: subject.id * 1000 + 1,
+    id: subject.id * 1000 + episodeNumber,
     subjectId: subject.id,
-    number: 1,
-    title: key == 'movie' ? '正片' : '第1集',
+    number: episodeNumber,
+    title: key == 'movie' ? '正片' : '第$episodeNumber集',
     airdate: null,
     duration: '',
     description: '',
     seasonNumber: key == 'movie' ? null : 1,
-    seasonEpisodeNumber: key == 'movie' ? null : 1,
+    seasonEpisodeNumber: key == 'movie' ? null : episodeNumber,
   );
 }
 

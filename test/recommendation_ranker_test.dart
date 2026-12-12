@@ -1,5 +1,7 @@
+import 'package:anime/src/catalog/catalog_controller.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/domain/subject_content_type.dart';
+import 'package:anime/src/library/library_controller.dart';
 import 'package:anime/src/recommendations/recommendations.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -84,7 +86,150 @@ List<CatalogCandidate> _catalog({int perType = 16}) => [
 ];
 
 void main() {
-  test('cold start returns 8/8/8 with ten percent stable exploration', () {
+  test(
+    'an exhausted pool does not restore dismissed picks from the raw feed',
+    () {
+      final now = DateTime(2026, 12, 6);
+      final subject = _subject(1, SubjectContentType.anime);
+      final feed = composeRecommendedHomeFeed(
+        catalogSnapshot: CatalogSnapshot(
+          homeFeed: AnimeHomeFeed(
+            hero: subject,
+            recent: [subject],
+            recommended: [subject],
+            index: [subject],
+            categories: const [],
+            tags: const [],
+          ),
+        ),
+        librarySnapshot: const LibrarySnapshot(),
+        storedRecommendationSnapshot: _snapshot(
+          now: now,
+          behaviors: [
+            RecommendationEvent.forSubject(
+              type: RecommendationEventType.notInterested,
+              subject: subject,
+              occurredAt: now,
+            ),
+          ],
+        ),
+        preferences: const HomePreferences(personalizedRecommendations: true),
+        now: now,
+        nonce: 0,
+        sessionShownWorkKeys: const {},
+      );
+      expect(feed.recommended, isEmpty);
+      expect(feed.visiblePicks, isEmpty);
+      expect(feed.hiddenBannerSubjectKeys, contains(subject.identityKey));
+      expect(feed.recent, [subject]);
+      expect(feed.index, [subject]);
+    },
+  );
+
+  test(
+    'exploration does not displace fresh titles with previously shown ones',
+    () {
+      final now = DateTime(2026, 12, 6);
+      final pool = _catalog();
+      for (final shownPerType in [8, 9]) {
+        final shown = _catalog(
+          perType: shownPerType,
+        ).map((item) => item.workKey).toSet();
+        for (var nonce = 1; nonce <= 5; nonce++) {
+          final batch = rankCatalog(
+            candidates: pool,
+            snapshot: _snapshot(now: now),
+            now: now,
+            nonce: nonce,
+            sessionShownWorkKeys: shown,
+          );
+          expect(batch.ordered, hasLength(24));
+          expect(
+            batch.ordered.where(
+              (item) => !shown.contains(item.candidate.workKey),
+            ),
+            hasLength(pool.length - shown.length),
+          );
+        }
+      }
+    },
+  );
+
+  test('personalized minimum quotas respect small slot budgets', () {
+    final now = DateTime(2026, 12, 6);
+    final snapshot = _snapshot(
+      now: now,
+      behaviors: [_event(RecommendationEventType.favorite, 'favorite', now)],
+    );
+    for (final slots in [1, 5, 11]) {
+      final batch = rankCatalog(
+        candidates: _catalog(),
+        snapshot: snapshot,
+        now: now,
+        totalSlots: slots,
+      );
+      expect(batch.ordered, hasLength(slots));
+    }
+  });
+
+  test('subject feedback applies to candidates carrying provider IDs', () {
+    final now = DateTime(2026, 12, 6);
+    final pool = [
+      for (var id = 1; id <= 3; id++)
+        CatalogCandidate(
+          subject: _subject(id, SubjectContentType.anime),
+          externalIds: {'imdb': 'tt00000$id'},
+        ),
+    ];
+    final snapshot = _snapshot(
+      now: now,
+      behaviors: [
+        RecommendationEvent.forSubject(
+          type: RecommendationEventType.notInterested,
+          subject: pool.first.subject,
+          occurredAt: now,
+        ),
+        RecommendationEvent.forSubject(
+          type: RecommendationEventType.favorite,
+          subject: pool[1].subject,
+          occurredAt: now,
+        ),
+      ],
+    );
+    final home = rankCatalog(candidates: pool, snapshot: snapshot, now: now);
+    expect(home.ordered.map((item) => item.candidate), [pool.last]);
+    final all = rankAllCandidates(
+      candidates: pool,
+      snapshot: snapshot,
+      now: now,
+    );
+    expect(all.map((item) => item.candidate), unorderedEquals(pool.skip(1)));
+  });
+
+  test('invalid persisted rotation counters do not break homepage startup', () {
+    final now = DateTime(2026, 12, 6);
+    for (final invalid in ['oops', double.nan, double.infinity]) {
+      final state = RecommendationDailyRotationState.fromStorage({
+        'dayKey': recommendationLocalDayKey(now),
+        'nonce': invalid,
+      }, now: now);
+      expect(state.nonce, 0);
+    }
+  });
+
+  test('balanced categories stay interleaved to the end of the feed', () {
+    final ordered = interleaveRecommendationCandidates({
+      for (final type in SubjectContentType.values)
+        type: _catalog(
+          perType: 5,
+        ).where((item) => item.contentType == type).toList(),
+    }, seed: 'balanced');
+    for (var i = 1; i < ordered.length; i++) {
+      expect(ordered[i].contentType, isNot(ordered[i - 1].contentType));
+    }
+  });
+
+  test('cold start returns 8/8/8 with stable exploration injection', () {
     final now = DateTime(2026, 8, 9, 9);
     final result = rankCatalog(
       candidates: _catalog(),
@@ -99,7 +244,7 @@ void main() {
       SubjectContentType.movie: 8,
     });
     expect(result.ordered, hasLength(24));
-    expect(result.explorationCount, 2);
+    expect(result.explorationCount, 3);
   });
 
   test('interleaving scans past a same-genre queue head', () {
@@ -118,7 +263,7 @@ void main() {
     ]);
   });
 
-  test('cold, warming and mature stages use 90/0, 75/15 and 55/35 blends', () {
+  test('cold, warming and mature stages use 85/0, 60/28 and 38/50 blends', () {
     final now = DateTime(2026, 8, 9);
     final candidate = _candidate(
       5000,
@@ -151,29 +296,29 @@ void main() {
 
     expect(
       cold.score,
-      closeTo(cold.chartScore * 0.90 + cold.explorationScore * 0.10, 0.000001),
+      closeTo(cold.chartScore * 0.85 + cold.explorationScore * 0.15, 0.000001),
     );
     expect(
       warming.score,
       closeTo(
-        warming.chartScore * 0.75 +
-            warming.personalizationScore * 0.15 +
-            warming.explorationScore * 0.10,
+        warming.chartScore * 0.60 +
+            warming.personalizationScore * 0.28 +
+            warming.explorationScore * 0.12,
         0.000001,
       ),
     );
     expect(
       mature.score,
       closeTo(
-        mature.chartScore * 0.55 +
-            mature.personalizationScore * 0.35 +
-            mature.explorationScore * 0.10,
+        mature.chartScore * 0.38 +
+            mature.personalizationScore * 0.50 +
+            mature.explorationScore * 0.12,
         0.000001,
       ),
     );
   });
 
-  test('mature quotas remain 4..12 and follow type preference', () {
+  test('mature quotas remain 2..16 and follow strong type preference', () {
     final now = DateTime(2026, 8, 9);
     final events = [
       for (var i = 0; i < 3; i++)
@@ -191,12 +336,12 @@ void main() {
     );
 
     expect(result.mature, isTrue);
-    expect(result.quotas[SubjectContentType.anime], 12);
+    expect(result.quotas[SubjectContentType.anime], 16);
     for (final quota in result.quotas.values) {
-      expect(quota, inInclusiveRange(4, 12));
+      expect(quota, inInclusiveRange(2, 16));
     }
     expect(result.quotas.values.reduce((a, b) => a + b), 24);
-    expect(result.explorationCount, 2);
+    expect(result.explorationCount, 3);
   });
 
   test('warming profiles also use flexible 4..12 type quotas', () {
@@ -469,4 +614,304 @@ void main() {
 
     expect(reopened, initial);
   });
+
+  test(
+    'rotation replaces at least 75% of cards even on steep real-world score curves',
+    () {
+      final now = DateTime(2026, 12, 6, 12);
+      // Mirror api.zeluna.top's steep top-heavy globalScore distribution.
+      final skewedCandidates = <CatalogCandidate>[
+        for (final type in SubjectContentType.values)
+          for (var i = 0; i < 80; i++)
+            _candidate(
+              type.index * 1000 + i,
+              type,
+              score: i < 8
+                  ? 1.0 - i * 0.04
+                  : (0.45 * (1 - (i - 8) / 80)).clamp(0.05, 0.45),
+              features: {
+                'tag:tv',
+                if (i % 3 == 0) 'category:科幻',
+                if (i % 4 == 0) 'category:悬疑',
+              },
+            ),
+      ];
+      final matureSnapshot = _snapshot(
+        now: now,
+        behaviors: [
+          for (var i = 0; i < 4; i++)
+            _event(
+              RecommendationEventType.favorite,
+              'liked-$i',
+              now,
+              features: const {'tag:tv', 'category:科幻', 'category:悬疑'},
+            ),
+        ],
+      );
+
+      final batch0 = rankCatalog(
+        candidates: skewedCandidates,
+        snapshot: matureSnapshot,
+        now: now,
+        nonce: 0,
+      ).ordered.map((item) => item.candidate.workKey).toSet();
+      final batch1Stateless = rankCatalog(
+        candidates: skewedCandidates,
+        snapshot: matureSnapshot,
+        now: now,
+        nonce: 1,
+      ).ordered.map((item) => item.candidate.workKey).toSet();
+      final batch1Session = rankCatalog(
+        candidates: skewedCandidates,
+        snapshot: matureSnapshot,
+        now: now,
+        nonce: 1,
+        sessionShownWorkKeys: batch0,
+      ).ordered.map((item) => item.candidate.workKey).toSet();
+
+      expect(
+        batch1Stateless.difference(batch0).length,
+        greaterThanOrEqualTo(18),
+      );
+      expect(batch1Session.intersection(batch0), isEmpty);
+      expect(batch1Session, hasLength(24));
+    },
+  );
+
+  test(
+    'franchise deduplication keeps at most one season per series per batch',
+    () {
+      final now = DateTime(2026, 12, 6);
+      CatalogCandidate animeNamed(int id, String title, double score) =>
+          CatalogCandidate(
+            subject: AnimeSubject(
+              id: id,
+              title: title,
+              originalTitle: title,
+              summary: '',
+              coverUrl: null,
+              bannerUrl: null,
+              date: '2010-01-01',
+              platform: 'TV',
+              language: '日语',
+              region: '日本',
+              status: '',
+              categories: const [AnimeCategory(name: '治愈')],
+              tags: const [],
+              totalEpisodes: 12,
+              source: 'bangumi',
+            ),
+            workKey: 'work-$id',
+            evidence: CatalogRankingEvidence(globalScore: score),
+          );
+
+      final result = rankCatalog(
+        candidates: [
+          animeNamed(1, 'CLANNAD 〜AFTER STORY〜', 0.95),
+          animeNamed(2, 'CLANNAD', 0.85),
+          animeNamed(3, '轻音少女 第二季', 0.80),
+          animeNamed(4, '轻音少女', 0.78),
+          animeNamed(5, '命运石之门', 0.75),
+        ],
+        snapshot: _snapshot(now: now),
+        now: now,
+      );
+
+      final titles = result.ordered.map((item) => item.candidate.subject.title);
+      expect(titles, contains('CLANNAD 〜AFTER STORY〜'));
+      expect(titles, isNot(contains('CLANNAD')));
+      expect(titles, contains('轻音少女 第二季'));
+      expect(titles, isNot(contains('轻音少女')));
+      expect(titles, contains('命运石之门'));
+    },
+  );
+
+  test(
+    'history depth inference upgrades watched entries and excludes them',
+    () {
+      final now = DateTime(2026, 12, 6);
+      AnimeSubject makeSubject(int id) =>
+          _subject(id, SubjectContentType.anime);
+      final effectiveHistory = LibraryEntry(
+        subject: makeSubject(101),
+        updatedAt: now.subtract(const Duration(days: 1)),
+        positionSeconds: 700,
+        durationSeconds: 1440,
+      );
+      final completedHistory = LibraryEntry(
+        subject: makeSubject(102),
+        updatedAt: now.subtract(const Duration(days: 1)),
+        positionSeconds: 1380,
+        durationSeconds: 1440,
+      );
+      final multiEpisodeHistory = LibraryEntry(
+        subject: makeSubject(103),
+        updatedAt: now.subtract(const Duration(days: 1)),
+        episode: const AnimeEpisode(
+          id: 10303,
+          subjectId: 103,
+          number: 3,
+          title: '第3集',
+          airdate: null,
+          duration: '',
+          description: '',
+        ),
+      );
+      final briefPreview = LibraryEntry(
+        subject: makeSubject(104),
+        updatedAt: now.subtract(const Duration(days: 1)),
+        positionSeconds: 30,
+        durationSeconds: 1440,
+      );
+
+      expect(
+        inferHistoryRecommendationEventType(effectiveHistory),
+        RecommendationEventType.effectiveWatch,
+      );
+      expect(
+        inferHistoryRecommendationEventType(completedHistory),
+        RecommendationEventType.completed,
+      );
+      expect(
+        inferHistoryRecommendationEventType(multiEpisodeHistory),
+        RecommendationEventType.effectiveWatch,
+      );
+      expect(
+        inferHistoryRecommendationEventType(briefPreview),
+        RecommendationEventType.firstFrame,
+      );
+
+      final effective = buildEffectiveRecommendationSnapshot(
+        stored: _snapshot(now: now),
+        librarySnapshot: LibrarySnapshot(
+          history: [
+            effectiveHistory,
+            completedHistory,
+            multiEpisodeHistory,
+            briefPreview,
+          ],
+        ),
+        now: now,
+      );
+      expect(
+        effective.profile.knownWorkKeys,
+        containsAll(<String>[
+          canonicalWorkKey(effectiveHistory.subject),
+          canonicalWorkKey(completedHistory.subject),
+          canonicalWorkKey(multiEpisodeHistory.subject),
+        ]),
+      );
+      expect(
+        effective.profile.knownWorkKeys,
+        isNot(contains(canonicalWorkKey(briefPreview.subject))),
+      );
+    },
+  );
+
+  test('daily rotation persists same-day batches and resets on a new day', () {
+    final day1 = DateTime(2026, 12, 6, 10);
+    final day2 = DateTime(2026, 12, 7, 9);
+    final initial = RecommendationDailyRotationState.initial(day1);
+    final rotated = initial.advance(
+      now: day1,
+      justShownWorkKeys: const ['w1', 'w2', 'w3'],
+      totalEligibleCount: 100,
+    );
+
+    final restoredSameDay = RecommendationDailyRotationState.fromStorage(
+      rotated.toJson(),
+      now: day1.add(const Duration(hours: 5)),
+    );
+    expect(restoredSameDay.nonce, 1);
+    expect(restoredSameDay.shownWorkKeys, ['w1', 'w2', 'w3']);
+
+    final restoredNextDay = RecommendationDailyRotationState.fromStorage(
+      rotated.toJson(),
+      now: day2,
+    );
+    expect(restoredNextDay.nonce, 0);
+    expect(restoredNextDay.shownWorkKeys, isEmpty);
+  });
+
+  test(
+    'home rotation keeps hero and grid distinct with or without personalization',
+    () {
+      final now = DateTime(2026, 12, 6);
+      AnimeSubject bannerSubject(int id, SubjectContentType type) =>
+          AnimeSubject(
+            id: id,
+            title: '${type.name} banner $id',
+            originalTitle: '${type.name} banner $id',
+            summary: '',
+            coverUrl: 'https://example.com/c/$id.jpg',
+            bannerUrl: 'https://example.com/b/$id.jpg',
+            date: '2026-01-01',
+            platform: switch (type) {
+              SubjectContentType.anime => 'TV',
+              SubjectContentType.series => 'Series',
+              SubjectContentType.movie => 'Movie',
+            },
+            language: 'ja',
+            region: 'JP',
+            status: '',
+            categories: const [AnimeCategory(name: '奇幻')],
+            tags: const [],
+            totalEpisodes: 12,
+            source: switch (type) {
+              SubjectContentType.anime => 'bangumi',
+              SubjectContentType.series => 'tmdb:tv:$id',
+              SubjectContentType.movie => 'tmdb:movie:$id',
+            },
+          );
+      final byType = <SubjectContentType, List<CatalogCandidate>>{
+        for (final type in SubjectContentType.values)
+          type: [
+            for (var i = 0; i < 20; i++)
+              CatalogCandidate(
+                subject: bannerSubject(type.index * 100 + i, type),
+                contentType: type,
+                externalIds: {'imdb': 'tt${type.index}000$i'},
+                evidence: CatalogRankingEvidence(globalScore: 1 - i * 0.03),
+              ),
+          ],
+      };
+      final fallbackHero = byType[SubjectContentType.anime]!.first.subject;
+      final catalogSnapshot = CatalogSnapshot(
+        homeFeed: AnimeHomeFeed(
+          hero: fallbackHero,
+          recent: const [],
+          recommended: const [],
+          index: const [],
+          categories: const [],
+          tags: const [],
+        ),
+        homeCandidates: byType,
+      );
+
+      for (final personalized in [false, true]) {
+        final shown = <String>{};
+        for (var nonce = 0; nonce < 2; nonce++) {
+          final feed = composeRecommendedHomeFeed(
+            catalogSnapshot: catalogSnapshot,
+            librarySnapshot: const LibrarySnapshot(),
+            storedRecommendationSnapshot: _snapshot(now: now),
+            preferences: HomePreferences(
+              personalizedRecommendations: personalized,
+            ),
+            now: now,
+            nonce: nonce,
+            sessionShownWorkKeys: shown,
+          );
+          expect(feed.recommended, hasLength(24));
+          final keys = [
+            feed.hero,
+            ...feed.recommended,
+          ].map(canonicalWorkKey).toSet();
+          expect(keys, hasLength(25));
+          expect(keys.intersection(shown), isEmpty);
+          shown.addAll(keys);
+        }
+      }
+    },
+  );
 }

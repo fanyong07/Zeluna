@@ -283,6 +283,13 @@ class CatalogCandidate {
   final Set<String> features;
   final Map<String, String> externalIds;
 
+  // The UI and library only carry an AnimeSubject, not the catalog's external IDs.
+  late final String subjectWorkKey = canonicalWorkKey(subject);
+
+  bool matchesWorkKey(bool Function(String) matches) =>
+      matches(workKey) ||
+      (subjectWorkKey != workKey && matches(subjectWorkKey));
+
   CatalogCandidate merge(CatalogCandidate other) {
     if (workKey != other.workKey) {
       throw ArgumentError('Only candidates for the same work can be merged.');

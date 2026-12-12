@@ -49,11 +49,10 @@ bool _isSegmentedLine(PlaybackLine line) {
   final url = line.url?.toLowerCase() ?? '';
   final format = line.format.toLowerCase();
   if (_hasSingleFileExtension(url)) return false;
+  if (_isHlsLine(line)) return true;
   if (_looksLikeManifestUrl(url)) return true;
   if (_isKnownSingleFileFormat(format)) return false;
-  return format == 'hls' ||
-      format == 'dash' ||
-      format.contains('m3u8') ||
+  return format == 'dash' ||
       format.contains('mpeg-dash') ||
       format.contains('application/dash+xml');
 }

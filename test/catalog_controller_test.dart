@@ -640,6 +640,7 @@ void main() {
             ? [
                 CatalogCandidate(
                   subject: _subject,
+                  externalIds: const {'imdb': 'tt0123456'},
                   evidence: CatalogRankingEvidence(
                     batchId: 'bangumi:anime:test',
                     rankedAt: DateTime.utc(2026, 8, 2, 12),
@@ -680,6 +681,7 @@ void main() {
         ((metadata as Map)['rankings'] as List).single['globalScore'],
         0.8,
       );
+      expect(metadata.toString(), isNot(contains('tt0123456')));
 
       await controller.loadForAccount(
         accountId: 'account-b',
@@ -694,6 +696,10 @@ void main() {
             .evidence
             .batchId,
         'bangumi:anime:test',
+      );
+      expect(
+        controller.cachedCandidates(SubjectContentType.anime).first.workKey,
+        canonicalWorkKey(_subject, externalIds: const {'imdb': 'tt0123456'}),
       );
     },
   );

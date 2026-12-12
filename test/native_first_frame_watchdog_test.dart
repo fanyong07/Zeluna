@@ -509,6 +509,48 @@ void main() {
     },
   );
 
+  for (final completes in [true, false]) {
+    testWidgets(
+      'metadata just before the first picture gets one grace period ($completes)',
+      (tester) async {
+        final watchdog = NativeFirstFrameWatchdog();
+        addTearDown(watchdog.dispose);
+        final events = <NativeStartupTimeoutEvent>[];
+        var frames = 0;
+        var decoded = false;
+        watchdog.start(
+          isCurrent: () => true,
+          readSnapshot: () => NativePlaybackStartupSnapshot(
+            playing: true,
+            position: decoded
+                ? const Duration(milliseconds: 250)
+                : Duration.zero,
+            buffer: Duration.zero,
+            buffering: false,
+            hasAlternative: true,
+            hasVideoMetadata: true,
+            decodedFrame: decoded,
+          ),
+          onFirstFrame: (_) => frames++,
+          onTimeout: events.add,
+        );
+        await tester.pump(const Duration(seconds: 7));
+        expect(events, isEmpty);
+        expect(frames, 0, reason: 'metadata is not a decoded picture');
+        decoded = completes;
+        await tester.pump(const Duration(seconds: 3));
+        if (completes) {
+          expect(frames, 1);
+          expect(events, isEmpty);
+        } else {
+          expect(frames, 0);
+          expect(events.single.phase, NativeStartupTimeoutPhase.soft);
+        }
+        expect(watchdog.isActive, isFalse);
+      },
+    );
+  }
+
   testWidgets('native startup emits a soft timeout when a fallback is ready', (
     tester,
   ) async {
