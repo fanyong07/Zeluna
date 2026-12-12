@@ -2,11 +2,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
-/// Reads a local capability flag before any player is constructed. No device
+/// Reads local video capabilities during app startup. No device
 /// identifiers leave Android. ARM phones and desktop keep media-kit defaults.
 final class NativeVideoCompatibility {
   static final instance = NativeVideoCompatibility();
   static const _channel = MethodChannel('app.anime.anime/video-compatibility');
+  int _generation = 0;
   bool _softwareDecode = false;
   bool _directSurface = false;
   // Reproducible A/B control, not an unscoped way to enable emulator behavior
@@ -48,32 +49,29 @@ final class NativeVideoCompatibility {
   }
 
   Future<void> initialize() async {
+    final generation = ++_generation;
     _softwareDecode = false;
     _directSurface = false;
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
-    if (_outputOverride != 'gpu') {
+
+    Future<void> readFlag(String name, void Function(bool) apply) async {
       try {
-        _directSurface =
-            await _channel
-                .invokeMethod<bool>('requiresDirectVideoSurface')
-                .timeout(const Duration(seconds: 1), onTimeout: () => false) ??
-            false;
+        final value = await _channel.invokeMethod<bool>(name);
+        if (generation == _generation && value != null) apply(value);
       } on MissingPluginException {
-        // Older hosts keep their original GPU/software-decoder path.
+        // Older hosts retain the default for this particular capability.
       } on PlatformException {
-        // A failed capability query does not enable the compatibility path.
+        // A failed query is not evidence for enabling a workaround.
       }
     }
-    try {
-      _softwareDecode =
-          await _channel
-              .invokeMethod<bool>('requiresSoftwareVideoDecode')
-              .timeout(const Duration(seconds: 1), onTimeout: () => false) ??
-          false;
-    } on MissingPluginException {
-      // Older native hosts retain the library's own compatibility detection.
-    } on PlatformException {
-      // Capability discovery must not prevent startup.
-    }
+
+    // Limit how long startup waits, not how long a native answer is valid.
+    // A busy Android host can reply after the first second. Future players
+    // should see that answer without changing an already attached surface.
+    await Future.wait<void>([
+      if (_outputOverride != 'gpu')
+        readFlag('requiresDirectVideoSurface', (v) => _directSurface = v),
+      readFlag('requiresSoftwareVideoDecode', (v) => _softwareDecode = v),
+    ]).timeout(const Duration(seconds: 1), onTimeout: () => const []);
   }
 }
