@@ -41,7 +41,7 @@ dependencies:
   path_provider: ^2.1.5
   url_launcher: ^6.3.2
   file_picker: 11.0.3
-  flutter_secure_storage: ^10.3.1
+  flutter_secure_storage: ^10.3.4
   package_info_plus: ^9.0.1
   wakelock_plus: ^1.5.2
   media_kit: ^1.2.6
