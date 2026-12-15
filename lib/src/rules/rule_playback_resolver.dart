@@ -24,6 +24,7 @@ import 'kazumi_api.dart';
 import 'rule_media_resolver.dart';
 import 'rule_http_policy.dart';
 import 'rule_page_client.dart';
+import 'rule_parse_worker.dart';
 import 'rule_playback_cancellation.dart';
 import 'rule_security.dart';
 

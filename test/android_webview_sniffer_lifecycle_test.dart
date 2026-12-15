@@ -175,6 +175,46 @@ void main() {
       expect(spy.disposed, [id]);
     },
   );
+  test(
+    'a retired async matcher cannot finish the next WebView session',
+    () async {
+      final token = RulePlaybackCancellationToken();
+      final gate = Completer<String?>();
+      final started = Completer<void>();
+      final task = createAndroidAnimekoWebViewSnifferForTesting().sniff(
+        _request(
+          token: token,
+          matchVideo: (value, _) {
+            if (value != _video) return null;
+            if (!started.isCompleted) started.complete();
+            return gate.future;
+          },
+        ),
+      );
+      final id = await spy.nextCreated();
+      await spy.created(id);
+      await spy.waitFor(() => spy.loads.contains(id));
+      final event = spy.event(id, 'onLoadStart', {'url': _video});
+      await started.future.timeout(const Duration(seconds: 2));
+      token.cancel();
+      expect(await task, isNull);
+      await spy.waitFor(() => spy.disposed.contains(id));
+      final second = createAndroidAnimekoWebViewSnifferForTesting().sniff(
+        _request(),
+      );
+      final next = await spy.nextCreated();
+      await spy.created(next);
+      await spy.waitFor(() => spy.loads.contains(next));
+      gate.complete(_video);
+      await event;
+      await Future<void>.delayed(Duration.zero);
+      expect(spy.disposed, [id]);
+      const other = 'https://93.184.216.34/other.m3u8';
+      await spy.event(next, 'onLoadStart', {'url': other});
+      expect((await second)?.videoUrl, other);
+    },
+  );
+
   // Last: intentionally quarantines the process-wide production queue.
   test('native dispose failure quarantines later instances', () async {
     final task = createAndroidAnimekoWebViewSnifferForTesting().sniff(
@@ -197,11 +237,13 @@ void main() {
 const _video = 'https://93.184.216.34/video.m3u8';
 AnimekoWebViewSniffRequest _request({
   RulePlaybackCancellationToken? token,
+  AnimekoSniffMatcher? matchVideo,
   Duration timeout = const Duration(seconds: 3),
 }) => AnimekoWebViewSniffRequest(
   pageUrl: Uri.parse('https://93.184.216.34/page'),
   headers: const {'Cookie': 'task=one'},
-  matchVideo: (value, _) => value.endsWith('.m3u8') ? value : null,
+  matchVideo:
+      matchVideo ?? (value, _) => value.endsWith('.m3u8') ? value : null,
   matchNested: (_, _) => null,
   manifest: const RulePermissionManifest.untrusted(
     id: 'test:webview',

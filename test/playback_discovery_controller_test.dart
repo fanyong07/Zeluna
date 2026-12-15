@@ -230,7 +230,7 @@ void main() {
         ]),
       );
       pending['fast.example']!.complete(
-        http.StreamedResponse(const Stream.empty(), 206),
+        http.StreamedResponse(Stream.value('#EXTM3U'.codeUnits), 206),
       );
       final routes = await playback;
       expect(routes.first, same(candidates[1]));

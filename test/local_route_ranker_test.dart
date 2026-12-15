@@ -199,7 +199,7 @@ void main() {
             if (request.url.host == 'fast.test') cancelledBody.complete();
           },
         );
-        unawaited(body.close());
+        body.add('#EXTM3U'.codeUnits);
         return http.StreamedResponse(
           body.stream,
           206,
@@ -221,4 +221,63 @@ void main() {
       await cancelledBody.future;
     },
   );
+
+  test(
+    'an empty or stalled response cannot beat the first real bytes',
+    () async {
+      final ranker = LocalRouteRanker();
+      final hung = _line(id: 'hung', url: 'https://hung.test/a.m3u8');
+      final empty = _line(id: 'empty', url: 'https://empty.test/a.m3u8');
+      final fast = _line(id: 'fast', url: 'https://fast.test/a.m3u8');
+      final body = StreamController<List<int>>();
+      final cancelled = Completer<void>();
+      body.onCancel = cancelled.complete;
+      final client = MockClient.streaming((request, _) async {
+        if (request.url.host == 'hung.test') {
+          return http.StreamedResponse(body.stream, 200);
+        }
+        if (request.url.host == 'empty.test') {
+          return http.StreamedResponse(const Stream.empty(), 206);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        return http.StreamedResponse(Stream.value('#EXTM3U'.codeUnits), 200);
+      });
+      addTearDown(client.close);
+      final result = await ranker.raceFastestPlayable([
+        hung,
+        empty,
+        fast,
+      ], client: client);
+      expect(result, same(fast));
+      await cancelled.future.timeout(const Duration(seconds: 1));
+      await body.close();
+    },
+  );
+
+  test('timing out a race stops all hanging bodies', () async {
+    final responses = <StreamController<List<int>>>[];
+    final client = MockClient.streaming((request, _) async {
+      final body = StreamController<List<int>>();
+      responses.add(body);
+      return http.StreamedResponse(body.stream, 200);
+    });
+    addTearDown(client.close);
+    expect(
+      await LocalRouteRanker().raceFastestPlayable(
+        [
+          _line(id: 'a', url: 'https://a.test/a.m3u8'),
+          _line(id: 'b', url: 'https://b.test/a.m3u8'),
+        ],
+        client: client,
+        timeout: const Duration(milliseconds: 100),
+      ),
+      isNull,
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(responses, hasLength(2));
+    expect(responses.every((body) => !body.hasListener), isTrue);
+    for (final body in responses) {
+      await body.close();
+    }
+  });
 }

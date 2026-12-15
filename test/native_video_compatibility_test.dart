@@ -26,14 +26,46 @@ void main() {
           'android_api': 34,
           'primary_abi': 'arm64-v8a',
           'serial': 'private-identifier',
+          'recent_exit_reason': 'native_crash',
+          'recent_exit_age_min': 12,
+          'process_name': 'private-process',
+          'description': 'private-description',
         };
       });
       final data = await NativeVideoCompatibility().diagnosticEnvironment();
       expect(data['android_api'], 34);
       expect(data['primary_abi'], 'arm64-v8a');
-      expect(data, isNot(contains('serial')));
+      expect(data['recent_exit_reason'], 'native_crash');
+      expect(data['recent_exit_age_min'], 12);
+      expect(data.toString(), isNot(contains('private')));
     },
   );
+
+  test('unknown exit labels and out-of-window ages are not exported', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    messenger.setMockMethodCallHandler(
+      channel,
+      (call) async => {
+        'recent_exit_reason': 'not-an-allowlisted-code',
+        'recent_exit_age_min': 6,
+        'primary_abi': 'private-data',
+      },
+    );
+    final result = await NativeVideoCompatibility().diagnosticEnvironment();
+    expect(result, isNot(contains('recent_exit_reason')));
+    expect(result, isNot(contains('recent_exit_age_min')));
+    expect(result, isNot(contains('primary_abi')));
+    messenger.setMockMethodCallHandler(
+      channel,
+      (call) async => {
+        'recent_exit_reason': 'low_memory',
+        'recent_exit_age_min': 99999,
+      },
+    );
+    final stale = await NativeVideoCompatibility().diagnosticEnvironment();
+    expect(stale, isNot(contains('recent_exit_reason')));
+    expect(stale, isNot(contains('recent_exit_age_min')));
+  });
 
   test(
     'affected Android runtime selects software decoding before video open',

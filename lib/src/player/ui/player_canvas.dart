@@ -536,28 +536,31 @@ class _PlayerCanvas extends StatelessWidget {
                             revealOnMove: event.delta.distanceSquared > 0,
                           ),
                           onExit: (_) => onChromeHotZoneChanged(false),
-                          child: PlayerGestureSurface(
-                            videoOnly: inPipMode,
-                            volume: muted ? 0 : volume,
-                            position: position,
-                            duration: duration,
-                            onSeek: onSeek,
-                            onVolumeChanged: onGestureVolumeChanged,
-                            onTap: onToggleControls,
-                            onDesktopClick: () async {
-                              onPointerActivity();
-                              await onPlayPause();
-                            },
-                            onDesktopDoubleClick: onFullscreen,
-                            onDoubleTapLeft: onRewind,
-                            onDoubleTapCenter: onPlayPause,
-                            onDoubleTapRight: onForward,
-                            onLongPressStart: onTemporaryDoubleSpeedStart,
-                            onLongPressEnd: onTemporaryDoubleSpeedEnd,
-                            child: Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                _StreamVideoSurface(
+                          // Keep controls above the gesture surface. An ancestor
+                          // double-tap recognizer holds single taps and swallows
+                          // rapid button presses as a seek/fullscreen gesture.
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              PlayerGestureSurface(
+                                videoOnly: inPipMode,
+                                volume: muted ? 0 : volume,
+                                position: position,
+                                duration: duration,
+                                onSeek: onSeek,
+                                onVolumeChanged: onGestureVolumeChanged,
+                                onTap: onToggleControls,
+                                onDesktopClick: () async {
+                                  onPointerActivity();
+                                  await onPlayPause();
+                                },
+                                onDesktopDoubleClick: onFullscreen,
+                                onDoubleTapLeft: onRewind,
+                                onDoubleTapCenter: onPlayPause,
+                                onDoubleTapRight: onForward,
+                                onLongPressStart: onTemporaryDoubleSpeedStart,
+                                onLongPressEnd: onTemporaryDoubleSpeedEnd,
+                                child: _StreamVideoSurface(
                                   controller: controller,
                                   webPlayerController: webPlayerController,
                                   playbackGeneration: playbackGeneration,
@@ -583,146 +586,143 @@ class _PlayerCanvas extends StatelessWidget {
                                     title: subject.title,
                                   ),
                                 ),
-                                // The scrim belongs to the video, not the
-                                // comments. Painting it above danmaku turns
-                                // bright glyphs gray and muddies the outline.
-                                if (!inPipMode)
-                                  Positioned.fill(
-                                    child: IgnorePointer(
-                                      child: AnimatedOpacity(
-                                        opacity: chromeVisible ? 1 : 0,
-                                        duration: const Duration(
-                                          milliseconds: 180,
-                                        ),
-                                        child: Stack(
-                                          children: [
-                                            Positioned(
-                                              left: 0,
-                                              right: 0,
-                                              top: 0,
-                                              height: compact ? 88 : 126,
-                                              child: DecoratedBox(
-                                                decoration: BoxDecoration(
-                                                  gradient:
-                                                      AppOverlays.playerTopFade,
-                                                ),
-                                              ),
-                                            ),
-                                            Positioned(
-                                              left: 0,
-                                              right: 0,
-                                              bottom: 0,
-                                              height:
-                                                  compact &&
-                                                      MediaQuery.sizeOf(
-                                                            context,
-                                                          ).height >
-                                                          MediaQuery.sizeOf(
-                                                            context,
-                                                          ).width
-                                                  ? 124
-                                                  : 190,
-                                              child: DecoratedBox(
-                                                decoration: BoxDecoration(
-                                                  gradient: AppOverlays
-                                                      .playerBottomFade,
-                                                ),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
+                              ),
+                              // The scrim belongs to the video, not the
+                              // comments. Painting it above danmaku turns
+                              // bright glyphs gray and muddies the outline.
+                              if (!inPipMode)
+                                Positioned.fill(
+                                  child: IgnorePointer(
+                                    child: AnimatedOpacity(
+                                      opacity: chromeVisible ? 1 : 0,
+                                      duration: const Duration(
+                                        milliseconds: 180,
                                       ),
-                                    ),
-                                  ),
-                                PlayerDanmakuLayers(
-                                  remoteComments: remoteDanmaku,
-                                  localComments: localDanmaku,
-                                  settings: danmaku,
-                                  position: position,
-                                  excludedArea: subtitleBand,
-                                  reservedInsets: danmakuInsets,
-                                ),
-                                if (subtitleVisible)
-                                  SupplementalSubtitleOverlay(
-                                    controller: subtitles!,
-                                    position: position,
-                                    controlsVisible: chromeVisible,
-                                  ),
-                                if (!inPipMode)
-                                  AnimatedOpacity(
-                                    opacity: chromeVisible ? 1 : 0,
-                                    duration: const Duration(milliseconds: 180),
-                                    child: IgnorePointer(
-                                      ignoring: !chromeVisible,
                                       child: Stack(
-                                        fit: StackFit.expand,
                                         children: [
                                           Positioned(
-                                            left: horizontalInset,
-                                            right: horizontalInset,
-                                            top: topInset,
-                                            child: _PlayerHeader(
-                                              sleepTimer: sleepTimer,
-                                              onPip: onPip,
-                                              miniWindowActive:
-                                                  miniWindowActive,
-                                              subject: subject,
-                                              episode: episode,
-                                              line: line,
-                                              onBack: onBack,
-                                              onReload: onReload,
-                                              onScreenshot: onScreenshot,
-                                              onTheaterMode: onTheaterMode,
-                                              theaterMode: theaterMode,
-                                              onCast: onCast,
-                                              onSettings: onSettingsPanel,
-                                              onSubtitles: onSubtitlePanel,
+                                            left: 0,
+                                            right: 0,
+                                            top: 0,
+                                            height: compact ? 88 : 126,
+                                            child: DecoratedBox(
+                                              decoration: BoxDecoration(
+                                                gradient:
+                                                    AppOverlays.playerTopFade,
+                                              ),
                                             ),
                                           ),
-                                          PlayerBottomBar(
-                                            skipSegments: skipSegments,
-                                            line: line,
-                                            settings: settings,
-                                            services: services,
-                                            danmaku: danmaku,
-                                            position: position,
-                                            duration: duration,
-                                            buffer: buffer,
-                                            volume: volume,
-                                            playing: playing,
-                                            buffering: buffering,
-                                            loadingLine:
-                                                loadingLine ||
-                                                lineLookupInProgress,
-                                            fullscreen: fullscreen,
-                                            muted: muted,
-                                            onPlayPause: onPlayPause,
-                                            onPreviousEpisode:
-                                                onPreviousEpisode,
-                                            onNextEpisode: onNextEpisode,
-                                            onSeek: onSeek,
-                                            onMute: onMute,
-                                            onVolumeChanged: onVolumeChanged,
-                                            onSpeedSelected: onSpeedSelected,
-                                            onControlMenuChanged:
-                                                onControlMenuChanged,
-                                            onFullscreen: onFullscreen,
-                                            onDanmakuPanel: onDanmakuPanel,
-                                            onDanmakuEnabledChanged:
-                                                onDanmakuEnabledChanged,
-                                            danmakuInput: danmakuInput,
-                                            danmakuInputFocus:
-                                                danmakuInputFocus,
-                                            onSendDanmaku: onSendDanmaku,
-                                            onEpisodePanel: onEpisodePanel,
-                                            onLinePanel: onLinePanel,
+                                          Positioned(
+                                            left: 0,
+                                            right: 0,
+                                            bottom: 0,
+                                            height:
+                                                compact &&
+                                                    MediaQuery.sizeOf(
+                                                          context,
+                                                        ).height >
+                                                        MediaQuery.sizeOf(
+                                                          context,
+                                                        ).width
+                                                ? 124
+                                                : 190,
+                                            child: DecoratedBox(
+                                              decoration: BoxDecoration(
+                                                gradient: AppOverlays
+                                                    .playerBottomFade,
+                                              ),
+                                            ),
                                           ),
                                         ],
                                       ),
                                     ),
                                   ),
-                              ],
-                            ),
+                                ),
+                              PlayerDanmakuLayers(
+                                remoteComments: remoteDanmaku,
+                                localComments: localDanmaku,
+                                settings: danmaku,
+                                position: position,
+                                excludedArea: subtitleBand,
+                                reservedInsets: danmakuInsets,
+                              ),
+                              if (subtitleVisible)
+                                SupplementalSubtitleOverlay(
+                                  controller: subtitles!,
+                                  position: position,
+                                  controlsVisible: chromeVisible,
+                                ),
+                              if (!inPipMode)
+                                AnimatedOpacity(
+                                  opacity: chromeVisible ? 1 : 0,
+                                  duration: const Duration(milliseconds: 180),
+                                  child: IgnorePointer(
+                                    ignoring: !chromeVisible,
+                                    child: Stack(
+                                      fit: StackFit.expand,
+                                      children: [
+                                        Positioned(
+                                          left: horizontalInset,
+                                          right: horizontalInset,
+                                          top: topInset,
+                                          child: _PlayerHeader(
+                                            sleepTimer: sleepTimer,
+                                            onPip: onPip,
+                                            miniWindowActive: miniWindowActive,
+                                            subject: subject,
+                                            episode: episode,
+                                            line: line,
+                                            onBack: onBack,
+                                            onReload: onReload,
+                                            onScreenshot: onScreenshot,
+                                            onTheaterMode: onTheaterMode,
+                                            theaterMode: theaterMode,
+                                            onCast: onCast,
+                                            onSettings: onSettingsPanel,
+                                            onSubtitles: onSubtitlePanel,
+                                          ),
+                                        ),
+                                        PlayerBottomBar(
+                                          skipSegments: skipSegments,
+                                          line: line,
+                                          settings: settings,
+                                          services: services,
+                                          danmaku: danmaku,
+                                          position: position,
+                                          duration: duration,
+                                          buffer: buffer,
+                                          volume: volume,
+                                          playing: playing,
+                                          buffering: buffering,
+                                          loadingLine:
+                                              loadingLine ||
+                                              lineLookupInProgress,
+                                          fullscreen: fullscreen,
+                                          muted: muted,
+                                          onPlayPause: onPlayPause,
+                                          onPreviousEpisode: onPreviousEpisode,
+                                          onNextEpisode: onNextEpisode,
+                                          onSeek: onSeek,
+                                          onMute: onMute,
+                                          onVolumeChanged: onVolumeChanged,
+                                          onSpeedSelected: onSpeedSelected,
+                                          onControlMenuChanged:
+                                              onControlMenuChanged,
+                                          onFullscreen: onFullscreen,
+                                          onDanmakuPanel: onDanmakuPanel,
+                                          onDanmakuEnabledChanged:
+                                              onDanmakuEnabledChanged,
+                                          danmakuInput: danmakuInput,
+                                          danmakuInputFocus: danmakuInputFocus,
+                                          onSendDanmaku: onSendDanmaku,
+                                          onEpisodePanel: onEpisodePanel,
+                                          onLinePanel: onLinePanel,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                            ],
                           ),
                         );
                         return Stack(

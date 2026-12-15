@@ -98,6 +98,10 @@ final class PlaybackRecoveryController {
       buffering &&
           playbackBufferedAhead(position: position, buffer: buffer) <=
               playbackStallBufferThreshold,
+      fastRecovery:
+          hasVerifiedBackup &&
+          sinceLastRecovery >= playbackStallRecoveryCooldown &&
+          playbackRecoveryPosition(position) > Duration.zero,
     );
     final shouldRecover = playbackShouldRecoverFromStall(
       appInForeground: appInForeground,
@@ -133,7 +137,11 @@ final class PlaybackRecoveryController {
   // The existing one-second watchdog also catches a route that downloads a
   // second of video between repeated three/four-second stalls. Short progress
   // resets the continuous-stall clock, but must not erase this bounded window.
-  bool _recordBufferHealth(DateTime now, bool buffering) {
+  bool _recordBufferHealth(
+    DateTime now,
+    bool buffering, {
+    required bool fastRecovery,
+  }) {
     const window = Duration(seconds: 20);
     final previous = _lastBufferSample;
     if (previous != null &&
@@ -164,10 +172,17 @@ final class PlaybackRecoveryController {
               ? sample.end.difference(cutoff)
               : sample.blocked);
     });
-    return buffering &&
-        now.difference(_bufferObservationStarted!) >=
-            const Duration(seconds: 12) &&
-        _bufferEpisodes.length >= 3 &&
+    if (!buffering || _bufferEpisodes.length < 3) return false;
+    final observed = now.difference(_bufferObservationStarted!);
+    // Repeated short bursts can consume half of playback without ever
+    // reaching the continuous-stall window. Require a device-verified spare
+    // before acting early. Never switch after playback has already resumed.
+    if (fastRecovery &&
+        observed >= const Duration(seconds: 8) &&
+        blocked >= const Duration(seconds: 5)) {
+      return true;
+    }
+    return observed >= const Duration(seconds: 12) &&
         blocked >= const Duration(seconds: 8);
   }
 

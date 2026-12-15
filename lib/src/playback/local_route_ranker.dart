@@ -311,8 +311,8 @@ final class LocalRouteRanker {
     return RouteCleanlinessTier.cleanable;
   }
 
-  /// Compares response times of already verified routes on the device.
-  /// A successful Range request is a timing sample, not media verification.
+  /// Compare time to first nonempty payload on already verified routes.
+  /// The timing sample never changes a route's verification status.
   Future<PlaybackLine?> raceFastestPlayable(
     Iterable<PlaybackLine> lines, {
     required http.Client client,
@@ -336,19 +336,33 @@ final class LocalRouteRanker {
           ..headers.addAll(effectiveMediaRequestHeaders(candidate.headers))
           ..headers['Range'] = 'bytes=0-4095';
         final response = await client.send(request);
-        watch.stop();
-        // Upstreams may ignore Range and send a whole movie. Never drain it.
-        final stream = response.stream.listen(null);
-        unawaited(stream.cancel().onError((_, _) {}));
-        if (winner.isCompleted) return;
         final status = response.statusCode;
         final contentType = (response.headers['content-type'] ?? '')
             .toLowerCase();
-        if ((status == 200 || status == 206) &&
-            !contentType.contains('html') &&
-            !contentType.contains('json')) {
+        if (winner.isCompleted ||
+            (status != 200 && status != 206) ||
+            contentType.contains('html') ||
+            contentType.contains('json')) {
+          unawaited(response.stream.listen(null).cancel().onError((_, _) {}));
+          return;
+        }
+        // Some CDNs return 200 immediately then withhold the body. Stop at the
+        // first chunk even if Range was ignored. A winner or deadline must
+        // also release peers still waiting for their first byte.
+        final body = StreamIterator(
+          response.stream.where((chunk) => chunk.isNotEmpty),
+        );
+        try {
+          final hasData = await Future.any([
+            body.moveNext(),
+            winner.future.then((_) => false),
+          ]);
+          if (!hasData || winner.isCompleted) return;
+          watch.stop();
           recordHostLatency(candidate.url, watch.elapsed);
           winner.complete(candidate);
+        } finally {
+          unawaited(body.cancel().onError((_, _) {}));
         }
       } catch (_) {
         // Ignore individual probe failure; fastest valid peer wins.

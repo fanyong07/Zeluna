@@ -311,6 +311,10 @@ final class PlaybackDiscoveryController {
   int get cachedBackendEntries => _backendCache.length;
   int get cachedWarmupEntries => _episodeWarmupCache.length;
 
+  /// Page-local route snapshots expire with the discovery caches, including
+  /// service and rule edits that do not change the signed-in account.
+  Object get cacheScope => (this, _scopeEpoch);
+
   void loadForAccount({
     required String? accountId,
     required int contextVersion,

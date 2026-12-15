@@ -10,6 +10,7 @@ import app.anime.anime.update.AppUpdateMethodChannel
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.StandardMethodCodec
 
 open class MainActivity : FlutterActivity() {
     private var videoCompatibilityChannel: MethodChannel? = null
@@ -39,9 +40,14 @@ open class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        val app = applicationContext
         videoCompatibilityChannel = MethodChannel(
-            flutterEngine.dartExecutor.binaryMessenger,
+            messenger,
             "app.anime.anime/video-compatibility",
+            StandardMethodCodec.INSTANCE,
+            // Historical exit lookup is a binder call, not UI-thread work.
+            messenger.makeBackgroundTaskQueue(),
         ).also { channel ->
             channel.setMethodCallHandler { call, result ->
                 if (call.method == "requiresSoftwareVideoDecode") {
@@ -62,13 +68,12 @@ open class MainActivity : FlutterActivity() {
                     result.success(mapOf(
                         "android_api" to Build.VERSION.SDK_INT,
                         "primary_abi" to (Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"),
-                    ))
+                    ) + RecentExitDiagnostic.read(app))
                 } else {
                     result.notImplemented()
                 }
             }
         }
-        val messenger = flutterEngine.dartExecutor.binaryMessenger
         networkStatus = NetworkStatusMethodChannel(this, messenger)
         externalPlayer = ExternalPlayerMethodChannel(this, messenger)
         pipChannel = PlayerPipMethodChannel(this, flutterEngine.dartExecutor.binaryMessenger)

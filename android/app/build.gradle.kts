@@ -236,6 +236,10 @@ android {
 
     buildTypes {
         configureEach {
+            if (name == "debug" || name == "profile") {
+                manifestPlaceholders["zelunaBuildLabel"] =
+                    if (zelunaQaApplication) "Zeluna QA" else "Zeluna"
+            }
             if (zelunaQaApplication && name in setOf("debug", "profile")) {
                 applicationIdSuffix = ".qa"
             }

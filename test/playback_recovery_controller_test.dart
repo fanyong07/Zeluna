@@ -4,6 +4,43 @@ import 'package:anime/src/player/lines/playback_recovery_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  for (final verified in [false, true]) {
+    test(
+      'short starvation bursts use an already verified spare: $verified',
+      () {
+        var now = DateTime.utc(2026, 12, 16);
+        final controller = PlaybackRecoveryController(now: () => now);
+        addTearDown(controller.dispose);
+        var position = const Duration(seconds: 15);
+        controller.resetStallWatchdog(position: position);
+        var attempts = 0;
+        for (var second = 0; second < 12; second++) {
+          now = now.add(const Duration(seconds: 1));
+          final buffering = second % 4 < 2;
+          if (!buffering) {
+            position += const Duration(seconds: 1);
+            controller.notePlaybackProgress(position);
+          }
+          if (controller.shouldRecoverFromStall(
+            hasVerifiedBackup: verified,
+            recoveryBlocked: false,
+            appInForeground: true,
+            playing: true,
+            buffering: buffering,
+            loading: false,
+            playbackFailed: false,
+            position: position,
+            duration: const Duration(minutes: 24),
+            buffer: position + const Duration(milliseconds: 400),
+          )) {
+            expect(controller.lastRecoveryWasRepeatedBuffering, isTrue);
+            attempts++;
+          }
+        }
+        expect(attempts, verified ? 1 : 0);
+      },
+    );
+  }
   for (final tickMs in [10, 250, 1000]) {
     test(
       'watchdog distinguishes tiny clock drift from progress: $tickMs ms/s',

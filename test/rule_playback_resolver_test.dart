@@ -3283,7 +3283,10 @@ class _FakeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
   ) async {
     calls += 1;
     return AnimekoWebViewSniffResult(
-      videoUrl: request.matchVideo(observedUrl, request.pageUrl.toString()),
+      videoUrl: await request.matchVideo(
+        observedUrl,
+        request.pageUrl.toString(),
+      ),
       cookieHeader: cookieHeader,
     );
   }

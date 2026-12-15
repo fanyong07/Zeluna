@@ -35,9 +35,21 @@ final class NativeVideoCompatibility {
       final raw = await _channel
           .invokeMapMethod<String, dynamic>('playbackDiagnostics')
           .timeout(const Duration(seconds: 1), onTimeout: () => null);
+      final reason = raw?['recent_exit_reason'];
+      final age = raw?['recent_exit_age_min'];
+      const reasons = {'crash', 'native_crash', 'anr', 'low_memory', 'signal'};
+      const abis = {'arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64', 'riscv64'};
       return {
+        if (reasons.contains(reason) &&
+            age is int &&
+            age >= 0 &&
+            age < 2880) ...{
+          'recent_exit_reason': reason,
+          'recent_exit_age_min': age,
+        },
         if (raw?['android_api'] is int) 'android_api': raw!['android_api'],
-        if (raw?['primary_abi'] is String) 'primary_abi': raw!['primary_abi'],
+        if (abis.contains(raw?['primary_abi']))
+          'primary_abi': raw!['primary_abi'],
         'software_decoder': _softwareDecode && !_directSurface,
         'video_output': _directSurface ? 'mediacodec_embed' : 'gpu',
       };

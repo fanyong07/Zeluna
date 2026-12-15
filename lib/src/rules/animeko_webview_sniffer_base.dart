@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'rule_security.dart';
 import 'rule_playback_cancellation.dart';
 
-typedef AnimekoSniffMatcher = String? Function(String value, String baseUrl);
+typedef AnimekoSniffMatcher =
+    FutureOr<String?> Function(String value, String baseUrl);
 
 class AnimekoWebViewSniffRequest {
   const AnimekoWebViewSniffRequest({

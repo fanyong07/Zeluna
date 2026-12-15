@@ -99,6 +99,43 @@ void main() {
     },
   );
 
+  test(
+    'inventory replacement cannot revive a failed request under a new id',
+    () {
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+      final failed = _line('failed', 'source-a');
+      final current = _line('current', 'source-b');
+      final alias = _line('alias', 'source-c', url: failed.url);
+      final fresh = _line('fresh', 'source-d');
+      controller.markFailure(failed, definitive: true);
+      PlaybackLine? next() => controller.nextPlayableLine(
+        currentLine: current,
+        lines: [current, alias, fresh],
+      );
+      expect(next(), same(fresh));
+      controller.clearFailures();
+      expect(next(), same(alias));
+    },
+  );
+
+  test(
+    'a resume seek alone cannot restore the retry budget, steady play can',
+    () {
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+      final line = _line('line', 'provider');
+      expect(controller.markFailure(line), isFalse);
+      controller.onFirstFrame(line.id, Duration.zero);
+      controller.onProgress(line.id, const Duration(seconds: 90));
+      expect(controller.failureCounts[line.id], 1);
+      for (var second = 91; second <= 100; second++) {
+        controller.onProgress(line.id, Duration(seconds: second));
+      }
+      expect(controller.markFailure(line), isFalse);
+    },
+  );
+
   test('one runtime failure retries before the line is quarantined', () {
     final controller = PlaybackLineController();
     addTearDown(controller.dispose);

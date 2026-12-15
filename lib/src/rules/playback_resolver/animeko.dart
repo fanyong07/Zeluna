@@ -16,12 +16,14 @@ extension _AnimekoResolution on RulePlaybackResolver {
       return [_unavailableLine(rule, subject, episode, '这个来源的解析设置不全，用不了。')];
     }
 
+    final token = _activeRulePlaybackResolveContext?.cancellationToken;
     final detailUrl = await _findAnimekoDetailUrl(
       client,
       rule,
       config,
       subject,
     );
+    if (token?.isCancelled == true) return const [];
     if (detailUrl == null) {
       return [_unavailableLine(rule, subject, episode, '没有匹配到当前条目的详情页。')];
     }
@@ -31,14 +33,15 @@ extension _AnimekoResolution on RulePlaybackResolver {
       detailUrl,
       _headers(rule: rule, referer: rule.baseUrl),
     );
-    final detailRoot = _documentRoot(detailHtml);
-    final episodeLinks = _animekoEpisodeLinks(
-      detailRoot,
+    final episodeLinks = await parseRulePage(_parseAnimekoEpisodes, (
+      detailHtml,
       detailUrl.toString(),
       config,
       episode,
       subjectContentTypeOf(subject) == SubjectContentType.movie,
-    );
+    ), cancellation: token);
+    if (token?.isCancelled == true) return const [];
+    if (episodeLinks == null) throw TimeoutException('Episode parsing failed');
     if (episodeLinks.isEmpty) {
       return [_unavailableLine(rule, subject, episode, '详情页缺少本集，没有匹配的播放入口。')];
     }
@@ -64,6 +67,7 @@ extension _AnimekoResolution on RulePlaybackResolver {
       candidateTimeout: timeout,
     );
 
+    if (token?.isCancelled == true) return const [];
     if (lines.isEmpty) {
       return [
         _unavailableLine(rule, subject, episode, '找到了播放页，但没有解析到 mp4/m3u8 直链。'),
@@ -91,13 +95,14 @@ extension _AnimekoResolution on RulePlaybackResolver {
         _headers(rule: rule, referer: detailUrl.toString()),
       );
       var playableUrl = await _extractAnimekoPlayableUrl(
-        client,
         rule,
         config,
         playHtml,
         link.url,
         get: (url, headers) => _get(client, url, headers),
       );
+      final token = _activeRulePlaybackResolveContext?.cancellationToken;
+      if (token?.isCancelled == true) return null;
       var sniffedCookie = '';
       if ((playableUrl == null || !_looksPlayable(playableUrl)) &&
           _animekoWebViewSniffer.supported) {
@@ -111,7 +116,11 @@ extension _AnimekoResolution on RulePlaybackResolver {
         playableUrl = sniffed.url;
         sniffedCookie = sniffed.cookieHeader;
       }
-      if (playableUrl == null || !_looksPlayable(playableUrl)) return null;
+      if (token?.isCancelled == true ||
+          playableUrl == null ||
+          !_looksPlayable(playableUrl)) {
+        return null;
+      }
 
       final referer = _animekoVideoReferer(config, link.url);
       final headers = _animekoVideoHeaders(rule, config, referer);
@@ -164,45 +173,55 @@ extension _AnimekoResolution on RulePlaybackResolver {
     String playPageUrl,
     String detailUrl,
   ) async {
-    String? matchVideo(String value, String baseUrl) {
-      final configured = _extractByRegex(
+    final parent = _activeRulePlaybackResolveContext?.cancellationToken;
+    final token = RulePlaybackCancellationToken();
+    final unlink = parent?.register(token.cancel);
+    // Resource authorization, inspection and nested matching can see the
+    // same request multiple times. Share work only within this one session.
+    final cache = <(String, String), Future<_AnimekoMatch?>>{};
+    Future<_AnimekoMatch?> match(String value, String base) {
+      if (token.isCancelled) return Future.value(null);
+      final key = (value, base);
+      final existing = cache[key];
+      if (existing != null) return existing;
+      final future = _matchAnimekoPage(
         value,
-        config.matchVideoUrl,
-        baseUrl: baseUrl,
+        base,
+        config,
+        cancellation: token,
       );
-      if (configured != null && _looksPlayable(configured)) return configured;
-      final fallback = _extractPlayableUrl(value, baseUrl);
-      if (fallback != null && _looksPlayable(fallback)) return fallback;
-      final absolute = _absoluteUrl(value, baseUrl);
-      return _looksPlayable(absolute) ? absolute : null;
-    }
-
-    String? matchNested(String value, String baseUrl) {
-      if (!config.enableNestedUrl || config.matchNestedUrl.trim().isEmpty) {
-        return null;
+      if (value.length <= 8192 && base.length <= 8192) {
+        if (cache.length >= 64) cache.remove(cache.keys.first);
+        cache[key] = future;
       }
-      return _extractByRegex(
-        value,
-        config.matchNestedUrl,
-        baseUrl: baseUrl,
-        requirePlayable: false,
-      );
+      return future;
     }
 
-    final result = await _animekoWebViewSniffer.sniff(
-      AnimekoWebViewSniffRequest(
-        pageUrl: Uri.parse(playPageUrl),
-        headers: filterRuleRequestHeaders(
-          _animekoVideoHeaders(rule, config, detailUrl),
-          rule.effectiveManifest,
+    final AnimekoWebViewSniffResult? result;
+    try {
+      result = await _animekoWebViewSniffer.sniff(
+        AnimekoWebViewSniffRequest(
+          pageUrl: Uri.parse(playPageUrl),
+          headers: filterRuleRequestHeaders(
+            _animekoVideoHeaders(rule, config, detailUrl),
+            rule.effectiveManifest,
+          ),
+          matchVideo: (value, base) async => (await match(value, base))?.video,
+          matchNested: (value, base) async =>
+              (await match(value, base))?.nested,
+          manifest: _effectiveScopeManifest(rule),
+          cancellationToken: token,
+          timeout: const Duration(seconds: 8),
         ),
-        matchVideo: matchVideo,
-        matchNested: matchNested,
-        manifest: _effectiveScopeManifest(rule),
-        timeout: const Duration(seconds: 8),
-      ),
-    );
-    if (result == null) return (url: null, cookieHeader: '');
+      );
+    } finally {
+      unlink?.call();
+      token.cancel();
+      cache.clear();
+    }
+    if (result == null || parent?.isCancelled == true) {
+      return (url: null, cookieHeader: '');
+    }
     var resolved = result.videoUrl;
     final nestedUrl = result.nestedUrl;
     if ((resolved == null || !_looksPlayable(resolved)) &&
@@ -220,7 +239,14 @@ extension _AnimekoResolution on RulePlaybackResolver {
         Uri.parse(nestedUrl),
         nestedHeaders,
       );
-      resolved = matchVideo(nestedHtml, nestedUrl);
+      final page = await _matchAnimekoPage(
+        nestedHtml,
+        nestedUrl,
+        config,
+        cancellation: parent,
+        allowNested: false,
+      );
+      resolved = page?.video;
     }
     return (url: resolved, cookieHeader: result.cookieHeader);
   }
@@ -260,21 +286,23 @@ extension _AnimekoResolution on RulePlaybackResolver {
       searchUri,
       _headers(rule: rule, referer: rule.baseUrl),
     );
-    final hits =
-        config.subjectFormatId.trim().toLowerCase() == 'json-path-indexed'
-        ? _animekoJsonSearchHits(
-            searchHtml,
-            config.rawBaseUrl.trim().isNotEmpty
-                ? config.rawBaseUrl.trim()
-                : rule.baseUrl,
-            config,
-          )
-        : _animekoSearchHits(
-            _documentRoot(searchHtml),
-            searchUri.toString(),
-            config,
-          );
-    return _rankBestHit(hits, subject, preference);
+    final json =
+        config.subjectFormatId.trim().toLowerCase() == 'json-path-indexed';
+    final jsonBase = config.rawBaseUrl.trim();
+    return parseRulePage(
+      _parseAnimekoSearch,
+      (
+        searchHtml,
+        json
+            ? (jsonBase.isEmpty ? rule.baseUrl : jsonBase)
+            : searchUri.toString(),
+        json,
+        config,
+        subject,
+        preference,
+      ),
+      cancellation: _activeRulePlaybackResolveContext?.cancellationToken,
+    );
   }
 
   Map<String, String> _animekoVideoHeaders(
@@ -296,11 +324,35 @@ extension _AnimekoResolution on RulePlaybackResolver {
   }
 }
 
+_RankedResult<_SearchHit>? _parseAnimekoSearch(
+  (String, String, bool, AnimekoWebSelectorConfig, AnimeSubject, int) input,
+) {
+  final (html, base, json, config, subject, preference) = input;
+  final hits = json
+      ? _animekoJsonSearchHits(html, base, config)
+      : _animekoSearchHits(_documentRoot(html), base, config);
+  return _rankBestHit(hits, subject, preference);
+}
+
 class _AnimekoEpisodeLink {
   const _AnimekoEpisodeLink({required this.title, required this.url});
 
   final String title;
   final String url;
+}
+
+List<_AnimekoEpisodeLink> _parseAnimekoEpisodes(
+  (String, String, AnimekoWebSelectorConfig, AnimeEpisode, bool) input,
+) {
+  final (html, base, config, episode, movie) = input;
+  // Channel and episode selectors can contain provider-supplied regexes too.
+  return _animekoEpisodeLinks(
+    _documentRoot(html),
+    base,
+    config,
+    episode,
+    movie,
+  );
 }
 
 List<_SearchHit> _animekoJsonSearchHits(
@@ -533,56 +585,90 @@ List<_AnimekoEpisodeLink> _uniqueEpisodeLinks(List<_AnimekoEpisodeLink> links) {
   return result;
 }
 
+typedef _AnimekoPage = ({
+  String text,
+  String base,
+  String videoPattern,
+  String nestedPattern,
+});
+typedef _AnimekoMatch = ({String? video, String? nested});
+
+_AnimekoMatch _parseAnimekoPage(_AnimekoPage page) {
+  final direct = _extractByRegex(
+    page.text,
+    page.videoPattern,
+    baseUrl: page.base,
+  );
+  final video = direct ?? _extractPlayableUrl(page.text, page.base);
+  if (video != null && _looksPlayable(video)) {
+    return (video: video, nested: null);
+  }
+  final nested = _extractByRegex(
+    page.text,
+    page.nestedPattern,
+    baseUrl: page.base,
+    requirePlayable: false,
+  );
+  return (video: null, nested: nested);
+}
+
+Future<_AnimekoMatch?> _matchAnimekoPage(
+  String text,
+  String base,
+  AnimekoWebSelectorConfig config, {
+  required RulePlaybackCancellationToken? cancellation,
+  bool allowNested = true,
+}) async {
+  if (text.isEmpty || cancellation?.isCancelled == true) return null;
+  final nested = allowNested && config.enableNestedUrl
+      ? config.matchNestedUrl
+      : '';
+  Future<_AnimekoMatch?> parse(String pattern) => parseRulePage(
+    _parseAnimekoPage,
+    (text: text, base: base, videoPattern: pattern, nestedPattern: nested),
+    cancellation: cancellation,
+    budget: const Duration(milliseconds: 250),
+  );
+  final result = await parse(config.matchVideoUrl);
+  if (result != null ||
+      config.matchVideoUrl.isEmpty ||
+      cancellation?.isCancelled == true) {
+    return result;
+  }
+  // A slow custom expression must not hide a standard player/JSON video.
+  // The fallback is isolated too; never replay the slow expression inline.
+  return parse('');
+}
+
 Future<String?> _extractAnimekoPlayableUrl(
-  http.Client client,
   RulePlugin rule,
   AnimekoWebSelectorConfig config,
   String html,
   String playPageUrl, {
-  Future<String> Function(Uri url, Map<String, String> headers)? get,
+  required Future<String> Function(Uri url, Map<String, String> headers) get,
 }) async {
-  final direct = _extractByRegex(
+  final token = _activeRulePlaybackResolveContext?.cancellationToken;
+  final match = await _matchAnimekoPage(
     html,
-    config.matchVideoUrl,
-    baseUrl: playPageUrl,
+    playPageUrl,
+    config,
+    cancellation: token,
   );
-  if (direct != null && _looksPlayable(direct)) return direct;
-
-  final fallbackDirect = _extractPlayableUrl(html, playPageUrl);
-  if (fallbackDirect != null && _looksPlayable(fallbackDirect)) {
-    return fallbackDirect;
-  }
-
-  if (!config.enableNestedUrl || config.matchNestedUrl.trim().isEmpty) {
-    return null;
-  }
-  final nestedUrl = _extractByRegex(
-    html,
-    config.matchNestedUrl,
-    baseUrl: playPageUrl,
-    requirePlayable: false,
-  );
-  if (nestedUrl == null) return null;
+  if (match == null || token?.isCancelled == true) return null;
+  final nestedUrl = match.nested;
+  if (nestedUrl == null) return match.video;
 
   final nestedUri = Uri.parse(nestedUrl);
   final nestedHeaders = _animekoNestedHeaders(rule, config, playPageUrl);
-  final nestedHtml = get != null
-      ? await get(nestedUri, nestedHeaders)
-      : await client
-            .get(nestedUri, headers: nestedHeaders)
-            .timeout(const Duration(seconds: 10))
-            .then((response) {
-              if (response.statusCode < 200 || response.statusCode >= 400) {
-                throw HttpException('HTTP ${response.statusCode}');
-              }
-              return response.body;
-            });
-  return _extractByRegex(
-        nestedHtml,
-        config.matchVideoUrl,
-        baseUrl: nestedUrl,
-      ) ??
-      _extractPlayableUrl(nestedHtml, nestedUrl);
+  final nestedHtml = await get(nestedUri, nestedHeaders);
+  final page = await _matchAnimekoPage(
+    nestedHtml,
+    nestedUrl,
+    config,
+    cancellation: token,
+    allowNested: false,
+  );
+  return page?.video;
 }
 
 Map<String, String> _animekoNestedHeaders(
@@ -628,7 +714,16 @@ String? _extractByRegex(
   required String baseUrl,
   bool requirePlayable = true,
 }) {
-  if (pattern.trim().isEmpty) return null;
+  if (pattern.trim().isEmpty || pattern.length > 4096) return null;
+  if (kIsWeb && source.length > 8192) return null;
+  // One common selector adds a greedy player wrapper as its last alternative.
+  // Without its literal delimiter that branch cannot match. Omit it instead
+  // of rescanning the remaining page at every character until the timeout.
+  const playerBranch = r'|(.+player/\?url=(?<v>.+))';
+  if (pattern.endsWith(playerBranch) && !_playerDelimiter.hasMatch(source)) {
+    pattern = pattern.substring(0, pattern.length - playerBranch.length);
+    if (pattern.isEmpty) return null;
+  }
   RegExp regex;
   try {
     regex = RegExp(pattern, caseSensitive: false, dotAll: true);
@@ -636,7 +731,20 @@ String? _extractByRegex(
     return null;
   }
 
+  final resourceUrl = _standaloneAnimekoUrl.hasMatch(source);
   for (final match in regex.allMatches(source)) {
+    if (match.start == match.end && match.groupCount == 0) continue;
+    final whole = match.group(0)!;
+    // A selector can flag a CDN by hostname alone. In a resource callback
+    // that means the entire request. In HTML, it is not a relative path.
+    if (whole.length < source.length &&
+        !whole.contains('/') &&
+        !_isExplicitPlayableUrl(whole) &&
+        _hostFragment.hasMatch(whole)) {
+      if (!resourceUrl) continue;
+      if (requirePlayable && _staticResource.hasMatch(source)) continue;
+      return _normalizePlayableUrl(source, baseUrl);
+    }
     for (final value in _regexMatchCandidates(match)) {
       final normalized = _normalizePlayableUrl(value, baseUrl);
       if (normalized.isEmpty) continue;
@@ -646,29 +754,45 @@ String? _extractByRegex(
   return null;
 }
 
-List<String> _regexMatchCandidates(RegExpMatch match) {
-  final values = <String>[];
+Iterable<String> _regexMatchCandidates(RegExpMatch match) sync* {
+  // A URL rule may capture just the 's' of https, a domain or an extension.
+  // Resolving those against the page would turn them into bogus media URLs.
+  // Honour explicit named captures first, followed by a complete URL and
+  // finally relative captures, including extensionless player links.
+  final names = match.groupNames;
   for (final name in const ['v', 'url']) {
-    try {
-      final value = match.namedGroup(name);
-      if (value != null && value.trim().isNotEmpty) values.add(value);
-    } catch (_) {
-      // Older or source-specific regexes may not declare named groups.
+    if (!names.contains(name)) continue;
+    final value = _stripVideoUrlPrefix(
+      _decodePlayerUrl(match.namedGroup(name)),
+    );
+    if (value.isNotEmpty) yield value;
+  }
+  final relative = <String>[];
+  for (var i = 1; i <= match.groupCount; i++) {
+    final value = _stripVideoUrlPrefix(_decodePlayerUrl(match.group(i)));
+    if (value.isEmpty) continue;
+    if (_standaloneAnimekoUrl.hasMatch(value)) {
+      yield value;
+    } else {
+      relative.add(value);
     }
   }
-  for (var i = 1; i <= match.groupCount; i++) {
-    final value = match.group(i);
-    if (value != null && value.trim().isNotEmpty) values.add(value);
-  }
-  final whole = match.group(0);
-  if (whole != null && whole.trim().isNotEmpty) values.add(whole);
-
-  return values
-      .map(_decodePlayerUrl)
-      .map(_stripVideoUrlPrefix)
-      .where((item) => item.trim().isNotEmpty)
-      .toList(growable: false);
+  final whole = _decodePlayerUrl(match.group(0));
+  if (_standaloneAnimekoUrl.hasMatch(whole)) yield whole;
+  yield* relative;
+  if (whole.isNotEmpty) yield _stripVideoUrlPrefix(whole);
 }
+
+final _standaloneAnimekoUrl = RegExp(
+  r'''^(?:https?:)?//[^\s"'<>]+$''',
+  caseSensitive: false,
+);
+final _playerDelimiter = RegExp(r'player/\?url=', caseSensitive: false);
+final _hostFragment = RegExp(r'^[\w-]+(?:\.[\w-]+)+$');
+final _staticResource = RegExp(
+  r'\.(?:js|css|png|jpe?g|gif|svg|ico|woff2?)(?:$|[?#])',
+  caseSensitive: false,
+);
 
 String _stripVideoUrlPrefix(String value) {
   final text = value.trim();

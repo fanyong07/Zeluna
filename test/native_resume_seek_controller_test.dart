@@ -4,6 +4,34 @@ import 'package:anime/src/player/video/native_video_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  for (final honored in [true, false]) {
+    testWidgets(
+      'native start waits for real progress before issuing any fallback seek (honored: $honored)',
+      (tester) async {
+        final seeks = <Duration>[];
+        const target = Duration(seconds: 42);
+        final controller = NativeResumeSeekController(
+          readOpenSerial: () => 2,
+          seek: (position) async => seeks.add(position),
+        );
+        addTearDown(controller.dispose);
+        controller.arm(openSerial: 2, position: target, startRequested: true);
+        controller.nudge(mediaReady: true);
+        await tester.pump(const Duration(seconds: 4));
+        expect(seeks, isEmpty);
+        expect(controller.recoveryPosition(Duration.zero), target);
+        controller.handleProgress(
+          honored ? target : const Duration(milliseconds: 120),
+        );
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(seeks, [if (!honored) target]);
+        controller.handleProgress(target);
+        await tester.pump(const Duration(seconds: 5));
+        expect(controller.isPending, isFalse);
+        expect(seeks, [if (!honored) target]);
+      },
+    );
+  }
   test('resume seek retries until playback reaches the target', () async {
     var openSerial = 4;
     final seeks = <Duration>[];

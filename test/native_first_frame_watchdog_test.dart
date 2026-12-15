@@ -4,6 +4,135 @@ import 'package:anime/src/player/video/native_video_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets(
+    'a late media identity starts its own stalled-buffer observation window',
+    (tester) async {
+      final watchdog = NativeFirstFrameWatchdog();
+      addTearDown(watchdog.dispose);
+      final events = <NativeStartupTimeoutEvent>[];
+      final media = Media('https://media.test/episode.mp4');
+      final guard = NativeMediaEventGuard()
+        ..beginOpen(openSerial: 2, mediaUri: media.uri);
+      final state = PlayerState().copyWith(
+        playlist: Playlist([media]),
+        playing: true,
+        buffering: true,
+      );
+      watchdog.start(
+        isCurrent: () => true,
+        readSnapshot: () => guard.readStartupSnapshot(
+          currentOpenSerial: 2,
+          playerState: state,
+          hasAlternative: true,
+          hasVerifiedAlternative: true,
+        ),
+        onTimeout: events.add,
+      );
+      await tester.pump(const Duration(seconds: 10));
+      expect(events, isEmpty);
+      guard.finishOpen(openSerial: 2);
+      await tester.pump(const Duration(seconds: 1));
+      expect(events, isEmpty, reason: 'No samples for this media yet');
+      await tester.pump(const Duration(seconds: 3));
+      expect(events.single.phase, NativeStartupTimeoutPhase.soft);
+    },
+  );
+
+  for (final initial in [Duration.zero, const Duration(seconds: 2)]) {
+    testWidgets('frozen startup buffer $initial yields to a verified backup', (
+      tester,
+    ) async {
+      final watchdog = NativeFirstFrameWatchdog();
+      addTearDown(watchdog.dispose);
+      final events = <NativeStartupTimeoutEvent>[];
+      var buffer = initial;
+      watchdog.start(
+        isCurrent: () => true,
+        readSnapshot: () => NativePlaybackStartupSnapshot(
+          playing: true,
+          position: Duration.zero,
+          buffering: true,
+          buffer: buffer,
+          hasAlternative: true,
+          hasVerifiedAlternative: true,
+          hasVideoMetadata: true,
+        ),
+        onTimeout: events.add,
+      );
+      await tester.pump(const Duration(seconds: 7));
+      expect(
+        events,
+        isEmpty,
+        reason: 'A single buffering sample proves nothing',
+      );
+      if (initial > Duration.zero) {
+        for (var i = 0; i < 4; i++) {
+          buffer += const Duration(seconds: 1);
+          await tester.pump(const Duration(seconds: 1));
+          expect(events, isEmpty, reason: 'Still downloading');
+        }
+      }
+      await tester.pump(const Duration(seconds: 2));
+      expect(events, isEmpty);
+      await tester.pump(const Duration(seconds: 1));
+      expect(events.single.phase, NativeStartupTimeoutPhase.soft);
+      await tester.pump(const Duration(seconds: 30));
+      expect(events, hasLength(1));
+    });
+  }
+
+  testWidgets('unverified backup cannot interrupt an idle buffering startup', (
+    tester,
+  ) async {
+    final watchdog = NativeFirstFrameWatchdog();
+    addTearDown(watchdog.dispose);
+    final events = <NativeStartupTimeoutEvent>[];
+    watchdog.start(
+      isCurrent: () => true,
+      readSnapshot: () => const NativePlaybackStartupSnapshot(
+        playing: true,
+        position: Duration.zero,
+        buffering: true,
+        buffer: Duration.zero,
+        hasAlternative: true,
+      ),
+      onTimeout: events.add,
+    );
+    await tester.pump(const Duration(seconds: 24));
+    expect(events, isEmpty);
+    await tester.pump(const Duration(seconds: 1));
+    expect(events.single.phase, NativeStartupTimeoutPhase.hard);
+  });
+
+  for (final advancing in [false, true]) {
+    testWidgets(
+      'seek or audio timestamps without video yield to a verified route (advancing: $advancing)',
+      (tester) async {
+        final watchdog = NativeFirstFrameWatchdog();
+        addTearDown(watchdog.dispose);
+        final events = <NativeStartupTimeoutEvent>[];
+        var seconds = 21;
+        watchdog.start(
+          isCurrent: () => true,
+          readSnapshot: () => NativePlaybackStartupSnapshot(
+            playing: true,
+            position: Duration(seconds: advancing ? seconds++ : seconds),
+            buffer: Duration(seconds: seconds + 3),
+            buffering: !advancing,
+            hasAlternative: true,
+            hasVerifiedAlternative: true,
+            hasVideoMetadata: true,
+          ),
+          onTimeout: events.add,
+        );
+        await tester.pump(const Duration(seconds: 9));
+        expect(events, isEmpty, reason: 'A resume seek needs decoder grace');
+        await tester.pump(const Duration(seconds: 2));
+        expect(events.single.phase, NativeStartupTimeoutPhase.soft);
+      },
+    );
+  }
+
   test('delayed polling does not extend the native startup deadline', () async {
     final watchdog = NativeFirstFrameWatchdog();
     addTearDown(watchdog.dispose);
@@ -158,7 +287,11 @@ void main() {
       watchdog.start(
         isCurrent: () => true,
         readSnapshot: () => _snapshot(buffer: const Duration(seconds: 5)),
-        onTimeout: deadlines.add,
+        onTimeout: (event) {
+          // The owner retires the sampler at the independent hard deadline.
+          monitor.cancel();
+          deadlines.add(event);
+        },
         softTimeout: const Duration(seconds: 4),
         hardTimeout: const Duration(seconds: 4),
       );
@@ -183,7 +316,8 @@ void main() {
       expect(deadlines, hasLength(1));
       expect(deadlines.single.phase, NativeStartupTimeoutPhase.hard);
       pending.complete(true);
-      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(reads, 1);
       expect(frames, 0, reason: 'late image is not a confirmed first frame');
     },
   );
@@ -216,6 +350,31 @@ void main() {
     await tester.pump();
     expect(frames, 1);
   });
+
+  testWidgets(
+    'a slow image command can be followed by a fresh frame before the startup deadline',
+    (tester) async {
+      final monitor = NativeDecodedFrameMonitor();
+      addTearDown(monitor.dispose);
+      final pending = Completer<bool>();
+      var reads = 0;
+      var frames = 0;
+      monitor.start(
+        isCurrent: () => true,
+        canRead: () => true,
+        readFrame: () => ++reads == 1 ? pending.future : Future.value(true),
+        onFrame: () => frames++,
+      );
+      await tester.pump(const Duration(seconds: 4));
+      expect(reads, 1);
+      pending.complete(true);
+      await tester.pump();
+      expect(frames, 0, reason: 'Never trust the stale image itself');
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(reads, 2);
+      expect(frames, 1);
+    },
+  );
 
   testWidgets(
     'advancing audio clock without decoded video is not a first frame',

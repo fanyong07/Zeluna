@@ -47,9 +47,12 @@ class InitializerNativeCallable {
       calloc.free(value);
     }
     mpv.mpv_initialize(ctx);
-    final nativeCallable = WakeUpNativeCallable.listener(_callback);
+    final lock = Lock();
+    final nativeCallable = WakeUpNativeCallable.listener(
+      (Pointer<generated.mpv_handle> handle) => _callback(handle, lock),
+    );
     final nativeFunction = nativeCallable.nativeFunction;
-    _locks[ctx.address] = Lock();
+    _locks[ctx.address] = lock;
     _eventCallbacks[ctx.address] = callback;
     _wakeUpNativeCallables[ctx.address] = nativeCallable;
     mpv.mpv_set_wakeup_callback(ctx, nativeFunction.cast(), ctx.cast());
@@ -57,8 +60,9 @@ class InitializerNativeCallable {
   }
 
   /// Disposes [Pointer<mpv_handle>].
-  void dispose(Pointer<generated.mpv_handle> ctx) {
-    _locks.remove(ctx.address);
+  Future<void> dispose(Pointer<generated.mpv_handle> ctx) async {
+    final lock = _locks.remove(ctx.address);
+    if (lock == null) return;
     _eventCallbacks.remove(ctx.address);
 
     // Clear the wakeup callback in libmpv before closing NativeCallable
@@ -66,11 +70,18 @@ class InitializerNativeCallable {
     mpv.mpv_set_wakeup_callback(ctx, nullptr, nullptr);
 
     _wakeUpNativeCallables.remove(ctx.address)?.close();
+
+    // A listener may still hold a borrowed mpv_event across an await. Signal
+    // quiescence only after that listener (and any queued wakeups) returns.
+    await lock.synchronized(() {});
   }
 
-  void _callback(Pointer<generated.mpv_handle> ctx) {
-    _locks[ctx.address]?.synchronized(() async {
-      while (true) {
+  void _callback(Pointer<generated.mpv_handle> ctx, Lock lock) {
+    // Both queued calls and a suspended loop can resume after dispose. The
+    // address alone is insufficient if a subsequent player reuses that slot.
+    if (!identical(_locks[ctx.address], lock)) return;
+    lock.synchronized(() async {
+      while (identical(_locks[ctx.address], lock)) {
         final event = mpv.mpv_wait_event(ctx, 0);
         if (event == nullptr) return;
         if (event.ref.event_id == generated.mpv_event_id.MPV_EVENT_NONE) return;

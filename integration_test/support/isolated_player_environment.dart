@@ -233,11 +233,18 @@ class LoopbackPlayerVideo {
 
   final _release = Completer<void>();
   bool primaryBlocked = false;
+  bool _blockRequested = false;
+
+  /// With paced delivery the test can wait for real playback before cutting
+  /// the connection. A fixed byte count can stall the initial decoder open.
+  void suspendPrimary() => _blockRequested = true;
 
   static Future<LoopbackPlayerVideo> start(
     File clip, {
     int? stallPrimaryAt,
+    bool pacePrimary = false,
   }) async {
+    assert(!pacePrimary || stallPrimaryAt == null);
     final fixture = LoopbackPlayerVideo(
       await HttpServer.bind(InternetAddress.loopbackIPv4, 0),
       clip.path.endsWith('.mp4') ? 'mp4' : 'avi',
@@ -289,10 +296,29 @@ class LoopbackPlayerVideo {
         if (request.method == 'GET') {
           // Allow AVI index range reads at the end. Only withhold the primary
           // media body; the backup serves the same complete, seekable clip.
-          if (stallPrimaryAt != null &&
+          final primaryBody =
               request.uri.path.endsWith('-primary.${fixture.format}') &&
-              start < size - 128 * 1024 &&
-              end >= stallPrimaryAt) {
+              start < size - 128 * 1024;
+          if (pacePrimary && primaryBody) {
+            // Roughly twice the bitrate of both generated test clips. Keep
+            // feeding through Android surface initialization and any reseek.
+            await for (final chunk in clip.openRead(start, end + 1)) {
+              if (fixture._release.isCompleted) return;
+              if (fixture._blockRequested) {
+                fixture.primaryBlocked = true;
+                await fixture._release.future;
+                return;
+              }
+              response.add(chunk);
+              await response.flush();
+              await Future<void>.delayed(
+                Duration(microseconds: chunk.length * 1000000 ~/ (176 * 1024)),
+              );
+            }
+            await response.close();
+            return;
+          }
+          if (stallPrimaryAt != null && primaryBody && end >= stallPrimaryAt) {
             if (start < stallPrimaryAt) {
               await response.addStream(clip.openRead(start, stallPrimaryAt));
               await response.flush();

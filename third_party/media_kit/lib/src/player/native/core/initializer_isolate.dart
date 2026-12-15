@@ -62,14 +62,22 @@ class InitializerIsolate {
         }
         // Forward events to the supplied callback.
         else if (message != null) {
+          if (_ports[handle.address] != port) return;
+          final handling = Completer<void>();
+          _handlers[handle.address] = handling;
           Pointer<generated.mpv_event> event = Pointer.fromAddress(message);
           try {
             await callback(event);
           } catch (exception, stacktrace) {
             print(exception.toString());
             print(stacktrace.toString());
+          } finally {
+            handling.complete();
+            if (_handlers[handle.address] == handling) {
+              _handlers.remove(handle.address);
+            }
           }
-          port.send(true);
+          if (_ports[handle.address] == port) port.send(true);
         } else {
           receiver.close();
         }
@@ -86,7 +94,10 @@ class InitializerIsolate {
   }
 
   /// Disposes [Pointer<mpv_handle>].
-  void dispose(generated.MPV mpv, Pointer<generated.mpv_handle> handle) {
+  Future<void> dispose(
+    generated.MPV mpv,
+    Pointer<generated.mpv_handle> handle,
+  ) async {
     final port = _ports[handle.address];
     final isolate = _isolates[handle.address];
     if (port != null && isolate != null) {
@@ -100,6 +111,8 @@ class InitializerIsolate {
       Future.delayed(const Duration(seconds: 2), () {
         isolate.kill(priority: Isolate.immediate);
       });
+      // Keep the borrowed event alive until a running host handler returns.
+      await _handlers[handle.address]?.future;
     }
   }
 
@@ -167,6 +180,7 @@ class InitializerIsolate {
     receiver.close();
   }
 
+  final _handlers = HashMap<int, Completer<void>>();
   final _ports = HashMap<int, SendPort>();
   final _isolates = HashMap<int, Isolate>();
 }

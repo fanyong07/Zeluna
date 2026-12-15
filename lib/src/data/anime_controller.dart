@@ -471,6 +471,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   LocalAccount? get _activeAccount => _accountController?.activeAccount;
   int get _accountContextVersion => _accountController?.contextVersion ?? 0;
   int get accountContextVersion => _accountController?.contextVersion ?? 0;
+  Object? get playbackCacheScope => _playbackDiscoveryController?.cacheScope;
 
   bool isAccountContextCurrent(int version) =>
       _accountController?.isContextCurrent(version) ?? version == 0;

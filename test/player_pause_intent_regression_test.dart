@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
 
 import 'package:anime/src/app/app_theme.dart';
 import 'package:anime/src/data/anime_controller.dart';
+import 'package:anime/src/data/playback_prefetch_cache.dart';
 import 'package:anime/src/data/bangumi_metadata_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/data/playback_source_repository.dart';
@@ -32,6 +34,44 @@ import '../integration_test/support/isolated_player_environment.dart';
 // paths. Only the platform engine/video texture and account persistence are
 // isolated. Engine commands (not reducer output) are the regression oracle.
 void main() {
+  testWidgets(
+    'two quick next taps select two episodes without seeking or toggling fullscreen',
+    (tester) async {
+      const third = AnimeEpisode(
+        id: -9004,
+        subjectId: -9001,
+        number: 3,
+        title: 'Third',
+        airdate: null,
+        duration: '180',
+        description: '',
+      );
+      final account = _PauseAccount(online: true);
+      final fixture = await _mount(
+        tester,
+        account: account,
+        viewport: defaultTargetPlatform == TargetPlatform.android
+            ? const Size(390, 844)
+            : const Size(1280, 800),
+        episodes: const [playerTestEpisode, playerTestSecondEpisode, third],
+      );
+      account.quickResult = Completer();
+      await tester.tap(find.byTooltip('下一集').hitTestable());
+      await tester.pump(const Duration(milliseconds: 140));
+      await tester.tap(find.byTooltip('下一集').hitTestable());
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(
+        account.episodeRequests,
+        containsAllInOrder([playerTestSecondEpisode.id, third.id]),
+      );
+      expect(fixture.engine.seeks, isEmpty);
+      expect(find.byTooltip('退出全屏'), findsNothing);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.windows,
+    }),
+  );
   testWidgets(
     'cold open is kept, automatic skip is once per episode, rewind exposes only the contextual pill',
     (tester) async {
@@ -529,6 +569,348 @@ void main() {
     });
   }
 
+  for (final start in [Duration.zero, const Duration(seconds: 45)]) {
+    testWidgets('audio-only startup cannot move backup resume past $start', (
+      tester,
+    ) async {
+      final fixture = await _mount(
+        tester,
+        account: _PauseAccount(online: true, quick: [_primary, _backup]),
+        reachFirstFrame: false,
+        resumePosition: start,
+        readDecodedFrame: () async => false,
+      );
+      await tester.pump(const Duration(milliseconds: 400));
+      fixture.engine.progress(start + const Duration(seconds: 17));
+      await tester.pump(const Duration(seconds: 1));
+      expect(fixture.account.firstFrames, 0);
+      fixture.engine.seeks.clear();
+      const failure = MediaTransportFailure(
+        MediaTransportFailureKind.tls,
+        manifest: false,
+      );
+      fixture.native.onTransportFailure!(failure);
+      fixture.native.onTransportFailure!(failure);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(fixture.engine.opens.last.uri, _backup.url);
+      expect(
+        fixture.engine.state.playlist.medias.single.start,
+        start > Duration.zero ? start : null,
+      );
+      expect(fixture.engine.seeks, isEmpty);
+      if (start > Duration.zero) {
+        fixture.engine.progress(const Duration(milliseconds: 100));
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(fixture.engine.seeks, [start]);
+      }
+    });
+  }
+
+  testWidgets('retired startup cannot keep playing after a terminal failure', (
+    tester,
+  ) async {
+    final fixture = await _mount(
+      tester,
+      account: _PauseAccount(autoSwitch: false),
+      reachFirstFrame: false,
+      readDecodedFrame: () async => false,
+    );
+    fixture.engine.progress(const Duration(seconds: 4));
+    await tester.pump(const Duration(seconds: 26));
+    await tester.pump();
+    expect(fixture.account.firstFrames, 0);
+    expect(fixture.engine.state.playing, isFalse);
+    expect(fixture.engine.opens, hasLength(1));
+  });
+
+  testWidgets('a brief frame on the only route cannot renew retries forever', (
+    tester,
+  ) async {
+    final fixture = await _mount(tester);
+    fixture.engine.fail('first interruption');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(fixture.engine.opens, hasLength(2));
+    fixture.engine.progress(const Duration(seconds: 16));
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+    expect(fixture.native.hasDecodedFrame, isTrue);
+    fixture.engine.fail('same interruption immediately after first frame');
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(fixture.engine.opens, hasLength(2));
+    expect(fixture.engine.state.playing, isFalse);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+    await tester.pump();
+    expect(fixture.engine.opens, hasLength(3));
+  });
+
+  for (final scanning in [false, true]) {
+    testWidgets(
+      'failed verification respects disabled switching (scan: $scanning)',
+      (tester) async {
+        final account = _PauseAccount(online: true, autoSwitch: false)
+          ..verification = Completer<PlaybackLine>()
+          ..quickResult = Completer<List<PlaybackLine>>();
+        final fixture = await _mount(
+          tester,
+          account: account,
+          initialLine: _unverifiedBackup,
+          reachFirstFrame: false,
+        );
+        // An inventory scan can already be running when verification fails.
+        account.quickResult!.complete(scanning ? [] : [_primary]);
+        await tester.pump();
+        expect(account.expanded.hasListener, scanning);
+        account.verification!.completeError(TimeoutException('verification'));
+        await tester.pump();
+        expect(account.expanded.hasListener, scanning);
+        if (scanning) {
+          account.expanded.add(
+            const PlaybackLineLookupUpdate(
+              lines: [_primary],
+              completedRules: 1,
+              totalRules: 1,
+              phase: PlaybackLineLookupPhase.complete,
+            ),
+          );
+        }
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(tester.takeException(), isNull);
+        expect(fixture.engine.opens, isEmpty);
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+      },
+    );
+  }
+
+  testWidgets(
+    'hung startup verifier switches once and ignores its late result',
+    (tester) async {
+      final account = _PauseAccount(online: true)
+        ..verification = Completer<PlaybackLine>()
+        ..quickResult = Completer<List<PlaybackLine>>();
+      final fixture = await _mount(
+        tester,
+        account: account,
+        initialLine: _unverifiedBackup,
+        reachFirstFrame: false,
+        resumePosition: const Duration(seconds: 34),
+      );
+      await tester.pump(const Duration(seconds: 13));
+      expect(account.lastVerificationToken!.isCancelled, isTrue);
+      account.expanded.add(
+        const PlaybackLineLookupUpdate(
+          lines: [_primary],
+          completedRules: 1,
+          totalRules: 1,
+          phase: PlaybackLineLookupPhase.complete,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(fixture.engine.opens.single.uri, Media(_primary.url!).uri);
+      expect(fixture.engine.seeks, [const Duration(seconds: 34)]);
+      account.verification!.complete(_backup);
+      account.quickResult!.complete([_primary]);
+      await tester.pump();
+      expect(fixture.engine.opens, hasLength(1));
+    },
+  );
+
+  testWidgets('late completion after terminal open timeout may not unpause', (
+    tester,
+  ) async {
+    final fixture = await _mount(
+      tester,
+      account: _PauseAccount(autoSwitch: false),
+    );
+    final gate = fixture.engine.delayNextOpen();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+    await tester.pump();
+    expect(fixture.engine.blockedOpens, 1);
+    final plays = fixture.engine.playingEffects;
+    await tester.pump(const Duration(seconds: 26));
+    await tester.pump();
+    gate.complete();
+    await tester.pump();
+    expect(fixture.engine.playingEffects, plays);
+    expect(fixture.engine.state.playing, isFalse);
+  });
+
+  testWidgets(
+    'exhausted scan showing only the failed route ends the searching state',
+    (tester) async {
+      final account = _PauseAccount(online: true);
+      final fixture = await _mount(
+        tester,
+        account: account,
+        reachFirstFrame: false,
+      );
+      const failure = MediaTransportFailure(
+        MediaTransportFailureKind.tls,
+        manifest: false,
+      );
+      fixture.native.onTransportFailure!(failure);
+      fixture.native.onTransportFailure!(failure);
+      await tester.pump();
+      expect(find.textContaining('正在后台搜索备用线路'), findsOneWidget);
+      account.expanded.add(
+        const PlaybackLineLookupUpdate(
+          lines: [_primary],
+          completedRules: 1,
+          totalRules: 1,
+          phase: PlaybackLineLookupPhase.complete,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(fixture.engine.opens, hasLength(1));
+      expect(find.textContaining('正在后台搜索备用线路'), findsNothing);
+      expect(find.textContaining('没有其他可用线路'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'a scan error ends the searching state even before the stream closes',
+    (tester) async {
+      final account = _PauseAccount(online: true);
+      final fixture = await _mount(
+        tester,
+        account: account,
+        reachFirstFrame: false,
+      );
+      const failure = MediaTransportFailure(
+        MediaTransportFailureKind.tls,
+        manifest: false,
+      );
+      fixture.native.onTransportFailure!(failure);
+      fixture.native.onTransportFailure!(failure);
+      await tester.pump();
+      expect(find.textContaining('正在后台搜索备用线路'), findsOneWidget);
+      account.expanded.addError(TimeoutException('lookup'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(fixture.engine.opens, hasLength(1));
+      expect(find.textContaining('正在后台搜索备用线路'), findsNothing);
+      expect(find.textContaining('重新搜索线路'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'audio without an image prepares one backup without interrupting startup',
+    (tester) async {
+      final account = _PauseAccount(online: true)..startupBackups = [_backup];
+      final fixture = await _mount(
+        tester,
+        account: account,
+        reachFirstFrame: false,
+        readDecodedFrame: () async => false,
+      );
+      for (var i = 1; i <= 9; i++) {
+        fixture.engine.progress(Duration(seconds: i));
+        fixture.engine.buffered(Duration(seconds: i + 3));
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect(fixture.engine.opens, hasLength(1));
+      expect(account.backupRequests, 1);
+      expect(fixture.account.firstFrames, 0);
+    },
+  );
+
+  testWidgets('a seek target alone cannot certify the newly opened picture', (
+    tester,
+  ) async {
+    const target = Duration(seconds: 21);
+    final fixture = await _mount(
+      tester,
+      resumePosition: target,
+      reachFirstFrame: false,
+    );
+    await tester.pump(const Duration(seconds: 1));
+    expect(fixture.engine.state.position, target);
+    expect(fixture.account.firstFrames, 0);
+    fixture.engine.advanceIfPlaying(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(fixture.account.firstFrames, 1);
+  });
+
+  for (final mode in ['enabled', 'disabled', 'reload', 'single']) {
+    testWidgets('transition open failure respects $mode recovery', (
+      tester,
+    ) async {
+      final account = _PauseAccount(
+        online: true,
+        rememberLine: true,
+        autoSwitch: mode != 'disabled',
+      );
+      final fixture = await _mount(
+        tester,
+        account: account,
+        episodes: const [playerTestEpisode, playerTestSecondEpisode],
+      );
+      final primary = account.lineFor(playerTestSecondEpisode);
+      final backup = account.lineFor(playerTestSecondEpisode, backup: true);
+      account.prepareTransition(primary, mode == 'single' ? null : backup);
+      final gate = mode == 'reload' ? fixture.engine.delayNextOpen() : null;
+      fixture.engine.failNextOpen = gate == null;
+      await tester.tap(find.byTooltip('下一集').hitTestable());
+      await tester.pump();
+      await tester.pump();
+      if (gate != null) {
+        expect(fixture.engine.blockedOpens, 1);
+        fixture.engine.failNextOpen = true;
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+        await tester.pump();
+        gate.complete();
+        await tester.pump();
+        await tester.pump();
+      }
+      final beforeRetry = fixture.engine.opens.skip(1).map((e) => e.uri);
+      expect(beforeRetry, [
+        primary.url,
+        if (mode == 'reload') primary.url,
+        if (mode == 'enabled' || mode == 'reload') backup.url,
+      ]);
+      await tester.pump(const Duration(milliseconds: 650));
+      await tester.pump();
+      expect(fixture.engine.opens.skip(1).map((e) => e.uri), [
+        primary.url,
+        if (mode == 'reload' || mode == 'single') primary.url,
+        if (mode == 'enabled' || mode == 'reload') backup.url,
+      ]);
+      if (mode == 'disabled') {
+        expect(fixture.engine.state.playing, isFalse);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+        await tester.pump();
+        expect(fixture.engine.opens.last.uri, primary.url);
+      }
+      await _expectReadyPlayback(tester, fixture);
+    });
+  }
+
+  testWidgets(
+    'empty quick refresh keeps a verified transition backup through startup',
+    (tester) async {
+      final account = _PauseAccount(online: true, rememberLine: true);
+      final fixture = await _mount(
+        tester,
+        account: account,
+        episodes: const [playerTestEpisode, playerTestSecondEpisode],
+      );
+      final primary = account.lineFor(playerTestSecondEpisode);
+      final backup = account.lineFor(playerTestSecondEpisode, backup: true);
+      account.prepareTransition(primary, backup);
+      await tester.tap(find.byTooltip('下一集').hitTestable());
+      await tester.pump();
+      await tester.pump();
+      expect(fixture.engine.opens.last.uri, primary.url);
+      await tester.pump(const Duration(seconds: 11));
+      await tester.pump();
+      expect(fixture.engine.opens.last.uri, backup.url);
+    },
+  );
+
   testWidgets('startup deadline switches to a ready backup without retrying', (
     tester,
   ) async {
@@ -545,6 +927,86 @@ void main() {
     expect(fixture.engine.opens.last.uri, _backup.url);
     await _expectReadyPlayback(tester, fixture);
   });
+
+  for (final mode in ['ready', 'single', 'disabled']) {
+    testWidgets('native startup failure respects $mode backup policy', (
+      tester,
+    ) async {
+      final fixture = await _mount(
+        tester,
+        account: _PauseAccount(
+          online: true,
+          autoSwitch: mode != 'disabled',
+          quick: [_primary, if (mode != 'single') _backup],
+        ),
+        reachFirstFrame: false,
+      );
+      fixture.engine.failNextOpen = true;
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump();
+      expect(fixture.engine.opens, hasLength(3));
+      expect(
+        fixture.engine.opens.last.uri,
+        mode == 'ready' ? _backup.url : Media(_primary.url!).uri,
+      );
+    });
+  }
+
+  for (final mode in [
+    'decoded',
+    'disabled',
+    'no frame',
+    'scope changed',
+    'expired',
+  ]) {
+    testWidgets(
+      'returning to an episode reuses only its own safe route: $mode',
+      (tester) async {
+        final route = PlaybackLine(
+          id: 'played',
+          episodeId: playerTestEpisode.id,
+          providerId: 'integration:played',
+          providerName: 'First provider',
+          title: 'First',
+          quality: 'Original',
+          format: 'hls',
+          url: 'https://played.example/ep1.m3u8',
+          available: true,
+          serverVerified: true,
+          expiresAt: mode == 'expired'
+              ? DateTime.now().add(const Duration(seconds: 24))
+              : null,
+        );
+        final account = _PauseAccount(
+          online: true,
+          rememberLine: mode != 'disabled',
+          quick: [route],
+        );
+        final fixture = await _mount(
+          tester,
+          account: account,
+          episodes: const [playerTestEpisode, playerTestSecondEpisode],
+          initialLine: route,
+          reachFirstFrame: mode != 'no frame',
+        );
+        await tester.tap(find.byTooltip('下一集').hitTestable());
+        await tester.pump(const Duration(milliseconds: 150));
+        account.quickResult = Completer();
+        if (mode == 'scope changed') account.playbackCacheScope = Object();
+        await tester.tap(find.byTooltip('上一集').hitTestable());
+        await tester.pump(const Duration(milliseconds: 150));
+        await tester.pump();
+        if (mode == 'decoded') {
+          expect(fixture.engine.opens, hasLength(2));
+          expect(fixture.engine.opens.last.uri, route.url);
+        } else {
+          expect(fixture.engine.opens, hasLength(1));
+        }
+      },
+    );
+  }
 
   testWidgets(
     'repeated startup TLS failures switch without reopening bad line',
@@ -728,6 +1190,8 @@ void main() {
       expect(fixture.engine.opens, hasLength(4));
       expect(fixture.engine.state.playing, isTrue);
       fixture.engine.progress(const Duration(seconds: 4));
+      await tester.pump(const Duration(milliseconds: 300));
+      fixture.engine.advanceIfPlaying(const Duration(milliseconds: 150));
       await tester.pump(const Duration(milliseconds: 500));
       await tester.pump();
       fixture.engine.fail('manual reload restores playing recovery intent');
@@ -1295,6 +1759,7 @@ Future<_Fixture> _mount(
   String skipPayload = '{"found":false}',
   bool nativeLock = false,
   bool reachFirstFrame = true,
+  Future<bool> Function()? readDecodedFrame,
   Duration? resumePosition,
   List<AnimeEpisode> episodes = const [playerTestEpisode],
   PlaybackLine initialLine = _primary,
@@ -1362,7 +1827,7 @@ Future<_Fixture> _mount(
                 player: player,
                 surfaceController: surface,
                 readOpenSerial: readSerial,
-                readDecodedFrame: () async => true,
+                readDecodedFrame: readDecodedFrame ?? () async => true,
                 prepareMedia: _prepareFixtureMedia,
               ),
           request: PlaySessionRequest(
@@ -1388,6 +1853,11 @@ Future<_Fixture> _mount(
     engine.progress(const Duration(seconds: 15));
     await tester.pump();
     await tester.pump();
+    if (resumePosition != null && resumePosition > Duration.zero) {
+      // The engine echoes a seek target before the playback clock moves.
+      await tester.pump(const Duration(milliseconds: 300));
+      engine.advanceIfPlaying(const Duration(milliseconds: 150));
+    }
     await tester.pump(const Duration(milliseconds: 500));
     await tester.pump();
     expect(account.firstFrames, greaterThan(0));
@@ -1699,6 +2169,7 @@ const _unverifiedBackup = PlaybackLine(
 class _PauseAccount extends IsolatedPlayerTestAccount {
   _PauseAccount({
     this.online = false,
+    this.rememberLine = false,
     this.quick = const [_primary],
     this.autoSwitch = true,
     this.autoSkipOp = false,
@@ -1707,9 +2178,37 @@ class _PauseAccount extends IsolatedPlayerTestAccount {
     this.introSeconds = 0,
     this.outroSeconds = 0,
     this.syncProgress = false,
-  });
+  }) : super(mediaBase: Uri.parse('http://127.0.0.1:1/'));
+  NextEpisodeWarmupBundle? warmup;
+  void prepareTransition(PlaybackLine primary, PlaybackLine? backup) {
+    final identity = playerTestSecondEpisode.identityKey(
+      subjectKey: playerTestSubject.copyWith(source: 'integration').identityKey,
+    );
+    warmup = NextEpisodeWarmupCache().write(
+      identity,
+      episodeIdentity: identity,
+      primary: primary,
+      fallbacks: [?backup],
+    );
+  }
+
+  @override
+  NextEpisodeWarmupBundle? prefetchedWarmupBundleForEpisode(
+    AnimeSubject subject,
+    AnimeEpisode episode, {
+    Duration minValidity = const Duration(seconds: 60),
+  }) => episode.id == playerTestSecondEpisode.id ? warmup : null;
   final bool syncProgress;
   final bool online;
+  final bool rememberLine;
+  @override
+  Object playbackCacheScope = Object();
+  @override
+  Future<void> rememberPlaybackProvider({
+    required AnimeSubject subject,
+    required PlaybackLine line,
+    required int expectedAccountContextVersion,
+  }) async {}
   final bool autoSwitch;
   final bool autoSkipOp, autoSkipEd;
   final int introStartSeconds;
@@ -1728,7 +2227,7 @@ class _PauseAccount extends IsolatedPlayerTestAccount {
   Future<AnimeState> build() async => (await super.build()).copyWith(
     misc: MiscSettings(bangumiAutoSyncProgress: syncProgress),
     settings: PlaybackSettings(
-      rememberLine: false,
+      rememberLine: rememberLine,
       autoNext: outroSeconds > 0,
       autoSkipOp: autoSkipOp,
       autoSkipEd: autoSkipEd,

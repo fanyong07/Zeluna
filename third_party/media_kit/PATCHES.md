@@ -159,3 +159,28 @@ validation remains required. API35 direct-surface behavior is not evidence that 
 ARM screenshot path is safe. The unrelated upstream generated `size_t` alias
 is fixed at `Uint64`; this patch leaves it unchanged, so full 32-bit binding/ABI
 validation is a separate concern rather than a claim made by the argv tests.
+
+
+## Native event lifetime during player teardown
+
+The wakeup handler can suspend while it owns an `mpv_event`. Removing its
+registration did not cancel the current drain loop or another wakeup already
+waiting on its lock. `test/media_kit_event_lifetime_test.dart` reproduced two
+extra `mpv_wait_event` calls after deregistration using a recording backend.
+This demonstrates late access, not a crash on any specific phone.
+
+- `core/initializer_native_callable.dart` binds each callback to its original
+  lock, checks registration before each poll, and exposes a drain future.
+- `core/initializer_isolate.dart` drops unregistered messages and tracks the
+  running host handler until its borrowed event is no longer in use.
+- `core/initializer.dart` forwards retirement. `player/real.dart` waits for it
+  before native destruction, outside the player command lock and in addition
+  to the existing grace period. A handler that never returns can delay native
+  destruction; freeing its borrowed memory on a timer is not a safe fallback.
+
+Run the lifetime test above, `integration_test/native_player_retirement_test.dart`
+(repeated page replacement, including opens interrupted before first frame),
+and `integration_test/native_frame_probe_stability_test.dart` on supported
+native QA targets. The Android rendered-output fixture uses the same generated
+H.264 setup as `native_playback_validation_test.dart`. An x86 emulator does
+not establish stability of ARM hardware decoding or a particular phone GPU.

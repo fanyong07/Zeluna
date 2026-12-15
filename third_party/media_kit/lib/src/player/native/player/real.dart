@@ -102,9 +102,12 @@ class NativePlayer extends PlatformPlayer {
 
       await super.dispose();
 
-      Initializer(mpv).dispose(ctx);
-
-      Future.delayed(const Duration(seconds: 5), () {
+      // Do not await a handler under the player command lock: a hook may
+      // itself be waiting for this lock. The existing grace period alone is
+      // not proof that callbacks have stopped using native event pointers.
+      final drained = Initializer(mpv).dispose(ctx);
+      Future.delayed(const Duration(seconds: 5), () async {
+        await drained;
         mpv.mpv_terminate_destroy(ctx);
       });
     }

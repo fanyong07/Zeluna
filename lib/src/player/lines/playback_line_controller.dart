@@ -6,6 +6,11 @@ import '../playback_line_display.dart';
 final class PlaybackLineController {
   final Set<String> failedLineIds = <String>{};
   final Map<String, int> failureCounts = <String, int>{};
+  // Refreshes can remove a provider and offer the same request under a new id.
+  // These snapshots never leave the current episode's in-memory controller.
+  final Map<String, PlaybackLine> _rejectedRequests = {};
+  Duration? _retryLastPosition;
+  Duration _retryProgress = Duration.zero;
   String? preferredProviderId;
   bool _disposed = false;
 
@@ -14,11 +19,40 @@ final class PlaybackLineController {
   void clearFailures() {
     failedLineIds.clear();
     failureCounts.clear();
+    _rejectedRequests.clear();
+    _retryLastPosition = null;
   }
 
   void clearFailure(String lineId) {
     failedLineIds.remove(lineId);
     failureCounts.remove(lineId);
+    _rejectedRequests.remove(lineId);
+  }
+
+  // One frame after reconnecting does not mean the bad segment was passed.
+  // Only sustained progress earns another automatic retry on this route.
+  void onFirstFrame(String lineId, Duration position) {
+    _retryLastPosition = null;
+    if (failureCounts[lineId] == 1) {
+      _retryLastPosition = position;
+      _retryProgress = Duration.zero;
+    } else {
+      clearFailure(lineId);
+    }
+  }
+
+  void onProgress(String lineId, Duration position) {
+    final previous = _retryLastPosition;
+    if (previous == null || failureCounts[lineId] != 1) return;
+    _retryLastPosition = position;
+    final delta = position - previous;
+    // A large seek (including the initial resume) is not watched time.
+    if (delta <= Duration.zero || delta > const Duration(seconds: 3)) return;
+    _retryProgress += delta;
+    if (_retryProgress >= const Duration(seconds: 10)) {
+      _retryLastPosition = null;
+      clearFailure(lineId);
+    }
   }
 
   bool markFailure(PlaybackLine line, {bool definitive = false}) {
@@ -30,6 +64,7 @@ final class PlaybackLineController {
     final shouldRetry = shouldRetryPlaybackLineAfterFailure(count);
     if (!shouldRetry) {
       failedLineIds.add(line.id);
+      _rejectedRequests[line.id] = line;
     }
     return !shouldRetry;
   }
@@ -56,8 +91,13 @@ final class PlaybackLineController {
   }) {
     final blocked = [
       ?currentLine,
+      ..._rejectedRequests.values,
       if (failedLineIds.isNotEmpty)
-        ...lines.where((line) => failedLineIds.contains(line.id)),
+        ...lines.where(
+          (line) =>
+              failedLineIds.contains(line.id) &&
+              !_rejectedRequests.containsKey(line.id),
+        ),
     ];
     final candidates = playablePlaybackLinesInSourceOrder(lines).where(
       (line) => !blocked.any((item) => playbackRepeatsMediaRequest(item, line)),

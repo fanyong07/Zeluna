@@ -8,9 +8,15 @@ import '../domain/anime_models.dart';
 bool canSpendBandwidthOnNextEpisode({
   required Duration position,
   required Duration buffer,
-}) =>
-    position >= const Duration(seconds: 12) &&
-    buffer - position >= const Duration(seconds: 12);
+}) {
+  final ahead = buffer - position;
+  // A fast connection can prepare the next lookup earlier once it has
+  // twice the normal reserve. Leave a slow start its full head start.
+  return (position >= const Duration(seconds: 6) &&
+          ahead >= const Duration(seconds: 24)) ||
+      (position >= const Duration(seconds: 12) &&
+          ahead >= const Duration(seconds: 12));
+}
 
 typedef NextEpisodeWarmupTimerFactory =
     Timer Function(Duration delay, void Function() callback);

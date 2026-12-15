@@ -339,21 +339,26 @@ class _WindowsSniffSession {
     );
   }
 
-  void inspect(String? value, {String? baseUrl}) {
+  Future<void> inspect(String? value, {String? baseUrl}) async {
     final candidate = value?.trim() ?? '';
     if (candidate.isEmpty || result.isCompleted) return;
     final base = baseUrl?.trim().isNotEmpty == true
         ? baseUrl!.trim()
         : request.pageUrl.toString();
-    final video = request.matchVideo(candidate, base);
+    final video = await request.matchVideo(candidate, base);
+    if (result.isCompleted || request.cancellationToken?.isCancelled == true) {
+      return;
+    }
     if (video != null &&
         video.trim().isNotEmpty &&
         network.allowsDeclared(video.trim(), RuleUrlPurpose.media)) {
       unawaited(finish(videoUrl: video.trim()));
       return;
     }
-    final nested = request.matchNested(candidate, base);
-    if (nested == null ||
+    final nested = await request.matchNested(candidate, base);
+    if (result.isCompleted ||
+        request.cancellationToken?.isCancelled == true ||
+        nested == null ||
         nested.trim().isEmpty ||
         !network.allowsDeclared(nested.trim(), RuleUrlPurpose.page)) {
       return;
@@ -485,21 +490,23 @@ class _NativeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
       }
     }
 
-    void inspect(String? value, {String? baseUrl}) {
+    Future<void> inspect(String? value, {String? baseUrl}) async {
       final candidate = value?.trim() ?? '';
       if (candidate.isEmpty || !active()) return;
       final base = baseUrl?.trim().isNotEmpty == true
           ? baseUrl!.trim()
           : request.pageUrl.toString();
-      final video = request.matchVideo(candidate, base);
+      final video = await request.matchVideo(candidate, base);
+      if (!active()) return;
       if (video != null &&
           video.trim().isNotEmpty &&
           network.allowsDeclared(video.trim(), RuleUrlPurpose.media)) {
         unawaited(finish(videoUrl: video.trim()));
         return;
       }
-      final nested = request.matchNested(candidate, base);
-      if (nested == null ||
+      final nested = await request.matchNested(candidate, base);
+      if (!active() ||
+          nested == null ||
           nested.trim().isEmpty ||
           !network.allowsDeclared(nested.trim(), RuleUrlPurpose.page)) {
         return;
@@ -763,7 +770,8 @@ class _SniffNetworkPolicy {
   Future<bool> allowsResource(String? value) async {
     final text = value?.trim() ?? '';
     if (text.isEmpty) return false;
-    final media = request.matchVideo(text, request.pageUrl.toString());
+    final media = await request.matchVideo(text, request.pageUrl.toString());
+    if (request.cancellationToken?.isCancelled == true) return false;
     final purpose = media?.trim().isNotEmpty == true
         ? RuleUrlPurpose.media
         : RuleUrlPurpose.page;

@@ -9,6 +9,20 @@ void main() {
   test('next-episode lookup yields bandwidth until current buffer is safe', () {
     expect(
       canSpendBandwidthOnNextEpisode(
+        position: const Duration(seconds: 6),
+        buffer: const Duration(seconds: 30),
+      ),
+      isTrue,
+    );
+    expect(
+      canSpendBandwidthOnNextEpisode(
+        position: const Duration(seconds: 6),
+        buffer: const Duration(seconds: 18),
+      ),
+      isFalse,
+    );
+    expect(
+      canSpendBandwidthOnNextEpisode(
         position: const Duration(seconds: 3),
         buffer: const Duration(seconds: 5),
       ),
