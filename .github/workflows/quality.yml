@@ -77,13 +77,18 @@ jobs:
           sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?ANDROID_HOME is not set}}"
           ndk_version="28.2.13676358"
           ndk_dir="$sdk_root/ndk/$ndk_version"
+          sdkmanager_bin="$(command -v sdkmanager || true)"
+          if [[ -z "$sdkmanager_bin" ]]; then
+            sdkmanager_bin="$(find "$sdk_root/cmdline-tools" -type f -name sdkmanager -print -quit 2>/dev/null || true)"
+          fi
+          test -x "$sdkmanager_bin"
           for attempt in 1 2 3; do
             if [[ -f "$ndk_dir/source.properties" ]]; then
               break
             fi
             rm -rf -- "$ndk_dir"
             find "$sdk_root/.temp" -maxdepth 1 -type f -name '*ndk*' -delete 2>/dev/null || true
-            if sdkmanager --sdk_root="$sdk_root" --install "ndk;$ndk_version"; then
+            if "$sdkmanager_bin" --sdk_root="$sdk_root" --install "ndk;$ndk_version"; then
               test -f "$ndk_dir/source.properties" && break
             fi
             if [[ "$attempt" == 3 ]]; then
