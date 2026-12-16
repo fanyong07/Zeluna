@@ -25,7 +25,7 @@ final class NetworkAddressCache {
   final Duration lookupTimeout;
   final int maxEntries;
   final Map<String, _AddressCacheEntry> _entries = {};
-  final Map<String, Future<List<InternetAddress>>> _inFlight = {};
+  final Map<(String, Zone), Future<List<InternetAddress>>> _inFlight = {};
 
   int get cachedHosts => _entries.length;
   int get pendingHosts => _inFlight.length;
@@ -41,7 +41,10 @@ final class NetworkAddressCache {
       _entries[key] = cached;
       return Future.value(cached.addresses);
     }
-    final existing = _inFlight[key];
+    // Successful addresses are immutable and safe to share. An unresolved
+    // Future can still fail, and Dart cannot deliver errors across error zones.
+    final pendingKey = (key, Zone.current.errorZone);
+    final existing = _inFlight[pendingKey];
     if (existing != null) return existing;
 
     late final Future<List<InternetAddress>> operation;
@@ -54,7 +57,7 @@ final class NetworkAddressCache {
           final result = List<InternetAddress>.unmodifiable(addresses);
           // An eviction/clear or an untracked lookup must not repopulate the
           // cache after its owner retired it. Also bound tracked in-flight work.
-          if (identical(_inFlight[key], operation)) {
+          if (identical(_inFlight[pendingKey], operation)) {
             _entries.remove(key);
             while (_entries.length >= maxEntries) {
               _entries.remove(_entries.keys.first);
@@ -64,9 +67,11 @@ final class NetworkAddressCache {
           return result;
         })
         .whenComplete(() {
-          if (identical(_inFlight[key], operation)) _inFlight.remove(key);
+          if (identical(_inFlight[pendingKey], operation)) {
+            _inFlight.remove(pendingKey);
+          }
         });
-    if (_inFlight.length < maxEntries) _inFlight[key] = operation;
+    if (_inFlight.length < maxEntries) _inFlight[pendingKey] = operation;
     return operation;
   }
 
@@ -74,7 +79,7 @@ final class NetworkAddressCache {
   void evict(String host) {
     final key = host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
     _entries.remove(key);
-    _inFlight.remove(key);
+    _inFlight.removeWhere((pending, _) => pending.$1 == key);
   }
 
   void clear() {

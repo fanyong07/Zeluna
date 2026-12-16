@@ -26,7 +26,6 @@ Future<List<PlaybackLine>> _collectPlaybackCandidates(
   required bool verifyPlayable,
   Duration candidateTimeout = const Duration(seconds: 10),
   bool Function(PlaybackLine line)? preferredQuickCandidate,
-  Duration preferredCandidateGrace = Duration.zero,
   PlaybackLine? Function(int index)? pendingCandidate,
 }) async {
   if (requests.isEmpty) return const [];
@@ -35,7 +34,10 @@ Future<List<PlaybackLine>> _collectPlaybackCandidates(
     var nextIndex = 0;
     var expired = false;
     Future<void> worker() async {
-      while (!expired && nextIndex < requests.length) {
+      while (!expired &&
+          nextIndex < requests.length &&
+          _activeRulePlaybackResolveContext?.cancellationToken?.isCancelled !=
+              true) {
         final index = nextIndex++;
         try {
           results[index] = await requests[index]().timeout(candidateTimeout);
@@ -70,12 +72,15 @@ Future<List<PlaybackLine>> _collectPlaybackCandidates(
   // The startup lookup only needs one usable route. Waiting for every road in
   // the same rule made one slow play page hold back faster siblings and often
   // pushed the whole rule beyond the outer quick-lookup budget. Start at most
-  // three roads and stop dispatching new ones as soon as a playable line wins.
+  // three roads at once and stop once an automatic choice is available.
   const concurrency = 3;
+  const preferredCandidateGrace = Duration(milliseconds: 1100);
   final completer = Completer<List<PlaybackLine>>();
   PlaybackLine? firstUnavailable;
   PlaybackLine? fallbackAvailable;
+  int? fallbackRank;
   Timer? preferenceTimer;
+  var triedExtraBatch = false;
   var nextIndex = 0;
   var active = 0;
   var completed = 0;
@@ -92,15 +97,35 @@ Future<List<PlaybackLine>> _collectPlaybackCandidates(
     try {
       final line = await start();
       if (line != null && line.available && !completer.isCompleted) {
-        final prefers = preferredQuickCandidate;
-        if (prefers == null || prefers(line)) {
+        // A single rule can race multiple hosts. The outer lookup only
+        // sees our winner, so a captioned HLS mirror must not hide another
+        // route already in flight. Apply format preference within each tier.
+        final preferred = preferredQuickCandidate?.call(line) ?? true;
+        final rank =
+            LocalRouteRanker.instance.autoplayPenalty(line) * 2 +
+            (preferred ? 0 : 1);
+        if (rank == 0) {
           completeWith(line);
         } else {
-          fallbackAvailable ??= line;
-          if (preferredCandidateGrace <= Duration.zero) {
-            completeWith(line);
+          if (fallbackRank == null || rank < fallbackRank!) {
+            fallbackRank = rank;
+            fallbackAvailable = line;
+          }
+          final elapsed =
+              _activeRulePlaybackResolveContext?.lookupTimer.elapsed ??
+              Duration.zero;
+          final remaining =
+              RulePlaybackResolver.quickRuleTimeout -
+              const Duration(milliseconds: 100) -
+              elapsed;
+          final allowance = LocalRouteRanker.instance.manualOnly(line)
+              ? LocalRouteRanker.alternativeWait
+              : preferredCandidateGrace;
+          final grace = remaining < allowance ? remaining : allowance;
+          if (grace <= Duration.zero) {
+            completeWith(fallbackAvailable!);
           } else {
-            preferenceTimer ??= Timer(preferredCandidateGrace, () {
+            preferenceTimer ??= Timer(grace, () {
               final fallback = fallbackAvailable;
               if (fallback != null) completeWith(fallback);
             });
@@ -116,12 +141,24 @@ Future<List<PlaybackLine>> _collectPlaybackCandidates(
       completed++;
       if (!completer.isCompleted) {
         final fallback = fallbackAvailable;
-        if (fallback != null) {
-          // Once a usable fallback exists, do not start more roads. Give only
-          // the already-running siblings a bounded chance to return the
-          // preferred streaming format, then avoid a fixed grace delay when
-          // every sibling has already completed.
-          if (active == 0) completeWith(fallback);
+        if (_activeRulePlaybackResolveContext?.cancellationToken?.isCancelled ==
+            true) {
+          preferenceTimer?.cancel();
+          completer.complete(const []);
+        } else if (fallback != null) {
+          // A manual-only mirror is not a usable autoplay fallback. If all
+          // in-flight peers have finished, try one more bounded batch under
+          // the original deadline. Never extend it or drop the manual row.
+          if (active == 0) {
+            if (!triedExtraBatch &&
+                nextIndex < requests.length &&
+                LocalRouteRanker.instance.manualOnly(fallback)) {
+              triedExtraBatch = true;
+              dispatch();
+            } else {
+              completeWith(fallback);
+            }
+          }
         } else if (completed == requests.length) {
           final unavailable = firstUnavailable;
           completer.complete(
@@ -138,7 +175,6 @@ Future<List<PlaybackLine>> _collectPlaybackCandidates(
 
   dispatch = () {
     while (!completer.isCompleted &&
-        fallbackAvailable == null &&
         active < concurrency &&
         nextIndex < requests.length) {
       final start = requests[nextIndex++];
@@ -237,8 +273,18 @@ _RankedResult<_SearchHit>? _rankBestHit(
   if (hits.isEmpty) return null;
   var best = hits.first;
   var bestScore = -1;
+  final isMovie = subjectContentTypeOf(subject) == SubjectContentType.movie;
   for (final hit in hits) {
     final score = _matchScore(hit.title, subject);
+    if (score == 0 ||
+        (isMovie &&
+            !_matchesFilmTitle(
+              hit.title,
+              subject,
+              _catalogYear(subject.date),
+            ))) {
+      continue;
+    }
     if (score > bestScore) {
       best = hit;
       bestScore = score;
@@ -249,23 +295,58 @@ _RankedResult<_SearchHit>? _rankBestHit(
       : _RankedResult(value: best, score: bestScore, preference: preference);
 }
 
+int? _catalogYear(Object? value) => int.tryParse(
+  RegExp(r'(?:19|20)\d{2}').firstMatch(value?.toString() ?? '')?.group(0) ?? '',
+);
+
+// A catalogue substring search can return a different film, a sequel or a
+// compilation. Allow a year or a conventional language/edition suffix, never
+// arbitrary text after the title. Keep the exact match first for numeric
+// titles and for films with a year as part of their actual name.
+final _movieEditionSuffix = RegExp(
+  r'[\[【（(]?(?:国(?:语|配)?|粤(?:语)?|普通话|原声|原音|英语|日语|韩语|双语|中英双字|中文字幕|中字|修复|重映|加长|导演剪辑|高清|4k|1080p)(?:版)?[\]】）)]?$',
+);
+final _movieYearSuffix = RegExp(r'[\[【（(]?((?:19|20)\d{2})[\]】）)]?$');
+
+bool _matchesFilmTitle(String title, AnimeSubject subject, int? year) {
+  final names = {
+    _normalizeTitle(subject.title),
+    _normalizeTitle(subject.originalTitle),
+  }..remove('');
+  var key = _normalizeTitle(title);
+  if (names.contains(key)) return true;
+  for (var i = 0; i < 2; i++) {
+    final date = _movieYearSuffix.firstMatch(key);
+    if (date != null) {
+      if (year == null || int.tryParse(date[1]!) != year) return false;
+      key = key.substring(0, date.start);
+    } else {
+      final edition = _movieEditionSuffix.firstMatch(key);
+      if (edition == null) return false;
+      key = key.substring(0, edition.start);
+    }
+    if (names.contains(key)) return true;
+  }
+  return false;
+}
+
 int _matchScore(String title, AnimeSubject subject) {
+  if (title.length > 512) return 0;
   final candidate = _normalizeTitle(title);
+  // A missing selector value or punctuation-only title matched every search
+  // via contains(''). Sharing two unrelated characters was also enough to
+  // open a different work when no exact result existed.
+  if (candidate.isEmpty) return 0;
   final targets = [
     _normalizeTitle(subject.title),
     _normalizeTitle(subject.originalTitle),
   ].where((item) => item.isNotEmpty);
   var score = 0;
   for (final target in targets) {
-    if (candidate == target) {
-      score = score < 100 ? 100 : score;
-    } else if (candidate.contains(target) || target.contains(candidate)) {
-      score = score < 80 ? 80 : score;
-    } else {
-      final overlap = target.runes
-          .where((char) => candidate.runes.contains(char))
-          .length;
-      if (overlap >= 2 && score < 30) score = 30;
+    if (candidate == target) return 100;
+    if (candidate.contains(target) ||
+        (candidate.runes.length > 1 && target.contains(candidate))) {
+      score = 80;
     }
   }
   return score;

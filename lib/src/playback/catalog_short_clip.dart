@@ -1,5 +1,27 @@
 /// Unlike a Range sample, only a measured *whole file* can rule out a feature.
 const catalogShortClipMessage = '疑似站点贴片广告或无效短片，已自动跳过';
+const incompleteEpisodeMessage = '这条线路的片长明显不足，已跳过。';
+
+/// Compare only a known catalogue runtime with a finite VOD duration.
+/// The app also generates a two-field "24:00" placeholder for missing
+/// episodes. It must never disqualify a real short programme.
+bool incompleteCatalogEpisode(String runtime, num? seconds) {
+  if (seconds == null || !seconds.isFinite || seconds <= 0) return false;
+  final match = RegExp(
+    r'^(\d{1,2}):([0-5]\d):([0-5]\d)$',
+  ).firstMatch(runtime.trim());
+  if (match == null) return false;
+  final expected =
+      int.parse(match[1]!) * 3600 +
+      int.parse(match[2]!) * 60 +
+      int.parse(match[3]!);
+  // Leave short programmes, missing songs, alternate edits, and implausible
+  // metadata alone. A 2 or 12 minute extract of a 24 minute episode fails.
+  return expected >= 600 &&
+      expected <= 10800 &&
+      expected - seconds >= 300 &&
+      3 * seconds < 2 * expected;
+}
 
 bool catalogShortClip(
   Uri uri, {

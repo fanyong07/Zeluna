@@ -10,6 +10,7 @@ import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
 import '../domain/subject_content_type.dart';
+import '../playback/local_route_ranker.dart';
 import '../rules/rule_models.dart';
 import '../rules/rule_playback_resolver.dart';
 import '../rules/rule_plugin_repository.dart';
@@ -27,7 +28,6 @@ const _expandedLookupTotalBudget = Duration(seconds: 24);
 // A useful Animeko rule often needs one detail request plus one play-page
 // request. The old 4.5/4.8 second edge repeatedly cancelled a nearly-finished
 // rule and made the progressive scan start the same work again from scratch.
-const _quickRuleTimeout = Duration(milliseconds: 6500);
 const _quickLookupTotalBudget = Duration(milliseconds: 7000);
 const _defaultProgressiveDiscoveryRuleTimeout = Duration(seconds: 10);
 const _defaultProgressiveDiscoveryTimeSlice = Duration(seconds: 16);
@@ -873,12 +873,12 @@ class RulePlaybackSourceRepository
     final completed = <int, List<PlaybackLine>>{};
     final budgetStopwatch = Stopwatch()..start();
     var nextRuleIndex = 0;
-    var foundAvailableLine = false;
+    var budget = _quickLookupBudget;
+    final ranker = LocalRouteRanker.instance;
 
     void fillLookupSlots() {
       while (!quickToken.isCancelled &&
-          !foundAvailableLine &&
-          budgetStopwatch.elapsed < _quickLookupBudget &&
+          budgetStopwatch.elapsed < budget &&
           pending.length < _quickLookupConcurrency &&
           nextRuleIndex < rules.length) {
         final index = nextRuleIndex++;
@@ -898,7 +898,7 @@ class RulePlaybackSourceRepository
       fillLookupSlots();
       while (pending.isNotEmpty) {
         if (quickToken.isCancelled) break;
-        final budgetRemaining = _quickLookupBudget - budgetStopwatch.elapsed;
+        final budgetRemaining = budget - budgetStopwatch.elapsed;
         if (budgetRemaining <= Duration.zero) break;
 
         final resolution = await _nextProgressiveResolution(
@@ -910,14 +910,16 @@ class RulePlaybackSourceRepository
         pending.remove(resolution.index);
         completed[resolution.index] = resolution.lines;
 
-        if (!foundAvailableLine &&
-            resolution.lines.any(
-              verifyPlayable
-                  ? _isVerifiedPlayableLine
-                  : (line) => line.available,
-            )) {
-          foundAvailableLine = true;
-          break;
+        final ready = resolution.lines.where(
+          verifyPlayable ? _isVerifiedPlayableLine : (line) => line.available,
+        );
+        if (ready.any((line) => !ranker.avoidForAutoplay(line))) break;
+        // Manual-only hits cannot start playback. Let the remaining rules
+        // finish within the original quick budget instead of cutting it short.
+        if (ready.any((line) => !ranker.manualOnly(line))) {
+          final limit =
+              budgetStopwatch.elapsed + LocalRouteRanker.alternativeWait;
+          if (limit < budget) budget = limit;
         }
         fillLookupSlots();
       }
@@ -928,7 +930,9 @@ class RulePlaybackSourceRepository
     }
     if (cancellationToken?.isCancelled ?? false) return const [];
     final orderedIndexes = completed.keys.toList()..sort();
-    return [for (final index in orderedIndexes) ...completed[index]!];
+    return ranker.fallbacksLast([
+      for (final index in orderedIndexes) ...completed[index]!,
+    ]);
   }
 
   Future<_RuleResolution> _resolveRuleForQuickLookup(
@@ -952,7 +956,7 @@ class RulePlaybackSourceRepository
             forceRefreshGeneration: forceRefreshGeneration,
             cancellationToken: ruleToken,
           ).timeout(
-            _quickRuleTimeout,
+            RulePlaybackResolver.quickRuleTimeout,
             onTimeout: () {
               ruleToken.cancel();
               return const <PlaybackLine>[];
@@ -1231,10 +1235,15 @@ class RulePlaybackSourceRepository
   }) {
     if (rules.isEmpty) return const [];
     final validRules = rules.where(_isValidLookupRule).toList();
-    final preferred = preferredProviderId?.trim();
+    final preferred = LocalRouteRanker.instance.preferredProvider(
+      preferredProviderId,
+    );
+    final penalties = _lookupPenalties(validRules);
     final preferDedicatedAnime = contentType == RuleContentType.anime;
     final sorted = [...validRules]
       ..sort((a, b) {
+        final penalty = penalties[a]!.compareTo(penalties[b]!);
+        if (penalty != 0) return penalty;
         if (preferred != null && preferred.isNotEmpty) {
           final aPreferred = a.id == preferred;
           final bPreferred = b.id == preferred;
@@ -1255,11 +1264,7 @@ class RulePlaybackSourceRepository
           final latency = _knownLatency(a).compareTo(_knownLatency(b));
           if (latency != 0) return latency;
         }
-        final priority = a.priority.compareTo(b.priority);
-        if (priority != 0) return priority;
-        final quality = b.qualityScore.compareTo(a.qualityScore);
-        if (quality != 0) return quality;
-        return a.name.compareTo(b.name);
+        return _compareRulePriority(a, b);
       });
     if (expandAll) return sorted;
 
@@ -1271,7 +1276,15 @@ class RulePlaybackSourceRepository
       final grouped = <String, List<RulePlugin>>{};
       for (final rule in candidates) {
         final groupId = rule.groupId.trim();
-        final key = groupId.isEmpty ? 'rule:${rule.id}' : 'group:$groupId';
+        // The default managed bundle has no group ID. Counting each of its
+        // entries as a subscription used all four connection slots before a
+        // second independent, lower-risk feed could start. User-installed
+        // standalone rules still have their own place in the rotation.
+        final key = groupId.isNotEmpty
+            ? 'group:$groupId'
+            : rule.managedInternal
+            ? 'managed:default'
+            : 'rule:${rule.id}';
         grouped.putIfAbsent(key, () => <RulePlugin>[]).add(rule);
       }
       final groupedCount = <String, int>{};
@@ -1314,11 +1327,26 @@ class RulePlaybackSourceRepository
           .where(isAnimeResourceCollectionRule)
           .toList(growable: false);
       selected = pickWithGroupFairness(dedicated, _maxRulesPerQuickLookup);
+      // Several dedicated sites can resolve to the same captioned video.
+      // Give one independent, sampled feed a slot in the first wave instead
+      // of filling all twelve slots with aliases. No additional requests.
+      final alternate = _managedAnimeAlternatives(
+        dedicated,
+        resourceFallback,
+        penalties,
+      ).firstOrNull;
+      if (alternate != null) {
+        if (selected.length == _maxRulesPerQuickLookup) selected.removeLast();
+        final slot = selected.length < _quickLookupConcurrency
+            ? selected.length
+            : _quickLookupConcurrency - 1;
+        selected.insert(slot, alternate);
+      }
       if (selected.length < _maxRulesPerQuickLookup &&
           resourceFallback.isNotEmpty) {
         selected.addAll(
           pickWithGroupFairness(
-            resourceFallback,
+            resourceFallback.where((rule) => rule != alternate).toList(),
             _maxRulesPerQuickLookup - selected.length,
           ),
         );
@@ -1337,6 +1365,51 @@ class RulePlaybackSourceRepository
       }
     }
     return selected;
+  }
+
+  Iterable<RulePlugin> _managedAnimeAlternatives(
+    List<RulePlugin> dedicated,
+    List<RulePlugin> resources,
+    Map<RulePlugin, int> penalties,
+  ) {
+    if (!dedicated.any(
+      (rule) => rule.managedInternal && penalties[rule]! > 0,
+    )) {
+      return const [];
+    }
+    return resources.where(
+      (rule) =>
+          rule.managedInternal &&
+          rule.engine == 'tvbox-json-api' &&
+          penalties[rule] == 0 &&
+          _ruleHealthRank(rule) < 2 &&
+          LocalRouteRanker.managedFeedTieBreak(rule.name) < 0,
+    );
+  }
+
+  Map<RulePlugin, int> _lookupPenalties(Iterable<RulePlugin> rules) {
+    final ranker = LocalRouteRanker.instance;
+    return {
+      for (final rule in rules)
+        rule: ranker.preferredProvider(rule.id) == null
+            ? 2
+            : rule.managedInternal &&
+                  LocalRouteRanker.deprioritizeManagedFeed(rule.name)
+            ? 1
+            : 0,
+    };
+  }
+
+  int _compareRulePriority(RulePlugin a, RulePlugin b) {
+    final priority = a.priority.compareTo(b.priority);
+    if (priority != 0) return priority;
+    final quality = b.qualityScore.compareTo(a.qualityScore);
+    if (quality != 0) return quality;
+    int hint(RulePlugin rule) => rule.managedInternal
+        ? LocalRouteRanker.managedFeedTieBreak(rule.name)
+        : 0;
+    final tieBreak = hint(a).compareTo(hint(b));
+    return tieBreak == 0 ? a.name.compareTo(b.name) : tieBreak;
   }
 
   bool _isValidLookupRule(RulePlugin rule) {
@@ -1363,16 +1436,15 @@ class RulePlaybackSourceRepository
     RuleContentType? contentType,
   }) {
     if (sorted.length <= _maxRulesPerExpandedLookup) return sorted;
+    final penalties = _lookupPenalties(sorted);
     int compareRules(RulePlugin a, RulePlugin b) {
+      final penalty = penalties[a]!.compareTo(penalties[b]!);
+      if (penalty != 0) return penalty;
       final health = _ruleHealthRank(a).compareTo(_ruleHealthRank(b));
       if (health != 0) return health;
       final latency = _knownLatency(a).compareTo(_knownLatency(b));
       if (latency != 0) return latency;
-      final priority = a.priority.compareTo(b.priority);
-      if (priority != 0) return priority;
-      final quality = b.qualityScore.compareTo(a.qualityScore);
-      if (quality != 0) return quality;
-      return a.name.compareTo(b.name);
+      return _compareRulePriority(a, b);
     }
 
     List<RulePlugin> selectBoundedPool(List<RulePlugin> pool, int limit) {
@@ -1407,19 +1479,20 @@ class RulePlaybackSourceRepository
       final resourceFallback = sorted
           .where(isAnimeResourceCollectionRule)
           .toList(growable: false);
+      final alternates = _managedAnimeAlternatives(
+        dedicated,
+        resourceFallback,
+        penalties,
+      ).take(2).toList();
       final pickedDedicated = selectBoundedPool(
         dedicated,
-        _maxRulesPerExpandedLookup,
+        _maxRulesPerExpandedLookup - alternates.length,
       );
-      if (pickedDedicated.length >= _maxRulesPerExpandedLookup ||
-          resourceFallback.isEmpty) {
-        return pickedDedicated;
-      }
       final pickedFallback = selectBoundedPool(
-        resourceFallback,
-        _maxRulesPerExpandedLookup - pickedDedicated.length,
+        resourceFallback.where((rule) => !alternates.contains(rule)).toList(),
+        _maxRulesPerExpandedLookup - pickedDedicated.length - alternates.length,
       );
-      return <RulePlugin>[...pickedDedicated, ...pickedFallback];
+      return <RulePlugin>[...pickedDedicated, ...alternates, ...pickedFallback];
     }
 
     return selectBoundedPool(sorted, _maxRulesPerExpandedLookup);
@@ -1627,10 +1700,13 @@ List<PlaybackLine> _withFallbackLatency(
                 requiresClientProbe: line.requiresClientProbe,
                 clientVerified: line.clientVerified,
                 startupProfile: line.startupProfile,
+                captionAdRisk: line.captionAdRisk,
+                vodSeconds: line.vodSeconds,
                 cacheState: line.cacheState,
                 sourceErrorCategory: line.sourceErrorCategory,
                 sourceName: line.sourceName,
                 sourceInventoryId: line.sourceInventoryId,
+                catalogRuntime: line.catalogRuntime,
                 clientQuerySupported: line.clientQuerySupported,
                 queryLocation: line.queryLocation,
                 sourceAddress: line.sourceAddress,

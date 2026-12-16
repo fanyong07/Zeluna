@@ -85,6 +85,68 @@ void main() {
     'source_inventory_entry': true,
     'available': false,
   };
+  test('short server MP4 never enters a known full episode warmup', () async {
+    final repo = ZelunaBackendPlaybackRepository(
+      baseUrl: 'https://backend.example',
+      client: MockClient(
+        (_) async => _jsonResponse([
+          for (final fields in <Map<String, Object>>[
+            {'title': 'extract', 'duration_seconds': 595.4},
+            {
+              'title': 'pending',
+              'durationSeconds': 595,
+              'status': 'client_probe_required',
+            },
+            {'title': 'full', 'duration_seconds': 1540},
+            {'title': 'alternate', 'duration_seconds': 1460},
+            {'title': 'live', 'duration_seconds': 595, 'is_live': true},
+            {'title': 'unknown'},
+          ])
+            {
+              ...feature,
+              'url': 'https://cdn.example/${fields['title']}.mp4',
+              'size_bytes': 24 * 1024 * 1024,
+              ...fields,
+            },
+        ]),
+      ),
+    );
+    addTearDown(repo.dispose);
+    final lines = await repo.linesForEpisode(
+      subject,
+      const AnimeEpisode(
+        id: 108,
+        subjectId: 1,
+        number: 8,
+        title: '第8集',
+        airdate: null,
+        duration: '00:25:40',
+        description: '',
+      ),
+    );
+    final removed = lines.where(
+      (line) => line.sourceErrorCategory == 'incomplete_episode',
+    );
+    expect(
+      removed.map((line) => line.title),
+      unorderedEquals(['extract', 'pending']),
+    );
+    expect(
+      removed.every(
+        (l) =>
+            l.url == null &&
+            !l.available &&
+            !l.requiresClientProbe &&
+            !l.serverVerified,
+      ),
+      isTrue,
+    );
+    expect(lines.where((l) => l.available), hasLength(4));
+    expect(lines.singleWhere((l) => l.title == 'full').vodSeconds, 1540);
+    expect(lines.singleWhere((l) => l.title == 'alternate').vodSeconds, 1460);
+    expect(lines.singleWhere((l) => l.title == 'live').vodSeconds, isNull);
+    expect(removed.every((l) => l.vodSeconds == null), isTrue);
+  });
   for (final full in [true, false]) {
     test(
       'legacy full=$full retries only the missing source, keeping episode identity',

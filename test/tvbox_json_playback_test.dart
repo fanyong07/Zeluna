@@ -1,15 +1,754 @@
 import 'package:anime/src/data/playback_source_repository.dart';
 import 'package:anime/src/rules/rule_plugin_repository.dart';
 import 'dart:convert';
+import 'package:anime/src/core/network/media_request_headers.dart';
 import 'package:anime/src/domain/anime_models.dart';
+import 'package:anime/src/playback/local_route_ranker.dart';
 import 'package:anime/src/rules/rule_models.dart';
 import 'package:anime/src/rules/rule_playback_resolver.dart';
 import 'package:anime/src/rules/rule_security.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  for (final quick in [true, false]) {
+    test('short VOD does not win over the full episode (quick=$quick)', () async {
+      final resolver = RulePlaybackResolver(
+        client: MockClient((r) async {
+          if (r.url.host == 'api.example.com') {
+            return http.Response(
+              jsonEncode({
+                'list': [
+                  {
+                    'vod_id': 7,
+                    'vod_name': _subject.title,
+                    'vod_play_from': r'short$$$part$$$full',
+                    'vod_play_url': ['short', 'part', 'full']
+                        .map(
+                          (name) => '第2集\$https://cdn.example.com/$name.m3u8',
+                        )
+                        .join(r'$$$'),
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          final name = r.url.pathSegments.last;
+          if (name.endsWith('.ts')) return _playableSegment();
+          if (name == 'part.m3u8') {
+            return http.Response(
+              '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=921000\nchild.m3u8\n',
+              200,
+            );
+          }
+          if (name == 'full.m3u8') {
+            await Future<void>.delayed(const Duration(milliseconds: 45));
+          }
+          final count = switch (name) {
+            'short.m3u8' => 15,
+            'child.m3u8' => 75,
+            _ => 138,
+          };
+          return http.Response(
+            '#EXTM3U\n#EXT-X-TARGETDURATION:10\n'
+            '${List.generate(count, (i) => "#EXTINF:10,\n$i.ts\n").join()}#EXT-X-ENDLIST\n',
+            200,
+            headers: {'content-type': 'application/vnd.apple.mpegurl'},
+          );
+        }),
+      );
+      Future<List<PlaybackLine>> resolve(String expected) =>
+          resolver.resolveRule(
+            rule: _jsonApiRule,
+            subject: _subject,
+            verifyPlayable: !quick,
+            episode: AnimeEpisode.fromJson({
+              ..._episode.toJson(),
+              'duration': expected,
+            }),
+          );
+      final lines = await resolve('00:24:00');
+      expect(lines.where((l) => l.available).map((l) => l.url), [
+        'https://cdn.example.com/full.m3u8',
+      ]);
+      if (!quick) {
+        expect(
+          lines.where(
+            (l) =>
+                l.sourceErrorCategory == 'incomplete_episode' && l.url == null,
+          ),
+          hasLength(2),
+        );
+        // The episode comparison is outside the shared URL probe cache.
+        for (final duration in ['', '24:00', '00:02:31', '00:73:09']) {
+          expect(
+            (await resolve(duration)).where((l) => l.available),
+            hasLength(3),
+          );
+        }
+      }
+    });
+  }
+
+  group('flat catalogue against a season-by-season series feed', () {
+    Map<String, String> season(
+      int n,
+      int count, {
+      int? year,
+      String? label,
+      String category = '欧美剧',
+      bool irregular = false,
+    }) => {
+      'vod_name': label ?? '远星 第$n季',
+      'type_name': category,
+      'vod_year': '${year ?? 2018 + n}',
+      'vod_play_url': [
+        for (var i = 1; i <= count; i++)
+          '第${irregular && i == 2 ? 1 : i}集\$https://cdn.example.com/s${n}e$i.m3u8',
+      ].join('#'),
+    };
+    Future<Set<String>> selected(
+      List<Map<String, String>> entries, {
+      int number = 5,
+      int total = 9,
+      int? seasonNo,
+      int? local,
+      bool raceFirstSeason = false,
+    }) async {
+      final seen = <String>{};
+      final client = MockClient((request) async {
+        if (request.url.host == 'cdn.example.com') {
+          if (request.url.path.endsWith('.m3u8')) {
+            seen.add(request.url.path);
+            return _playableHls();
+          }
+          return _playableSegment();
+        }
+        final fast =
+            raceFirstSeason && request.url.queryParameters['ac'] == 'videolist';
+        if (raceFirstSeason && !fast) {
+          await Future<void>.delayed(const Duration(milliseconds: 24));
+        }
+        return http.Response(
+          jsonEncode({
+            'list': fast ? [entries.first] : entries,
+          }),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      });
+      final lines = await RulePlaybackResolver(client: client).resolveRule(
+        rule: _jsonApiRule.copyWith(contentType: RuleContentType.series),
+        subject: AnimeSubject.fromJson({
+          ..._subject.toJson(),
+          'title': '远星',
+          'originalTitle': 'Far Stars',
+          'source': 'tmdb:tv:1',
+          'platform': '电视剧',
+          'totalEpisodes': total,
+          'date': '2019-01-02',
+          'categories': [],
+          'tags': [],
+        }),
+        episode: AnimeEpisode.fromJson({
+          ..._episode.toJson(),
+          'number': number,
+          'seasonNumber': ?seasonNo,
+          'seasonEpisodeNumber': ?local,
+        }),
+      );
+      for (final line in lines.where((l) => l.available)) {
+        expect(line.episodeId, _episode.id);
+      }
+      return seen;
+    }
+
+    test(
+      'the season boundary uses its local number and preserves progress identity',
+      () async {
+        final all = [
+          season(2, 9, label: '远星：另一个故事 第二季'),
+          season(2, 1, category: '电影解说'),
+          season(3, 2),
+          season(1, 3),
+          season(2, 4),
+        ];
+        for (final (number, path) in [
+          (3, 's1e3'),
+          (4, 's2e1'),
+          (5, 's2e2'),
+          (9, 's3e2'),
+        ]) {
+          expect(await selected(all, number: number), {'/$path.m3u8'});
+        }
+      },
+    );
+    test(
+      'an early response missing this episode lets the complete search win',
+      () async {
+        expect(
+          await selected([season(1, 3), season(2, 6)], raceFirstSeason: true),
+          {'/s2e2.m3u8'},
+        );
+      },
+    );
+    test(
+      'ambiguous season counts or conflicting identities cannot create a mapping',
+      () async {
+        for (final rows in [
+          [season(1, 3), season(2, 4)],
+          [season(1, 3), season(3, 6)],
+          [season(1, 3), season(2, 6), season(2, 6)],
+          [season(1, 3), season(2, 6, irregular: true)],
+          [season(1, 3), season(2, 6, year: 2016)],
+          [season(1, 3), season(2, 6, category: '国产动漫')],
+          [season(1, 3), season(2, 6, label: '远星传 第二季')],
+        ]) {
+          expect(await selected(rows), isEmpty);
+        }
+      },
+    );
+    test(
+      'a known season and a local number beat an unrelated absolute number',
+      () async {
+        expect(await selected([season(2, 6)], seasonNo: 2, local: 2), {
+          '/s2e2.m3u8',
+        });
+      },
+    );
+  });
+
+  group('verified VOD handoff on Windows', () {
+    setUp(() {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    });
+
+    const root = 'https://cdn.example.com/master.m3u8';
+    const master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nvod.m3u8\n';
+    const vod = '#EXTM3U\n#EXTINF:10.0,\nfirst.ts\n#EXT-X-ENDLIST\n';
+    Future<(RulePlaybackResolver, PlaybackLine)> resolve({
+      String body = vod,
+      Map<String, String> responseHeaders = const {},
+      bool quick = false,
+      bool direct = false,
+      int status = 200,
+      bool missingSegment = false,
+      bool redirect = false,
+      int? segmentBytes,
+    }) async {
+      final client = MockClient((request) async {
+        if (request.url.host == 'api.example.com') {
+          return http.Response(
+            jsonEncode({
+              'list': [
+                {'vod_name': _subject.title, 'vod_play_url': '第2集\$$root'},
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        if (request.url.path == '/master.m3u8' && !direct) {
+          return http.Response(master, 200, request: request);
+        }
+        if (request.url.path.endsWith('.m3u8')) {
+          if (redirect && request.url.path == '/vod.m3u8') {
+            return http.Response('', 302, headers: {'location': 'moved.m3u8'});
+          }
+          return http.Response(
+            body,
+            status,
+            headers: responseHeaders,
+            request: request,
+          );
+        }
+        return missingSegment
+            ? http.Response('', 404)
+            : _playableSegment(segmentBytes);
+      });
+      final resolver = RulePlaybackResolver(client: client);
+      addTearDown(resolver.clearCaches);
+      final lines = await resolver.resolveRule(
+        rule: _jsonApiRule,
+        subject: _subject,
+        episode: _episode,
+        verifyPlayable: !quick,
+      );
+      return (resolver, lines.single);
+    }
+
+    test(
+      'returning to a verified master always requires fresh bytes',
+      () async {
+        final (owner, line) = await resolve();
+        final (other, foreign) = await resolve();
+        final uri = Uri.parse(root);
+        final headers = effectiveMediaRequestHeaders(line.headers);
+        expect(owner.vodForNativeOpen(foreign), isNull);
+        expect(other.vodForNativeOpen(line), isNull);
+        final first = owner.vodForNativeOpen(line)!;
+        expect(first.take(uri, headers), master);
+        final second = owner.vodForNativeOpen(line)!;
+        expect(second.take(uri, headers), isNull);
+        expect(second.take(uri.resolve('vod.m3u8'), headers), isNull);
+        expect(second.move(uri.resolve('other.m3u8'), headers), isNull);
+        expect(
+          second.move(uri, {...headers, 'Origin': 'https://other.test'}),
+          isNull,
+        );
+        final moved = second.move(uri, headers)!;
+        expect(second.move(uri, headers), isNull);
+        final bytes = utf8.encode(master);
+        http.StreamedResponse response({
+          Uri? url,
+          Map<String, String> extra = const {},
+          int? length,
+        }) => http.StreamedResponse(
+          const Stream.empty(),
+          200,
+          headers: extra,
+          contentLength: length ?? bytes.length,
+          request: http.Request('GET', url ?? uri)..headers.addAll(headers),
+        );
+        expect(moved.confirmFreshRoot(uri, response(), bytes), isTrue);
+        expect(moved.confirmFreshRoot(uri, response(), bytes), isFalse);
+        for (final rejected in [
+          response(url: uri.resolve('another.m3u8')),
+          response(extra: {'cache-control': 'no-store'}),
+          response(extra: {'set-cookie': 'private=1'}),
+          response(extra: {'vary': '*'}),
+          response(length: bytes.length + 1),
+        ]) {
+          final opened = owner.vodForNativeOpen(line)!.move(uri, headers)!;
+          expect(opened.confirmFreshRoot(uri, rejected, bytes), isFalse);
+          expect(opened.confirmFreshRoot(uri, response(), bytes), isFalse);
+        }
+        final altered = utf8.encode(master.replaceFirst('500000', '500001'));
+        final check = owner.vodForNativeOpen(line)!.move(uri, headers)!;
+        expect(check.confirmFreshRoot(uri, response(), altered), isFalse);
+        owner.resetExecutionScope();
+        expect(owner.vodForNativeOpen(line), isNull);
+      },
+    );
+
+    test('reopening a single playlist checks a fresh response once', () async {
+      final (owner, line) = await resolve(direct: true);
+      final uri = Uri.parse(root);
+      final headers = effectiveMediaRequestHeaders(line.headers);
+      final first = owner.vodForNativeOpen(line)!;
+      expect(first.take(uri, headers), vod);
+      expect(first.take(uri, headers), isNull);
+      final bytes = utf8.encode(vod);
+      final changed = utf8.encode(vod.replaceFirst('first.ts', 'other.ts'));
+      http.StreamedResponse fresh({Map<String, String> extra = const {}}) =>
+          http.StreamedResponse(
+            const Stream.empty(),
+            200,
+            headers: extra,
+            contentLength: bytes.length,
+            request: http.Request('GET', uri)..headers.addAll(headers),
+          );
+      for (final (response, body, allowed) in [
+        (fresh(), bytes, true),
+        (fresh(), changed, false),
+        (fresh(extra: {'cache-control': 'no-store'}), bytes, false),
+      ]) {
+        final candidate = owner.vodForNativeOpen(line)!;
+        expect(candidate.take(uri, headers), isNull);
+        final moved = candidate.move(uri, headers, fromStart: true)!;
+        expect(candidate.move(uri, headers), isNull);
+        expect(moved.take(uri, headers), isNull);
+        expect(moved.takeOpeningSegment(), isNull);
+        expect(moved.confirmFreshRoot(uri, response, body), allowed);
+        expect(moved.confirmFreshRoot(uri, fresh(), bytes), isFalse);
+      }
+    });
+
+    test('a shared playlist cannot hide a flagged segment origin', () async {
+      final (resolver, line) = await resolve(
+        body: vod.replaceFirst('first.ts', 'https://v.bfvvs.example/first.ts'),
+      );
+      expect(line.available, isTrue);
+      expect(line.url, root);
+      expect(LocalRouteRanker.instance.adRisk(line), RouteAdRisk.burnedIn);
+      expect(resolver.takeVerifiedVod(line), isNull);
+      final (_, peer) = await resolve();
+      expect(LocalRouteRanker.instance.adRisk(peer), RouteAdRisk.unknown);
+    });
+
+    test(
+      'a refreshed public reserve can pass its own VOD to the decoder',
+      () async {
+        final (resolver, line) = await resolve();
+        expect(resolver.takeVerifiedVod(line), isNotNull);
+        final fresh = await resolver.verifyPlaybackLine(
+          line: line,
+          enrichMetadata: false,
+          forceRefresh: true,
+        );
+        expect(fresh.available, isTrue);
+        expect(resolver.takeVerifiedVod(line), isNull);
+        expect(resolver.takeVerifiedVod(fresh), isNotNull);
+        expect(resolver.takeVerifiedVod(fresh), isNull);
+      },
+    );
+
+    test(
+      'use measured VOD opening cost, not a placeholder variant rate',
+      () async {
+        for (final quick in [false, true]) {
+          const heavy = '#EXTM3U\n#EXTINF:4.671,\nfirst.ts\n#EXT-X-ENDLIST\n';
+          for (final (body, size, expected) in [
+            (heavy, 6015812, PlaybackStartupProfile.hlsLargeOpening),
+            (heavy, 800000, PlaybackStartupProfile.hls),
+            (vod, 6015812, PlaybackStartupProfile.hls),
+            (
+              heavy.replaceFirst(
+                'first.ts',
+                '#EXT-X-BYTERANGE:65536@0\nfirst.ts',
+              ),
+              6015812,
+              PlaybackStartupProfile.hls,
+            ),
+            (
+              heavy.replaceFirst('#EXT-X-ENDLIST', ''),
+              6015812,
+              PlaybackStartupProfile.hls,
+            ),
+          ]) {
+            final (_, line) = await resolve(
+              quick: quick,
+              body: body,
+              segmentBytes: size,
+            );
+            expect(line.available, isTrue);
+            expect(line.startupProfile, expected);
+          }
+        }
+      },
+    );
+    for (final quick in [false, true]) {
+      test(
+        'the decoder may overlap only the verified opening TS (quick=$quick)',
+        () async {
+          for (final fromStart in [false, true]) {
+            final (resolver, line) = await resolve(quick: quick);
+            final uri = Uri.parse(root);
+            final original = resolver.takeVerifiedVod(line)!;
+            final copy = original.move(
+              uri,
+              line.headers,
+              fromStart: fromStart,
+            )!;
+            expect(original.takeOpeningSegment(), isNull);
+            expect(copy.takeOpeningSegment(), isNull);
+            expect(copy.take(uri, line.headers), master);
+            expect(copy.takeOpeningSegment(), isNull);
+            expect(copy.take(uri.resolve('vod.m3u8'), line.headers), vod);
+            expect(
+              copy.takeOpeningSegment(),
+              fromStart ? uri.resolve('first.ts') : null,
+            );
+            expect(copy.takeOpeningSegment(), isNull);
+          }
+        },
+      );
+
+      test(
+        'complete master and verified child are handed off once (quick=$quick)',
+        () async {
+          final (resolver, line) = await resolve(quick: quick);
+          expect(line.clientVerified, isTrue);
+          final start = resolver.takeVerifiedVod(line);
+          expect(start, isNotNull);
+          expect(resolver.takeVerifiedVod(line), isNull);
+          final uri = Uri.parse(root);
+          expect(start!.take(uri, {'User-Agent': 'another'}), isNull);
+          expect(start.take(uri.resolve('other.m3u8'), line.headers), isNull);
+          expect(start.take(uri, line.headers), master);
+          expect(start.take(uri, line.headers), isNull);
+          expect(start.take(uri.resolve('vod.m3u8'), line.headers), vod);
+        },
+      );
+    }
+    test(
+      'scope changes and failed or redirected probes cannot seed the relay',
+      () async {
+        final (owner, good) = await resolve();
+        final (foreign, other) = await resolve();
+        expect(foreign.takeVerifiedVod(good), isNull);
+        expect(foreign.takeVerifiedVod(other), isNotNull);
+        owner.resetExecutionScope();
+        expect(owner.takeVerifiedVod(good), isNull);
+        final (dead, bad) = await resolve(missingSegment: true);
+        expect(dead.takeVerifiedVod(bad), isNull);
+        final (redirected, moved) = await resolve(redirect: true);
+        expect(redirected.takeVerifiedVod(moved), isNull);
+      },
+    );
+    test(
+      'only complete range responses can supply a single media playlist',
+      () async {
+        final length = utf8.encode(vod).length;
+        for (final delta in [0, 10]) {
+          final (owner, line) = await resolve(
+            direct: true,
+            status: 206,
+            responseHeaders: {
+              'content-range': 'bytes 0-${length - 1}/${length + delta}',
+            },
+          );
+          expect(owner.takeVerifiedVod(line), delta == 0 ? isNotNull : isNull);
+        }
+      },
+    );
+    test(
+      'private, varying, expired and session-bound responses stay on the network path',
+      () async {
+        for (final headers in [
+          {'cache-control': 'private, max-age=60'},
+          {'cache-control': 'No-Store'},
+          {'cache-control': 'no-cache'},
+          {'cache-control': 'max-age=0'},
+          {'vary': 'User-Agent'},
+          {'set-cookie': 'session=fake'},
+          {'expires': 'Thu, 01 Jan 1970 00:00:00 GMT'},
+        ]) {
+          final (owner, line) = await resolve(responseHeaders: headers);
+          expect(owner.takeVerifiedVod(line), isNull);
+        }
+      },
+    );
+    test(
+      'no copying of signed URLs, foreign renditions, keys, live or event windows',
+      () async {
+        for (final body in [
+          vod.replaceAll('first.ts', 'first.ts?q=1'),
+          vod.replaceAll('first.ts', 'https://other.example.com/first.ts'),
+          vod.replaceAll('#EXT-X-ENDLIST', ''),
+          vod.replaceFirst('#EXTINF', '#EXT-X-KEY:METHOD=NONE\n#EXTINF'),
+          vod.replaceFirst('#EXTINF', '#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF'),
+        ]) {
+          final (owner, line) = await resolve(body: body);
+          expect(owner.takeVerifiedVod(line), isNull);
+        }
+      },
+    );
+    test('other platforms retain their usual manifest requests', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final (owner, line) = await resolve();
+      expect(line.clientVerified, isTrue);
+      expect(owner.takeVerifiedVod(line), isNull);
+    });
+  });
+
+  group('TVBox adaptation and season identity', () {
+    Map<String, String> entry(
+      String title,
+      String category,
+      String year,
+      String name,
+    ) => {
+      'vod_name': title,
+      'type_name': category,
+      'vod_year': year,
+      'vod_play_url': '第2集\$https://cdn.example.com/$name.m3u8',
+    };
+
+    Future<Set<String>> probesFor(
+      List<Map<String, String>> items, {
+      int? season,
+      bool detailOnly = false,
+    }) async {
+      final seen = <String>{};
+      final client = MockClient((request) async {
+        if (request.url.host == 'cdn.example.com') {
+          if (request.url.path.endsWith('.m3u8')) {
+            seen.add(request.url.path);
+            return _playableHls();
+          }
+          return _playableSegment();
+        }
+        final search = !request.url.queryParameters.containsKey('ids');
+        final results = detailOnly && search
+            ? [
+                {'vod_name': '时光代理人', 'vod_id': '42'},
+              ]
+            : items;
+        return http.Response(
+          jsonEncode({'list': results}),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      });
+      await RulePlaybackResolver(client: client).resolveRule(
+        rule: _jsonApiRule.copyWith(
+          rawConfig: const {'searchAction': 'detail'},
+        ),
+        subject: AnimeSubject.fromJson({
+          ..._subject.toJson(),
+          'title': '时光代理人',
+          'originalTitle': 'Link Click',
+          'date': '2021-04-30',
+          'source': 'bangumi:320224',
+        }),
+        episode: AnimeEpisode.fromJson({
+          ..._episode.toJson(),
+          'seasonNumber': ?season,
+        }),
+      );
+      return seen;
+    }
+
+    test(
+      'an exact live-action title cannot beat the original animation',
+      () async {
+        expect(
+          await probesFor([
+            entry('时光代理人', '国产剧', '2024', 'live'),
+            entry('时光代理人', '电影解说', '2021', 'recap'),
+            entry('时光代理人 第三季', '国产动漫', '2026', 'season3'),
+            entry('时光代理人 第一季', '国产动漫', '2021', 'original'),
+          ]),
+          {'/original.m3u8'},
+        );
+      },
+    );
+
+    test(
+      'an unrelated exact-year category match cannot create a title match',
+      () async {
+        expect(
+          await probesFor([entry('无关作品', '国产动漫', '2021', 'other')]),
+          isEmpty,
+        );
+      },
+    );
+
+    test(
+      'a later season or mislabeled live-action remake is not a substitute',
+      () async {
+        expect(
+          await probesFor([
+            entry('时光代理人 第二季', '国产动漫', '2022', 'later'),
+            entry('时光代理人', '国产动漫', '2024', 'remake'),
+          ]),
+          isEmpty,
+        );
+      },
+    );
+
+    test(
+      'the requested season wins over the unqualified series title',
+      () async {
+        expect(
+          await probesFor([
+            entry('时光代理人', '国产动漫', '2021', 'first'),
+            entry('时光代理人 S02', '国产动漫', '2023', 'second'),
+          ], season: 2),
+          {'/second.m3u8'},
+        );
+      },
+    );
+
+    test(
+      'a detail response cannot change the selected work to a drama',
+      () async {
+        expect(
+          await probesFor([
+            entry('时光代理人', '国产剧', '2021', 'drama'),
+          ], detailOnly: true),
+          isEmpty,
+        );
+      },
+    );
+
+    test('old catalogues without a type and year still play', () async {
+      expect(await probesFor([entry('时光代理人', '', '', 'legacy')]), {
+        '/legacy.m3u8',
+      });
+    });
+  });
+
+  for (final (title, category, year, shouldMatch) in [
+    ('功夫丈母娘', '反转爽文', '0', false),
+    ('功夫足球', '喜剧片', '2004', false),
+    ('功夫2', '喜剧片', '2004', false),
+    ('功夫', '短剧', '2004', false),
+    ('功夫', '动作片', '2026', false),
+    ('功夫2026', '动作片', '', false),
+    ('功夫（粤语版）', '喜剧片', '2004', true),
+    ('功夫2004', '喜剧片', '2004', true),
+  ]) {
+    test('film identity before probing $title $category $year', () async {
+      final probes = <String>[];
+      final lines = await _resolveFilm(
+        probes,
+        (_) => {
+          'list': [_filmItem(title, category, year)],
+        },
+      );
+      expect(probes.isNotEmpty, shouldMatch);
+      expect(lines.any((line) => line.available), shouldMatch);
+    });
+  }
+
+  for (final (labels, indices) in <(List<String>, List<int>)>[
+    (['HD', 'HD国语', '第01集', '第02集'], [0, 1]),
+    (['第01集', '第02集', '预告片', 'HD国语'], [3]),
+    (['正片预告', '花絮', '正片', '第01集'], [2]),
+    (['第01集', '第02集', 'HD解说'], []),
+    (['第01集', '第02集'], []),
+  ]) {
+    test('film variants must not select a TV episode from $labels', () async {
+      final probes = <String>[];
+      final lines = await _resolveFilm(
+        probes,
+        (_) => {
+          'list': [
+            {
+              ..._filmItem('功夫', '动作片', '2004'),
+              'vod_play_url': [
+                for (final (i, name) in labels.indexed)
+                  '$name\$https://cdn.example.com/$i.m3u8',
+              ].join('#'),
+            },
+          ],
+        },
+      );
+      final valid = lines.where((line) => line.available);
+      expect(valid.length, indices.length);
+      expect(valid.map((line) => line.id).toSet(), hasLength(indices.length));
+      expect(probes.where((path) => path.endsWith('.m3u8')).toSet(), {
+        for (final index in indices) '/$index.m3u8',
+      });
+    });
+  }
+  test('a short film title can occur on a later catalog page', () async {
+    final pages = <int>[];
+    final probes = <String>[];
+    final lines = await _resolveFilm(probes, (page) {
+      pages.add(page);
+      return {
+        'pagecount': '30',
+        'page': page,
+        'list': [
+          _filmItem('功夫足球', '香港剧', '2004'),
+          _filmItem('功夫英雄$page', '动作片', ''),
+          if (page == 3) _filmItem('功夫2004', '动作片', '2004'),
+        ],
+      };
+    });
+    expect(pages, [1, 2, 3]);
+    expect(lines.single.available, isTrue);
+    expect(probes, isNotEmpty);
+  });
+
   for (final (number, local, titles, expected)
       in <(int, int?, List<String>, int?)>[
         (27, null, ['第1集', '第2集'], null),
@@ -223,6 +962,61 @@ void main() {
     },
   );
 
+  for (final nextHost in ['regular', 'dbokutv', 'bfvvs']) {
+    test(
+      'quick multi-route lookup considers a pending $nextHost sibling',
+      () async {
+        final hosts = ['bfvvs', nextHost, 'xluuss', 'fourth'];
+        var fourth = false;
+        final client = MockClient((request) async {
+          final uri = request.url;
+          if (uri.host == 'api.example.com') {
+            return http.Response(
+              jsonEncode({
+                'list': [
+                  {
+                    'vod_name': _subject.title,
+                    'vod_play_from': ['a', 'b', 'c', 'd'].join(r'$$$'),
+                    'vod_play_url': [
+                      for (final (i, host) in hosts.indexed)
+                        '第2集\$https://test.$host.test/$i.m3u8',
+                    ].join(r'$$$'),
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (uri.path == '/3.m3u8') fourth = true;
+          if (uri.path == '/1.m3u8') {
+            await Future<void>.delayed(const Duration(milliseconds: 60));
+          }
+          return uri.path.endsWith('.m3u8')
+              ? _playableHls()
+              : _playableSegment();
+        });
+        final resolver = RulePlaybackResolver(client: client);
+        addTearDown(resolver.clearCaches);
+        final lines = await resolver
+            .resolveRule(
+              rule: _jsonApiRule,
+              subject: _subject,
+              episode: _episode,
+              verifyPlayable: false,
+            )
+            .timeout(const Duration(milliseconds: 920));
+        expect(lines.single.available, isTrue);
+        // All three of the starting routes can be manual-only. In that
+        // case a regular fourth route must not be hidden from quick play.
+        final needAnother = nextHost == 'bfvvs';
+        final expected = needAnother ? 'fourth' : nextHost;
+        expect(Uri.parse(lines.single.url!).host, 'test.$expected.test');
+        expect(fourth, needAnother);
+      },
+    );
+  }
+
   test(
     'TVBox JSON API resolves the requested episode into a playable line',
     () async {
@@ -274,14 +1068,17 @@ http.Response _playableHls() => http.Response(
   headers: {'content-type': 'application/vnd.apple.mpegurl'},
 );
 
-http.Response _playableSegment() {
+http.Response _playableSegment([int? total]) {
   final bytes = List<int>.filled(188 * 2, 0);
   bytes[0] = 0x47;
   bytes[188] = 0x47;
   return http.Response.bytes(
     bytes,
     206,
-    headers: {'content-type': 'video/mp2t'},
+    headers: {
+      'content-type': 'video/mp2t',
+      if (total != null) 'content-range': 'bytes 0-${bytes.length - 1}/$total',
+    },
   );
 }
 
@@ -338,3 +1135,46 @@ const _episode = AnimeEpisode(
   duration: '24:00',
   description: '第二集',
 );
+
+Map<String, String> _filmItem(String title, String type, String year) => {
+  'vod_name': title,
+  'type_name': type,
+  'vod_year': year,
+  'vod_play_url': r'正片$https://cdn.example.com/movie.m3u8',
+};
+
+Future<List<PlaybackLine>> _resolveFilm(
+  List<String> probes,
+  Map<String, Object> Function(int page) catalog,
+) {
+  final client = MockClient((request) async {
+    if (request.url.host == 'cdn.example.com') {
+      probes.add(request.url.path);
+      return request.url.path.endsWith('.m3u8')
+          ? _playableHls()
+          : _playableSegment();
+    }
+    return http.Response(
+      jsonEncode(catalog(int.parse(request.url.queryParameters['pg'] ?? '1'))),
+      200,
+      headers: {'content-type': 'application/json; charset=utf-8'},
+    );
+  });
+  final film = AnimeSubject.fromJson({
+    ..._subject.toJson(),
+    'title': '功夫',
+    'originalTitle': '功夫',
+    'platform': '电影',
+    'source': 'tmdb:movie:9470',
+    'date': '2004-02-10',
+    'totalEpisodes': 1,
+  });
+  return RulePlaybackResolver(client: client).resolveRule(
+    rule: _jsonApiRule.copyWith(
+      contentType: RuleContentType.movie,
+      rawConfig: const {'searchAction': 'detail'},
+    ),
+    subject: film,
+    episode: AnimeEpisode.fromJson({..._episode.toJson(), 'number': 1}),
+  );
+}

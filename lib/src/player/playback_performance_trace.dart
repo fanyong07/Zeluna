@@ -75,6 +75,9 @@ class PlaybackPerformanceTrace {
   late final DateTime _startedAt;
   DateTime? _bufferingStartedAt;
   var _eventCount = 0;
+  int _mediaFailures = 0;
+  int _repeatedFailures = 0;
+  (String, int?, bool)? _lastFailure;
   final List<Map<String, Object?>> _events = [];
 
   /// User-initiated local export only. Reuse the same redaction for live traces
@@ -82,11 +85,40 @@ class PlaybackPerformanceTrace {
   String diagnosticReport({Map<String, Object?> summary = const {}}) =>
       const JsonEncoder.withIndent('  ').convert({
         'schema': 1,
+        if (_mediaFailures > 0) 'media_failures': _mediaFailures,
         'summary': _safeFields(summary),
         'events': _events,
       });
 
   void record(String event, {Map<String, Object?> fields = const {}}) {
+    if (!enabled || _eventCount >= maxEvents) return;
+    if (event == 'line_open_requested') _lastFailure = null;
+    if (event == 'media_request_failed') {
+      // A demuxer may try many segments during a single interruption. Keep
+      // the first two, powers of two, and every change of failure category.
+      // Never let repeated warnings consume the entire recovery trace.
+      final reason = fields['reason_code'];
+      final status = fields['http_status'];
+      final key = (
+        const {
+              'http',
+              'timeout',
+              'tls',
+              'connection',
+              'policy',
+              'manifest',
+            }.contains(reason)
+            ? reason as String
+            : 'unknown',
+        status is int ? status : null,
+        fields['resource_type'] == 'manifest',
+      );
+      _mediaFailures++;
+      _repeatedFailures = key == _lastFailure ? _repeatedFailures + 1 : 1;
+      _lastFailure = key;
+      if ((_repeatedFailures & (_repeatedFailures - 1)) != 0) return;
+      fields = {...fields, 'media_failures': _mediaFailures};
+    }
     final now = _clock();
     _emit(event, now, fields);
   }

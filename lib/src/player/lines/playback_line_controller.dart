@@ -1,4 +1,8 @@
+import 'dart:async';
+
+import '../../core/identity/stable_identity.dart';
 import '../../domain/anime_models.dart';
+import '../../playback/local_route_ranker.dart';
 import '../../playback/playback_request_identity.dart';
 import '../playback_line_display.dart';
 
@@ -9,18 +13,90 @@ final class PlaybackLineController {
   // Refreshes can remove a provider and offer the same request under a new id.
   // These snapshots never leave the current episode's in-memory controller.
   final Map<String, PlaybackLine> _rejectedRequests = {};
+  // Do not bounce straight back to the film the viewer just rejected if
+  // their replacement fails. This does not mark a working route as broken.
+  final Set<String> _reportedMedia = {};
+  Timer? _startupWait;
+  void Function()? _pendingStartup;
   Duration? _retryLastPosition;
   Duration _retryProgress = Duration.zero;
-  String? preferredProviderId;
+  String? _preferredProviderId;
+  String? _preferredMirror;
+  String? get preferredProviderId => _preferredProviderId;
+  set preferredProviderId(String? id) {
+    if (id == null || id != _preferredProviderId) _preferredMirror = null;
+    _preferredProviderId = id;
+  }
+
+  void rememberDecodedLine(PlaybackLine line) {
+    preferredProviderId = LocalRouteRanker.instance.avoidForAutoplay(line)
+        ? null
+        : line.providerId;
+    // A provider may aggregate dozens of different encodes. Keep the
+    // successful tag only in this player session, never the media URL.
+    _preferredMirror = preferredProviderId == null
+        ? null
+        : LocalRouteRanker.mirrorTag(line);
+  }
+
   bool _disposed = false;
 
   bool get isDisposed => _disposed;
 
   void clearFailures() {
+    cancelRiskyStartup();
     failedLineIds.clear();
     failureCounts.clear();
     _rejectedRequests.clear();
+    _reportedMedia.clear();
     _retryLastPosition = null;
+  }
+
+  // Only for cold expanded discovery. Publish the inventory immediately,
+  // but give peers the same bounded chance as in the quick lookup. A later
+  // snapshot can improve the candidate without extending the deadline.
+  bool deferRiskyStartup(PlaybackLine line, void Function() onReady) {
+    if (_disposed || !LocalRouteRanker.instance.hasAdRisk(line)) {
+      cancelRiskyStartup();
+      return false;
+    }
+    _pendingStartup = onReady;
+    _startupWait ??= Timer(
+      LocalRouteRanker.alternativeWait,
+      finishRiskyStartup,
+    );
+    return true;
+  }
+
+  void finishRiskyStartup() {
+    final ready = _pendingStartup;
+    cancelRiskyStartup();
+    if (!_disposed) ready?.call();
+  }
+
+  void cancelRiskyStartup() {
+    _startupWait?.cancel();
+    _startupWait = null;
+    _pendingStartup = null;
+  }
+
+  void reportAd(PlaybackLine line) {
+    LocalRouteRanker.instance.markLineAsAd(line);
+    _reportedMedia.add('id:${line.id}');
+    final url = line.url?.trim();
+    if (url != null && url.isNotEmpty) {
+      _reportedMedia.add('url:${stableDigest(url)}');
+    }
+    if (preferredProviderId == line.providerId) preferredProviderId = null;
+  }
+
+  bool _wasReported(PlaybackLine line) {
+    if (_reportedMedia.isEmpty) return false;
+    if (_reportedMedia.contains('id:${line.id}')) return true;
+    final url = line.url?.trim();
+    return url != null &&
+        url.isNotEmpty &&
+        _reportedMedia.contains('url:${stableDigest(url)}');
   }
 
   void clearFailure(String lineId) {
@@ -70,25 +146,60 @@ final class PlaybackLineController {
   }
 
   PlaybackLine? preferredPlayableLine(List<PlaybackLine> lines) {
-    if (lines.isEmpty) return null;
-    final preferred = preferredProviderId;
-    if (preferred != null) {
-      for (final line in lines) {
-        if (line.providerId == preferred && !failedLineIds.contains(line.id)) {
+    final ranker = LocalRouteRanker.instance;
+    PlaybackLine? first;
+    PlaybackLine? sameProvider;
+    for (final line in ranker.fallbacksLast(lines)) {
+      if (failedLineIds.contains(line.id) ||
+          _wasReported(line) ||
+          ranker.manualOnly(line)) {
+        continue;
+      }
+      first ??= line;
+      if (line.providerId == preferredProviderId &&
+          !ranker.avoidForAutoplay(line)) {
+        if (_preferredMirror == null ||
+            LocalRouteRanker.mirrorTag(line) == _preferredMirror) {
           return line;
         }
+        sameProvider ??= line;
       }
     }
-    for (final line in lines) {
-      if (!failedLineIds.contains(line.id)) return line;
-    }
-    return null;
+    return sameProvider ?? first;
   }
+
+  // A limited backup must not shorten the waiting window of a healthy open.
+  bool canInterruptFor(PlaybackLine? backup) =>
+      backup != null &&
+      backup.clientVerified &&
+      playbackLineCanStartImmediately(backup) &&
+      !LocalRouteRanker.instance.avoidForAutoplay(backup);
+
+  // A duration mismatch is evidence of a different edit, not a safe seek
+  // offset. Never rescale the viewer's time using the ratio of durations.
+  static int _editRank(double? seconds, PlaybackLine candidate) {
+    final other = candidate.vodSeconds;
+    if (seconds == null || !seconds.isFinite || seconds < 600) return 0;
+    if (candidate.isLive || other == null || !other.isFinite || other <= 0) {
+      return 1;
+    }
+    final delta = (seconds - other).abs();
+    if (delta <= 15) return 0;
+    return delta >= 90 && delta >= seconds * 0.03 ? 2 : 1;
+  }
+
+  static bool differentEdit(Duration duration, PlaybackLine candidate) =>
+      _editRank(duration.inMilliseconds / 1000, candidate) == 2;
 
   PlaybackLine? nextPlayableLine({
     required PlaybackLine? currentLine,
     required List<PlaybackLine> lines,
+    Duration currentDuration = Duration.zero,
+    bool excludeAds = false,
   }) {
+    final seconds = currentDuration > Duration.zero
+        ? currentDuration.inMilliseconds / 1000
+        : currentLine?.vodSeconds;
     final blocked = [
       ?currentLine,
       ..._rejectedRequests.values,
@@ -104,17 +215,29 @@ final class PlaybackLineController {
     );
     // Source order is retained within each group. A backup already checked on
     // this network should not wait behind stale server-only candidates.
-    PlaybackLine? fallback;
-    PlaybackLine? ready;
+    final ranker = LocalRouteRanker.instance;
+    PlaybackLine? best;
+    int? bestRank;
     for (final line in candidates) {
-      fallback ??= line;
-      if (!playbackLineCanStartImmediately(line)) continue;
-      if (line.clientVerified) return line;
-      ready ??= line;
+      if (_wasReported(line) || ranker.manualOnly(line)) continue;
+      final risk = ranker.adRisk(line);
+      if (excludeAds && risk != RouteAdRisk.unknown) continue;
+      final ready = playbackLineCanStartImmediately(line);
+      // Prefer fresh backups, then rechecks. A site promotion stays last even
+      // when an ordinary backup needs to be re-verified.
+      final rank =
+          risk.index * 32 +
+          (ready ? 0 : 16) +
+          _editRank(seconds, line) * 4 +
+          (ranker.needsStartupReserve(line) ? 2 : 0) +
+          (line.clientVerified ? 0 : 1);
+      if (rank == 0) return line;
+      if (bestRank == null || rank < bestRank) {
+        bestRank = rank;
+        best = line;
+      }
     }
-    // A fresh server result can start now; only recheck a stale route when
-    // there is no immediately usable alternative.
-    return ready ?? fallback;
+    return best;
   }
 
   List<PlaybackLine> preserveLoadedLineIfProbeDisagrees({

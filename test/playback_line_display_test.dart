@@ -7,6 +7,36 @@ import 'package:anime/src/player/playback_line_display.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('verification is bound to the media request, not just its URL', () {
+    final first = _line(
+      'm',
+      clientVerified: true,
+      headers: const {'Referer': 'https://old.example/'},
+    );
+    final next = _line(
+      'm',
+      requiresClientProbe: true,
+      headers: const {'Referer': 'https://new.example/'},
+    );
+    final merged = preservePlaybackLineProbeMetadata(
+      previous: first,
+      incoming: next,
+    );
+    expect(merged.clientVerified, isFalse);
+    expect(merged.requiresClientProbe, isTrue);
+    expect(playbackLineCanStartImmediately(merged), isFalse);
+  });
+
+  test('a successful fresh probe can replace a failed recheck', () {
+    final failed = _line('m', available: false, clientVerified: true);
+    final checked = _line('m', available: true, clientVerified: true);
+    final result = preservePlaybackLineProbeMetadata(
+      previous: failed,
+      incoming: checked,
+    );
+    expect(playbackLineCanStartImmediately(result), isTrue);
+  });
+
   test('audio timestamps alone never confirm a native video frame', () {
     expect(
       nativePlaybackHasFirstFrame(
@@ -1092,6 +1122,9 @@ void main() {
     );
     expect(recover(), isTrue);
     expect(recover(stallMs: 2999), isFalse);
+    expect(recover(stallMs: 11999, buffering: false, aheadMs: 45000), isFalse);
+    expect(recover(stallMs: 12000, buffering: false, aheadMs: 45000), isTrue);
+    expect(recover(stallMs: 12000, foreground: false, aheadMs: 45000), isFalse);
     expect(recover(ready: false), isFalse);
     expect(recover(buffering: false), isFalse);
     expect(recover(aheadMs: 1500), isFalse);

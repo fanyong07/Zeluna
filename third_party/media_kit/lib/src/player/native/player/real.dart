@@ -1264,6 +1264,9 @@ class NativePlayer extends PlatformPlayer {
     if (waitForInitialization) {
       await waitForPlayerInitialization;
       await waitForVideoControllerInitializationIfAttached;
+      if (disposed) {
+        throw AssertionError('[Player] has been disposed');
+      }
     }
 
     final name = property.toNativeUtf8();
@@ -1295,19 +1298,29 @@ class NativePlayer extends PlatformPlayer {
     if (waitForInitialization) {
       await waitForPlayerInitialization;
       await waitForVideoControllerInitializationIfAttached;
+      if (disposed) {
+        throw AssertionError('[Player] has been disposed');
+      }
     }
 
-    final name = property.toNativeUtf8();
-    final value = mpv.mpv_get_property_string(ctx, name.cast());
-    if (value != nullptr) {
-      final result = value.cast<Utf8>().toDartString();
+    return _propertyString(property) ?? '';
+  }
+
+  // The caller owns the name even when mpv has no value. This is common for
+  // video-pts during buffering and path during a superseded on_load hook.
+  String? _propertyString(String property) {
+    final name = property.toNativeUtf8(allocator: calloc);
+    try {
+      final value = mpv.mpv_get_property_string(ctx, name.cast());
+      if (value == nullptr) return null;
+      try {
+        return value.cast<Utf8>().toDartString();
+      } finally {
+        mpv.mpv_free(value.cast());
+      }
+    } finally {
       calloc.free(name);
-      mpv.mpv_free(value.cast());
-
-      return result;
     }
-
-    return "";
   }
 
   /// Observes property for the internal libmpv instance of this [Player].
@@ -2168,13 +2181,9 @@ class NativePlayer extends PlatformPlayer {
         // --------------------------------------------------
         // Handle HTTP headers specified in the [Media].
         try {
-          final name = 'path'.toNativeUtf8();
-          final uri = mpv.mpv_get_property_string(
-            ctx,
-            name.cast(),
-          );
+          final uri = _propertyString('path');
           // Get the headers for current [Media] by looking up [uri] in the [HashMap].
-          final headers = Media(uri.cast<Utf8>().toDartString()).httpHeaders;
+          final headers = uri == null || uri.isEmpty ? null : Media(uri).httpHeaders;
           if (headers != null) {
             final property = 'http-header-fields'.toNativeUtf8();
             // Allocate & fill the [mpv_node] with the headers.
@@ -2209,8 +2218,6 @@ class NativePlayer extends PlatformPlayer {
             calloc.free(value.ref.u.list);
             calloc.free(value);
           }
-          mpv.mpv_free(uri.cast());
-          calloc.free(name);
         } catch (exception, stacktrace) {
           print(exception);
           print(stacktrace);

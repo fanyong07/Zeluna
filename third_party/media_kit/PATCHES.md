@@ -184,3 +184,12 @@ and `integration_test/native_frame_probe_stability_test.dart` on supported
 native QA targets. The Android rendered-output fixture uses the same generated
 H.264 setup as `native_playback_validation_test.dart`. An x86 emulator does
 not establish stability of ARM hardware decoding or a particular phone GPU.
+
+## Property reads during online playback
+
+`player/real.dart` releases the temporary property name on a missing value
+and frees the returned mpv string even when UTF-8 decoding fails. The load
+hook tolerates a missing path while a file is being replaced. Property reads
+and writes recheck disposal after awaiting initialization. Exercise these
+paths with the Windows live switching and continuity tests, including a
+backward change while an episode is still opening.

@@ -305,6 +305,9 @@ List<AnimeEpisode> inferSeasonEpisodeNumbers(List<AnimeEpisode> episodes) {
 abstract final class PlaybackStartupProfile {
   static const unknown = 'unknown';
   static const hls = 'hls';
+  // Measured on the first VOD segment. The declared variant bandwidth can
+  // be a placeholder shared by very different encodes.
+  static const hlsLargeOpening = 'hls_large_opening';
   static const mp4FastStart = 'mp4_faststart';
   static const mp4TailMoov = 'mp4_tail_moov';
 }
@@ -357,6 +360,9 @@ class PlaybackLine {
     this.serverVerified = false,
     this.requiresClientProbe = false,
     this.clientVerified = false,
+    this.captionAdRisk = false,
+    this.vodSeconds,
+    this.catalogRuntime = '',
     this.startupProfile = PlaybackStartupProfile.unknown,
     this.cacheState = 'unknown',
     this.sourceErrorCategory = '',
@@ -407,6 +413,18 @@ class PlaybackLine {
   final bool serverVerified;
   final bool requiresClientProbe;
   final bool clientVerified;
+
+  /// The actual media response or verified HLS segment came from a known
+  /// subtitle-ad origin. Keep only this local signal, never the segment URL.
+  final bool captionAdRisk;
+
+  /// Duration measured from a finite media playlist or a file, never a
+  /// catalogue estimate. Different cuts can have the same episode number.
+  final double? vodSeconds;
+
+  /// Episode metadata from the catalogue, not a media host or a size guess.
+  /// Only used when verifying whether a complete VOD is long enough.
+  final String catalogRuntime;
 
   /// Describes whether a verified media container can reach its first frame
   /// without an extra seek. MP4 files with `moov` after `mdat` remain usable

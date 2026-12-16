@@ -296,6 +296,47 @@ void main() {
   });
 
   test(
+    'a backend VOD clip is rejected independently of the cached media probe',
+    () async {
+      var rootReads = 0;
+      final resolver = RulePlaybackResolver(
+        client: MockClient((r) async {
+          if (r.url.path.endsWith('.m3u8')) {
+            rootReads++;
+            return http.Response(
+              '#EXTM3U\n#EXT-X-TARGETDURATION:10\n'
+              '${List.generate(15, (i) => "#EXTINF:10,\n$i.ts\n").join()}#EXT-X-ENDLIST\n',
+              200,
+              headers: {'content-type': 'application/vnd.apple.mpegurl'},
+            );
+          }
+          return http.Response.bytes(
+            _mpegTsSample(),
+            206,
+            headers: {'content-type': 'video/mp2t'},
+          );
+        }),
+      );
+      const url = 'https://cdn.example.com/candidate.m3u8';
+      final removed = await resolver.verifyPlaybackLine(
+        line: _networkLine(url, catalogRuntime: '00:24:00'),
+        enrichMetadata: false,
+      );
+      expect(removed.available, isFalse);
+      expect(removed.url, isNull);
+      expect(removed.clientVerified, isFalse);
+      expect(removed.sourceErrorCategory, 'incomplete_episode');
+      final valid = await resolver.verifyPlaybackLine(
+        line: _networkLine(url, catalogRuntime: '00:02:30'),
+        enrichMetadata: false,
+      );
+      expect(valid.available, isTrue);
+      expect(valid.catalogRuntime, '00:02:30');
+      expect(rootReads, 1);
+    },
+  );
+
+  test(
     'known HLS playlist is fetched once while key and segment are still checked',
     () async {
       final calls = <String>[];
@@ -1641,9 +1682,11 @@ void main() {
   test(
     'HLS master exposes highest resolution and estimated VOD size',
     () async {
+      final paths = <String>[];
       final line = await _resolveSinglePlayableLine(
         'https://cdn.example.com/master.m3u8',
         probe: (request) {
+          paths.add(request.url.path);
           switch (request.url.path) {
             case '/master.m3u8':
               return http.Response(
@@ -1698,6 +1741,7 @@ segment-2.ts
       expect(line.sizeEstimated, isTrue);
       expect(line.sizeBytes, 10000000);
       expect(line.sizeLabel, '约 9.5 MB');
+      expect(paths, ['/master.m3u8', '/1080/index.m3u8', '/1080/segment-1.ts']);
     },
   );
 
@@ -1975,6 +2019,7 @@ segment-2.ts
   });
 
   test('HLS media playlist estimates size from one segment', () async {
+    var reads = 0;
     final line = await _resolveSinglePlayableLine(
       'https://cdn.example.com/media.m3u8',
       probe: (request) {
@@ -1994,6 +2039,7 @@ segment-2.ts
           );
         }
         expect(request.url.path, '/segment-1.ts');
+        reads++;
         return http.Response.bytes(
           _mpegTsSample(),
           206,
@@ -2011,6 +2057,7 @@ segment-2.ts
     expect(line.sizeEstimated, isTrue);
     expect(line.sizeBytes, 10 * 1024 * 1024);
     expect(line.sizeLabel, '约 10.0 MB');
+    expect(reads, 1);
   });
 
   test(
@@ -3422,8 +3469,10 @@ Future<PlaybackLine> _resolveSinglePlayableLine(
 PlaybackLine _networkLine(
   String url, {
   String startupProfile = PlaybackStartupProfile.unknown,
+  String catalogRuntime = '',
 }) => PlaybackLine(
   id: 'probe-line',
+  catalogRuntime: catalogRuntime,
   episodeId: 1,
   providerId: 'probe',
   providerName: 'Probe',

@@ -14,7 +14,15 @@ PlaybackLine _line({
   required String url,
   String providerId = 'maccms:test',
   String providerName = '测试源',
+  String sourceName = '',
   bool available = true,
+  bool clientVerified = true,
+  bool serverVerified = false,
+  String startupProfile = PlaybackStartupProfile.unknown,
+  String format = 'HLS',
+  int? sizeBytes,
+  bool sizeEstimated = false,
+  bool isLive = false,
   Duration? latency,
   Map<String, String> headers = const {},
 }) {
@@ -23,19 +31,327 @@ PlaybackLine _line({
     episodeId: 1,
     providerId: providerId,
     providerName: providerName,
+    sourceName: sourceName,
     title: id,
     quality: '1080P',
     url: url,
     available: available,
-    clientVerified: available,
+    clientVerified: available && clientVerified,
+    serverVerified: serverVerified,
+    startupProfile: startupProfile,
     latency: latency,
     headers: headers,
-    format: 'HLS',
+    format: format,
+    sizeBytes: sizeBytes,
+    sizeEstimated: sizeEstimated,
+    isLive: isLive,
   );
 }
 
 void main() {
   tearDown(() => LocalRouteRanker.instance.resetForTesting());
+
+  test('a fresh gateway probe covers stale aliases of that video only', () {
+    var now = DateTime(2026, 12, 16);
+    final ranker = LocalRouteRanker(now: () => now);
+    final alias = _line(
+      id: 'old',
+      url: 'https://gateway.test/api/v3/playlist/one',
+    );
+    final other = _line(
+      id: 'other',
+      url: 'https://gateway.test/api/v3/playlist/two',
+    );
+    expect(ranker.manualOnly(alias), isFalse);
+    final uri = Uri.parse(alias.url!);
+    ranker.recordCaptionProbe(uri, captioned: true);
+    expect(ranker.manualOnly(alias), isTrue);
+    expect(ranker.isAdDemoted(alias), isFalse);
+    expect(ranker.hasAdRisk(other), isFalse);
+    ranker.recordCaptionProbe(uri, captioned: false);
+    expect(ranker.manualOnly(alias), isFalse);
+    ranker.recordCaptionProbe(uri, captioned: true);
+    now = now.add(const Duration(minutes: 3));
+    expect(ranker.manualOnly(alias), isFalse);
+    ranker.markLineAsAd(alias);
+    ranker.recordCaptionProbe(uri, captioned: false);
+    expect(ranker.adRisk(alias), RouteAdRisk.reported);
+  });
+
+  test('slow large MP4s yield to regular starts but still beat captions', () {
+    final ranker = LocalRouteRanker.instance;
+    PlaybackLine movie({
+      int ms = 1943,
+      int mib = 365,
+      bool live = false,
+      bool verified = true,
+      bool estimated = false,
+    }) => _line(
+      id: 'hd',
+      url: 'https://media.test/show.mp4',
+      providerName: 'giriGiriLove',
+      format: 'MP4',
+      startupProfile: PlaybackStartupProfile.mp4FastStart,
+      sizeBytes: mib * 1024 * 1024,
+      sizeEstimated: estimated,
+      latency: Duration(milliseconds: ms),
+      isLive: live,
+      clientVerified: verified,
+      serverVerified: !verified,
+    );
+    final delayed = movie();
+    expect(ranker.needsStartupReserve(movie(ms: 2222, mib: 221)), isTrue);
+    final hls = _line(id: 'hls', url: 'https://two.test/vod.m3u8');
+    final ad = _line(id: 'ad', url: 'https://test.bfvvs.example/vod.m3u8');
+    expect(rankPlaybackLinesForStartup([ad, delayed, hls]), [hls, delayed, ad]);
+    expect(ranker.hasAdRisk(delayed), isFalse);
+    expect(ranker.recentlyInterrupted(delayed), isFalse);
+    for (final line in [
+      movie(ms: 460),
+      movie(mib: 72),
+      movie(estimated: true),
+      movie(live: true),
+      movie(verified: false),
+    ]) {
+      expect(ranker.needsStartupReserve(line), isFalse);
+    }
+  });
+
+  test('a large VOD start stays ahead of ads and retains manual access', () {
+    final ranker = LocalRouteRanker.instance;
+    final expensive = _line(
+      id: 'high',
+      url: 'https://one.test/large.m3u8',
+      startupProfile: PlaybackStartupProfile.hlsLargeOpening,
+    );
+    final normal = _line(id: 'regular', url: 'https://two.test/vod.m3u8');
+    final ad = _line(id: 'ad', url: 'https://test.xluuss.example/vod.m3u8');
+    expect(ranker.avoidForAutoplay(expensive), isTrue);
+    expect(ranker.hasAdRisk(expensive), isFalse);
+    expect(ranker.recentlyInterrupted(expensive), isFalse);
+    expect(ranker.fallbacksLast([ad, expensive, normal]), [
+      normal,
+      expensive,
+      ad,
+    ]);
+    expect(rankPlaybackLinesForStartup([ad, expensive, normal]), [
+      normal,
+      expensive,
+      ad,
+    ]);
+  });
+
+  test('playback interruptions expire and cannot become ad reports', () {
+    var now = DateTime.utc(2026, 12, 15);
+    final ranker = LocalRouteRanker(now: () => now);
+    PlaybackLine route(String name) => _line(
+      id: name,
+      providerId: 'crawler.kazumi',
+      providerName: name,
+      url: 'https://gateway.example/api/v3/playlist/$name',
+    );
+    final stopped = route('A');
+    final healthy = route('B');
+    final ad = route('C');
+    ranker.markLineAsAd(ad);
+    ranker.recordInterruption(stopped);
+    expect(ranker.hasAdRisk(stopped), isFalse);
+    expect(ranker.avoidForAutoplay(stopped), isTrue);
+    expect(ranker.fallbacksLast([ad, stopped, healthy]), [
+      healthy,
+      stopped,
+      ad,
+    ]);
+    now = now.add(const Duration(minutes: 5));
+    expect(ranker.avoidForAutoplay(stopped), isFalse);
+    expect(ranker.avoidForAutoplay(ad), isTrue);
+    expect(ranker.fallbacksLast([stopped, healthy]), [stopped, healthy]);
+  });
+
+  test(
+    'ad feedback distinguishes mirrors behind one server and aggregator',
+    () {
+      final ranker = LocalRouteRanker.instance;
+      PlaybackLine route(String id, String site) => _line(
+        id: id,
+        providerId: 'crawler.animeko',
+        providerName: site,
+        url: 'https://shared.example/api/v3/playlist/$id',
+      );
+      final reported = route('old', 'site A');
+      ranker.markLineAsAd(reported);
+      expect(ranker.isAdDemoted(route('new', 'site A')), isTrue);
+      expect(ranker.isAdDemoted(route('other', 'site B')), isFalse);
+      expect(
+        ranker.isAdDemoted(
+          _line(
+            id: 'distinct',
+            url: 'https://shared.example/api/v3/playlist/distinct',
+          ),
+        ),
+        isFalse,
+      );
+    },
+  );
+
+  test('AniCh labels isolate reports and interruptions on shared delivery', () {
+    final ranker = LocalRouteRanker();
+    PlaybackLine mirror(String tag, int episode) => _line(
+      id: '$tag-$episode',
+      providerId: 'crawler.anich',
+      providerName: 'AniCh',
+      sourceName: tag,
+      url: 'https://shared.example/$tag/$episode.m3u8',
+    );
+    final first = mirror('hb-10', 1);
+    final other = mirror('jk-18', 1);
+    ranker.recordInterruption(first);
+    expect(ranker.recentlyInterrupted(other), isFalse);
+    ranker.markLineAsAd(first);
+    expect(ranker.manualOnly(mirror('hb-10', 2)), isTrue);
+    expect(ranker.manualOnly(other), isFalse);
+    expect(ranker.preferredProvider('crawler.anich'), 'crawler.anich');
+    expect(ranker.cleanlinessTierOf(other), RouteCleanlinessTier.cleanable);
+  });
+
+  test('a sampled ad CDN does not become clean under an anime label', () {
+    final ranker = LocalRouteRanker.instance;
+    final ad = _line(
+      id: 'ad',
+      providerId: 'crawler.animeko',
+      providerName: '动漫',
+      url: 'https://vod.bfvvs.example/video.m3u8',
+    );
+    final other = _line(
+      id: 'other',
+      clientVerified: false,
+      serverVerified: true,
+      url: 'https://another.example/video.m3u8',
+    );
+    final unavailable = _line(
+      id: 'unavailable',
+      available: false,
+      url: 'https://slow.example/video.m3u8',
+    );
+    expect(ranker.cleanlinessTierOf(ad), RouteCleanlinessTier.adHeavy);
+    expect(rankPlaybackLinesForStartup([ad, unavailable, other]), [
+      other,
+      ad,
+      unavailable,
+    ]);
+    expect(
+      ranker.isAdDemoted(ad),
+      isFalse,
+      reason: 'No manual feedback was made',
+    );
+  });
+
+  test('burned-in ad feeds are recognized only at their delivery domain', () {
+    final ranker = LocalRouteRanker.instance;
+    bool avoid(String host) => ranker.avoidForAutoplay(
+      _line(id: 'mirror', url: 'https://$host/bfvvs/ad.m3u8'),
+    );
+    for (final label in [
+      'bfvvs',
+      'bfikuncdn',
+      'ukubf3',
+      'gsuus',
+      'guoluche',
+      'xluuss',
+      'modujx11',
+      'subokk',
+      'hhuus',
+      'play-cdn2',
+      'play-cdn6',
+      'play-cdn8',
+      'yzzy5-play',
+      'jisuzyv',
+      'lz-cdn5',
+      'lzcdn2',
+      'maoyanplay',
+      'dzzybf2',
+      'dzzybf4',
+      'ffzy-plays',
+      'ffzy-play6',
+      'ffzy-online5',
+      'hdzyk-cdn',
+      'kuktxu',
+      'ryplay9',
+      'dbokutv',
+    ]) {
+      expect(avoid('v2.${label.toUpperCase()}.example.'), isTrue);
+      expect(avoid('$label.example'), isTrue);
+      expect(avoid('other-$label.example'), isFalse);
+      expect(avoid('$label.different.example'), isFalse);
+    }
+    expect(avoid('shared.example'), isFalse);
+  });
+
+  test('a faster gambling mirror cannot displace a less intrusive backup', () {
+    final ranker = LocalRouteRanker.instance;
+    PlaybackLine delivery(String label, int ms) => _line(
+      id: label,
+      providerId: label,
+      url: 'https://v.$label.example/index.m3u8',
+      latency: Duration(milliseconds: ms),
+    );
+    final reported = delivery('reported', 1);
+    final captions = delivery('bfvvs', 10);
+    final promo = delivery('dbokutv', 20);
+    final regular = delivery('ordinary', 200);
+    ranker.markLineAsAd(reported);
+    final original = [reported, captions, promo, regular];
+    final expected = [regular, promo, captions, reported];
+    expect(ranker.fallbacksLast(original), expected);
+    expect(rankPlaybackLinesForStartup(original), expected);
+    expect(ranker.adRisk(delivery('ryplay9', 1)), RouteAdRisk.promotion);
+    expect(ranker.adRisk(delivery('ryplay4', 1)), RouteAdRisk.unknown);
+    expect(ranker.adRisk(delivery('play-cdn8', 1)), RouteAdRisk.burnedIn);
+    expect(ranker.adRisk(delivery('play-cdn80', 1)), RouteAdRisk.unknown);
+    expect(ranker.adRisk(captions), RouteAdRisk.burnedIn);
+    expect(ranker.adRisk(reported), RouteAdRisk.reported);
+  });
+
+  test('decorated feed names guide scheduling, not ad badges', () {
+    for (final name in ['🎬iKun资源', '🎬360 资源', '速播资源', '🎬光速资源', '优质资源库']) {
+      expect(LocalRouteRanker.deprioritizeManagedFeed(name), isTrue);
+      final unknown = _line(
+        id: 'different',
+        providerName: name,
+        url: 'https://unrelated.example/video.m3u8',
+      );
+      expect(LocalRouteRanker.instance.hasAdRisk(unknown), isFalse);
+    }
+    expect(LocalRouteRanker.deprioritizeManagedFeed('其他360资源'), isFalse);
+    expect(
+      LocalRouteRanker.managedFeedTieBreak('🎬如意资源'),
+      lessThan(LocalRouteRanker.managedFeedTieBreak('暴风资源')),
+    );
+    expect(LocalRouteRanker.managedFeedTieBreak('未知资源'), 0);
+    expect(LocalRouteRanker.deprioritizeManagedFeed('🎬非凡资源'), isTrue);
+    expect(LocalRouteRanker.managedFeedTieBreak('其他如意资源'), 0);
+  });
+
+  test('a server playlist warning stays with its sampled feed', () {
+    final ranker = LocalRouteRanker.instance;
+    PlaybackLine server(String provider, String path) => _line(
+      id: provider,
+      providerId: provider,
+      providerName: 'HG资源',
+      url: 'https://shared.example/$path',
+      serverVerified: true,
+      clientVerified: false,
+    );
+    final risk = server('HG资源', 'api/v3/playlist/one');
+    final other = server('other', 'api/v3/playlist/two');
+    expect(ranker.hasAdRisk(risk), isTrue);
+    expect(ranker.hasAdRisk(server('魔都2', 'api/v3/playlist/three')), isTrue);
+    expect(ranker.isAdDemoted(risk), isFalse);
+    expect(ranker.hasAdRisk(other), isFalse);
+    expect(ranker.hasAdRisk(server('HG资源', 'regular.m3u8')), isFalse);
+    expect(ranker.fallbacksLast([risk, other]), [other, risk]);
+    expect(ranker.fallbacksLast([risk]), [risk]);
+  });
 
   test(
     'Hive reload retains EMA and ad reports until the original expiry',

@@ -173,11 +173,13 @@ final rulePlaybackResolverProvider = Provider<RulePlaybackResolver>((ref) {
   ref.onDispose(client.close);
   ref.onDispose(rulePublicClient.close);
   ref.onDispose(drpyPublicClient.close);
-  return RulePlaybackResolver(
+  final resolver = RulePlaybackResolver(
     client: client,
     rulePublicClient: rulePublicClient,
     drpyPublicClient: drpyPublicClient,
   );
+  ref.onDispose(resolver.clearCaches);
+  return resolver;
 });
 
 final zelunaBackendHttpClientProvider = Provider<http.Client>((ref) {
@@ -958,9 +960,9 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   }) {
     final rememberLine = state.value?.settings.rememberLine ?? true;
     if (!rememberLine) return null;
-    final preferred =
-        preferredProviderId ??
-        _playbackLineMemory.preferredProviderFor(subject);
+    final preferred = LocalRouteRanker.instance.preferredProvider(
+      preferredProviderId ?? _playbackLineMemory.preferredProviderFor(subject),
+    );
     return playbackDiscovery.prefetchedLineForEpisode(
       subject,
       episode,
@@ -984,7 +986,9 @@ class AnimeController extends AsyncNotifier<AnimeState> {
 
   String? rememberedPlaybackProvider(AnimeSubject subject) {
     if (!(state.value?.settings.rememberLine ?? true)) return null;
-    return _playbackLineMemory.preferredProviderFor(subject);
+    return LocalRouteRanker.instance.preferredProvider(
+      _playbackLineMemory.preferredProviderFor(subject),
+    );
   }
 
   Future<void> rememberPlaybackProvider({
@@ -992,7 +996,8 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     required PlaybackLine line,
     required int expectedAccountContextVersion,
   }) {
-    if (!(state.value?.settings.rememberLine ?? true)) {
+    if (!(state.value?.settings.rememberLine ?? true) ||
+        LocalRouteRanker.instance.avoidForAutoplay(line)) {
       return Future<void>.value();
     }
     return _playbackLineMemory.rememberSuccessfulProvider(

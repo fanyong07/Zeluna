@@ -48,7 +48,7 @@ List<T> matchingEpisodes<T>(
           (targetIsSpecial ? _specialNumberInLabel(title) : null) ??
           ruleNumber?.call(title),
   ];
-  final seasons = [for (final title in titles) _seasonInEpisodeLabel(title)];
+  final seasons = [for (final title in titles) seasonNumberInLabel(title)];
   final targetSeason = (episode.seasonNumber ?? 0) > 0
       ? episode.seasonNumber
       : null;
@@ -115,7 +115,8 @@ int? _specialNumberInLabel(String title) {
   return match == null ? null : int.tryParse(match[1] ?? '');
 }
 
-int? _seasonInEpisodeLabel(String title) {
+/// Explicit season labels can occur in a catalogue title or an episode label.
+int? seasonNumberInLabel(String title) {
   final ascii = _seasonAsciiLabel.firstMatch(title);
   if (ascii != null) {
     final parsed = int.tryParse(ascii[1] ?? ascii[2] ?? '');

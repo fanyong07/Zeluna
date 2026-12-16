@@ -4,6 +4,258 @@ import 'package:anime/src/player/lines/playback_recovery_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('an interrupted film prepares a single reserve near buffer drain', () {
+    final controller = PlaybackRecoveryController();
+    addTearDown(controller.dispose);
+    const end = Duration(milliseconds: 2115795);
+    // Windows long-play trace: the demuxer reached this point minutes
+    // before playback. Checking the backup that early would let it expire.
+    bool prepare(int ms, {bool active = false}) =>
+        controller.claimBackupRefresh(
+          position: Duration(milliseconds: ms),
+          buffer: end,
+          receivingMedia: active,
+        );
+    expect(prepare(2108000), isFalse);
+    controller.noteReadFailure();
+    for (final ms in [1843879, 1904087, 1964295, 2024462, 2084587]) {
+      expect(prepare(ms), isFalse);
+    }
+    expect(prepare(2108000, active: true), isFalse);
+    expect(prepare(2108000), isTrue);
+    controller.noteReadFailure();
+    expect(prepare(2114000), isFalse);
+    controller.resetNativeTimeline();
+    expect(prepare(2114000), isFalse);
+    controller.noteReadFailure();
+    expect(prepare(2114000), isTrue);
+  });
+
+  test('a seek cannot carry an old read failure to another scene', () {
+    final controller = PlaybackRecoveryController();
+    addTearDown(controller.dispose);
+    controller.noteReadFailure();
+    controller.expectNativeSeek(const Duration(seconds: 330));
+    expect(
+      controller.claimBackupRefresh(
+        position: const Duration(seconds: 331),
+        buffer: const Duration(seconds: 332),
+        receivingMedia: false,
+      ),
+      isFalse,
+    );
+  });
+
+  for (final verified in [false, true]) {
+    test(
+      'a growing cache keeps a partial download even with a spare: $verified',
+      () {
+        var now = DateTime.utc(2026, 12, 16);
+        final controller = PlaybackRecoveryController(now: () => now);
+        addTearDown(controller.dispose);
+        const pos = Duration(milliseconds: 60840);
+        controller.resetStallWatchdog(position: pos);
+        bool tick(int ahead) {
+          now = now.add(const Duration(seconds: 1));
+          return controller.shouldRecoverFromStall(
+            recoveryBlocked: false,
+            hasVerifiedBackup: verified,
+            appInForeground: true,
+            playing: true,
+            buffering: true,
+            loading: false,
+            playbackFailed: false,
+            position: pos,
+            duration: const Duration(minutes: 44),
+            buffer: pos + Duration(milliseconds: ahead),
+          );
+        }
+
+        expect(tick(120), isFalse);
+        expect(tick(120), isFalse);
+        expect(tick(200), isFalse);
+        expect(tick(320), isFalse);
+        expect(tick(600), isFalse);
+        expect(tick(600), isFalse);
+        expect(tick(600), isTrue);
+      },
+    );
+  }
+  for (final activeUntil in [0, 5, 20]) {
+    test('a starved player receives media for $activeUntil seconds', () {
+      var now = DateTime.utc(2026, 12, 16);
+      final controller = PlaybackRecoveryController(now: () => now);
+      addTearDown(controller.dispose);
+      const pos = Duration(milliseconds: 125263);
+      controller.resetStallWatchdog(position: pos);
+      final deadline = (activeUntil + 1).clamp(3, 12);
+      for (var second = 1; second <= deadline; second++) {
+        now = now.add(const Duration(seconds: 1));
+        expect(
+          controller.shouldRecoverFromStall(
+            recoveryBlocked: false,
+            hasVerifiedBackup: true,
+            receivingMedia: second <= activeUntil,
+            appInForeground: true,
+            playing: true,
+            buffering: true,
+            loading: false,
+            playbackFailed: false,
+            position: pos,
+            duration: const Duration(minutes: 107),
+            buffer: pos + const Duration(milliseconds: 120),
+          ),
+          second == deadline,
+        );
+      }
+    });
+  }
+  test('a filling public movie gets bounded time to reach mpv resume', () {
+    var now = DateTime.utc(2026, 12, 16);
+    final controller = PlaybackRecoveryController(now: () => now);
+    addTearDown(controller.dispose);
+    const pos = Duration(milliseconds: 12700);
+    controller.resetStallWatchdog(position: pos);
+    // One-second samples from Windows playback, followed by a slow tail
+    // to check that the grace period cannot renew itself indefinitely.
+    const samples = [
+      462,
+      700,
+      1001,
+      1251,
+      1486,
+      1585,
+      1710,
+      1827,
+      1835,
+      1998,
+      2044,
+      2168,
+      2268,
+      2368,
+      2468,
+      2568,
+      2668,
+      2768,
+    ];
+    for (final (index, ahead) in samples.indexed) {
+      now = now.add(const Duration(seconds: 1));
+      expect(
+        controller.shouldRecoverFromStall(
+          recoveryBlocked: false,
+          receivingMedia: true,
+          appInForeground: true,
+          playing: true,
+          buffering: true,
+          loading: false,
+          playbackFailed: false,
+          position: pos,
+          duration: const Duration(minutes: 100),
+          buffer: pos + Duration(milliseconds: ahead),
+        ),
+        index == samples.length - 1,
+        reason: 'buffered $ahead ms',
+      );
+    }
+  });
+
+  test('continuous cache growth cannot mask a frozen decoder', () {
+    var now = DateTime.utc(2026, 12, 16);
+    final controller = PlaybackRecoveryController(now: () => now);
+    addTearDown(controller.dispose);
+    const pos = Duration(seconds: 65);
+    controller.resetStallWatchdog(position: pos);
+    for (var second = 1; second <= 12; second++) {
+      now = now.add(const Duration(seconds: 1));
+      expect(
+        controller.shouldRecoverFromStall(
+          recoveryBlocked: false,
+          appInForeground: true,
+          playing: true,
+          buffering: true,
+          loading: false,
+          playbackFailed: false,
+          position: pos,
+          duration: const Duration(minutes: 44),
+          buffer: pos + Duration(milliseconds: second * 300),
+        ),
+        second == 12,
+      );
+    }
+  });
+
+  test(
+    'a stitched clip cannot overwrite ten minutes of programme progress',
+    () {
+      var time = DateTime.utc(2026, 12, 16);
+      final controller = PlaybackRecoveryController(now: () => time);
+      addTearDown(controller.dispose);
+      // Last observed programme clock and subsequent ticks from a public VOD
+      // that inserted a separate MPEG-TS timeline at 598.24 seconds.
+      const anchor = Duration(milliseconds: 596440);
+      controller.resetStallWatchdog(position: anchor);
+      bool accept(int ms) => controller.acceptNativePosition(
+        previous: anchor,
+        incoming: Duration(milliseconds: ms),
+      );
+      bool recover({bool blocked = false}) => controller.shouldRecoverFromStall(
+        recoveryBlocked: blocked,
+        appInForeground: true,
+        playing: true,
+        buffering: false,
+        loading: false,
+        playbackFailed: false,
+        position: anchor,
+        duration: const Duration(milliseconds: 2648600),
+        buffer: const Duration(milliseconds: 3814),
+      );
+      expect(accept(0), isFalse);
+      expect(recover(), isFalse);
+      // A lone out-of-order tick must not cause a restart.
+      expect(accept(596480), isTrue);
+      expect(accept(25500), isTrue);
+      expect(controller.hasTimelineReset, isFalse);
+      expect(accept(1480), isFalse);
+      time = time.add(const Duration(seconds: 3));
+      expect(accept(5000), isFalse);
+      expect(recover(blocked: true), isFalse);
+      expect(recover(), isFalse);
+      time = time.add(const Duration(seconds: 3));
+      expect(accept(8240), isFalse);
+      expect(recover(), isTrue);
+      expect(controller.hasTimelineReset, isTrue);
+      expect(recover(), isFalse);
+      controller.resetNativeTimeline();
+      expect(controller.hasTimelineReset, isFalse);
+      expect(accept(596000), isTrue);
+    },
+  );
+
+  test(
+    'intentional rewinds are accepted without authorising a later reset',
+    () {
+      var time = DateTime.utc(2026, 12, 16);
+      final controller = PlaybackRecoveryController(now: () => time);
+      addTearDown(controller.dispose);
+      const before = Duration(milliseconds: 596440);
+      const target = Duration(seconds: 10);
+      bool accept(Duration value) =>
+          controller.acceptNativePosition(previous: before, incoming: value);
+      controller.expectNativeSeek(target);
+      expect(accept(before), isTrue);
+      expect(accept(target + const Duration(milliseconds: 360)), isTrue);
+      expect(accept(Duration.zero), isFalse);
+      controller.expectNativeSeek(Duration.zero);
+      expect(accept(Duration.zero), isTrue);
+      controller.expectNativeSeek(target);
+      time = time.add(const Duration(seconds: 20));
+      expect(accept(target), isFalse);
+      controller.expectNativeSeek(target);
+      controller.resetNativeTimeline();
+      expect(accept(target), isFalse);
+    },
+  );
+
   for (final verified in [false, true]) {
     test(
       'short starvation bursts use an already verified spare: $verified',
@@ -206,6 +458,64 @@ void main() {
     expect(retryCallbacks, 1);
   });
 
+  test('an error burst shares one deadline and compares video time', () async {
+    final controller = PlaybackRecoveryController();
+    addTearDown(controller.dispose);
+    for (final advanced in [true, false, null]) {
+      var calls = 0;
+      final checked = Completer<bool?>();
+      expect(
+        controller.observeNativeError(
+          delay: Duration.zero,
+          readVideoTime: () async {
+            calls++;
+            if (advanced == null) throw UnsupportedError('no video time');
+            return Duration(seconds: advanced ? calls : 1);
+          },
+          onCheck: checked.complete,
+        ),
+        isTrue,
+      );
+      expect(
+        controller.observeNativeError(
+          delay: Duration.zero,
+          readVideoTime: () async => Duration.zero,
+          onCheck: (_) => fail('replaced first error'),
+        ),
+        isFalse,
+      );
+      expect(await checked.future, advanced);
+      expect(calls, 2);
+    }
+  });
+
+  test('retiring an open invalidates pending native video samples', () async {
+    final controller = PlaybackRecoveryController();
+    addTearDown(controller.dispose);
+    final last = Completer<Duration>();
+    final sampling = Completer<void>();
+    var calls = 0;
+    controller.observeNativeError(
+      delay: Duration.zero,
+      readVideoTime: () async {
+        if (++calls == 1) return Duration.zero;
+        sampling.complete();
+        return last.future;
+      },
+      onCheck: (_) => fail('late sample from another open'),
+    );
+    await sampling.future;
+    controller.cancelNativeErrorObservation();
+    final checked = Completer<bool?>();
+    controller.observeNativeError(
+      delay: Duration.zero,
+      readVideoTime: () async => const Duration(seconds: 10),
+      onCheck: checked.complete,
+    );
+    last.complete(const Duration(seconds: 1));
+    expect(await checked.future, isFalse);
+  });
+
   test('dispose cancels every recovery callback', () async {
     final controller = PlaybackRecoveryController();
     var callbacks = 0;
@@ -219,6 +529,11 @@ void main() {
     controller.scheduleCurrentLineRetry(
       const Duration(milliseconds: 5),
       () => callbacks++,
+    );
+    controller.observeNativeError(
+      delay: const Duration(milliseconds: 5),
+      readVideoTime: () async => Duration.zero,
+      onCheck: (_) => callbacks++,
     );
 
     controller.dispose();

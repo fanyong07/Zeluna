@@ -19,6 +19,7 @@ class RulePageRequestScope {
 
   final RulePlaybackCancellationToken? cancellationToken;
   final RulePlugin? rule;
+  final lookupTimer = Stopwatch()..start();
   final Set<String> _verifiedRedirectDomains = <String>{};
 
   Iterable<String> get verifiedRedirectDomains => _verifiedRedirectDomains;

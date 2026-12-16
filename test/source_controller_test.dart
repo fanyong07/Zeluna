@@ -15,6 +15,30 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  testWidgets('periodic managed refresh checks beyond the startup cache', (
+    tester,
+  ) async {
+    final repository = _RefreshTrackingRepository();
+    final controller = SourceController(
+      storage: _MemorySourceStorage(),
+      catalogRepository: const _EmptyCatalogRepository(),
+      sourceRuleBridge: const SourceRuleBridge(),
+      publishSnapshot: (_) {},
+      communitySubscriptions: repository,
+      resolveBootstrapEndpoint: () => 'https://api.zeluna.example',
+    );
+    addTearDown(controller.dispose);
+    await controller.loadForAccount(accountId: null, contextVersion: 1);
+    controller.startSubscriptionRefresh();
+    await tester.pump();
+    expect(repository.refresh, [false, false]);
+    await tester.pump(const Duration(hours: 1));
+    expect(repository.refresh, [false, false, true]);
+    await controller.loadForAccount(accountId: null, contextVersion: 2);
+    await tester.pump(const Duration(hours: 1));
+    expect(repository.refresh, [false, false, true, false]);
+  });
+
   test(
     'remote managed bootstrap installs once and preserves disable/uninstall choices per account',
     () async {
@@ -496,6 +520,21 @@ void main() {
     expect(controller.snapshot.rulePlugins.customRules, isEmpty);
     expect(storage.values['account.account-b.rulePlugins'], isNull);
   });
+}
+
+final class _RefreshTrackingRepository
+    extends BundledCommunitySubscriptionRepository {
+  final refresh = <bool>[];
+
+  @override
+  Future<BundledCommunitySubscriptionSeed> loadSeed({
+    String? backendBaseUrl,
+    http.Client? client,
+    bool forceRefresh = false,
+  }) async {
+    refresh.add(forceRefresh);
+    return const BundledCommunitySubscriptionSeed.empty();
+  }
 }
 
 class _MemorySourceStorage implements SourceStorage {

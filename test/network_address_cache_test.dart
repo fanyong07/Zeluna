@@ -8,6 +8,41 @@ import 'package:anime/src/core/network/network_security.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('DNS failures stay with the requesting error zone', () async {
+    final errors = <Object>[];
+    final outcomes = <bool>[];
+    var lookups = 0;
+    final gate = Completer<void>();
+    final cache = NetworkAddressCache(
+      lookup: (host) async {
+        lookups++;
+        await gate.future;
+        throw const SocketException('no address');
+      },
+    );
+    Future<void> caller() async {
+      try {
+        await cache.resolve('media.example');
+        outcomes.add(false);
+      } on SocketException {
+        outcomes.add(true);
+      }
+    }
+
+    final waiting = List.generate(
+      2,
+      (_) => runZonedGuarded(caller, (e, _) => errors.add(e))!,
+    );
+    expect(cache.pendingHosts, 2);
+    gate.complete();
+    await Future.wait(waiting).timeout(const Duration(seconds: 2));
+    expect(lookups, 2);
+    expect(outcomes, [true, true]);
+    expect(errors, isEmpty);
+    expect(cache.pendingHosts, 0);
+    expect(cache.cachedHosts, 0);
+  });
+
   test(
     'twenty concurrent clients share one DNS lookup and immutable answers',
     () async {

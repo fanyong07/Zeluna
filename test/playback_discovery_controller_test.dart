@@ -14,7 +14,53 @@ import 'package:http/testing.dart';
 
 void main() {
   test(
-    'single backup compares requests rather than URL labels alone',
+    'feedback overrides provider memory during discovery and after warmup',
+    () async {
+      final bad = _line('bad', provider: 'rule:latest', clientVerified: true);
+      final good = _line('good', provider: 'rule:other', clientVerified: true);
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            bad,
+            good,
+          ],
+        ),
+        activeVersion: () => 1,
+      );
+      addTearDown(controller.dispose);
+      addTearDown(LocalRouteRanker.instance.resetForTesting);
+      _load(controller, accountId: 'account-a', contextVersion: 1);
+      await controller.prefetchPlaybackForEpisode(
+        _subject,
+        _episode,
+        preferredProviderId: bad.providerId,
+      );
+      expect(
+        controller.prefetchedLineForEpisode(_subject, _episode)?.id,
+        bad.id,
+      );
+      LocalRouteRanker.instance.markLineAsAd(bad);
+      expect(
+        controller
+            .prefetchedLineForEpisode(
+              _subject,
+              _episode,
+              preferredProviderId: bad.providerId,
+            )
+            ?.id,
+        good.id,
+      );
+      final inventory = await controller.linesForEpisode(
+        _subject,
+        _episode,
+        preferredProviderId: bad.providerId,
+      );
+      expect(inventory.first.id, good.id);
+    },
+  );
+
+  test(
+    'single backup skips duplicate requests and checks lower risk media first',
     () async {
       final current = _line('main', clientVerified: true);
       final mirror = _line(
@@ -30,11 +76,19 @@ void main() {
         available: false,
         requiresClientProbe: true,
       );
+      final flagged = _line(
+        'flagged',
+        provider: 'HG资源',
+        url: 'https://shared.example/api/v3/playlist/one',
+        available: false,
+        requiresClientProbe: true,
+      );
       final attempts = <String>[];
       final controller = _controller(
         backend: _FakePlaybackRepository(
           load: (_, _, {required expandAll, cancellationToken}) async => [
             mirror,
+            flagged,
             other,
           ],
         ),
@@ -61,6 +115,239 @@ void main() {
       expect(result.singleWhere((line) => line.available).id, 'other');
     },
   );
+
+  test('a backup probe can reveal a caption host behind a redirect', () async {
+    final checked = await probeSinglePlaybackBackupSequentially(
+      [
+        _line('gateway'),
+        _line('mirror', url: 'https://v.bfvvs.example/second.m3u8'),
+        _line('alternative'),
+        _line('unused'),
+      ],
+      verify: (line) async => line.id == 'gateway'
+          ? _line(
+              line.id,
+              url: 'https://v.bfvvs.example/first.m3u8',
+              clientVerified: true,
+            )
+          : _verified(line),
+    );
+    expect(checked.map((line) => line.id), ['gateway', 'alternative']);
+  });
+
+  test(
+    'a partial snapshot with only risky backups gets one follow-up',
+    () async {
+      var polls = 0;
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            _line(
+              'risky',
+              url: 'https://video.bfvvs.example/a.m3u8',
+              serverVerified: true,
+              cacheState: 'partial',
+            ),
+            if (++polls == 2) _line('later', serverVerified: true),
+          ],
+        ),
+        activeVersion: () => 1,
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'a', contextVersion: 1);
+      final lines = await controller.prepareSingleBackupForEpisode(
+        _subject,
+        _episode,
+        currentLine: _line('playing'),
+      );
+      expect(polls, 2);
+      expect(lines.map((line) => line.id), contains('later'));
+    },
+  );
+
+  group('backup from an enabled community rule', () {
+    final current = _line(
+      'current',
+      provider: 'rule:current',
+      clientVerified: true,
+    );
+    final spare = _line('new', provider: 'rule:new', clientVerified: true);
+    const sources = RulePluginState(enabledIds: {'rule:current', 'rule:new'});
+    late _FakePreferredPlaybackRepository rules;
+    PlaybackDiscoveryController setup({
+      required Future<List<PlaybackLine>> Function() backend,
+      required Future<List<PlaybackLine>> Function(
+        RulePlaybackCancellationToken?,
+      )
+      alternate,
+      RulePluginState state = sources,
+      String? activeProvider,
+    }) {
+      rules = _FakePreferredPlaybackRepository(
+        load: (_, _, {required expandAll, cancellationToken}) async =>
+            throw StateError('no full scan'),
+        loadPreferred:
+            (
+              _,
+              _, {
+              required preferredProviderId,
+              required expandAll,
+              cancellationToken,
+            }) async => throw StateError('no repeat'),
+        loadFallback: (_, _, {required excludedProviderId, cancellationToken}) {
+          expect(excludedProviderId, activeProvider ?? current.providerId);
+          return alternate(cancellationToken);
+        },
+      );
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) => backend(),
+        ),
+        rule: rules,
+        activeVersion: () => 1,
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'a', contextVersion: 1, ruleState: state);
+      return controller;
+    }
+
+    test(
+      'a flagged server line may also need a verified rule backup',
+      () async {
+        final playing = _line(
+          'playing',
+          provider: 'crawler.animeko',
+          url: 'https://video.bfvvs.example/a.m3u8',
+          clientVerified: true,
+        );
+        final controller = setup(
+          backend: () async => [playing],
+          alternate: (_) async => [spare],
+          activeProvider: playing.providerId,
+        );
+        final result = await controller.prepareSingleBackupForEpisode(
+          _subject,
+          _episode,
+          currentLine: playing,
+        );
+        expect(result.single.id, spare.id);
+        expect(rules.fallbackForceRefreshCalls, [false]);
+      },
+    );
+
+    test('a silent server cannot hold up a verified rule backup', () async {
+      final pending = Completer<List<PlaybackLine>>();
+      final controller = setup(
+        backend: () => pending.future,
+        alternate: (_) async => [spare],
+      );
+      try {
+        final lines = await controller
+            .prepareSingleBackupForEpisode(
+              _subject,
+              _episode,
+              currentLine: current,
+            )
+            .timeout(const Duration(seconds: 3));
+        expect(lines.single.id, spare.id);
+        expect(rules.fallbackForceRefreshCalls, [false]);
+      } finally {
+        pending.complete([]);
+      }
+    });
+
+    test(
+      'filters ad, stale, wrong episode and duplicate rule results',
+      () async {
+        final flagged = _line(
+          'flagged',
+          provider: 'rule:new',
+          clientVerified: true,
+          url: 'https://v.bfvvs.example/playlist.m3u8',
+        );
+        final controller = setup(
+          backend: () async => [current],
+          alternate: (_) async => [
+            _line(
+              'alias',
+              provider: 'rule:new',
+              url: current.url,
+              clientVerified: true,
+            ),
+            _line(
+              'wrong',
+              provider: 'rule:new',
+              episodeId: 9999,
+              clientVerified: true,
+            ),
+            _line('unchecked', provider: 'rule:new'),
+            _line(
+              'expired',
+              provider: 'rule:new',
+              expiresAt: DateTime(2000),
+              clientVerified: true,
+            ),
+            flagged,
+            spare,
+          ],
+        );
+        final lines = await controller.prepareSingleBackupForEpisode(
+          _subject,
+          _episode,
+          currentLine: current,
+        );
+        expect(lines.map((line) => line.id), contains(spare.id));
+        expect(
+          lines.where((line) => line != current && line != spare),
+          isEmpty,
+        );
+      },
+    );
+
+    test(
+      'no extra rule lookup after a usable server reply or opt-out',
+      () async {
+        for (final enabled in [true, false]) {
+          final controller = setup(
+            backend: () async => enabled ? [spare] : [],
+            alternate: (_) async => [spare],
+            state: enabled ? sources : const RulePluginState(),
+          );
+          final lines = await controller.prepareSingleBackupForEpisode(
+            _subject,
+            _episode,
+            currentLine: current,
+          );
+          expect(lines.length, enabled ? 1 : 0);
+          expect(rules.fallbackForceRefreshCalls, isEmpty);
+        }
+      },
+    );
+
+    test('cancelling an episode releases a late alternate', () async {
+      final waiting = Completer<List<PlaybackLine>>();
+      final started = Completer<RulePlaybackCancellationToken?>();
+      final parent = RulePlaybackCancellationToken();
+      final controller = setup(
+        backend: () async => [],
+        alternate: (token) {
+          started.complete(token);
+          return waiting.future;
+        },
+      );
+      final lookup = controller.prepareSingleBackupForEpisode(
+        _subject,
+        _episode,
+        currentLine: current,
+        cancellationToken: parent,
+      );
+      final token = await started.future.timeout(const Duration(seconds: 2));
+      parent.cancel();
+      expect(await lookup.timeout(const Duration(seconds: 1)), isEmpty);
+      expect(token?.isCancelled, isTrue);
+      waiting.complete([spare]);
+    });
+  });
 
   test(
     'single backup collects a later verified route from a partial scan',
@@ -629,6 +916,52 @@ void main() {
             .clientVerified,
         isTrue,
       );
+    },
+  );
+
+  test(
+    'a rejected clip replaces only the exact request whose URL was removed',
+    () async {
+      final pending = _line('one', available: false, requiresClientProbe: true);
+      final other = _line(
+        'one',
+        available: false,
+        url: 'https://other.example/episode.m3u8',
+      );
+      final rejected = PlaybackLine(
+        id: pending.id,
+        episodeId: pending.episodeId,
+        providerId: pending.providerId,
+        providerName: pending.providerName,
+        title: pending.title,
+        quality: '',
+        format: 'HLS',
+        available: false,
+        sourceErrorCategory: 'incomplete_episode',
+      );
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            pending,
+            other,
+          ],
+        ),
+        activeVersion: () => 1,
+        verify:
+            (
+              line, {
+              bool enrichMetadata = true,
+              bool forceRefresh = false,
+              cancellationToken,
+            }) async => rejected,
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'account-a', contextVersion: 1);
+      final result = await controller.linesForEpisode(_subject, _episode);
+      expect(result, contains(same(other)));
+      expect(result, contains(same(rejected)));
+      expect(result, hasLength(2));
+      expect(result.any((l) => l.requiresClientProbe), isFalse);
     },
   );
 

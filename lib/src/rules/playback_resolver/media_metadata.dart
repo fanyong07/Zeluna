@@ -319,6 +319,9 @@ _ProbeMediaMetadata _hlsProbeMetadata(
       segmentCandidates.add(
         _HlsProbeSegment(
           uri: segmentUri,
+          duration: hasEndList && pendingByteRangeBytes == null
+              ? pendingDuration
+              : null,
           encryptionMethod: encryptionMethod,
           keyUri: encryptionKeyUri,
         ),
@@ -692,11 +695,13 @@ class _HlsProbeVariant {
 class _HlsProbeSegment {
   const _HlsProbeSegment({
     required this.uri,
+    this.duration,
     this.encryptionMethod,
     this.keyUri,
   });
 
   final Uri uri;
+  final double? duration;
   final String? encryptionMethod;
   final Uri? keyUri;
 
@@ -779,43 +784,53 @@ _ResolutionDimensions? _mp4Dimensions(List<int> bytes) {
 }
 
 double? _mp4DurationSeconds(List<int> bytes) {
-  if (bytes.length < 28) return null;
+  // A movie header is a direct child of moov. Matching the four letters
+  // anywhere in a media payload can falsely reject an entire episode.
   final data = ByteData.sublistView(Uint8List.fromList(bytes));
-  for (var typeOffset = 4; typeOffset + 4 <= bytes.length; typeOffset++) {
-    if (bytes[typeOffset] != 0x6D ||
-        bytes[typeOffset + 1] != 0x76 ||
-        bytes[typeOffset + 2] != 0x68 ||
-        bytes[typeOffset + 3] != 0x64) {
-      continue;
+  final limit = bytes.length;
+  int? movieEnd;
+  double? seconds;
+  var offset = 0;
+  while (offset + 8 <= limit) {
+    if (movieEnd != null && offset == movieEnd) break;
+    var size = data.getUint32(offset);
+    final type = String.fromCharCodes(bytes, offset + 4, offset + 8);
+    var header = 8;
+    if (size == 1) {
+      if (offset + 16 > limit || data.getUint32(offset + 8) != 0) return null;
+      size = data.getUint32(offset + 12);
+      header = 16;
     }
-    final dataOffset = typeOffset + 4;
-    if (dataOffset >= bytes.length) continue;
-    final version = bytes[dataOffset];
-    int timescale;
-    double duration;
-    if (version == 0) {
-      if (dataOffset + 20 > bytes.length) continue;
-      timescale = data.getUint32(dataOffset + 12, Endian.big);
-      final rawDuration = data.getUint32(dataOffset + 16, Endian.big);
-      if (rawDuration == 0xFFFFFFFF) continue;
-      duration = rawDuration.toDouble();
-    } else if (version == 1) {
-      if (dataOffset + 32 > bytes.length) continue;
-      timescale = data.getUint32(dataOffset + 20, Endian.big);
-      final hi = data.getUint32(dataOffset + 24, Endian.big);
-      final lo = data.getUint32(dataOffset + 28, Endian.big);
-      if (hi == 0xFFFFFFFF && lo == 0xFFFFFFFF) continue;
-      duration = hi * 4294967296.0 + lo;
+    if (size < header) return null;
+    final end = offset + size;
+    final start = offset + header;
+    if (type == 'moof' || type == 'styp' || type == 'mvex') return null;
+    if (movieEnd == null) {
+      if (type == 'moov') {
+        movieEnd = end;
+        offset = start;
+        continue;
+      }
     } else {
-      continue;
+      if (end > movieEnd) return null;
+      if (type == 'mvhd') {
+        if (seconds != null || end > limit || end - start < 100) return null;
+        final version = data.getUint8(start);
+        if (version > 1 || version == 1 && end - start < 112) return null;
+        final scale = data.getUint32(start + (version == 0 ? 12 : 20));
+        if (scale == 0) return null;
+        final hi = version == 0 ? 0 : data.getUint32(start + 24);
+        final lo = data.getUint32(start + (version == 0 ? 16 : 28));
+        if (lo == 0xFFFFFFFF && (version == 0 || hi == 0xFFFFFFFF)) {
+          return null;
+        }
+        seconds = (hi * 4294967296.0 + lo) / scale;
+        if (seconds <= 0 || seconds >= 86400 * 7) return null;
+      }
     }
-    if (timescale <= 0 || duration <= 0) continue;
-    final seconds = duration / timescale;
-    if (seconds.isFinite && seconds > 0 && seconds < 86400 * 7) {
-      return seconds;
-    }
+    offset = end;
   }
-  return null;
+  return seconds;
 }
 
 String? _xmlInheritedAttribute(XmlElement element, String name) {

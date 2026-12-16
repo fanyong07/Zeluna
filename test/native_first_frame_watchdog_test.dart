@@ -5,6 +5,69 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   testWidgets(
+    'a resume filling the target segment is not a frozen video clock',
+    (tester) async {
+      final watchdog = NativeFirstFrameWatchdog();
+      addTearDown(watchdog.dispose);
+      final events = <NativeStartupTimeoutEvent>[];
+      // Observed during a public HLS switch. The clock echoed the requested
+      // position while the decoder was still reading the previous keyframe.
+      var buffer = Duration.zero;
+      watchdog.start(
+        isCurrent: () => true,
+        readSnapshot: () => NativePlaybackStartupSnapshot(
+          playing: true,
+          position: const Duration(milliseconds: 312280),
+          buffer: buffer,
+          buffering: false,
+          receivingMedia: true,
+          hasAlternative: true,
+          hasVerifiedAlternative: true,
+          hasVideoMetadata: true,
+        ),
+        onTimeout: events.add,
+      );
+      await tester.pump(const Duration(seconds: 10));
+      buffer = const Duration(milliseconds: 310406);
+      await tester.pump(const Duration(seconds: 3));
+      expect(events, isEmpty);
+      buffer = const Duration(milliseconds: 310806);
+      await tester.pump(const Duration(seconds: 1));
+      expect(events, isEmpty);
+      await tester.pump(const Duration(seconds: 3));
+      expect(events.single.phase, NativeStartupTimeoutPhase.soft);
+    },
+  );
+
+  for (final receiving in [false, true]) {
+    testWidgets(
+      'a resume waits once for a demanded segment (receiving: $receiving)',
+      (tester) async {
+        final watchdog = NativeFirstFrameWatchdog();
+        addTearDown(watchdog.dispose);
+        final events = <NativeStartupTimeoutEvent>[];
+        watchdog.start(
+          isCurrent: () => true,
+          readSnapshot: () => NativePlaybackStartupSnapshot(
+            playing: true,
+            position: const Duration(milliseconds: 125263),
+            buffer: Duration.zero,
+            buffering: false,
+            receivingMedia: receiving,
+            hasAlternative: true,
+            hasVerifiedAlternative: true,
+            hasVideoMetadata: true,
+          ),
+          onTimeout: events.add,
+        );
+        await tester.pump(const Duration(seconds: 10));
+        expect(events.length, receiving ? 0 : 1);
+        await tester.pump(const Duration(seconds: 3));
+        expect(events.single.phase, NativeStartupTimeoutPhase.soft);
+      },
+    );
+  }
+  testWidgets(
     'a late media identity starts its own stalled-buffer observation window',
     (tester) async {
       final watchdog = NativeFirstFrameWatchdog();

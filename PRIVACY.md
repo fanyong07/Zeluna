@@ -37,8 +37,30 @@ Managed media URLs are returned only to playback clients and may contain
 short-lived query values. Ordinary logs record operation status and error
 categories without the full URL or query. Public service status never exposes
 managed URLs, request headers, rights references, or operator notes. URL
-verification reads only bounded in-memory samples and immediately discards
-them; Zeluna does not store, transcode, cache, or proxy the media stream.
+verification of managed lines on the server reads bounded samples into
+memory and discards them. This registry does not store or transcode video.
+For supported sources, web clients may use the server's media proxy.
+
+During playback the native app can pass requests through a temporary
+loopback service on the same device. On Windows the player can also reuse
+recently verified public playlists and read a few upcoming video segments
+into memory. For public MP4 files with an index at the end, the player can
+read the next episode's index when well buffered and keep up to three
+indexes (2 MiB each) in player memory for reuse within five minutes.
+The player checks the file version with the source on every open.
+For certain public on-demand videos it can compare small samples
+from the same media host to check timestamps and identify known inserted
+clips. These buffers are separate from user-requested downloads.
+They are not added to the library, written to cloud sync, or saved for
+offline playback.
+
+The player uses local timing estimates for media hosts to rank routes.
+Marking a line as containing ads excludes the corresponding host or provider
+from automatic selection on this device for seven days. These lines remain
+available for manual selection. The ranking data excludes
+media paths, query strings, request headers and video frames. Feedback is
+not submitted to the video provider or synced to an account. Interrupted
+streams are temporarily deprioritized in memory for five minutes.
 
 The current build does not upload playback traces or crash logs to a telemetry
 vendor. Local debug output is bounded and can be disabled by its owner. Any

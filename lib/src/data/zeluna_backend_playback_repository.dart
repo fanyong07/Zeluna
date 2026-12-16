@@ -305,21 +305,33 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
           'commons',
           'live',
         }.contains(subject.source.toLowerCase().split(':').first);
+        final format = json['format']?.toString().trim() ?? 'auto';
+        final measuredSeconds = num.tryParse(
+          '${json['duration_seconds'] ?? json['durationSeconds']}',
+        );
+        // Some otherwise verified movie files are extracts. They can go
+        // straight to the decoder without another client-side probe.
+        final incomplete =
+            catalog &&
+            !live &&
+            validMediaUrl &&
+            (format.toLowerCase() == 'mp4' ||
+                format == 'auto' &&
+                    mediaUri.path.toLowerCase().endsWith('.mp4')) &&
+            incompleteCatalogEpisode(episode.duration, measuredSeconds);
         final shortClip =
             catalog &&
             validMediaUrl &&
             catalogShortClip(
               mediaUri,
-              format: json['format']?.toString() ?? '',
+              format: format,
               bytes: sizeBytes,
               estimated: estimated,
-              seconds: num.tryParse(
-                '${json['duration_seconds'] ?? json['durationSeconds']}',
-              ),
+              seconds: measuredSeconds,
               live: live,
               catalog: true,
             );
-        final hasPlayableUrl = validMediaUrl && !shortClip;
+        final hasPlayableUrl = validMediaUrl && !shortClip && !incomplete;
         final status = json['status']?.toString().trim().toLowerCase() ?? '';
         final requiresClientProbe =
             (status == 'client_probe_required' && hasPlayableUrl) ||
@@ -471,6 +483,7 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
                 ? 'registered-route:${stableDigest('$sourceInventoryId|$lineId')}'
                 : lineId,
             episodeId: episode.id,
+            catalogRuntime: catalog ? episode.duration : '',
             providerId: providerId,
             providerName: serverProviderName.isNotEmpty
                 ? serverProviderName
@@ -481,7 +494,7 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
                 ? json['title'].toString().trim()
                 : '聚合线路${index + 1}',
             quality: json['quality']?.toString().trim() ?? '',
-            format: json['format']?.toString().trim() ?? 'auto',
+            format: format,
             url: hasPlayableUrl ? url : null,
             clientResolver: clientResolver,
             headers: Map<String, String>.unmodifiable(headers),
@@ -503,10 +516,22 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
             // first-segment validation from the user's own network.
             publicHttpOnly: requiresClientProbe || clientResolver != null,
             serverVerified: serverVerified,
+            vodSeconds:
+                serverVerified &&
+                    !live &&
+                    measuredSeconds != null &&
+                    measuredSeconds.isFinite &&
+                    measuredSeconds > 0
+                ? measuredSeconds.toDouble()
+                : null,
             requiresClientProbe: requiresClientProbe || recheckStale,
             startupProfile: startupProfile,
             cacheState: cacheState,
-            sourceErrorCategory: shortClip ? 'short_clip' : sourceErrorCategory,
+            sourceErrorCategory: shortClip
+                ? 'short_clip'
+                : incomplete
+                ? 'incomplete_episode'
+                : sourceErrorCategory,
             sourceName: sourceName.isNotEmpty
                 ? sourceName
                 : tag.isNotEmpty
@@ -525,7 +550,7 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
                 }.contains(json['query_location'])
                 ? json['query_location'].toString()
                 : '',
-            diagnosticStatus: shortClip
+            diagnosticStatus: shortClip || incomplete
                 ? PlaybackDiscoveryStatus.routeUnavailable
                 : diagnosticStatus,
             queried: queried,
@@ -541,6 +566,8 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
             available: available,
             message: shortClip
                 ? catalogShortClipMessage
+                : incomplete
+                ? incompleteEpisodeMessage
                 : available
                 ? _playableLineMessage(
                     stale: stale,

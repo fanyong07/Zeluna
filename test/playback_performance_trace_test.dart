@@ -2,6 +2,25 @@ import 'package:anime/src/player/playback_performance_trace.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('a burst of media denials leaves space for the real recovery', () {
+    final events = <Map<String, Object?>>[];
+    final trace = PlaybackPerformanceTrace(sink: events.add);
+    for (var i = 0; i < 180; i++) {
+      trace.record(
+        'media_request_failed',
+        fields: const {'resource_type': 'media', 'reason_code': 'policy'},
+      );
+    }
+    trace.record('media_request_failed', fields: const {'reason_code': 'tls'});
+    trace.record('premature_media_end');
+    trace.record('auto_switch_started');
+    trace.record('playback_recovered');
+    expect(events.length, lessThan(20));
+    expect(events.last['event'], 'playback_recovered');
+    expect(events.any((event) => event['reason_code'] == 'tls'), isTrue);
+    expect(trace.diagnosticReport(), contains('"media_failures": 181'));
+  });
+
   test(
     'user diagnostic export is bounded and excludes credentials and addresses',
     () {

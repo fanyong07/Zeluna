@@ -290,6 +290,7 @@ List<PlaybackLine> _candidates(
       PlaybackLine(
         id: 'local:${stableDigest('${source.sourceInventoryId}|${episode.id}|$i|$uri')}',
         episodeId: episode.id,
+        catalogRuntime: episode.duration,
         providerId: source.providerId,
         providerName: source.providerName,
         sourceName: source.sourceName,

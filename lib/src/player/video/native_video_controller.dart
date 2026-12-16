@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import '../../playback/verified_vod_manifests.dart';
 import '../playback_line_display.dart';
 import '../local_media.dart';
 import 'native_playback_gate_stub.dart'
@@ -14,6 +15,7 @@ import 'native_android_surface_controller.dart';
 import 'media_transport_failure.dart';
 import 'native_media_transport_stub.dart'
     if (dart.library.io) 'native_media_transport_io.dart';
+import 'native_startup_audio_sync.dart';
 
 /// Rejects shared media-kit stream events while a media open is being
 /// replaced, and after a newer open has taken ownership of the player.
@@ -56,6 +58,7 @@ final class NativeMediaEventGuard {
     required bool hasAlternative,
     bool hasVerifiedAlternative = false,
     bool decodedFrame = false,
+    bool receivingMedia = false,
   }) {
     final playlist = playerState.playlist;
     final index = playlist.index;
@@ -84,6 +87,7 @@ final class NativeMediaEventGuard {
           (playerState.videoParams.w ?? 0) > 0 &&
           (playerState.videoParams.h ?? 0) > 0,
       decodedFrame: current && decodedFrame,
+      receivingMedia: current && receivingMedia,
     );
   }
 
@@ -126,8 +130,11 @@ final class NativeResumeSeekController {
 
   Timer? _timer;
   Timer? _seekDeadlineTimer;
+  Timer? _nativeStartGrace;
   bool _seekTimedOut = false;
   bool _waitingForNativeStart = false;
+  bool _segmentedStart = false;
+  bool _correctingOvershoot = false;
   Duration? _target;
   int? _openSerial;
   int _attempts = 0;
@@ -142,7 +149,10 @@ final class NativeResumeSeekController {
   // An exhausted target is kept for the next line, but must not prevent the
   // stalled player from recovering forever after all retries have stopped.
   bool get blocksStallRecovery =>
-      isPending && !_seekTimedOut && (_attempts < _maxAttempts || _seeking);
+      isPending &&
+      !_seekTimedOut &&
+      (!_waitingForNativeStart || _nativeStartGrace != null) &&
+      (_attempts < _maxAttempts || _seeking);
   bool get isSeeking => _seeking;
   bool get isDisposed => _disposed;
 
@@ -156,18 +166,27 @@ final class NativeResumeSeekController {
     required int openSerial,
     required Duration position,
     bool startRequested = false,
+    bool segmented = false,
   }) {
     if (_disposed) return;
     cancel();
     _target = position;
     _openSerial = openSerial;
     _waitingForNativeStart = startRequested;
-    if (!startRequested) _schedule(_initialDelay);
+    _segmentedStart = startRequested && segmented;
+    if (startRequested) {
+      // The demuxer may echo --start, then never produce a real tick. Let
+      // the stall watchdog take over after the grace period. Keep the target
+      // for a backup or late first tick without issuing a blind seek.
+      _nativeStartGrace = Timer(_seekTimeout, () => _nativeStartGrace = null);
+    } else {
+      _schedule(_initialDelay);
+    }
   }
 
   void nudge({bool mediaReady = false}) {
     if (_disposed || _seekTimedOut || _openSerial != _readOpenSerial()) return;
-    if (_waitingForNativeStart) return;
+    if (_waitingForNativeStart || _correctingOvershoot) return;
     if (mediaReady) {
       _timer?.cancel();
       _timer = null;
@@ -180,6 +199,27 @@ final class NativeResumeSeekController {
     final target = _target;
     if (_disposed || target == null || _openSerial != _readOpenSerial()) {
       return;
+    }
+    // mpv echoes --start before decoding. A segmented stream may then land
+    // several seconds into the next GOP. Keep the original target until the
+    // first real tick, and make at most one corrective backwards seek. If
+    // that rendition has a gap, repeated backwards seeks would loop forever.
+    if (_waitingForNativeStart &&
+        value.inMilliseconds == target.inMilliseconds) {
+      return;
+    }
+    if (_waitingForNativeStart && value > Duration.zero) {
+      _nativeStartGrace?.cancel();
+      _nativeStartGrace = null;
+    }
+    if (_segmentedStart && value > target + const Duration(seconds: 2)) {
+      if (_waitingForNativeStart) {
+        _waitingForNativeStart = false;
+        _correctingOvershoot = true;
+        _schedule(Duration.zero);
+        return;
+      }
+      if (_correctingOvershoot && (_attempts == 0 || _seeking)) return;
     }
     if (value >= target - const Duration(seconds: 2)) {
       cancel();
@@ -197,8 +237,12 @@ final class NativeResumeSeekController {
     _timer = null;
     _seekDeadlineTimer?.cancel();
     _seekDeadlineTimer = null;
+    _nativeStartGrace?.cancel();
+    _nativeStartGrace = null;
     _seekTimedOut = false;
     _waitingForNativeStart = false;
+    _segmentedStart = false;
+    _correctingOvershoot = false;
     _target = null;
     _openSerial = null;
     _attempts = 0;
@@ -259,7 +303,11 @@ final class NativeResumeSeekController {
         generation == _generation &&
         serial == _readOpenSerial() &&
         _target != null) {
-      _schedule(_retryDelay);
+      if (_correctingOvershoot) {
+        _timer = Timer(_retryDelay, cancel);
+      } else {
+        _schedule(_retryDelay);
+      }
     }
   }
 
@@ -283,9 +331,11 @@ final class NativePlaybackStartupSnapshot {
     this.hasVerifiedAlternative = false,
     this.hasVideoMetadata = false,
     this.decodedFrame = false,
+    this.receivingMedia = false,
   });
 
   final bool hasVideoMetadata;
+  final bool receivingMedia;
   final bool decodedFrame;
   final bool playing;
   final Duration position;
@@ -335,6 +385,7 @@ final class NativeFirstFrameWatchdog {
 
     var requestedBackup = false;
     var waitedForDecoder = false;
+    var waitedForPayload = false;
     Duration? previousBuffer;
     var noProgress = Duration.zero;
     var clockWithoutVideo = Duration.zero;
@@ -369,6 +420,18 @@ final class NativeFirstFrameWatchdog {
       } else {
         noProgress += pollInterval;
       }
+      // On a mid-episode HLS open the demuxer can echo the exact target
+      // before fetching the keyframe preceding it. Do not mistake a growing
+      // buffer below that target for an audio-only stream. This cannot move
+      // the hard deadline, nor qualify as a decoded frame.
+      final fillingTarget =
+          snapshot.matchesCurrentOpen &&
+          snapshot.hasVideoMetadata &&
+          snapshot.receivingMedia &&
+          previousBuffer != null &&
+          snapshot.buffer > previousBuffer! &&
+          snapshot.buffer < snapshot.position &&
+          snapshot.position - snapshot.buffer <= const Duration(seconds: 30);
       // Unknown media identity exposes placeholder zeros. Only compare
       // consecutive samples from the active open.
       previousBuffer = snapshot.matchesCurrentOpen ? snapshot.buffer : null;
@@ -380,7 +443,7 @@ final class NativeFirstFrameWatchdog {
           snapshot.playing &&
           snapshot.position > Duration.zero &&
           !snapshot.decodedFrame;
-      clockWithoutVideo = hasClock && hadClock
+      clockWithoutVideo = hasClock && hadClock && !fillingTarget
           ? clockWithoutVideo + pollInterval
           : Duration.zero;
       hadClock = hasClock;
@@ -412,6 +475,20 @@ final class NativeFirstFrameWatchdog {
           if (_disposed || generation != _generation) return;
         }
         _timer = Timer(pollInterval, () => check(hardTimedOut: false));
+        return;
+      }
+      // An HLS resume may echo --start while the demuxer is still reading
+      // the target segment. A recently delivered payload with a starved
+      // cache earns one short grace, never a new hard deadline or a frame.
+      if (!hardTimedOut &&
+          !waitedForPayload &&
+          snapshot.receivingMedia &&
+          snapshot.buffer <= snapshot.position + const Duration(seconds: 1)) {
+        waitedForPayload = true;
+        _timer = Timer(
+          const Duration(seconds: 3),
+          () => check(hardTimedOut: false),
+        );
         return;
       }
       // mpv can leave buffering with known dimensions and duration just
@@ -568,6 +645,8 @@ final class NativePlaybackRequest {
     required Map<String, String> headers,
     required this.format,
     required this.publicHttpOnly,
+    this.serverVerified = false,
+    this.verifiedVod,
     this.privateLibraryOrigin,
     this.resumePosition = Duration.zero,
   }) : headers = Map.unmodifiable(headers);
@@ -575,6 +654,8 @@ final class NativePlaybackRequest {
   final Map<String, String> headers;
   final String format;
   final bool publicHttpOnly;
+  final bool serverVerified;
+  final VerifiedVodManifests? verifiedVod;
   final Uri? privateLibraryOrigin;
   final Duration resumePosition;
 }
@@ -597,7 +678,7 @@ final class NativeVideoController {
     : player = Player(
         configuration: const PlayerConfiguration(bufferSize: 64 * 1024 * 1024),
       ) {
-    unawaited(_configureNativePlayer(player));
+    _configuration = _configureNativePlayer(player);
     surfaceController = NativeVideoCompatibility.instance.usesDirectSurface
         ? NativeAndroidSurfaceController(player: player)
         : VideoController(
@@ -610,6 +691,10 @@ final class NativeVideoController {
     );
   }
 
+  Future<void>? _configuration;
+  static const _streamOptions =
+      'reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,http_persistent=1,http_multiple=1';
+
   static Future<void> _configureNativePlayer(Player player) async {
     if (player.platform is! NativePlayer) return;
     final native = player.platform as dynamic;
@@ -621,14 +706,65 @@ final class NativeVideoController {
       'demuxer-lavf-probesize': '524288',
       'demuxer-lavf-analyzeduration': '1.5',
       'hls-bitrate': 'max',
-      'stream-lavf-o':
-          'reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,http_persistent=1,http_multiple=1,rw_timeout=8000000',
+      'stream-lavf-o': '$_streamOptions,rw_timeout=8000000',
     };
     for (final entry in properties.entries) {
       try {
         await native.setProperty(entry.key, entry.value);
       } catch (_) {
         // Ignore unsupported mpv properties on older builds.
+      }
+    }
+  }
+
+  final _originalCacheOptions = <String, String>{};
+
+  // media_kit defaults to a five-second network timeout. On loopback that
+  // closes the decoder's socket while the worker is still recovering a slow
+  // public segment. Leave the page's startup and stall deadlines in charge.
+  // Restore the direct-network defaults on the next non-worker open.
+  Future<void> _configurePublicWorker(bool Function() isCurrent) async {
+    if (kIsWeb ||
+        defaultTargetPlatform != TargetPlatform.windows ||
+        player.platform is! NativePlayer) {
+      return;
+    }
+    await _configuration;
+    if (_disposed || !isCurrent()) return;
+    final native = player.platform as dynamic;
+    final worker = _mediaTransport.usesPublicWorker;
+    try {
+      await native.setProperty('network-timeout', worker ? '24' : '5');
+      if (_disposed || !isCurrent()) return;
+      await native.setProperty(
+        'stream-lavf-o',
+        '$_streamOptions,rw_timeout=${worker ? 24000000 : 8000000}',
+      );
+    } catch (_) {
+      // Older native builds may not expose runtime timeout options.
+    }
+    // A cold HLS or MP4 transfer can stall immediately after its first
+    // frame. Let mpv fill a small reserve before starting either stream.
+    // Restore the player's own defaults for local files and other protocols.
+    for (final option in {
+      'cache-pause-wait': publicWorkerResumeBuffer.inSeconds.toString(),
+      'cache-pause-initial': 'yes',
+    }.entries) {
+      if (_disposed || !isCurrent()) return;
+      final key = option.key;
+      try {
+        if (worker) {
+          _originalCacheOptions[key] ??=
+              await native.getProperty(key) as String;
+          if (_disposed || !isCurrent() || !_mediaTransport.usesPublicWorker) {
+            return;
+          }
+          await native.setProperty(key, option.value);
+        } else if (_originalCacheOptions[key] case final String original) {
+          await native.setProperty(key, original);
+        }
+      } catch (_) {
+        // The option is optional and may not exist in older mpv builds.
       }
     }
   }
@@ -659,6 +795,10 @@ final class NativeVideoController {
   final NativeDecodedFrameMonitor _decodedFrames = NativeDecodedFrameMonitor();
   bool _decodedFrame = false;
   bool get hasDecodedFrame => _decodedFrame;
+  bool get receivingMedia => _mediaTransport.receivingMedia;
+  void prepareNextIndex(String url, Map<String, String> headers) =>
+      _mediaTransport.prepareNextIndex(url, headers);
+  void cancelNextIndex() => _mediaTransport.cancelNextIndex();
   final NativeMediaTransport _mediaTransport = NativeMediaTransport();
   NativeMediaPreparer? _prepareMediaForTesting;
   int _activeSerial = -1;
@@ -691,6 +831,20 @@ final class NativeVideoController {
       'frame_probe': _probeReason,
       'frame_probe_count': _probeCount,
       'decoded_video': _decodedFrame,
+      'segments_served': _mediaTransport.segmentsServed,
+      'media_kib': _mediaTransport.deliveredKiB,
+      'first_segment_range': _mediaTransport.firstSegmentRanged,
+      'reused_manifests': _mediaTransport.reusedManifests,
+      'reused_mp4_index': _mediaTransport.reusedMp4Index,
+      'manifest_reconnects': _mediaTransport.manifestReconnects,
+      'repeated_root_served': _mediaTransport.repeatedRootServed,
+      'segment_retries': _mediaTransport.segmentRetries,
+      'segment_recoveries': _mediaTransport.segmentRecoveries,
+      'resumed_ranges': _mediaTransport.resumedRanges,
+      'verified_breaks': _mediaTransport.verifiedBreaks,
+      'segments_prepared': _mediaTransport.segmentsPrepared,
+      'delayed_audio_start': _startupSync?.activated ?? false,
+      'temporary_video_clock': _startupSync?.usingVideoClock ?? false,
     };
   }
 
@@ -730,7 +884,11 @@ final class NativeVideoController {
     required Map<String, String> headers,
     String format = '',
     bool publicHttpOnly = false,
+    bool serverVerified = false,
     Uri? privateLibraryOrigin,
+    VerifiedVodManifests? verifiedVod,
+    bool fromStart = false,
+    Duration resumePosition = Duration.zero,
     void Function(MediaTransportFailure)? onFailure,
   }) {
     final prepareForTesting = _prepareMediaForTesting;
@@ -745,10 +903,18 @@ final class NativeVideoController {
     }
     return _mediaTransport.prepare(
       resource,
+      readAheadPublicHls:
+          !kIsWeb && defaultTargetPlatform == TargetPlatform.windows,
+      serverVerified: serverVerified,
+      recoverPublicMp4:
+          !kIsWeb && defaultTargetPlatform == TargetPlatform.windows,
       headers: headers,
       format: format,
       publicHttpOnly: publicHttpOnly,
       privateLibraryOrigin: privateLibraryOrigin,
+      verifiedVod: verifiedVod,
+      fromStart: fromStart,
+      resumePosition: resumePosition,
       onFailure: onFailure,
     );
   }
@@ -763,6 +929,8 @@ final class NativeVideoController {
     required void Function() onDispatched,
   }) async {
     if (_disposed || !isCurrent()) return false;
+    finishStartupSync();
+    _startupSync = null;
     final resource = nativeMediaPlaybackResource(
       request.url,
       windows: !kIsWeb && defaultTargetPlatform == TargetPlatform.windows,
@@ -772,11 +940,17 @@ final class NativeVideoController {
       headers: request.headers,
       format: request.format,
       publicHttpOnly: request.publicHttpOnly,
+      serverVerified: request.serverVerified,
       privateLibraryOrigin: request.privateLibraryOrigin,
+      verifiedVod: request.verifiedVod,
+      fromStart: request.resumePosition == Duration.zero,
+      resumePosition: request.resumePosition,
       onFailure: (failure) {
         if (!_disposed && isCurrent()) onTransportFailure?.call(failure);
       },
     );
+    if (_disposed || !isCurrent()) return false;
+    await _configurePublicWorker(isCurrent);
     if (_disposed || !isCurrent()) return false;
     events.beginOpen(openSerial: serial, mediaUri: media.uri);
     _activeSerial = serial;
@@ -809,12 +983,25 @@ final class NativeVideoController {
       isCurrent: () => !_disposed && isCurrent() && canPlay(),
     );
     if (_disposed || !isCurrent() || !canPlay()) return false;
+    if (!kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.windows &&
+        request.resumePosition == Duration.zero &&
+        request.privateLibraryOrigin == null &&
+        player.platform is NativePlayer &&
+        NativeStartupAudioSync.mayHaveDelayedAudio(request.url)) {
+      _startupSync = NativeStartupAudioSync()..begin();
+    }
     events.finishOpen(openSerial: serial);
     if (request.resumePosition > Duration.zero) {
+      final path = Uri.tryParse(request.url)?.path.toLowerCase() ?? '';
       resumeSeek.arm(
         openSerial: serial,
         position: request.resumePosition,
         startRequested: useNativeStart,
+        segmented:
+            const {'hls', 'm3u8'}.contains(request.format.toLowerCase()) ||
+            path.endsWith('.m3u8') ||
+            path.contains('/api/v3/playlist/'),
       );
       if (useNativeStart) {
         final list = player.state.playlist;
@@ -865,6 +1052,8 @@ final class NativeVideoController {
 
   late final VideoController surfaceController;
   late final NativeResumeSeekController resumeSeek;
+  NativeStartupAudioSync? _startupSync;
+  bool _readingStartupSync = false;
   final NativeFirstFrameWatchdog _firstFrameWatchdog =
       NativeFirstFrameWatchdog();
   final List<StreamSubscription<dynamic>> _subscriptions = [];
@@ -932,6 +1121,26 @@ final class NativeVideoController {
     required Duration previousPosition,
     required Duration currentPosition,
   }) {
+    if (_mediaTransport.usesPublicWorker && _decodedFrame) {
+      _mediaTransport.updateBufferedAhead(
+        player.state.playing &&
+                !player.state.buffering &&
+                !resumeSeek.isPending &&
+                !resumeSeek.isSeeking &&
+                currentPosition >= previousPosition &&
+                currentPosition - previousPosition < const Duration(seconds: 2)
+            ? player.state.buffer - currentPosition
+            : Duration.zero,
+      );
+    }
+    final sync = _startupSync;
+    if (sync != null &&
+        !_readingStartupSync &&
+        sync.needsSample(currentPosition.inMilliseconds) &&
+        player.state.playing &&
+        !player.state.buffering) {
+      unawaited(_checkStartupSync(sync, currentPosition.inMilliseconds));
+    }
     return _firstFrameWatchdog.handleProgress(
       previousPosition: previousPosition,
       currentPosition: currentPosition,
@@ -944,12 +1153,75 @@ final class NativeVideoController {
     _firstFrameWatchdog.cancel();
   }
 
+  Future<void> _checkStartupSync(NativeStartupAudioSync sync, int ms) async {
+    _readingStartupSync = true;
+    final native = player.platform as dynamic;
+    Future<String> read(String name) async =>
+        (await native.getProperty(name, waitForInitialization: false))
+            as String;
+    int? millis(String raw) {
+      final seconds = double.tryParse(raw);
+      return seconds == null || !seconds.isFinite
+          ? null
+          : (seconds * 1000).round();
+    }
+
+    try {
+      final audio = millis(await read('audio-pts'));
+      if (!sync.usingVideoClock &&
+          (audio != null ||
+              !(await read('mpv-version')).contains('652a1dd') ||
+              await read('video-sync') != 'audio' ||
+              millis(await read('audio-delay')) != 0 ||
+              (int.tryParse(await read('audio-out-params/samplerate')) ?? 0) <=
+                  0)) {
+        sync.end();
+        return;
+      }
+      final change = millis(await read('total-avsync-change'));
+      if (_disposed || !identical(sync, _startupSync) || !sync.observing) {
+        return;
+      }
+      final mode = sync.sample(
+        positionMs: ms,
+        audioMs: audio,
+        correctionMs: change,
+      );
+      if (mode != null) await _setLocalSync(mode);
+    } catch (_) {
+      if (identical(sync, _startupSync)) finishStartupSync();
+    } finally {
+      _readingStartupSync = false;
+    }
+  }
+
+  Future<void> _setLocalSync(String mode) async {
+    // Dispatch synchronously on an already initialized player. File-local
+    // options are reset by mpv even if a new open interrupts this one.
+    final native = player.platform as dynamic;
+    try {
+      await native.setProperty(
+        'file-local-options/video-sync',
+        mode,
+        waitForInitialization: false,
+      );
+    } catch (_) {
+      // The file may already have been unloaded.
+    }
+  }
+
+  void finishStartupSync() {
+    final restore = _startupSync?.end();
+    if (restore != null && !_disposed) unawaited(_setLocalSync(restore));
+  }
+
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
     _firstFrameWatchdog.dispose();
     _decodedFrames.dispose();
     resumeSeek.dispose();
+    _startupSync?.end();
     final subscriptions = List.of(_subscriptions);
     _subscriptions.clear();
     await Future.wait(subscriptions.map((item) => item.cancel()));

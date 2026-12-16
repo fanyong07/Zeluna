@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:http/http.dart' as http;
 
+import '../core/identity/stable_identity.dart';
 import '../core/network/media_request_headers.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
@@ -10,12 +11,16 @@ import '../sources/media_library_adapter.dart';
 
 /// Cleanliness tier for automatic route selection.
 ///
-/// - [clean] (Tier 0): local files, private media libraries, managed lines, and
-///   known ad-free direct/community anime sources.
+/// - [clean] (Tier 0): local files, private media libraries and lower-risk
+///   direct/community sources. This is a ranking hint, never an ad-free claim.
 /// - [cleanable] (Tier 1): ordinary HLS/MP4 routes or unknown hosts.
 /// - [adHeavy] (Tier 2): hosts/providers reported by the user as carrying ads
 ///   (7-day TTL) or known uncleaned burned-in ad collection sources.
 enum RouteCleanlinessTier { clean, cleanable, adHeavy }
+
+/// Lower risk first. A removable interstitial or site promotion should never
+/// push a player onto a mirror carrying recurring gambling captions.
+enum RouteAdRisk { unknown, promotion, burnedIn, reported }
 
 /// Tracks on-device CDN host speed (EMA) and user-reported ad sources, and
 /// races top candidates directly from the user's real network.
@@ -30,6 +35,10 @@ final class LocalRouteRanker {
   static final LocalRouteRanker instance = LocalRouteRanker();
   static const _settingsKey = 'playback.localRouteRanker';
 
+  /// Once a playable but flagged stream exists, allow a bounded head start
+  /// for alternatives already being resolved. Never wait for the full scan.
+  static const alternativeWait = Duration(seconds: 2);
+
   final DateTime Function() _now;
   final double emaAlpha;
   final Duration adDemotionTtl;
@@ -37,22 +46,24 @@ final class LocalRouteRanker {
 
   final Map<String, double> _hostLatencyMs = <String, double>{};
   final Map<String, DateTime> _adReportedKeys = <String, DateTime>{};
+  // Probe results may arrive after a different provider has already published
+  // the same gateway URL. Remember only its digest for the probe lifetime.
+  final Map<String, DateTime> _captionedRequests = <String, DateTime>{};
+  // A failed transfer on the current network is a short-lived hint. Never
+  // persist this as a user report or attach an ad badge to the route.
+  final Map<String, DateTime> _interrupted = <String, DateTime>{};
   Box<dynamic>? _settings;
 
   static const _cleanProviderTokens = <String>[
     'local',
     'offline',
-    'managed',
     'emby',
     'jellyfin',
     'webdav',
     'alist',
-    'kazumi',
-    'animeko',
     'girigiri',
     'nivod',
     'ppnix',
-    'anich',
     'yhdm',
     'yhdmm',
     'yinghua',
@@ -68,7 +79,6 @@ final class LocalRouteRanker {
     'qukanba',
     'cyfz',
     'mcy',
-    'jibi',
     'haixing',
     'xgcartoon',
     'wedm',
@@ -79,10 +89,6 @@ final class LocalRouteRanker {
     '2k-dongman',
     'agedm',
     'age动漫',
-    '动漫',
-    '动画',
-    '番剧',
-    '次元',
   ];
 
   static const _resourceCollectionProviderTokens = <String>[
@@ -91,6 +97,44 @@ final class LocalRouteRanker {
     'lunatv',
     '资源',
   ];
+
+  static final _decorations = RegExp(r'[\s🎬🎥📺🔥⚡⭐·•\-_|()（）]+');
+
+  // Scheduling hints for the managed catalogue only. Resolve alternatives
+  // before spending the small quick-lookup budget on feeds seen carrying
+  // promotions. A name alone never adds an ad warning to an actual stream.
+  static bool deprioritizeManagedFeed(String name) => const {
+    'ikun资源',
+    '红牛资源',
+    '光速资源',
+    'u酷影视',
+    '360资源',
+    '新浪资源',
+    '魔都资源',
+    '速播资源',
+    '豪华资源',
+    '金鹰资源',
+    '极速资源',
+    '量子资源',
+    '非凡资源',
+    '优质资源库',
+    '独播库',
+    '爱看机器人',
+    '叽哔动漫',
+    '影视森林',
+    '番茄动漫',
+  }.contains(name.replaceAll(_decorations, '').toLowerCase());
+
+  // Tie-break only inside an existing source priority. Prefer starting cold
+  // lookups with feeds that delivered lower-risk samples; device measurements
+  // and explicit preferences still take precedence. Never exempt the URL
+  // itself from ad or reachability checks based on the feed name.
+  static int managedFeedTieBreak(String name) =>
+      switch (name.replaceAll(_decorations, '').toLowerCase()) {
+        '如意资源' || 'akianime' => -2,
+        '暴风资源' => -1,
+        _ => 0,
+      };
 
   static const _resourceCollectionShortNames = <String>{
     '豪华',
@@ -157,9 +201,7 @@ final class LocalRouteRanker {
       return true;
     }
     for (final rawName in <String>[line.providerName, line.sourceName]) {
-      final normalized = rawName
-          .replaceAll(RegExp(r'[\s🎬🎥📺🔥⚡⭐·•\-_|()（）]+'), '')
-          .toLowerCase();
+      final normalized = rawName.replaceAll(_decorations, '').toLowerCase();
       if (normalized.isNotEmpty &&
           _resourceCollectionShortNames.contains(normalized)) {
         return true;
@@ -181,6 +223,8 @@ final class LocalRouteRanker {
     _settings = settings;
     _hostLatencyMs.clear();
     _adReportedKeys.clear();
+    _captionedRequests.clear();
+    _interrupted.clear();
     final saved = settings.get(_settingsKey);
     if (saved is! Map) return;
     if (saved['hostLatencyMs'] case final Map hosts) {
@@ -250,36 +294,255 @@ final class LocalRouteRanker {
     return ms == null ? null : Duration(milliseconds: ms.round());
   }
 
+  // Shared gateways carry unrelated sites. Keep the anonymous site identity,
+  // never a signed playlist path, and don't penalize every line on the API.
+  static bool _isAniCh(String id) =>
+      id == 'anich' || id == 'crawler.anich' || id == 'zeluna:anich';
+
+  static String? mirrorTag(PlaybackLine line) {
+    if (!_isAniCh(line.providerId.trim().toLowerCase())) return null;
+    final tag = line.sourceName.trim().toLowerCase();
+    return tag.isEmpty || _isAniCh(tag) ? null : tag;
+  }
+
+  static bool _isAggregator(String id) =>
+      _isAniCh(id) ||
+      id == 'crawler.animeko' ||
+      id == 'crawler.kazumi' ||
+      id == 'managed.urls' ||
+      id.startsWith('aggregate.') ||
+      id.startsWith('managed:');
+
+  static Iterable<String> _reportKeys(PlaybackLine line) sync* {
+    final provider = line.providerId.trim().toLowerCase();
+    // Multiple independent renditions share one delivery host. A report or
+    // interruption follows the upstream tag across episodes, not the CDN.
+    if (_isAniCh(provider)) {
+      final key = mirrorTag(line) ?? line.id;
+      yield 'site:${stableDigest('$provider|$key')}';
+      return;
+    }
+    final uri = Uri.tryParse(line.url?.trim() ?? '');
+    if (line is! MediaLibraryPlaybackLine &&
+        uri != null &&
+        uri.host.isNotEmpty &&
+        !uri.path.toLowerCase().contains('/api/v3/playlist/')) {
+      yield 'host:${uri.host.toLowerCase()}';
+    }
+    if (provider.isEmpty) return;
+    if (_isAggregator(provider)) {
+      final site =
+          (line.sourceName.trim().isNotEmpty
+                  ? line.sourceName
+                  : line.providerName)
+              .trim()
+              .toLowerCase();
+      final key = site.isEmpty || site == provider ? line.id : site;
+      yield 'site:${stableDigest('$provider|$key')}';
+    } else {
+      yield 'provider:$provider';
+    }
+  }
+
   void markLineAsAd(PlaybackLine line) {
     final expiry = _now().add(adDemotionTtl);
-    final host = line is MediaLibraryPlaybackLine ? '' : hostOf(line.url);
-    if (host.isNotEmpty) {
-      _adReportedKeys['host:$host'] = expiry;
-    }
-    final provider = line.providerId.trim().toLowerCase();
-    if (provider.isNotEmpty) {
-      _adReportedKeys['provider:$provider'] = expiry;
+    for (final key in _reportKeys(line)) {
+      _adReportedKeys[key] = expiry;
     }
     _persist();
   }
 
-  bool isAdDemoted(PlaybackLine line) {
-    final current = _now();
-    bool active(String key) {
-      final expiry = _adReportedKeys[key];
-      if (expiry == null) return false;
-      if (!expiry.isAfter(current)) {
-        _adReportedKeys.remove(key);
-        return false;
-      }
+  bool _active(Map<String, DateTime> entries, String key) {
+    final expiry = entries[key];
+    if (expiry == null) return false;
+    if (expiry.isAfter(_now())) return true;
+    entries.remove(key);
+    return false;
+  }
+
+  bool isAdDemoted(PlaybackLine line) =>
+      _adReportedKeys.isNotEmpty &&
+      _reportKeys(line).any((key) => _active(_adReportedKeys, key));
+
+  void recordInterruption(PlaybackLine line) {
+    if (line is MediaLibraryPlaybackLine || line.isLive) return;
+    final uri = Uri.tryParse(line.url?.trim() ?? '');
+    if (uri == null || !uri.isScheme('http') && !uri.isScheme('https')) return;
+    final expiry = _now().add(const Duration(minutes: 5));
+    for (final key in _reportKeys(line)) {
+      _interrupted.remove(key);
+      _interrupted[key] = expiry;
+    }
+    while (_interrupted.length > 128) {
+      _interrupted.remove(_interrupted.keys.first);
+    }
+  }
+
+  bool recentlyInterrupted(PlaybackLine line) =>
+      _interrupted.isNotEmpty &&
+      _reportKeys(line).any((key) => _active(_interrupted, key));
+
+  String? preferredProvider(String? providerId) {
+    final id = providerId?.trim();
+    if (id == null || id.isEmpty) return null;
+    final lower = id.toLowerCase();
+    if (!_isAggregator(lower) &&
+        (_active(_adReportedKeys, 'provider:$lower') ||
+            _active(_interrupted, 'provider:$lower'))) {
+      return null;
+    }
+    return id;
+  }
+
+  // The sampled renditions carried burned-in promotions, sometimes several
+  // minutes into the programme. Compare the actual delivery domain label:
+  // the same video appears under different provider and subscription names.
+  // Never blacklist an entire aggregator or a shared playlist endpoint.
+  static const _burnedInAdHosts = {
+    'bfvvs',
+    'bfikuncdn',
+    'ukubf3',
+    'gsuus',
+    'guoluche',
+    'maowushi',
+    'xluuss',
+    'modujx11',
+    'subokk',
+    'hhuus',
+    'play-cdn2',
+    'play-cdn6',
+    'play-cdn8',
+    'yzzy5-play',
+    'kuktxu',
+    'jisuzyv',
+    'lz-cdn5',
+    'lzcdn2',
+    'maoyanplay',
+    'dzzybf2',
+    'dzzybf4',
+    'ffzy-plays',
+    'hdzyk-cdn',
+  };
+
+  // A repeated site banner and a separately inserted spot were also observed.
+  // Keep them below regular routes, even if the spot can often be removed.
+  static const _promotionHosts = {
+    'dbokutv',
+    'ryplay9',
+    'ffzy-play6',
+    'ffzy-online5',
+  };
+
+  // A server playlist can remove inserted segments, but it cannot remove
+  // text already encoded into a picture. Match only observed provider IDs on
+  // this path. The gateway hostname and display names are shared by peers.
+  static const _burnedInPlaylistFeeds = {'hg资源', '魔都2'};
+
+  static String? _deliveryLabel(Uri uri) {
+    final labels = uri.host.toLowerCase().split('.');
+    final index = labels.length - (labels.last.isEmpty ? 3 : 2);
+    return index < 0 ? null : labels[index];
+  }
+
+  static bool knownCaptionHost(Uri? uri) {
+    if (uri == null || uri.host.isEmpty) return false;
+    if (_burnedInAdHosts.contains(_deliveryLabel(uri))) return true;
+    // Exact delivery host observed with repeated gambling overlays in the
+    // Windows movie run. The QA log retains only a SHA-256 prefix.
+    final host = uri.host.toLowerCase();
+    return stableDigest(
+      host.endsWith('.') ? host.substring(0, host.length - 1) : host,
+    ).startsWith('838e324deea7');
+  }
+
+  void recordCaptionProbe(Uri uri, {required bool captioned}) {
+    if (!captioned && _captionedRequests.isEmpty) return;
+    if (uri.host.isEmpty || uri.userInfo.isNotEmpty || knownCaptionHost(uri)) {
+      return;
+    }
+    final key = stableDigest(uri.toString());
+    _captionedRequests.remove(key);
+    // A gateway may serve a different rendition at the same address.
+    // Only a new segment probe may clear this transient hint. Permanent
+    // host rules and the viewer's own reports remain independent.
+    if (!captioned) return;
+    _captionedRequests[key] = _now().add(const Duration(minutes: 2));
+    while (_captionedRequests.length > 128) {
+      _captionedRequests.remove(_captionedRequests.keys.first);
+    }
+  }
+
+  RouteAdRisk adRisk(PlaybackLine line) {
+    if (isAdDemoted(line)) return RouteAdRisk.reported;
+    if (line is MediaLibraryPlaybackLine) return RouteAdRisk.unknown;
+    if (line.captionAdRisk) return RouteAdRisk.burnedIn;
+    final uri = Uri.tryParse(line.url?.trim() ?? '');
+    if (uri == null || uri.host.isEmpty) return RouteAdRisk.unknown;
+    if (_captionedRequests.isNotEmpty &&
+        _active(_captionedRequests, stableDigest(uri.toString()))) {
+      return RouteAdRisk.burnedIn;
+    }
+    if (uri.path.toLowerCase().startsWith('/api/v3/playlist/') &&
+        _burnedInPlaylistFeeds.contains(line.providerId.trim().toLowerCase())) {
+      return RouteAdRisk.burnedIn;
+    }
+    if (knownCaptionHost(uri)) return RouteAdRisk.burnedIn;
+    if (_promotionHosts.contains(_deliveryLabel(uri))) {
+      return RouteAdRisk.promotion;
+    }
+    return RouteAdRisk.unknown;
+  }
+
+  bool hasAdRisk(PlaybackLine line) => adRisk(line) != RouteAdRisk.unknown;
+
+  /// Keep these rows visible for an explicit selection. Even a lone, very
+  /// fast mirror must not silently reintroduce a rejected video on recovery.
+  bool manualOnly(PlaybackLine line) => switch (adRisk(line)) {
+    RouteAdRisk.burnedIn || RouteAdRisk.reported => true,
+    RouteAdRisk.unknown || RouteAdRisk.promotion => false,
+  };
+
+  bool needsStartupReserve(PlaybackLine line) {
+    if (line.isLive || line is MediaLibraryPlaybackLine) return false;
+    if (recentlyInterrupted(line)) return true;
+    if (!line.clientVerified) return false;
+    if (line.startupProfile == PlaybackStartupProfile.hlsLargeOpening) {
       return true;
     }
+    // A slow response even to the small file probe can mean a very long
+    // wait for the first few seconds of a large progressive download. This
+    // is a tie-break, not a bandwidth estimate. Use only known lengths and
+    // the current device's observation. No extra transfer or host blacklist.
+    return line.format.trim().toLowerCase() == 'mp4' &&
+        !line.sizeEstimated &&
+        (line.sizeBytes ?? 0) >= 192 * 1024 * 1024 &&
+        (line.latency ?? Duration.zero) >= const Duration(milliseconds: 1500);
+  }
 
-    final host = line is MediaLibraryPlaybackLine ? '' : hostOf(line.url);
-    if (host.isNotEmpty && active('host:$host')) return true;
-    final provider = line.providerId.trim().toLowerCase();
-    if (provider.isNotEmpty && active('provider:$provider')) return true;
-    return false;
+  /// A demanding start or recent interruption is a weaker reason to avoid a
+  /// line than a known promotion. Keep recurring captions below both.
+  int autoplayPenalty(PlaybackLine line) {
+    final risk = adRisk(line);
+    if (risk != RouteAdRisk.unknown) return risk.index + 1;
+    return needsStartupReserve(line) ? 1 : 0;
+  }
+
+  bool avoidForAutoplay(PlaybackLine line) => autoplayPenalty(line) != 0;
+
+  /// Retain source order within each group so a slow or failed alternative
+  /// never removes the only usable stream.
+  List<PlaybackLine> fallbacksLast(Iterable<PlaybackLine> lines) {
+    final groups = List.generate(
+      RouteAdRisk.values.length + 1,
+      (_) => <PlaybackLine>[],
+    );
+    for (final line in lines) {
+      groups[autoplayPenalty(line)].add(line);
+    }
+    for (final group in groups.skip(1)) {
+      groups.first.addAll(group);
+    }
+    return groups.first;
   }
 
   void clearAdReports() {
@@ -291,10 +554,12 @@ final class LocalRouteRanker {
     _settings = null;
     _hostLatencyMs.clear();
     _adReportedKeys.clear();
+    _captionedRequests.clear();
+    _interrupted.clear();
   }
 
   RouteCleanlinessTier cleanlinessTierOf(PlaybackLine line) {
-    if (isAdDemoted(line)) return RouteCleanlinessTier.adHeavy;
+    if (hasAdRisk(line)) return RouteCleanlinessTier.adHeavy;
     if (line is MediaLibraryPlaybackLine) return RouteCleanlinessTier.clean;
     final rawUrl = (line.url ?? '').trim().toLowerCase();
     if (rawUrl.startsWith('file://')) return RouteCleanlinessTier.clean;

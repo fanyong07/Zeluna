@@ -18,6 +18,7 @@ class _ResponsivePlayerLayout extends StatelessWidget {
     required this.onEpisodeSelected,
     required this.onLinePanel,
     required this.onLineSelected,
+    required this.onReportAd,
   });
 
   final bool portrait;
@@ -36,6 +37,7 @@ class _ResponsivePlayerLayout extends StatelessWidget {
   final ValueChanged<AnimeEpisode> onEpisodeSelected;
   final VoidCallback onLinePanel;
   final ValueChanged<PlaybackLine> onLineSelected;
+  final ValueChanged<PlaybackLine> onReportAd;
 
   @override
   Widget build(BuildContext context) {
@@ -64,6 +66,7 @@ class _ResponsivePlayerLayout extends StatelessWidget {
                 onEpisodeSelected: onEpisodeSelected,
                 onLinePanel: onLinePanel,
                 onLineSelected: onLineSelected,
+                onReportAd: onReportAd,
               ),
             ),
           ],
@@ -94,6 +97,7 @@ class _ResponsivePlayerLayout extends StatelessWidget {
       onEpisodeSelected: onEpisodeSelected,
       onLinePanel: onLinePanel,
       onLineSelected: onLineSelected,
+      onReportAd: onReportAd,
     );
   }
 }
@@ -117,6 +121,7 @@ class _DesktopTheaterLayout extends StatefulWidget {
     required this.onEpisodeSelected,
     required this.onLinePanel,
     required this.onLineSelected,
+    required this.onReportAd,
   });
 
   final Widget player;
@@ -132,6 +137,7 @@ class _DesktopTheaterLayout extends StatefulWidget {
   final ValueChanged<AnimeEpisode> onEpisodeSelected;
   final VoidCallback onLinePanel;
   final ValueChanged<PlaybackLine> onLineSelected;
+  final ValueChanged<PlaybackLine> onReportAd;
 
   @override
   State<_DesktopTheaterLayout> createState() => _DesktopTheaterLayoutState();
@@ -356,6 +362,10 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                               ),
                               onTap: selectable
                                   ? () => widget.onLineSelected(line)
+                                  : null,
+                              onReportAd:
+                                  selectable && line.id == widget.line?.id
+                                  ? () => widget.onReportAd(line)
                                   : null,
                               compact: true,
                             );

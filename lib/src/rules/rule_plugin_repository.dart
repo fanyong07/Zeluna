@@ -75,9 +75,21 @@ class RulePluginRepository {
           (rule) =>
               rule.searchable &&
               rule.canResolveNatively &&
+              !_specialtyManagedFeed(rule) &&
               _canExecuteOnCurrentPlatform(rule),
         )
         .toList(growable: false);
+  }
+
+  // The general catalogue excludes adult titles, but two remote bundles
+  // include dedicated endpoints for them. Do not send ordinary title searches
+  // there. Leave explicitly installed user repositories and settings intact.
+  static bool _specialtyManagedFeed(RulePlugin rule) {
+    if (!rule.managedInternal) return false;
+    final name = rule.name.trim().toLowerCase();
+    return name.contains('里番') ||
+        name.contains('裏番') ||
+        RegExp(r'^hanime1(?:\b|\d|one)').hasMatch(name);
   }
 
   RulePluginState defaultState() {

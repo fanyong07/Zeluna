@@ -394,6 +394,82 @@ void main() {
 
   group('T3 MP4 mvhd duration extraction and short-clip filtering', () {
     test(
+      'a 595 s MP4 cannot win a 25:40 episode or poison the probe cache',
+      () async {
+        for (final version in [0, 1]) {
+          final header = _mp4SampleWithMvhd(version: version, duration: 595400);
+          // A partial HTTP read can still contain a complete movie header.
+          // Do not treat an mvhd-shaped string in media data as a duration.
+          for (final (prefix, expected) in [
+            (header, true),
+            (Uint8List.fromList(header)..setAll(16, _uint32(350000)), true),
+            (
+              Uint8List.fromList(header)..setAll(20, ascii.encode('mdat')),
+              false,
+            ),
+            (
+              Uint8List.fromList(header)..setAll(20, ascii.encode('moof')),
+              false,
+            ),
+            (Uint8List.fromList(header)..setAll(16, _uint32(12)), false),
+            (Uint8List.fromList(header)..setAll(24, _uint32(16)), false),
+            (
+              Uint8List.fromList(header)..setAll(20, ascii.encode('free')),
+              false,
+            ),
+            (
+              Uint8List.fromList(header)..setAll(4, ascii.encode('styp')),
+              false,
+            ),
+            (_mp4SampleWithMvhd(version: version, duration: 1390000), false),
+          ]) {
+            var calls = 0;
+            final resolver = RulePlaybackResolver(
+              client: MockClient((_) async {
+                calls++;
+                return http.Response.bytes(
+                  prefix,
+                  206,
+                  headers: {
+                    'content-type': 'video/mp4',
+                    'content-range': 'bytes 0-${prefix.length - 1}/25165824',
+                  },
+                );
+              }),
+            );
+            addTearDown(resolver.clearCaches);
+            for (final runtime in ['00:25:40', '00:09:55', '24:00', '']) {
+              final result = await resolver.verifyPlaybackLine(
+                line: PlaybackLine(
+                  id: 'movie',
+                  providerId: 'catalog',
+                  providerName: 'Catalog',
+                  episodeId: 8,
+                  catalogRuntime: runtime,
+                  title: '第8集',
+                  format: 'mp4',
+                  quality: '',
+                  url: 'https://media.example.test/episode.mp4',
+                  serverVerified: true,
+                ),
+                enrichMetadata: false,
+              );
+              final reject = expected && runtime == '00:25:40';
+              expect(result.available, !reject);
+              expect(result.clientVerified, !reject);
+              expect(result.serverVerified, !reject);
+              expect(result.url == null, reject);
+              if (reject) {
+                expect(result.sourceErrorCategory, 'incomplete_episode');
+              }
+            }
+            expect(calls, 1);
+          }
+        }
+      },
+    );
+
+    test(
       'catalogShortClip consistently rejects measured <60s small clips on both catalog and local rules',
       () {
         expect(

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'connection_race.dart';
@@ -10,7 +11,42 @@ import 'network_security.dart';
 
 final _addressCache = NetworkAddressCache();
 
-http.Client createNetworkHttpClient(NetworkRequestPolicy policy) {
+http.Client createNetworkHttpClient(NetworkRequestPolicy policy) =>
+    PolicyHttpClient(inner: _ScopedIOClient(policy), policy: policy);
+
+/// Dart's HttpClient.close attaches a listener to each pending socket before
+/// cancelling it. Errors cannot cross Dart error zones. Closing a pool in a
+/// different zone therefore produces an uncaught SocketException in addition
+/// to the expected request error. Keep each pool with its originating zone.
+final class _ScopedIOClient extends http.BaseClient {
+  _ScopedIOClient(this.policy);
+  final NetworkRequestPolicy policy;
+  final _clients = <Zone, IOClient>{};
+  bool _closed = false;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    if (_closed) throw http.ClientException('Client closed', request.url);
+    return _clients
+        .putIfAbsent(
+          Zone.current.errorZone,
+          () => _createIOClient(policy, () => _closed),
+        )
+        .send(request);
+  }
+
+  @override
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    for (final entry in _clients.entries) {
+      entry.key.run(entry.value.close);
+    }
+    _clients.clear();
+  }
+}
+
+IOClient _createIOClient(NetworkRequestPolicy policy, bool Function() closed) {
   final ioClient = HttpClient()
     ..autoUncompress = true
     ..connectionTimeout = policy.requestTimeout
@@ -22,6 +58,8 @@ http.Client createNetworkHttpClient(NetworkRequestPolicy policy) {
       }
       policy.ensureUriAllowed(uri);
       final addresses = await _publicAddresses(uri, policy);
+      // A pending DNS lookup is not yet tracked by HttpClient.close.
+      if (closed()) throw const SocketException('Connection cancelled');
       final port = uri.hasPort
           ? uri.port
           : uri.scheme.toLowerCase() == 'https'
@@ -76,7 +114,7 @@ http.Client createNetworkHttpClient(NetworkRequestPolicy policy) {
       return ConnectionTask.fromSocket(connected, race.cancel);
     };
   }
-  return PolicyHttpClient(inner: IOClient(ioClient), policy: policy);
+  return IOClient(ioClient);
 }
 
 Future<List<InternetAddress>> _publicAddresses(

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import '../../domain/anime_models.dart';
+import '../../playback/local_route_ranker.dart';
 import '../../rules/rule_playback_cancellation.dart';
 import '../playback_line_display.dart';
 
@@ -23,10 +24,19 @@ Future<List<PlaybackLine>> selectFirstReadyPlaybackRoute(
       .toList();
   bool ready(PlaybackLine l) => l.available && (l.url?.isNotEmpty ?? false);
   if (parent.isCancelled) return const [];
-  if (checked.any(ready)) return checked;
-  final work = candidates
-      .where(playbackLineNeedsPreDisplayVerification)
-      .toList();
+  final ranker = LocalRouteRanker.instance;
+  int? best;
+  void consider(PlaybackLine line) {
+    if (!ready(line)) return;
+    final penalty = ranker.autoplayPenalty(line);
+    if (best == null || penalty < best!) best = penalty;
+  }
+
+  checked.forEach(consider);
+  if (best == 0) return ranker.fallbacksLast(checked);
+  final work = ranker.fallbacksLast(
+    candidates.where(playbackLineNeedsPreDisplayVerification),
+  );
   final token = RulePlaybackCancellationToken();
   final unlink = parent.register(token.cancel);
   final stopped = Completer<({int index, PlaybackLine? line})>();
@@ -34,12 +44,21 @@ Future<List<PlaybackLine>> selectFirstReadyPlaybackRoute(
     if (!stopped.isCompleted) stopped.complete((index: -1, line: null));
   });
   final deadline = Timer(budget, token.cancel);
+  Timer? backupDeadline;
   final pending = <int, Future<({int index, PlaybackLine? line})>>{};
   var next = 0;
   void fill() {
+    // A captioned mirror is visible for manual use only. Cancelling a
+    // slower ordinary peer here can strand the viewer on the warning,
+    // even though there is still time left in the original lookup budget.
+    if (best != null &&
+        checked.any((line) => ready(line) && !ranker.manualOnly(line))) {
+      backupDeadline ??= Timer(LocalRouteRanker.alternativeWait, token.cancel);
+    }
     while (!token.isCancelled &&
         next < work.length &&
         pending.length < concurrency) {
+      if (best != null && ranker.autoplayPenalty(work[next]) >= best!) return;
       final index = next++;
       pending[index] = Future.sync(() => verify(work[index], token)).then(
         (line) => (index: index, line: line),
@@ -57,13 +76,15 @@ Future<List<PlaybackLine>> selectFirstReadyPlaybackRoute(
       final line = result.line;
       if (line != null) {
         checked.add(line);
-        if (ready(line)) break;
+        consider(line);
+        if (best == 0) break;
       }
       fill();
     }
-    return parent.isCancelled ? const [] : checked;
+    return parent.isCancelled ? const [] : ranker.fallbacksLast(checked);
   } finally {
     deadline.cancel();
+    backupDeadline?.cancel();
     unlink();
     unregister();
     token.cancel();

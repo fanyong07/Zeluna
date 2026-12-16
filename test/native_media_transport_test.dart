@@ -72,6 +72,7 @@ void main() {
       final serverCleaned = await transport.prepare(
         'https://api.example.test/api/v3/playlist/token123',
         format: 'HLS',
+        readAheadPublicHls: true,
         headers: {'Referer': 'https://site.example.test/'},
       );
       expect(
@@ -558,6 +559,49 @@ void main() {
     expect((await local.get(redirect.uri)).statusCode, 502);
     expect(calls, 6);
   });
+
+  test(
+    'a verified-break range can use the completed manifest connection',
+    () async {
+      var leases = 0;
+      var probes = 0;
+      final playlist = StringBuffer('#EXTM3U\n#EXT-X-TARGETDURATION:8\n');
+      for (var group = 0; group < 15; group++) {
+        if (group != 0) playlist.writeln('#EXT-X-DISCONTINUITY');
+        for (var i = 0; i < 5; i++) {
+          final length = group == 7 ? (i == 4 ? '3.88' : '4') : '8';
+          playlist.writeln('#EXTINF:$length,\npart${group}_$i.ts');
+        }
+      }
+      playlist.writeln('#EXT-X-ENDLIST');
+      final b = await NativeMediaBridge.start(
+        root,
+        manifestOnly: true,
+        clientFactory: () {
+          leases++;
+          return MockClient((request) async {
+            if (request.url == root) {
+              return http.Response(playlist.toString(), 200);
+            }
+            probes++;
+            expect(request.url, root.resolve('part7_0.ts'));
+            expect(request.headers['range'], 'bytes=0-8191');
+            return http.Response.bytes(
+              List.filled(8192, 1),
+              206,
+              headers: {'content-range': 'bytes 0-8191/9000'},
+            );
+          });
+        },
+      );
+      addTearDown(b.dispose);
+      final manifest = await local.get(b.uri);
+      expect(manifest.statusCode, 200);
+      expect(manifest.body, contains('part7_0.ts'));
+      expect(probes, 1);
+      expect(leases, 1);
+    },
+  );
 
   test(
     'completed playlist and segment reads reuse an upstream connection lease',

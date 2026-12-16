@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:anime/src/data/playback_source_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
+import 'package:anime/src/playback/local_route_ranker.dart';
 import 'package:anime/src/player/lines/playback_line_controller.dart';
 import 'package:anime/src/player/lines/playback_line_repository.dart';
 import 'package:anime/src/rules/rule_playback_resolver.dart';
@@ -10,6 +11,112 @@ import 'package:anime/src/rules/rule_plugin_repository.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('a site promotion can beat a ready recurring-caption mirror', () async {
+    final flagged = _line(
+      'caption',
+      host: 'video.gsuus.example',
+      clientVerified: true,
+    );
+    final alternative = _line(
+      'spot',
+      host: 'cdn.ryplay9.test',
+      clientVerified: true,
+    );
+    final repository = _repository(
+      loadQuickLines: (_, _, _) async => [
+        flagged,
+        _line('spot', host: 'cdn.ryplay9.test'),
+        _line('duplicate', host: 'video.gsuus.example'),
+      ],
+      verifyLine: (line, _) async {
+        expect(line.id, 'spot');
+        return alternative;
+      },
+    );
+    addTearDown(repository.dispose);
+    final result = await repository.lookupQuick(
+      subject: _subject,
+      episode: _episode,
+      progressive: true,
+    );
+    expect(result?.playableLines, [alternative, flagged]);
+  });
+
+  testWidgets(
+    'a manual-only result cannot shorten verification of an automatic peer',
+    (tester) async {
+      final flagged = _line(
+        'ad',
+        clientVerified: true,
+        host: 'reported.invalid',
+      );
+      final ranker = LocalRouteRanker.instance;
+      ranker.markLineAsAd(flagged);
+      addTearDown(ranker.resetForTesting);
+      final checked = _line('peer', clientVerified: true);
+      for (final respond in [true, false]) {
+        final pending = Completer<PlaybackLine>();
+        RulePlaybackCancellationToken? token;
+        final repository = _repository(
+          loadQuickLines: (_, _, _) async => [flagged, _line('peer')],
+          verifyLine: (_, owner) {
+            token = owner;
+            return pending.future;
+          },
+        );
+        addTearDown(repository.dispose);
+        final future = repository.lookupQuick(
+          subject: _subject,
+          episode: _episode,
+          progressive: true,
+        );
+        await tester.pump();
+        expect(token, isNotNull);
+        await tester.pump(LocalRouteRanker.alternativeWait);
+        expect(token?.isCancelled, isFalse);
+        if (respond) pending.complete(checked);
+        await tester.pump();
+        if (!respond) await tester.pump(const Duration(seconds: 10));
+        final result = await future;
+        expect(result?.playableLines, [if (respond) checked, flagged]);
+        expect(token?.isCancelled, isTrue);
+        if (!respond) pending.complete(checked);
+      }
+    },
+  );
+
+  testWidgets(
+    'a usable promotion still caps waiting for a silent alternative',
+    (tester) async {
+      final spot = _line(
+        'spot',
+        host: 'cdn.ryplay9.test',
+        clientVerified: true,
+      );
+      final pending = Completer<PlaybackLine>();
+      RulePlaybackCancellationToken? token;
+      final repository = _repository(
+        loadQuickLines: (_, _, _) async => [spot, _line('peer')],
+        verifyLine: (_, owner) {
+          token = owner;
+          return pending.future;
+        },
+      );
+      addTearDown(repository.dispose);
+      final lookup = repository.lookupQuick(
+        subject: _subject,
+        episode: _episode,
+        progressive: true,
+      );
+      await tester.pump();
+      expect(token?.isCancelled, isFalse);
+      await tester.pump(LocalRouteRanker.alternativeWait);
+      expect(token?.isCancelled, isTrue);
+      expect((await lookup)?.playableLines, [spot]);
+      pending.complete(_line('peer', clientVerified: true));
+    },
+  );
+
   test('real rule stream completion turns the page scanner off', () async {
     final ruleSource = RulePlaybackSourceRepository(
       repository: RulePluginRepository(),
@@ -453,6 +560,7 @@ const _episode = AnimeEpisode(
 
 PlaybackLine _line(
   String id, {
+  String host = 'example.invalid',
   bool requiresClientProbe = false,
   bool clientVerified = false,
   bool available = true,
@@ -465,7 +573,7 @@ PlaybackLine _line(
     title: id,
     quality: '1080p',
     format: 'HLS',
-    url: 'https://example.invalid/$id.m3u8',
+    url: 'https://$host/$id.m3u8',
     available: available,
     requiresClientProbe: requiresClientProbe,
     clientVerified: clientVerified,

@@ -67,7 +67,6 @@ extension _PageSourceResolution on RulePlaybackResolver {
       preferredQuickCandidate: verifyQuickCandidates
           ? _isHlsPlaybackLine
           : null,
-      preferredCandidateGrace: const Duration(milliseconds: 1100),
     );
 
     if (lines.isEmpty) {

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show AppLifecycleState;
 
 import 'package:anime/src/data/playback_prefetch_cache.dart';
 import 'package:anime/src/domain/anime_models.dart';
@@ -6,6 +7,24 @@ import 'package:anime/src/player/playback_continuity.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('visible Windows playback survives loss of keyboard focus', () {
+    for (final state in AppLifecycleState.values) {
+      expect(
+        playbackWindowIsVisible(state, nativeWindows: true),
+        const {
+          AppLifecycleState.resumed,
+          AppLifecycleState.inactive,
+        }.contains(state),
+        reason: state.name,
+      );
+      expect(
+        playbackWindowIsVisible(state, nativeWindows: false),
+        state == AppLifecycleState.resumed,
+        reason: state.name,
+      );
+    }
+  });
+
   test('next-episode lookup yields bandwidth until current buffer is safe', () {
     expect(
       canSpendBandwidthOnNextEpisode(

@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+part 'hls_verified_breaks.dart';
+
 /// Result of cleaning an HLS media playlist on-device.
 final class HlsCleanReport {
   const HlsCleanReport({
@@ -8,6 +10,7 @@ final class HlsCleanReport {
     this.microCut = 0,
     this.secondsCut = 0.0,
     this.segmentsKept = 0,
+    this.verifiedBreaks = 0,
   });
 
   final int groupsCut;
@@ -15,6 +18,7 @@ final class HlsCleanReport {
   final int microCut;
   final double secondsCut;
   final int segmentsKept;
+  final int verifiedBreaks;
 
   bool get changed => segmentsCut > 0 || microCut > 0;
 }
@@ -37,20 +41,37 @@ final _digitsRe = RegExp(r'\d+');
 /// 1. Deterministic `#EXT-X-CUE-OUT` .. `#EXT-X-CUE-IN` ranges.
 /// 2. Short-segment clusters, edge micro-clusters, and odd-host clusters.
 /// 3. `#EXT-X-DISCONTINUITY` mid-roll ad islands (2s–50s, <=15% segment share)
-///    whose path prefix, filename skeleton, or `#EXT-X-KEY` diverges from the
-///    dominant feature stream.
+///    whose path and filename both change, or which interrupt encrypted
+///    content with an unencrypted block.
 /// 4. Preserves `#EXT-X-DISCONTINUITY` between kept feature groups and guards
 ///    against over-cutting (>50% removed or <30s kept on >60s streams).
-HlsCleanResult cleanHlsPlaylist(String text, {Uri? baseUri}) {
-  if (text.trim().isEmpty || text.contains('#EXT-X-STREAM-INF')) {
+HlsCleanResult cleanHlsPlaylist(String text, {Uri? baseUri}) =>
+    _cleanHlsPlaylist(text, baseUri: baseUri);
+
+HlsCleanResult _cleanHlsPlaylist(
+  String text, {
+  Uri? baseUri,
+  _ParsedPlaylist? prepared,
+  Set<int> verified = const {},
+  Set<int> needsProof = const {},
+  int verifiedBreaks = 0,
+}) {
+  // A rolling playlist must keep its sequence numbers and must never acquire
+  // an artificial ENDLIST. An implicit byte offset depends on the previous
+  // segment, so removing even a correctly identified break is unsafe there.
+  if (!text.contains('#EXT-X-ENDLIST') ||
+      text.contains('#EXT-X-STREAM-INF') ||
+      text.contains('#EXT-X-BYTERANGE') ||
+      text.contains('#EXT-X-PART:') ||
+      text.contains('#EXT-X-SKIP:')) {
     return HlsCleanResult(playlist: text, report: const HlsCleanReport());
   }
 
   final rawLines = text.split(RegExp(r'\r?\n'));
   final semanticLines = _findCueOutLines(rawLines);
-  final parsed = _parseMediaPlaylist(rawLines);
+  final parsed = prepared ?? _parseMediaPlaylist(rawLines);
   final groups = parsed.groups;
-  if (groups.isEmpty) {
+  if (!parsed.hasEndlist || groups.isEmpty) {
     return HlsCleanResult(playlist: text, report: const HlsCleanReport());
   }
 
@@ -66,6 +87,32 @@ HlsCleanResult cleanHlsPlaylist(String text, {Uri? baseUri}) {
   final shortThreshold = globalMedian > 0 ? globalMedian / 3.0 : 0.0;
 
   final totalEntries = groups.fold<int>(0, (sum, g) => sum + g.length);
+  HlsCleanResult unchanged() => HlsCleanResult(
+    playlist: text,
+    report: HlsCleanReport(segmentsKept: totalEntries),
+  );
+  if (groups
+      .expand((g) => g)
+      .any(
+        (entry) =>
+            entry.uris.length != 1 ||
+            entry.duration == null ||
+            !entry.duration!.isFinite ||
+            entry.duration! < 0 ||
+            entry.preTags.any(
+              (tag) => tag.trimLeft().startsWith('#EXT-X-MAP:'),
+            ),
+      )) {
+    return unchanged();
+  }
+  final keys = text.contains('#EXT-X-KEY:')
+      ? _keyTimeline(parsed)
+      : const <_PlaylistEntry, _SegmentKey>{};
+  if (keys == null) return unchanged();
+  // Several VOD encoders insert discontinuities after every five or six
+  // segments. A fast action scene can then look exactly like a short ad
+  // block. Ignore duration-only cuts on these regularly divided timelines.
+  final regularBlocks = _hasRegularBlocks(groups);
   final hostCount = <String, int>{};
   final dirCount = <String, int>{};
   final skeletonCount = <String, int>{};
@@ -142,14 +189,20 @@ HlsCleanResult cleanHlsPlaylist(String text, {Uri? baseUri}) {
     final meta = groupMeta[i];
 
     var cut = false;
-    if (group.every((e) => semanticLines.contains(e.lineIndex))) {
+    if (verified.contains(i) ||
+        group.every((e) => semanticLines.contains(e.lineIndex))) {
       cut = true;
-    } else if (globalMedian > 0 &&
+    } else if (needsProof.contains(i)) {
+      keptGroups.add((index: i, entries: group));
+      continue;
+    } else if (!regularBlocks &&
+        globalMedian > 0 &&
         group.length >= 2 &&
         groupMedian > 0 &&
         groupMedian <= shortThreshold) {
       cut = true;
-    } else if (globalMedian > 0 &&
+    } else if (!regularBlocks &&
+        globalMedian > 0 &&
         groups.length > 1 &&
         (i == 0 || i == groups.length - 1) &&
         groupTotal < 60.0 &&
@@ -157,6 +210,9 @@ HlsCleanResult cleanHlsPlaylist(String text, {Uri? baseUri}) {
         groupMedian < globalMedian * 0.7) {
       cut = true;
     } else if (dominantHost.isNotEmpty &&
+        groupTotal <= 50 &&
+        group.length <= islandMaxSegments &&
+        !meta.hosts.contains(dominantHost) &&
         meta.hosts.any(
           (host) =>
               host != dominantHost && (hostCount[host] ?? 0) <= oddHostLimit,
@@ -166,17 +222,23 @@ HlsCleanResult cleanHlsPlaylist(String text, {Uri? baseUri}) {
         groupTotal >= 2.0 &&
         groupTotal <= 50.0 &&
         group.length <= islandMaxSegments) {
+      // Encoders can switch naming conventions at a scene boundary. A
+      // filename change or routine key rotation alone cannot prove an ad.
       if (dominantDir.isNotEmpty &&
           meta.dirs.isNotEmpty &&
-          !meta.dirs.contains(dominantDir)) {
-        cut = true;
-      } else if (dominantSkeleton.isNotEmpty &&
+          !meta.dirs.contains(dominantDir) &&
+          dominantSkeleton.isNotEmpty &&
           meta.skeletons.isNotEmpty &&
           !meta.skeletons.contains(dominantSkeleton)) {
         cut = true;
       } else if (dominantKey.isNotEmpty &&
-          meta.keys.isNotEmpty &&
-          !meta.keys.contains(dominantKey)) {
+          dominantKey != 'NONE' &&
+          meta.keys.length == 1 &&
+          meta.keys.contains('NONE') &&
+          i > 0 &&
+          i + 1 < groups.length &&
+          groupMeta[i - 1].keys.contains(dominantKey) &&
+          groupMeta[i + 1].keys.contains(dominantKey)) {
         cut = true;
       }
     }
@@ -194,10 +256,11 @@ HlsCleanResult cleanHlsPlaylist(String text, {Uri? baseUri}) {
     for (final kept in keptGroups)
       for (final entry in kept.entries) (groupIndex: kept.index, entry: entry),
   ];
-  final allowMicroShortStreak = globalMedian >= 5.0;
+  final allowMicroShortStreak = !regularBlocks && globalMedian >= 5.0;
   final isShort = <bool>[
     for (final item in flat)
       allowMicroShortStreak &&
+          !needsProof.contains(item.groupIndex) &&
           item.entry.duration != null &&
           item.entry.duration! <= shortThreshold,
   ];
@@ -212,6 +275,7 @@ HlsCleanResult cleanHlsPlaylist(String text, {Uri? baseUri}) {
   var segmentsKept = 0;
   var keptDuration = 0.0;
   int? lastGroupIndex;
+  String? lastKey;
   final body = <String>[];
 
   for (var i = 0; i < flat.length; i++) {
@@ -226,8 +290,26 @@ HlsCleanResult cleanHlsPlaylist(String text, {Uri? baseUri}) {
       body.add('#EXT-X-DISCONTINUITY');
     }
     lastGroupIndex = item.groupIndex;
+    final key = keys[entry];
+    final shifted = key != null && key.index != segmentsKept;
+    final needsIv = shifted && key.implicitIv;
     for (final tag in entry.preTags) {
+      if (needsIv && tag.trimLeft().startsWith('#EXT-X-KEY:')) continue;
       body.add(_rewriteUriAttr(tag, baseUri));
+    }
+    if (key != null) {
+      // The implicit AES-128 IV is the original media sequence number. A cut
+      // before this segment changes it, including across key rotations.
+      if (needsIv) {
+        final iv = key.sequence.toRadixString(16).padLeft(32, '0');
+        body.add(_rewriteUriAttr('${key.tag},IV=0x$iv', baseUri));
+      } else if (shifted &&
+          key.tag != lastKey &&
+          !entry.preTags.any((tag) => tag.trim() == key.tag)) {
+        // A key rotation or METHOD=NONE may have been inside the cut.
+        body.add(_rewriteUriAttr(key.tag, baseUri));
+      }
+      lastKey = key.tag;
     }
     body.add(entry.extinf);
     for (final tag in entry.tags) {
@@ -246,6 +328,7 @@ HlsCleanResult cleanHlsPlaylist(String text, {Uri? baseUri}) {
     microCut: microCut,
     secondsCut: secondsCut,
     segmentsKept: segmentsKept,
+    verifiedBreaks: verifiedBreaks,
   );
 
   // Conservative guardrail: never wipe out more than half of a playlist.
@@ -253,16 +336,13 @@ HlsCleanResult cleanHlsPlaylist(String text, {Uri? baseUri}) {
       totalEntries > 0 &&
       (segmentsKept < totalEntries * 0.5 ||
           (totalDuration > 60.0 && keptDuration < 30.0))) {
-    return HlsCleanResult(
-      playlist: text,
-      report: HlsCleanReport(segmentsKept: totalEntries),
-    );
+    return unchanged();
   }
 
   final outLines = <String>[
     for (final line in parsed.header) _rewriteUriAttr(line, baseUri),
     ...body,
-    if (parsed.hasEndlist || report.changed) '#EXT-X-ENDLIST',
+    '#EXT-X-ENDLIST',
   ];
   return HlsCleanResult(playlist: '${outLines.join('\n')}\n', report: report);
 }
@@ -272,26 +352,62 @@ Set<int> _findCueOutLines(List<String> lines) {
   int? openStart;
   for (var i = 0; i < lines.length; i++) {
     final upper = lines[i].trim().toUpperCase();
-    if (upper.startsWith('#EXT-X-CUE-OUT')) {
-      if (openStart != null) {
-        for (var line = openStart + 1; line < i; line++) {
-          result.add(line);
-        }
-      }
+    if (upper == '#EXT-X-CUE-OUT' || upper.startsWith('#EXT-X-CUE-OUT:')) {
       openStart = i;
-    } else if (upper.startsWith('#EXT-X-CUE-IN') && openStart != null) {
+    } else if ((upper == '#EXT-X-CUE-IN' ||
+            upper.startsWith('#EXT-X-CUE-IN:')) &&
+        openStart != null) {
       for (var line = openStart + 1; line < i; line++) {
         result.add(line);
       }
       openStart = null;
     }
   }
-  if (openStart != null) {
-    for (var line = openStart + 1; line < lines.length; line++) {
-      result.add(line);
-    }
-  }
   return result;
+}
+
+typedef _SegmentKey = ({String tag, int index, int sequence, bool implicitIv});
+
+// Only identity AES-128 uses a sequence-derived IV here. Leave playlists
+// with another key format or invalid sequence untouched for the decoder.
+Map<_PlaylistEntry, _SegmentKey>? _keyTimeline(_ParsedPlaylist parsed) {
+  final keys = <_PlaylistEntry, _SegmentKey>{};
+  var first = 0;
+  String? key;
+  bool readTag(String line) {
+    final tag = line.trim();
+    if (tag.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+      first = int.tryParse(tag.split(':').last) ?? -1;
+      return first >= 0;
+    }
+    if (!tag.startsWith('#EXT-X-KEY:')) return true;
+    if (tag != '#EXT-X-KEY:METHOD=NONE' &&
+        (!tag.contains('METHOD=AES-128') ||
+            tag.contains('KEYFORMAT=') ||
+            !_uriAttrRe.hasMatch(tag))) {
+      return false;
+    }
+    key = tag;
+    return true;
+  }
+
+  if (!parsed.header.every(readTag)) return null;
+  var index = 0;
+  for (final entry in parsed.groups.expand((group) => group)) {
+    if (!entry.preTags.every(readTag)) return null;
+    final tag = key;
+    if (tag != null) {
+      if (first + index < 0) return null;
+      keys[entry] = (
+        tag: tag,
+        index: index,
+        sequence: first + index,
+        implicitIv: tag != '#EXT-X-KEY:METHOD=NONE' && !tag.contains(',IV='),
+      );
+    }
+    index++;
+  }
+  return keys;
 }
 
 _ParsedPlaylist _parseMediaPlaylist(List<String> lines) {
@@ -351,7 +467,11 @@ _ParsedPlaylist _parseMediaPlaylist(List<String> lines) {
     } else if (stripped.startsWith('#')) {
       if (currentEntry != null) {
         if (upper.startsWith('#EXT-X-KEY') || upper.startsWith('#EXT-X-MAP')) {
-          pendingTags.add(raw);
+          if (currentEntry!.uris.isEmpty) {
+            currentEntry!.preTags.add(raw);
+          } else {
+            pendingTags.add(raw);
+          }
         } else {
           currentEntry!.tags.add(raw);
         }

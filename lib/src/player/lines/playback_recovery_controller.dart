@@ -15,14 +15,21 @@ final class PlaybackRecoveryController {
   Timer? _stallWatchdogTimer;
   Timer? _backupLookupTimer;
   Timer? _currentLineRetryTimer;
+  Timer? _nativeErrorObservation;
   Duration _lastProgressPosition = Duration.zero;
   late DateTime _lastProgressAt;
   DateTime? _lastStallRecoveryAt;
   DateTime? _stallSuppressedUntil;
+  DateTime? _timelineResetAt;
+  bool _readFailure = false;
+  bool _backupRefreshClaimed = false;
+  ({Duration target, DateTime until})? _nativeSeek;
   final _bufferSamples = Queue<({DateTime end, Duration blocked})>();
   final _bufferEpisodes = Queue<DateTime>();
   DateTime? _bufferObservationStarted;
   DateTime? _lastBufferSample;
+  Duration? _bufferAtStall;
+  DateTime? _bufferGrewAt;
   bool _wasBuffering = false;
   bool lastRecoveryWasRepeatedBuffering = false;
   bool _autoSwitching = false;
@@ -33,6 +40,75 @@ final class PlaybackRecoveryController {
   Timer? get backupLookupTimer => _backupLookupTimer;
   bool get isDisposed => _disposed;
   bool get isAutoSwitching => _autoSwitching;
+  bool get hasTimelineReset => _timelineResetAt != null;
+
+  void resetNativeTimeline() {
+    _timelineResetAt = null;
+    _nativeSeek = null;
+    _readFailure = _backupRefreshClaimed = false;
+  }
+
+  void expectNativeSeek(Duration target) {
+    resetNativeTimeline();
+    _nativeSeek = (
+      target: target,
+      until: _now().add(const Duration(seconds: 15)),
+    );
+  }
+
+  void noteReadFailure() {
+    if (!_disposed) _readFailure = true;
+  }
+
+  /// A failed read can precede decoder starvation by several minutes. Save
+  /// the one fresh device check for the final seconds of the buffered run.
+  /// A healthy download never loses playback to a speculative alternative.
+  bool claimBackupRefresh({
+    required Duration position,
+    required Duration buffer,
+    required bool receivingMedia,
+  }) {
+    if (_disposed ||
+        !_readFailure ||
+        _backupRefreshClaimed ||
+        receivingMedia ||
+        position <= Duration.zero ||
+        playbackBufferedAhead(position: position, buffer: buffer) >
+            const Duration(seconds: 8)) {
+      return false;
+    }
+    _backupRefreshClaimed = true;
+    return true;
+  }
+
+  /// Some VOD playlists splice a new clock starting at zero into the middle
+  /// of the programme. Keep the last programme position for progress, skips
+  /// and fallback. A single delayed timestamp is harmless if the next one
+  /// returns to the original timeline.
+  bool acceptNativePosition({
+    required Duration previous,
+    required Duration incoming,
+  }) {
+    if (_disposed) return false;
+    final seek = _nativeSeek;
+    final now = _now();
+    if (seek != null) {
+      if (!now.isBefore(seek.until)) {
+        _nativeSeek = null;
+      } else if ((incoming - seek.target).abs() < const Duration(seconds: 5)) {
+        resetNativeTimeline();
+        return true;
+      }
+    }
+    if ((incoming <= const Duration(seconds: 10) || hasTimelineReset) &&
+        previous >= const Duration(seconds: 30) &&
+        previous - incoming >= const Duration(seconds: 15)) {
+      _timelineResetAt ??= now;
+      return false;
+    }
+    _timelineResetAt = null;
+    return true;
+  }
 
   void resetStallWatchdog({
     required Duration position,
@@ -63,6 +139,7 @@ final class PlaybackRecoveryController {
   bool shouldRecoverFromStall({
     required bool recoveryBlocked,
     bool hasVerifiedBackup = false,
+    bool receivingMedia = false,
     required bool appInForeground,
     required bool playing,
     required bool buffering,
@@ -84,6 +161,7 @@ final class PlaybackRecoveryController {
         (duration > Duration.zero &&
             duration - position <= const Duration(seconds: 3)) ||
         (suppressedUntil != null && now.isBefore(suppressedUntil))) {
+      if (hasTimelineReset) _timelineResetAt = now;
       _lastProgressAt = now;
       _lastProgressPosition = position;
       _resetBufferHealth();
@@ -103,6 +181,14 @@ final class PlaybackRecoveryController {
           sinceLastRecovery >= playbackStallRecoveryCooldown &&
           playbackRecoveryPosition(position) > Duration.zero,
     );
+    final clockLost =
+        _timelineResetAt != null &&
+        now.difference(_timelineResetAt!) >= const Duration(seconds: 2) &&
+        sinceLastRecovery >= playbackStallRecoveryCooldown;
+    final stalledFor = now.difference(_lastProgressAt);
+    // Even a verified backup needs to open and seek. Preserve a growing
+    // download instead of interrupting it at the three-second mark.
+    final filling = _observeBufferGrowth(now, buffering, buffer);
     final shouldRecover = playbackShouldRecoverFromStall(
       appInForeground: appInForeground,
       playing: playing,
@@ -112,11 +198,28 @@ final class PlaybackRecoveryController {
       position: position,
       duration: duration,
       buffer: buffer,
-      stalledFor: now.difference(_lastProgressAt),
+      stalledFor: stalledFor,
       sinceLastRecovery: sinceLastRecovery,
       hasVerifiedBackup: hasVerifiedBackup,
     );
-    if (!shouldRecover && !repeatedBuffering) return false;
+    if (!shouldRecover && !repeatedBuffering && !clockLost) return false;
+    if (!repeatedBuffering && !clockLost && buffering) {
+      if ((filling || receivingMedia) &&
+          stalledFor < playbackFrozenClockWindow) {
+        return false;
+      }
+      // mpv deliberately pauses until its resume buffer is full. Only
+      // grant the last second of cache extra time when both the download
+      // and the decoded timeline are advancing. Never reset the deadline.
+      final ahead = playbackBufferedAhead(position: position, buffer: buffer);
+      if (filling &&
+          receivingMedia &&
+          ahead >= playbackStallBufferThreshold &&
+          ahead < publicWorkerResumeBuffer &&
+          stalledFor < playbackFrozenClockWindow + const Duration(seconds: 6)) {
+        return false;
+      }
+    }
     _lastStallRecoveryAt = now;
     resetStallWatchdog(
       position: position,
@@ -126,11 +229,28 @@ final class PlaybackRecoveryController {
     return true;
   }
 
+  bool _observeBufferGrowth(DateTime now, bool buffering, Duration buffer) {
+    final previous = _bufferAtStall;
+    if (!buffering || previous == null || buffer < previous) {
+      _bufferAtStall = buffering ? buffer : null;
+      _bufferGrewAt = null;
+      return false;
+    }
+    if (buffer - previous >= const Duration(milliseconds: 80)) {
+      _bufferAtStall = buffer;
+      _bufferGrewAt = now;
+    }
+    return _bufferGrewAt != null &&
+        now.difference(_bufferGrewAt!) < const Duration(seconds: 2);
+  }
+
   void _resetBufferHealth() {
     _bufferSamples.clear();
     _bufferEpisodes.clear();
     _bufferObservationStarted = null;
     _lastBufferSample = null;
+    _bufferAtStall = null;
+    _bufferGrewAt = null;
     _wasBuffering = false;
   }
 
@@ -267,6 +387,42 @@ final class PlaybackRecoveryController {
     _currentLineRetryTimer = null;
   }
 
+  /// libmpv also forwards recoverable network/decoder log entries as errors.
+  /// Sample video time independently of the audio clock. A burst of messages
+  /// must not keep extending the deadline, or outlive a manual seek/new open.
+  bool observeNativeError({
+    required Future<Duration?> Function() readVideoTime,
+    required void Function(bool? videoAdvanced) onCheck,
+    Duration delay = const Duration(milliseconds: 1800),
+  }) {
+    if (_disposed || _nativeErrorObservation != null) return false;
+    Future<Duration?> sample() async {
+      try {
+        return await readVideoTime().timeout(const Duration(milliseconds: 300));
+      } catch (_) {
+        // Some video outputs don't expose video-pts. Use the playback clock.
+        return null;
+      }
+    }
+
+    final initial = sample();
+    late final Timer timer;
+    _nativeErrorObservation = timer = Timer(delay, () async {
+      final before = await initial;
+      if (_nativeErrorObservation != timer) return;
+      final after = await sample();
+      if (_nativeErrorObservation != timer) return;
+      _nativeErrorObservation = null;
+      onCheck(before == null || after == null ? null : after > before);
+    });
+    return true;
+  }
+
+  void cancelNativeErrorObservation() {
+    _nativeErrorObservation?.cancel();
+    _nativeErrorObservation = null;
+  }
+
   void dispose() {
     if (_disposed) return;
     _disposed = true;
@@ -274,6 +430,7 @@ final class PlaybackRecoveryController {
     _stallWatchdogTimer = null;
     cancelBackupLookup();
     cancelCurrentLineRetry();
+    cancelNativeErrorObservation();
     clearPendingAutoSwitch();
   }
 }

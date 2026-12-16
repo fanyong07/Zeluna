@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../domain/anime_models.dart';
+import '../../playback/local_route_ranker.dart';
 import '../../shared_ui/app_design.dart';
 import '../playback_line_display.dart';
 
@@ -62,6 +63,14 @@ class PlaybackLineTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final brightness = theme.brightness;
+    final adWarning = line.available
+        ? switch (LocalRouteRanker.instance.adRisk(line)) {
+            RouteAdRisk.reported => '已标记有广告',
+            RouteAdRisk.burnedIn => '疑似字幕广告',
+            RouteAdRisk.promotion => '可能含推广',
+            RouteAdRisk.unknown => null,
+          }
+        : null;
     final muted = PlaybackLineTileColors.unknown(brightness);
     final accent = theme.colorScheme.primary;
     final provider = playbackLineProviderLabel(line);
@@ -178,6 +187,16 @@ class PlaybackLineTile extends StatelessWidget {
                                   fontSize: 10.5,
                                 ),
                               ),
+                            ),
+                          ),
+                        if (adWarning != null)
+                          Text(
+                            adWarning,
+                            key: ValueKey('line-ad-risk-${line.id}'),
+                            style: textStyle.copyWith(
+                              color: brightness == Brightness.dark
+                                  ? AppColors.warning
+                                  : const Color(0xFFA16207),
                             ),
                           ),
                       ],
@@ -301,7 +320,7 @@ class PlaybackLineTile extends StatelessWidget {
                                     : const Color(0xFFC81E42),
                               ),
                               icon: const Icon(Icons.block_outlined, size: 15),
-                              label: const Text('有广告换线'),
+                              label: Text(selected ? '有广告换线' : '标记有广告'),
                             ),
                         ],
                       ),

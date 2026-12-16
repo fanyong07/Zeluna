@@ -1,8 +1,265 @@
 import 'package:anime/src/domain/anime_models.dart';
+import 'package:anime/src/playback/local_route_ranker.dart';
 import 'package:anime/src/player/lines/playback_line_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('recovery prefers a matching edit without losing the last backup', () {
+    final controller = PlaybackLineController();
+    addTearDown(controller.dispose);
+    final current = _line('playing', 'a', vodSeconds: 3634);
+    final alternate = _line('shorter', 'b', vodSeconds: 3352);
+    final similar = _line('similar', 'c', vodSeconds: 3627);
+    final unknown = _line('unknown', 'd');
+    PlaybackLine? next(List<PlaybackLine> lines) =>
+        controller.nextPlayableLine(currentLine: current, lines: lines);
+    expect(next([alternate, unknown, similar]), same(similar));
+    expect(next([alternate, unknown]), same(unknown));
+    expect(next([alternate]), same(alternate));
+    expect(next([similar, alternate]), same(similar));
+  });
+
+  test('a new episode keeps the decoded mirror only while it is safe', () {
+    final controller = PlaybackLineController();
+    addTearDown(controller.dispose);
+    const provider = 'crawler.anich';
+    final other = _line('a', provider, sourceName: 'jk-18');
+    final sameTag = _line('b', provider, sourceName: 'hb-10');
+    controller.rememberDecodedLine(_line('old', provider, sourceName: 'hb-10'));
+    controller.clearFailures();
+    expect(controller.preferredPlayableLine([other, sameTag]), same(sameTag));
+    final risk = _line('c', provider, sourceName: 'hb-10', captionAdRisk: true);
+    expect(controller.preferredPlayableLine([other, risk]), same(other));
+    controller.preferredProviderId = null;
+    controller.preferredProviderId = provider;
+    expect(controller.preferredPlayableLine([other, sameTag]), same(other));
+  });
+
+  test('caption mirrors stay manual even after a fresh search', () {
+    final controller = PlaybackLineController();
+    addTearDown(controller.dispose);
+    final prior = _line('old', 'playing');
+    final manual = _line(
+      'fast',
+      'mirror',
+      url: 'https://v.bfvvs.example/a.m3u8',
+      clientVerified: true,
+    );
+    final hidden = _line('gateway', 'shared', captionAdRisk: true);
+    final ordinary = _line('other', 'alternate', latencyMs: 1900);
+    controller.preferredProviderId = manual.providerId;
+    final onlyAds = [manual, hidden];
+    expect(controller.preferredPlayableLine(onlyAds), isNull);
+    expect(
+      controller.nextPlayableLine(currentLine: prior, lines: onlyAds),
+      isNull,
+    );
+    expect(
+      controller.preferredPlayableLine([...onlyAds, ordinary]),
+      same(ordinary),
+    );
+    expect(controller.failedLineIds, isEmpty);
+    expect(onlyAds.every((line) => line.available), isTrue);
+  });
+
+  testWidgets('expanded discovery gives safer videos one shared window', (
+    tester,
+  ) async {
+    final controller = PlaybackLineController();
+    addTearDown(controller.dispose);
+    final captions = _line(
+      'caption',
+      'a',
+      url: 'https://v.bfvvs.example/a.m3u8',
+    );
+    final promotion = _line(
+      'promo',
+      'b',
+      url: 'https://v.dbokutv.example/b.m3u8',
+    );
+    final ordinary = _line('good', 'c');
+    final opened = <String>[];
+    bool wait(PlaybackLine line) =>
+        controller.deferRiskyStartup(line, () => opened.add(line.id));
+    expect(wait(captions), isTrue);
+    await tester.pump(const Duration(milliseconds: 1500));
+    expect(wait(promotion), isTrue);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(opened, ['promo']);
+    expect(wait(captions), isTrue);
+    expect(wait(ordinary), isFalse);
+    await tester.pump(LocalRouteRanker.alternativeWait);
+    expect(opened, ['promo']);
+  });
+
+  testWidgets(
+    'scan completion, manual changes and disposal own pending opens',
+    (tester) async {
+      final controller = PlaybackLineController();
+      final flagged = _line(
+        'caption',
+        'a',
+        url: 'https://v.bfvvs.example/a.m3u8',
+      );
+      var opens = 0;
+      void hold() => controller.deferRiskyStartup(flagged, () => opens++);
+      hold();
+      controller.finishRiskyStartup();
+      controller.finishRiskyStartup();
+      expect(opens, 1);
+      hold();
+      controller.cancelRiskyStartup();
+      hold();
+      controller.clearFailures();
+      hold();
+      controller.dispose();
+      await tester.pump(LocalRouteRanker.alternativeWait);
+      expect(opens, 1);
+    },
+  );
+
+  test('a delayed discovery update cannot autoplay a reported alias', () {
+    final controller = PlaybackLineController();
+    addTearDown(controller.dispose);
+    addTearDown(LocalRouteRanker.instance.resetForTesting);
+    final first = _line('a', 'source-a', clientVerified: true);
+    final refreshed = _line(
+      'a',
+      'different-feed',
+      url: 'https://new.example/2.m3u8',
+      clientVerified: true,
+    );
+    final mirror = _line('b', 'source-b', url: first.url, clientVerified: true);
+    controller.reportAd(first);
+    controller.reportAd(refreshed);
+    expect(controller.preferredPlayableLine([mirror, refreshed]), isNull);
+    expect(
+      controller.nextPlayableLine(currentLine: refreshed, lines: [mirror]),
+      isNull,
+    );
+    controller.clearFailures();
+    expect(controller.preferredPlayableLine([mirror]), isNull);
+    LocalRouteRanker.instance.clearAdReports();
+    expect(controller.preferredPlayableLine([mirror]), same(mirror));
+  });
+
+  test('an ad switch that fails cannot bounce back to the rejected video', () {
+    final controller = PlaybackLineController();
+    addTearDown(controller.dispose);
+    addTearDown(LocalRouteRanker.instance.resetForTesting);
+    final ad = _line('a', 'source-a', clientVerified: true);
+    final mirror = _line('b', 'source-b', url: ad.url, clientVerified: true);
+    final next = _line('c', 'source-c', url: 'https://other.example/2.m3u8');
+    final last = _line('d', 'source-d', url: 'https://last.example/3.m3u8');
+    controller.reportAd(ad);
+    controller.onFirstFrame(ad.id, Duration.zero);
+    expect(
+      controller.nextPlayableLine(currentLine: next, lines: [ad, mirror]),
+      isNull,
+    );
+    expect(
+      controller.nextPlayableLine(currentLine: next, lines: [ad, mirror, last]),
+      same(last),
+    );
+    expect(controller.failedLineIds, isEmpty);
+    expect(controller.failureCounts, isEmpty);
+    controller.clearFailures();
+    expect(controller.nextPlayableLine(currentLine: next, lines: [ad]), isNull);
+    expect(LocalRouteRanker.instance.isAdDemoted(ad), isTrue);
+  });
+
+  test(
+    'a risky or recently interrupted backup cannot shorten a stall window',
+    () {
+      final controller = PlaybackLineController();
+      final ranker = LocalRouteRanker.instance;
+      addTearDown(controller.dispose);
+      addTearDown(ranker.resetForTesting);
+      final clean = _line('good', 'fast', clientVerified: true);
+      final risky = _line(
+        'captions',
+        'alt',
+        clientVerified: true,
+        url: 'https://v.ffzy-plays.example/film.m3u8',
+      );
+      expect(controller.canInterruptFor(null), isFalse);
+      expect(controller.canInterruptFor(_line('stale', 'server')), isFalse);
+      expect(controller.canInterruptFor(risky), isFalse);
+      expect(controller.canInterruptFor(clean), isTrue);
+      ranker.recordInterruption(clean);
+      expect(controller.canInterruptFor(clean), isFalse);
+      expect(
+        controller.nextPlayableLine(currentLine: clean, lines: [risky]),
+        isNull,
+      );
+    },
+  );
+
+  test('a timed-out feed loses preference without hiding the last backup', () {
+    final controller = PlaybackLineController();
+    final ranker = LocalRouteRanker.instance;
+    addTearDown(controller.dispose);
+    addTearDown(ranker.resetForTesting);
+    final bad = _line('old', 'recent', url: 'https://a.example/old.m3u8');
+    final mirror = _line(
+      'mirror',
+      'recent',
+      url: 'https://a.example/new.m3u8',
+      clientVerified: true,
+    );
+    final other = _line('other', 'better', url: 'https://b.example/next.m3u8');
+    final ad = _line('ad', 'last', url: 'https://v.ukubf3.example/next.m3u8');
+    controller.preferredProviderId = bad.providerId;
+    ranker.recordInterruption(bad);
+    expect(ranker.preferredProvider(bad.providerId), isNull);
+    expect(controller.preferredPlayableLine([mirror, other]), same(other));
+    expect(
+      controller.nextPlayableLine(currentLine: bad, lines: [ad, mirror, other]),
+      same(other),
+    );
+    expect(
+      controller.nextPlayableLine(
+        currentLine: bad,
+        lines: [ad, mirror],
+        excludeAds: true,
+      ),
+      same(mirror),
+    );
+    expect(
+      controller.nextPlayableLine(
+        currentLine: bad,
+        lines: [ad],
+        excludeAds: true,
+      ),
+      isNull,
+    );
+  });
+
+  test('ad feedback outranks memory and a faster client-verified backup', () {
+    final controller = PlaybackLineController();
+    addTearDown(controller.dispose);
+    addTearDown(LocalRouteRanker.instance.resetForTesting);
+    final ad = _line(
+      'ad',
+      'remembered',
+      clientVerified: true,
+      url: 'https://reported.example/1.m3u8',
+    );
+    final other = _line('other', 'available', cacheState: 'fresh');
+    final playing = _line('playing', 'current');
+    controller.preferredProviderId = ad.providerId;
+    LocalRouteRanker.instance.markLineAsAd(ad);
+    expect(controller.preferredPlayableLine([ad, other]), same(other));
+    expect(
+      controller.nextPlayableLine(currentLine: playing, lines: [ad, other]),
+      same(other),
+    );
+    expect(
+      controller.nextPlayableLine(currentLine: playing, lines: [ad]),
+      isNull,
+    );
+  });
+
   test(
     'recovery does not retry a failed request under another source label',
     () {
@@ -221,12 +478,15 @@ void main() {
 PlaybackLine _line(
   String id,
   String providerId, {
+  String sourceName = '',
+  double? vodSeconds,
   String? url,
   Map<String, String> headers = const {},
   int latencyMs = 30,
   bool available = true,
   bool serverVerified = true,
   bool clientVerified = false,
+  bool captionAdRisk = false,
   String cacheState = 'unknown',
 }) {
   return PlaybackLine(
@@ -234,6 +494,8 @@ PlaybackLine _line(
     episodeId: 1,
     providerId: providerId,
     providerName: providerId,
+    sourceName: sourceName,
+    vodSeconds: vodSeconds,
     title: id,
     quality: '1080p',
     url: url ?? 'https://example.invalid/$id.m3u8',
@@ -242,6 +504,7 @@ PlaybackLine _line(
     available: available,
     serverVerified: serverVerified,
     clientVerified: clientVerified,
+    captionAdRisk: captionAdRisk,
     cacheState: cacheState,
     latency: Duration(milliseconds: latencyMs),
   );

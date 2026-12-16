@@ -158,6 +158,7 @@ extension _ScriptSourceResolution on RulePlaybackResolver {
           final ranked = _rankBestTvBoxItem(
             _tvBoxItems(decoded),
             subject,
+            episode,
             preference++,
           );
           if (ranked != null &&
@@ -178,7 +179,8 @@ extension _ScriptSourceResolution on RulePlaybackResolver {
           jsonDecode(await _cspBridge.detailContent(site: site, ids: [vodId])),
         );
         if (details.isEmpty) return const [];
-        item = details.first;
+        item = _matchTvBoxDetail(item, details, subject, episode);
+        if (item == null) return const [];
       }
 
       final groups = _tvBoxPlayGroups(item);

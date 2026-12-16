@@ -7,6 +7,8 @@ enum PlaybackLineValidationAction { keep, open, stop }
 
 const playbackLineFailureThreshold = 2;
 const playbackStallDetectionWindow = Duration(seconds: 5);
+const playbackFrozenClockWindow = Duration(seconds: 12);
+const publicWorkerResumeBuffer = Duration(seconds: 3);
 const playbackReadyBackupStallWindow = Duration(seconds: 3);
 const playbackStallRecoveryCooldown = Duration(seconds: 8);
 const playbackStallBufferThreshold = Duration(seconds: 2);
@@ -68,8 +70,12 @@ bool playbackShouldRecoverFromStall({
   final window = readyToSwitch
       ? playbackReadyBackupStallWindow
       : playbackStallDetectionWindow;
-  return stalledFor >= window &&
-      (buffering || bufferedAhead <= playbackStallBufferThreshold);
+  // A stale demuxer cache endpoint must not suppress recovery indefinitely
+  // when a decoder has stopped advancing the clock. Allow much more time
+  // than for actual starvation, and keep the pause/end/foreground guards.
+  return stalledFor >= playbackFrozenClockWindow ||
+      (stalledFor >= window &&
+          (buffering || bufferedAhead <= playbackStallBufferThreshold));
 }
 
 bool playbackShouldPrepareSingleBackup({
@@ -453,9 +459,13 @@ PlaybackLine preservePlaybackLineProbeMetadata({
 }) {
   if (previous == null ||
       previous.url?.trim() != incoming.url?.trim() ||
+      previous.episodeId != incoming.episodeId ||
+      previous.publicHttpOnly != incoming.publicHttpOnly ||
+      !samePlaybackLineHeaders(previous.headers, incoming.headers) ||
       incoming.url?.trim().isEmpty != false) {
     return incoming;
   }
+  final preserveCheck = previous.clientVerified && !incoming.clientVerified;
   return PlaybackLine(
     id: incoming.id,
     episodeId: incoming.episodeId,
@@ -481,17 +491,21 @@ PlaybackLine preservePlaybackLineProbeMetadata({
     adaptive: incoming.adaptive || previous.adaptive,
     publicHttpOnly: incoming.publicHttpOnly,
     serverVerified: incoming.serverVerified,
-    requiresClientProbe: previous.clientVerified
-        ? false
-        : incoming.requiresClientProbe,
+    requiresClientProbe: preserveCheck ? false : incoming.requiresClientProbe,
     clientVerified: incoming.clientVerified || previous.clientVerified,
+    captionAdRisk: incoming.captionAdRisk || previous.captionAdRisk,
+    vodSeconds: incoming.vodSeconds ?? previous.vodSeconds,
+    catalogRuntime: incoming.catalogRuntime.isEmpty
+        ? previous.catalogRuntime
+        : incoming.catalogRuntime,
     startupProfile: incoming.startupProfile == PlaybackStartupProfile.unknown
         ? previous.startupProfile
         : incoming.startupProfile,
     cacheState: incoming.cacheState == 'unknown'
         ? previous.cacheState
         : incoming.cacheState,
-    sourceErrorCategory: incoming.sourceErrorCategory.isEmpty
+    sourceErrorCategory:
+        incoming.sourceErrorCategory.isEmpty && !incoming.clientVerified
         ? previous.sourceErrorCategory
         : incoming.sourceErrorCategory,
     sourceName: incoming.sourceName.isEmpty
@@ -519,10 +533,8 @@ PlaybackLine preservePlaybackLineProbeMetadata({
     episodeFound: incoming.episodeFound ?? previous.episodeFound,
     discoveryElapsed: incoming.discoveryElapsed ?? previous.discoveryElapsed,
     expiresAt: incoming.expiresAt ?? previous.expiresAt,
-    available: previous.clientVerified
-        ? previous.available
-        : incoming.available,
-    message: previous.clientVerified ? previous.message : incoming.message,
+    available: preserveCheck ? previous.available : incoming.available,
+    message: preserveCheck ? previous.message : incoming.message,
   );
 }
 
@@ -596,10 +608,23 @@ PlaybackLine mergePlaybackLineMediaMetadata({
     requiresClientProbe: current.requiresClientProbe,
     clientVerified: current.clientVerified,
     startupProfile: current.startupProfile,
+    vodSeconds:
+        metadata.available &&
+            metadata.clientVerified &&
+            metadata.publicHttpOnly == current.publicHttpOnly
+        ? metadata.vodSeconds ?? current.vodSeconds
+        : current.vodSeconds,
+    captionAdRisk:
+        current.captionAdRisk ||
+        (metadata.available &&
+            metadata.clientVerified &&
+            metadata.publicHttpOnly == current.publicHttpOnly &&
+            metadata.captionAdRisk),
     cacheState: current.cacheState,
     sourceErrorCategory: current.sourceErrorCategory,
     sourceName: current.sourceName,
     sourceInventoryId: current.sourceInventoryId,
+    catalogRuntime: current.catalogRuntime,
     clientQuerySupported: current.clientQuerySupported,
     queryLocation: current.queryLocation,
     sourceAddress: current.sourceAddress,
@@ -798,33 +823,34 @@ PlaybackLineValidationDecision decidePlaybackLineAfterValidation({
 
 List<PlaybackLine> sortPlaybackLinesForDisplay(Iterable<PlaybackLine> lines) {
   final ranker = LocalRouteRanker.instance;
-  final indexed = lines.indexed.toList(growable: false);
-  final sorted = [...indexed]
-    ..sort((left, right) {
-      final availability = _availabilityRank(
-        left.$2,
-      ).compareTo(_availabilityRank(right.$2));
-      if (availability != 0) return availability;
-
-      if (left.$2.available && right.$2.available) {
-        final cleanliness = ranker
-            .cleanlinessTierOf(left.$2)
-            .index
-            .compareTo(ranker.cleanlinessTierOf(right.$2).index);
+  final sorted =
+      [
+        for (final (index, line) in lines.indexed)
+          (
+            index: index,
+            line: line,
+            rank: _availabilityRank(line),
+            risk: line.available ? ranker.adRisk(line).index : 0,
+            tier: line.available ? ranker.cleanlinessTierOf(line).index : 0,
+          ),
+      ]..sort((left, right) {
+        final availability = left.rank.compareTo(right.rank);
+        if (availability != 0) return availability;
+        final risk = left.risk.compareTo(right.risk);
+        if (risk != 0) return risk;
+        final cleanliness = left.tier.compareTo(right.tier);
         if (cleanliness != 0) return cleanliness;
-      }
-
-      final leftLatency = left.$2.latency?.inMicroseconds;
-      final rightLatency = right.$2.latency?.inMicroseconds;
-      if (leftLatency == null && rightLatency != null) return 1;
-      if (leftLatency != null && rightLatency == null) return -1;
-      if (leftLatency != null && rightLatency != null) {
-        final latency = leftLatency.compareTo(rightLatency);
-        if (latency != 0) return latency;
-      }
-      return left.$1.compareTo(right.$1);
-    });
-  return List<PlaybackLine>.unmodifiable(sorted.map((item) => item.$2));
+        final leftLatency = left.line.latency?.inMicroseconds;
+        final rightLatency = right.line.latency?.inMicroseconds;
+        if (leftLatency == null && rightLatency != null) return 1;
+        if (leftLatency != null && rightLatency == null) return -1;
+        if (leftLatency != null && rightLatency != null) {
+          final latency = leftLatency.compareTo(rightLatency);
+          if (latency != 0) return latency;
+        }
+        return left.index.compareTo(right.index);
+      });
+  return List<PlaybackLine>.unmodifiable(sorted.map((item) => item.line));
 }
 
 /// Quality chip text for the player chrome, or null when the source carries

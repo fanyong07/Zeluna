@@ -1,7 +1,18 @@
 import 'dart:async';
+import 'dart:ui' show AppLifecycleState;
 
 import '../data/playback_prefetch_cache.dart';
 import '../domain/anime_models.dart';
+
+/// A visible Windows player loses keyboard focus when the viewer uses a
+/// second window. Keep its recovery and next-episode work alive until the
+/// player is actually hidden. Mobile interruptions still suspend that work.
+bool playbackWindowIsVisible(
+  AppLifecycleState state, {
+  required bool nativeWindows,
+}) =>
+    state == AppLifecycleState.resumed ||
+    nativeWindows && state == AppLifecycleState.inactive;
 
 /// Current playback owns the network until it has both progressed and built
 /// a small reserve. Route-only warmup must not compete with the first segments.

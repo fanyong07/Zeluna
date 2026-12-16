@@ -4,6 +4,33 @@ import 'package:anime/src/player/video/native_video_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('an echoed native position cannot block stall recovery forever', (
+    tester,
+  ) async {
+    final seeks = <Duration>[];
+    const target = Duration(minutes: 9);
+    final controller = NativeResumeSeekController(
+      readOpenSerial: () => 7,
+      seek: (position) async => seeks.add(position),
+    );
+    addTearDown(controller.dispose);
+    controller.arm(openSerial: 7, position: target, startRequested: true);
+    controller.handleProgress(target);
+    await tester.pump(const Duration(seconds: 4));
+    expect(controller.blocksStallRecovery, isTrue);
+    controller.handleProgress(target);
+    await tester.pump(const Duration(seconds: 7));
+    expect(controller.blocksStallRecovery, isFalse);
+    expect(controller.recoveryPosition(Duration.zero), target);
+    expect(seeks, isEmpty);
+    // A slow connection may still yield a real tick after the grace period.
+    controller.handleProgress(const Duration(seconds: 1));
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(seeks, [target]);
+    controller.handleProgress(target);
+    expect(controller.isPending, isFalse);
+  });
+
   for (final honored in [true, false]) {
     testWidgets(
       'native start waits for real progress before issuing any fallback seek (honored: $honored)',
@@ -26,12 +53,70 @@ void main() {
         await tester.pump(const Duration(milliseconds: 1));
         expect(seeks, [if (!honored) target]);
         controller.handleProgress(target);
+        if (honored) {
+          expect(
+            controller.isPending,
+            isTrue,
+            reason: 'a target echo is not a real playback tick',
+          );
+          controller.handleProgress(target + const Duration(milliseconds: 80));
+        }
         await tester.pump(const Duration(seconds: 5));
         expect(controller.isPending, isFalse);
         expect(seeks, [if (!honored) target]);
       },
     );
   }
+  testWidgets(
+    'a delayed first position on a progressive file never rewinds playback',
+    (tester) async {
+      final seeks = <Duration>[];
+      final controller = NativeResumeSeekController(
+        readOpenSerial: () => 1,
+        seek: (position) async => seeks.add(position),
+      );
+      addTearDown(controller.dispose);
+      controller.arm(
+        openSerial: 1,
+        position: const Duration(seconds: 15),
+        startRequested: true,
+      );
+      controller.handleProgress(const Duration(seconds: 20));
+      await tester.pump(const Duration(seconds: 3));
+      expect(seeks, isEmpty);
+      expect(controller.isPending, isFalse);
+    },
+  );
+  testWidgets(
+    'an echoed native start followed by a late keyframe is corrected only once',
+    (tester) async {
+      final seeks = <Duration>[];
+      const target = Duration(milliseconds: 31983);
+      final controller = NativeResumeSeekController(
+        readOpenSerial: () => 2,
+        seek: (position) async => seeks.add(position),
+      );
+      addTearDown(controller.dispose);
+      controller.arm(
+        openSerial: 2,
+        position: target,
+        startRequested: true,
+        segmented: true,
+      );
+      controller.handleProgress(target);
+      controller.handleProgress(target + const Duration(seconds: 9));
+      controller.handleProgress(target + const Duration(seconds: 10));
+      await tester.pump(const Duration(milliseconds: 5));
+      expect(seeks, [target]);
+      controller.nudge(mediaReady: true);
+      await tester.pump(const Duration(milliseconds: 5));
+      expect(seeks, [target]);
+      controller.handleProgress(target + const Duration(seconds: 9));
+      await tester.pump(const Duration(seconds: 4));
+      expect(seeks, [target]);
+      expect(controller.isPending, isFalse);
+    },
+  );
   test('resume seek retries until playback reaches the target', () async {
     var openSerial = 4;
     final seeks = <Duration>[];

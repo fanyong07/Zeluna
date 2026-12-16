@@ -142,6 +142,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   final _appFullscreen = AppFullscreenController();
   final _subscriptions = <StreamSubscription<dynamic>>[];
   int? _handledFailureOpenSerial;
+  int? _bufferedReadErrorSerial;
+  int? _adBackupLookupSerial;
   PlaybackLine? _line;
   PlaybackLine? _openedLine;
   String? get _loadedUrl => _openedLine?.url?.trim();
@@ -150,6 +152,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   Timer? _expandedLineUiThrottle;
   bool _expandedLineUiPending = false;
   RulePlaybackCancellationToken? _metadataProbeToken;
+  RulePlaybackCancellationToken? _reserveProbeToken;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
   Duration _buffer = Duration.zero;
@@ -200,6 +203,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   String? _warmupTransitionPrimaryLineId;
   String? _warmupTransitionFallbackLineId;
   int? _openingWarmupTransitionPrimarySerial;
+  ({int serial, Timer timeout})? _pendingAdSwitch;
   var _accountContextVersion = 0;
   int? _recommendationFirstFrameEpisodeId;
   int? _recommendationEffectiveEpisodeId;
@@ -275,7 +279,14 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         .accountContextVersion;
     _sessionController = PlaybackSessionController(episodeId: _episode.id);
     _lineController = PlaybackLineController();
-    _line = widget.request.initialLine;
+    final initial = widget.request.initialLine;
+    _line =
+        initial != null &&
+            !widget.request.offlineOnly &&
+            _usesProgressiveRuleLookup(widget.request.subject) &&
+            LocalRouteRanker.instance.manualOnly(initial)
+        ? null
+        : initial;
     unawaited(_initializeSupplementalSubtitles());
     _loadingLine = _isPlayableLine(_line);
     _lineRepository = PlaybackLineRepository(
@@ -325,6 +336,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _startPlaybackTrace();
     _nativeVideo.onTransportFailure = _handleMediaTransportFailure;
     _pendingInitialResumePosition = widget.request.resumePosition;
+    // Expanded discovery and manual selection can supply an explicit recovery
+    // position before any open has had a chance to initialize the timeline.
+    _lineResumePosition = playbackRecoveryPosition(
+      _pendingInitialResumePosition ?? Duration.zero,
+    );
     _resetPlaybackStallWatchdog(
       position: widget.request.resumePosition,
       grace: const Duration(seconds: 5),
@@ -345,7 +361,15 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _requestPlayerFocus();
       _applyPlaybackSettings(_currentSettings);
       if (_isPlayableLine(_line)) {
-        unawaited(_openLine(_line!, force: true));
+        unawaited(
+          _openLine(
+            _line!,
+            force: true,
+            automatic:
+                !widget.request.offlineOnly &&
+                _usesProgressiveRuleLookup(widget.request.subject),
+          ),
+        );
         if (!widget.request.offlineOnly &&
             widget.request.subject.source != 'direct') {
           unawaited(_resolveLinesForCurrentEpisode(autoplay: false));
@@ -435,6 +459,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   void _recordFirstFrame(PlaybackLine line) {
     if (_firstFrameTraceOpenSerial == _openLineSerial) return;
     _firstFrameTraceOpenSerial = _openLineSerial;
+    _lineController.rememberDecodedLine(line);
     _lineController.onFirstFrame(line.id, _position);
     _sessionController.dispatch(PlaybackSessionEvent.firstFrame(line.id));
     _recordRecommendationFirstFrame();
@@ -720,6 +745,33 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                       .difference(startedAt)
                       .inMilliseconds,
               };
+              // Only spend bandwidth on the selected next episode when the
+              // current decoder has a comfortable reserve. Never pre-read
+              // private sources, manual rows or a second speculative route.
+              final primary = bundle.primary;
+              final url = primary.url;
+              if (mounted &&
+                  !_leaving &&
+                  _appInForeground &&
+                  _playing &&
+                  !_buffering &&
+                  !_loadingLine &&
+                  !_playbackFailed &&
+                  _currentSettings.rememberLine &&
+                  _buffer - _position >= const Duration(seconds: 40) &&
+                  primary is! MediaLibraryPlaybackLine &&
+                  primary.clientVerified &&
+                  primary.available &&
+                  primary.episodeId == next.id &&
+                  !primary.isLive &&
+                  _isPrefetchableLine(primary) &&
+                  primary.format.toLowerCase() == 'mp4' &&
+                  primary.startupProfile !=
+                      PlaybackStartupProfile.mp4FastStart &&
+                  !LocalRouteRanker.instance.manualOnly(primary) &&
+                  url != null) {
+                _nativeVideo.prepareNextIndex(url, primary.headers);
+              }
               _playbackTrace.recordContinuity(
                 PlaybackContinuityTraceEvent.nextWarmupPrimaryReady,
                 fields: <String, Object?>{
@@ -792,6 +844,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   void _cancelNextEpisodePrefetch() {
+    _nativeVideo.cancelNextIndex();
     _nextEpisodeWarmupCoordinator.cancelInitialDelay();
     final token = _nextEpisodePrefetchCancellation;
     if (token != null && !token.isCancelled) {
@@ -876,10 +929,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   @override
   void dispose() {
+    _cancelAdSwitch();
     _recentRoutes.clear();
     _expandedLineUiThrottle?.cancel();
     _expandedLineUiThrottle = null;
     _metadataProbeToken?.cancel();
+    _reserveProbeToken?.cancel();
     _openProbeToken?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _subtitleStoreEpoch++;
@@ -913,9 +968,19 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final inForeground = state == AppLifecycleState.resumed;
+    final inForeground = playbackWindowIsVisible(
+      state,
+      nativeWindows: !kIsWeb && defaultTargetPlatform == TargetPlatform.windows,
+    );
+    if (state == AppLifecycleState.inactive &&
+        inForeground &&
+        _appInForeground) {
+      // Keep the existing checkpoint on focus loss without cancelling work.
+      unawaited(_persistPlaybackProgress(force: true));
+    }
     if (_appInForeground == inForeground) return;
     _appInForeground = inForeground;
+    if (!inForeground) _cancelAdSwitch();
     _sessionController.dispatch(
       inForeground
           ? PlaybackSessionEvent.applicationResumed()
@@ -1004,6 +1069,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                           onEpisodeSelected: _selectEpisode,
                           onLinePanel: _toggleLinePanel,
                           onLineSelected: _selectLine,
+                          onReportAd: _reportAdAndSwitchLine,
                           player: AnimatedBuilder(
                             animation: Listenable.merge([
                               _timelineRevision,
@@ -1507,7 +1573,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     });
     final current = _line;
     if (current != null) {
-      _preferredProviderId = current.providerId;
       _recordFirstFrame(current);
     }
     _scheduleSingleBackupLookup();
@@ -1582,6 +1647,19 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             eventValue: value,
             playerStateValue: playerState.position,
           )) {
+            return;
+          }
+          // Keep the programme timestamp through a mid-stream PTS reset.
+          // A real seek, initial resume, live stream or new open owns its
+          // own timeline and must be able to move backwards.
+          if (_firstFrameTraceOpenSerial == _openLineSerial &&
+              _line?.isLive == false &&
+              !_nativeVideo.resumeSeek.isPending &&
+              !_nativeVideo.resumeSeek.isSeeking &&
+              !_recoveryController.acceptNativePosition(
+                previous: _position,
+                incoming: value,
+              )) {
             return;
           }
           _notePlaybackProgress(value);
@@ -1708,7 +1786,28 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
               _firstFrameTraceOpenSerial != _openLineSerial) {
             return;
           }
-          if (completed) _handlePlaybackEnded();
+          if (!completed) return;
+          final line = _line;
+          // A truncated HTTP response can drain several minutes of valid
+          // video before mpv announces EOF. Never sync it as watched, consume
+          // a sleep timer or advance to the next episode on that signal.
+          if (line != null &&
+              !line.isLive &&
+              (_bufferedReadErrorSerial == _openLineSerial ||
+                  _recoveryController.hasTimelineReset) &&
+              _position > Duration.zero &&
+              _duration - _position > const Duration(seconds: 15) &&
+              (_recoveryController.hasTimelineReset ||
+                  _duration - _buffer > const Duration(seconds: 5))) {
+            _playbackTrace.record(
+              'premature_media_end',
+              fields: {'position_ms': _position.inMilliseconds},
+            );
+            LocalRouteRanker.instance.recordInterruption(line);
+            _handleRuntimeLineFailure(line, message: '视频提前中断，正在从原进度恢复。');
+            return;
+          }
+          _handlePlaybackEnded();
         }),
       )
       ..track(
@@ -1762,6 +1861,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _openedScope = null;
     }
     if (accountContextVersion != _accountContextVersion) {
+      _cancelAdSwitch();
       _accountContextVersion = accountContextVersion;
       unawaited(_initializeSupplementalSubtitles());
       _resetRecommendationTracking();
@@ -1835,6 +1935,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   Future<void> _resolveLinesForCurrentEpisode({bool autoplay = true}) async {
+    _lineController.cancelRiskyStartup();
     final recoveryEpoch = _automaticRecoveryEpoch;
     final preserveActivePlayback = _isPlayableLine(_line) && !_playbackFailed;
     if (!preserveActivePlayback) {
@@ -1887,6 +1988,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           (line) =>
               line.clientVerified &&
               playbackLineCanStartImmediately(line) &&
+              !LocalRouteRanker.instance.manualOnly(line) &&
               !_failedLineIds.contains(line.id) &&
               (line.id == nextLine?.id || _currentSettings.autoSwitchLine),
         );
@@ -1898,9 +2000,17 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       if (!_isPlayableLine(nextLine) && available.isNotEmpty) {
         nextLine = _preferredPlayableLine(available);
       }
+      final waitingForAlternative =
+          !_isPlayableLine(nextLine) &&
+          available.isNotEmpty &&
+          available.every(LocalRouteRanker.instance.manualOnly);
       setState(() {
         _line = nextLine;
-        _lineLookupMessage = available.isEmpty ? '暂时还没找到可用线路，仍在继续查找…' : null;
+        _lineLookupMessage = waitingForAlternative
+            ? _manualRouteHint
+            : available.isEmpty
+            ? '暂时还没找到可用线路，仍在继续查找…'
+            : null;
       });
       _playbackTrace.record(
         'line_lookup_completed',
@@ -1913,7 +2023,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           _canRecoverAutomatically(recoveryEpoch) &&
           _isPlayableLine(nextLine)) {
         await _openLine(nextLine!, force: true, automatic: true);
-      } else if (available.isEmpty && usesProgressiveLookup) {
+      } else if ((available.isEmpty || waitingForAlternative) &&
+          usesProgressiveLookup) {
         _startExpandedLineLookup(autoplay: autoplay);
       } else if (available.isEmpty) {
         _nativeMediaEvents.invalidate();
@@ -2051,6 +2162,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _currentSettings.effectiveSkipFor(widget.request.subject.identityKey);
 
   void _resetLinePlaybackState(Duration resumePosition) {
+    _cancelAdSwitch();
+    _recoveryController.resetNativeTimeline();
+    _recoveryController.cancelNativeErrorObservation();
     _skipController.updateChapters(null);
     _lineResumePosition = resumePosition;
     _tracks = const Tracks();
@@ -2183,6 +2297,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             _handledEndedOpenSerial == _openLineSerial)) {
       return;
     }
+    _recoveryController.cancelNativeErrorObservation();
     final stopAfterEpisode = _sleepTimerController.consumeEndOfEpisode();
     _handledEndedEpisodeId = _episode.id;
     _handledEndedOpenSerial = _openLineSerial;
@@ -2266,6 +2381,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   void _checkPlaybackStall() {
+    _prepareForBufferDrain();
     final backup =
         _buffering &&
             _currentSettings.autoSwitchLine &&
@@ -2273,10 +2389,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         ? _nextPlayableLine()
         : null;
     if (!_recoveryController.shouldRecoverFromStall(
-      hasVerifiedBackup:
-          backup != null &&
-          backup.clientVerified &&
-          playbackLineCanStartImmediately(backup),
+      receivingMedia: !_usesWebPlayer && _nativeVideo.receivingMedia,
+      hasVerifiedBackup: _lineController.canInterruptFor(backup),
       recoveryBlocked:
           !mounted ||
           _leaving ||
@@ -2301,17 +2415,124 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       fields: <String, Object?>{
         ..._lineTraceFields(current!),
         'position_ms': _position.inMilliseconds,
+        if (_recoveryController.hasTimelineReset) 'timeline_reset': true,
         'buffer_ahead_ms': playbackBufferedAhead(
           position: _position,
           buffer: _buffer,
         ).inMilliseconds,
       },
     );
+    LocalRouteRanker.instance.recordInterruption(current);
     _handleRuntimeLineFailure(
       current,
       message: '画面一直在缓冲，正在尝试恢复这条线路。',
-      definitive: _recoveryController.lastRecoveryWasRepeatedBuffering,
+      definitive:
+          _recoveryController.lastRecoveryWasRepeatedBuffering ||
+          _recoveryController.hasTimelineReset && _nextPlayableLine() != null,
     );
+  }
+
+  void _prepareForBufferDrain() {
+    if (_bufferedReadErrorSerial != _openLineSerial ||
+        !_canPrepareReserve ||
+        _reserveProbeToken != null ||
+        _backupLookupInProgress ||
+        !_recoveryController.claimBackupRefresh(
+          position: _position,
+          buffer: _buffer,
+          receivingMedia: _nativeVideo.receivingMedia,
+        )) {
+      return;
+    }
+    final current = _line!;
+    final backup = _lineController.nextPlayableLine(
+      currentLine: current,
+      currentDuration: _duration,
+      lines: _lines
+          .where(
+            (candidate) =>
+                candidate.episodeId == _episode.id &&
+                candidate is! MediaLibraryPlaybackLine &&
+                !candidate.isLive &&
+                candidate.clientResolver == null &&
+                candidate.url?.trim() != current.url?.trim() &&
+                _isPrefetchableLine(candidate),
+          )
+          .toList(growable: false),
+      excludeAds: true,
+    );
+    if (backup != null) {
+      unawaited(_refreshReserve(backup));
+    } else if (!_lineScanInProgress) {
+      _startExpandedLineLookup();
+    }
+  }
+
+  bool get _canPrepareReserve =>
+      mounted &&
+      !_leaving &&
+      _appInForeground &&
+      _currentSettings.autoSwitchLine &&
+      !widget.request.offlineOnly &&
+      !_usesWebPlayer &&
+      _canRecoverAutomatically(_automaticRecoveryEpoch) &&
+      _firstFrameTraceOpenSerial == _openLineSerial &&
+      _handledFailureOpenSerial != _openLineSerial &&
+      !_loadingLine &&
+      !_playbackFailed &&
+      _line != null &&
+      _line is! MediaLibraryPlaybackLine &&
+      !_line!.isLive &&
+      !_nativeVideo.resumeSeek.blocksStallRecovery;
+
+  Future<void> _refreshReserve(PlaybackLine candidate) async {
+    final serial = _openLineSerial;
+    final notifier = ref.read(animeControllerProvider.notifier);
+    final version = notifier.accountContextVersion;
+    final token = _reserveProbeToken = RulePlaybackCancellationToken();
+    try {
+      final checked = await notifier
+          .verifyPlaybackLine(
+            candidate,
+            enrichMetadata: false,
+            forceRefresh: true,
+            cancellationToken: token,
+          )
+          .timeout(const Duration(seconds: 7));
+      if (token.isCancelled ||
+          !_canPrepareReserve ||
+          serial != _openLineSerial ||
+          version != notifier.accountContextVersion ||
+          !identical(_lineById(_lines, candidate.id), candidate) ||
+          checked.id != candidate.id ||
+          checked.episodeId != _episode.id ||
+          !checked.clientVerified ||
+          !playbackLineCanStartImmediately(checked) ||
+          LocalRouteRanker.instance.hasAdRisk(checked)) {
+        return;
+      }
+      setState(() => _lines = upsertPlaybackLine(_lines, checked));
+      _playbackTrace.record(
+        'backup_rechecked',
+        fields: _lineTraceFields(checked),
+      );
+    } catch (_) {
+      // The running player and the normal failure path retain ownership.
+    } finally {
+      token.cancel();
+      if (identical(_reserveProbeToken, token)) _reserveProbeToken = null;
+    }
+  }
+
+  // Search for a lower-risk spare once per open when the only backups
+  // carry promotions. Keep the current video running during discovery.
+  bool get _needsSingleBackup {
+    final backup = _nextPlayableLine();
+    if (backup == null && !_lines.any(LocalRouteRanker.instance.manualOnly)) {
+      return true;
+    }
+    return _adBackupLookupSerial != _openLineSerial &&
+        (backup == null || LocalRouteRanker.instance.hasAdRisk(backup));
   }
 
   void _scheduleSingleBackupLookup({
@@ -2322,7 +2543,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         _sessionController.state.userIntent == PlaybackIntent.paused ||
         !_usesProgressiveRuleLookup(widget.request.subject) ||
         _line == null ||
-        _nextPlayableLine() != null ||
+        !_needsSingleBackup ||
         _backupLookupDelayTimer != null ||
         _backupLookupInProgress ||
         _lineScanInProgress ||
@@ -2331,19 +2552,19 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
     _backupLookupDelayTimer = Timer(delay, () {
       _backupLookupDelayTimer = null;
-      if (!mounted || _nextPlayableLine() != null) return;
+      if (!mounted) return;
       final canProbe = playbackShouldPrepareSingleBackup(
         appInForeground: _appInForeground,
         playing: _playing,
         buffering: _buffering,
         loading: _loadingLine,
         playbackFailed: _playbackFailed,
-        hasAlternative: _nextPlayableLine() != null,
+        hasAlternative: !_needsSingleBackup,
         position: _position,
         buffer: _buffer,
       );
       if (!canProbe) {
-        if (_playing && _appInForeground) {
+        if (_playing && _appInForeground && _needsSingleBackup) {
           _scheduleSingleBackupLookup(delay: const Duration(seconds: 4));
         }
         return;
@@ -2357,9 +2578,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (!mounted ||
         current == null ||
         _backupLookupInProgress ||
-        _nextPlayableLine() != null) {
+        !_needsSingleBackup) {
       return;
     }
+    _adBackupLookupSerial = _openLineSerial;
     final inventory = await _lineRepository.prepareSingleBackup(
       subject: widget.request.subject,
       episode: _episode,
@@ -2375,6 +2597,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   void _cancelSingleBackupLookup() {
+    _reserveProbeToken?.cancel();
+    _reserveProbeToken = null;
     _backupLookupDelayTimer?.cancel();
     _backupLookupDelayTimer = null;
     _lineRepository.cancelSingleBackupLookup();
@@ -2395,6 +2619,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   void _finishExpandedScan() {
+    _cancelAdSwitch(notify: true);
+    if (!_playbackFailed &&
+        !_isPlayableLine(_line) &&
+        _availableLines(_lines).any(LocalRouteRanker.instance.manualOnly)) {
+      setState(() => _lineLookupMessage = _manualRouteHint);
+      return;
+    }
     if (_isRecoveryExhausted) {
       setState(() => _playerMessage = _noBackupMessage);
     } else if (_availableLines(_lines).isNotEmpty ||
@@ -2404,9 +2635,16 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _recordFinalPlaybackFailure(reason: 'source_scan_exhausted');
   }
 
-  String get _noBackupMessage => _failedLineIds.isNotEmpty
-      ? '当前没有其他可用线路，请重试或重新搜索线路。'
-      : _emptyLineMessage(_lines, subject: widget.request.subject);
+  static const _manualRouteHint = '已跳过可能含广告的线路。可打开线路列表手动选择，或重新搜索。';
+
+  String get _noBackupMessage {
+    if (_availableLines(_lines).any(LocalRouteRanker.instance.manualOnly)) {
+      return _manualRouteHint;
+    }
+    return _failedLineIds.isNotEmpty
+        ? '当前没有其他可用线路，请重试或重新搜索线路。'
+        : _emptyLineMessage(_lines, subject: widget.request.subject);
+  }
 
   void _startExpandedLineLookup({bool autoplay = false}) {
     final recoveryEpoch = _automaticRecoveryEpoch;
@@ -2451,13 +2689,14 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         final target = currentFailed
             ? _lineController.nextPlayableLine(
                 currentLine: selected,
+                currentDuration: _duration,
                 lines: available,
               )
             : !_isPlayableLine(selected)
             ? _preferredPlayableLine(available)
             : selected;
         final owner = _expandedRecoveryOwner;
-        final shouldOpen =
+        final eligible =
             owner != null &&
             _canRecoverAutomatically(owner.epoch) &&
             owner.openSerial == _openLineSerial &&
@@ -2473,8 +2712,23 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             (currentFailed
                 ? _currentSettings.autoSwitchLine
                 : autoplay && (!_isPlayableLine(_line) || _loadedUrl == null));
+        final shouldOpen =
+            eligible &&
+            (currentFailed ||
+                update.isComplete ||
+                !_lineController.deferRiskyStartup(
+                  target,
+                  () => _openDeferredStartup(owner.epoch, owner.openSerial),
+                ));
         final nextLine = shouldOpen ? target : selected;
-        final nextLookupMessage = available.isEmpty
+        final nextLookupMessage =
+            available.isNotEmpty &&
+                !_isPlayableLine(nextLine) &&
+                available.every(LocalRouteRanker.instance.manualOnly)
+            ? update.isComplete
+                  ? _manualRouteHint
+                  : '已跳过可能含广告的线路，正在查找其他线路…'
+            : available.isEmpty
             ? update.isComplete
                   ? _emptyLineMessage(merged, subject: widget.request.subject)
                   : _progressiveLookupMessage(update)
@@ -2507,6 +2761,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         } else {
           _expandedLineUiPending = true;
         }
+        if (!currentFailed && _pendingAdSwitch != null && _tryAdSwitch()) {
+          return;
+        }
         if (shouldOpen) {
           if (currentFailed) {
             _beginPlaybackRecovery(
@@ -2529,6 +2786,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         }
       },
       onError: (error, stackTrace) {
+        _lineController.finishRiskyStartup();
         _expandedLineUiThrottle?.cancel();
         _expandedLineUiThrottle = null;
         _expandedLineUiPending = false;
@@ -2544,6 +2802,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         }
       },
       onDone: () {
+        _lineController.finishRiskyStartup();
         _expandedLineUiThrottle?.cancel();
         _expandedLineUiThrottle = null;
         _expandedLineUiPending = false;
@@ -2553,6 +2812,27 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       },
     );
     if (started) setState(() {});
+  }
+
+  void _openDeferredStartup(int epoch, int serial) {
+    if (!_canRecoverAutomatically(epoch) ||
+        serial != _openLineSerial ||
+        _playbackFailed ||
+        _loadingLine ||
+        _isPlayableLine(_line) && _loadedUrl != null) {
+      return;
+    }
+    final best = _preferredPlayableLine(_availableLines(_lines));
+    if (best == null || best.episodeId != _episode.id) return;
+    setState(() => _line = best);
+    unawaited(
+      _openLine(
+        best,
+        force: true,
+        resumePosition: _currentRecoveryPosition,
+        automatic: true,
+      ),
+    );
   }
 
   List<PlaybackLine> _preserveLoadedLineIfProbeDisagrees(
@@ -2601,13 +2881,20 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         (automatic && !_canRecoverAutomatically(recoveryEpoch))) {
       return;
     }
+    _lineController.cancelRiskyStartup();
     _resetNextEpisodePrefetch();
     var line = requestedLine;
     _recoveryController.cancelCurrentLineRetry();
     if (!_isPlayableLine(line)) {
+      final serial = ++_openLineSerial;
       _nativeMediaEvents.invalidate();
-      await _player.stop();
-      if (!mounted) return;
+      await _stopNativePlaybackSafely();
+      if (!mounted ||
+          _leaving ||
+          serial != _openLineSerial ||
+          automatic && !_canRecoverAutomatically(recoveryEpoch)) {
+        return;
+      }
       setState(() {
         _openedLine = null;
         _loadingLine = false;
@@ -2725,6 +3012,42 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     // Verification may complete after a new explicit pause/manual selection.
     if (automatic && !_canRecoverAutomatically(recoveryEpoch)) return;
     _lines = upsertPlaybackLine(_lines, line);
+    // A client probe can reveal a captioned CDN behind a gateway. Do not
+    // label a working stream as failed or erase it from the manual list.
+    if (automatic && LocalRouteRanker.instance.manualOnly(line)) {
+      final stopNative = !_usesWebPlayer;
+      // Keep this open busy until stop completes. An older stop must not
+      // clear the next video, or resume after a tap, pause or episode change.
+      setState(() {
+        _line = null;
+        _openedLine = null;
+        _playing = _buffering = false;
+        _playerMessage = null;
+        _lineLookupMessage = _manualRouteHint;
+      });
+      if (stopNative) await _stopNativePlaybackSafely();
+      if (serial != _openLineSerial ||
+          !_canRecoverAutomatically(recoveryEpoch)) {
+        return;
+      }
+      setState(() => _loadingLine = false);
+      final replacement = _lineController.nextPlayableLine(
+        currentLine: line,
+        currentDuration: _duration,
+        lines: _availableLines(_lines),
+      );
+      if (replacement != null) {
+        await _openLine(
+          replacement,
+          force: true,
+          resumePosition: requestedResumePosition,
+          automatic: true,
+        );
+      } else {
+        _startExpandedLineLookup(autoplay: true);
+      }
+      return;
+    }
     if (!_isPlayableLine(line)) {
       _sessionController.dispatch(
         PlaybackSessionEvent.lineFailed(
@@ -2753,9 +3076,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       return;
     }
     final url = line.url!.trim();
-    if (resumePosition == null && _pendingInitialResumePosition != null) {
-      _pendingInitialResumePosition = null;
-    }
+    _pendingInitialResumePosition = null;
     setState(() {
       _line = line;
       _openedLine = line;
@@ -2820,11 +3141,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             currentOpenSerial: serial,
             playerState: _player.state,
             hasAlternative: next != null,
-            hasVerifiedAlternative:
-                next != null &&
-                next.clientVerified &&
-                playbackLineCanStartImmediately(next),
+            hasVerifiedAlternative: _lineController.canInterruptFor(next),
             decodedFrame: _nativeVideo.hasDecodedFrame,
+            receivingMedia: _nativeVideo.receivingMedia,
           );
         },
         onFirstFrame: (snapshot) =>
@@ -2882,7 +3201,17 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           headers: privateRequest?.headers ?? line.headers,
           format: line.format,
           publicHttpOnly: line.publicHttpOnly,
+          serverVerified:
+              !line.isLive &&
+              (line.serverVerified ||
+                  line.clientVerified && line.sourceInventoryId.isNotEmpty),
           privateLibraryOrigin: privateRequest?.origin,
+          verifiedVod:
+              privateRequest == null &&
+                  !kIsWeb &&
+                  defaultTargetPlatform == TargetPlatform.windows
+              ? ref.read(rulePlaybackResolverProvider).vodForNativeOpen(line)
+              : null,
           resumePosition: requestedResumePosition,
         ),
         serial: serial,
@@ -2971,6 +3300,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       return;
     }
     if (!mounted || serial != _openLineSerial) return;
+    if (_canRecoverAutomatically(recoveryEpoch)) {
+      LocalRouteRanker.instance.recordInterruption(line);
+    }
     _handleRuntimeLineFailure(
       line,
       message: hardTimedOut ? '未能解码出画面，正在检查其他线路。' : '暂时没有出画面。',
@@ -2987,6 +3319,16 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   void _handleMediaTransportFailure(MediaTransportFailure failure) {
     _playbackTrace.record('media_request_failed', fields: failure.safeFields);
     final line = _line;
+    if (mounted && _firstFrameTraceOpenSerial == _openLineSerial) {
+      final first = _bufferedReadErrorSerial != _openLineSerial;
+      _bufferedReadErrorSerial = _openLineSerial;
+      _recoveryController.noteReadFailure();
+      if (first && _canPrepareReserve && _needsSingleBackup) {
+        if (!_lineScanInProgress && !_hasExpandedLineLookup) {
+          unawaited(_prepareSingleBackupLine());
+        }
+      }
+    }
     if (!mounted ||
         line == null ||
         !_loadingLine ||
@@ -2999,11 +3341,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _startupTransportFailures++;
     // A failed request is not a failed movie: HLS can recover a single segment.
     // Look for a backup immediately, but only abandon startup after repeated
-    // transport failures. Reopening this same URL just repeats its TLS failure.
+    // transport failures or an origin-wide block imposed by the VOD worker.
     if (_currentSettings.autoSwitchLine) {
       _startExpandedLineLookup(autoplay: true);
     }
-    if (_startupTransportFailures < 2) return;
+    if (_startupTransportFailures < 2 && !failure.segmentBlocked) return;
     _handleRuntimeLineFailure(
       line,
       message: '当前线路连接失败，正在检查其他线路。',
@@ -3024,6 +3366,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       return;
     }
     _handledFailureOpenSerial = _openLineSerial;
+    _cancelAdSwitch();
+    _recoveryController.cancelNativeErrorObservation();
     final recoveryEpoch = _automaticRecoveryEpoch;
     final failedOpenSerial = _openLineSerial;
     final recoverAutomatically = _canRecoverAutomatically(recoveryEpoch);
@@ -3194,11 +3538,75 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     final current = _line;
     if (!mounted) return;
     if (current != null) {
+      if (_observeBufferedNativeError(current)) return;
       _handleRuntimeLineFailure(
         current,
         message: '当前线路无法播放：${_friendlyPlaybackError(error)}',
       );
     }
+  }
+
+  bool _observeBufferedNativeError(PlaybackLine line) {
+    final serial = _openLineSerial;
+    final epoch = _automaticRecoveryEpoch;
+    final position = _position;
+    final ahead = playbackBufferedAhead(position: position, buffer: _buffer);
+    if (_firstFrameTraceOpenSerial != serial ||
+        _handledFailureOpenSerial == serial ||
+        !_canRecoverAutomatically(epoch) ||
+        !_playing ||
+        _buffering ||
+        _loadingLine ||
+        _playbackFailed ||
+        _nativeVideo.resumeSeek.blocksStallRecovery ||
+        ahead < playbackStallBufferThreshold) {
+      return false;
+    }
+    // A read-ahead failure can occur minutes before the current frame. Do
+    // not throw away a running decoder and its entire cache on one log entry.
+    final started = _recoveryController.observeNativeError(
+      readVideoTime: () async {
+        final value = double.tryParse(await _readMpvProperty('video-pts'));
+        if (value == null || !value.isFinite) return null;
+        return Duration(milliseconds: (value * 1000).round());
+      },
+      onCheck: (videoAdvanced) {
+        if (!_canRecoverAutomatically(epoch) ||
+            serial != _openLineSerial ||
+            _line?.id != line.id ||
+            !_acceptsNativeMedia(_player.state) ||
+            _player.state.completed) {
+          return;
+        }
+        if (_playing &&
+            videoAdvanced != false &&
+            _position - position >= const Duration(milliseconds: 250)) {
+          _playbackTrace.record(
+            'native_error_recovered',
+            fields: {
+              ..._lineTraceFields(line),
+              'position_ms': _position.inMilliseconds,
+              'video_advanced': ?videoAdvanced,
+            },
+          );
+          return;
+        }
+        _handleRuntimeLineFailure(line, message: '当前线路播放中断，正在尝试恢复。');
+      },
+    );
+    if (started) {
+      _bufferedReadErrorSerial = serial;
+      _recoveryController.noteReadFailure();
+      _playbackTrace.record(
+        'native_error_observed',
+        fields: {
+          ..._lineTraceFields(line),
+          'position_ms': position.inMilliseconds,
+          'buffer_ahead_ms': ahead.inMilliseconds,
+        },
+      );
+    }
+    return true;
   }
 
   Future<void> _stopNativePlaybackSafely() async {
@@ -3272,7 +3680,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   PlaybackLine? _nextPlayableLine() {
-    return _lineController.nextPlayableLine(currentLine: _line, lines: _lines);
+    return _lineController.nextPlayableLine(
+      currentLine: _line,
+      currentDuration: _duration,
+      lines: _lines,
+    );
   }
 
   bool _canRecoverAutomatically(int epoch) =>
@@ -3283,6 +3695,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   void _cancelAutomaticRecovery() {
     _automaticRecoveryEpoch++;
+    _lineController.cancelRiskyStartup();
+    _reserveProbeToken?.cancel();
+    _reserveProbeToken = null;
+    _cancelAdSwitch();
+    _recoveryController.cancelNativeErrorObservation();
     _openProbeToken?.cancel();
     _recoveryController.cancelCurrentLineRetry();
     _recoveryController.clearPendingAutoSwitch();
@@ -3352,6 +3769,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   Future<void> _seekTo(Duration target) async {
+    _cancelAdSwitch();
+    _recoveryController.cancelNativeErrorObservation();
     _revealPlayerControls();
     final position = target.isNegative
         ? Duration.zero
@@ -3369,9 +3788,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       return;
     }
     _nativeVideo.resumeSeek.cancel();
+    _nativeVideo.finishStartupSync();
     if (_firstFrameTraceOpenSerial != _openLineSerial) {
       _lineResumePosition = playbackRecoveryPosition(position);
     }
+    _recoveryController.expectNativeSeek(position);
     await _player.seek(position);
   }
 
@@ -3476,6 +3897,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     final opened = _openedLine;
     if (_openedScope == scope &&
         opened != null &&
+        !LocalRouteRanker.instance.avoidForAutoplay(opened) &&
         opened is! MediaLibraryPlaybackLine &&
         opened.episodeId == _episode.id &&
         opened.id == _line?.id &&
@@ -3535,7 +3957,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             minValidity: _episodeTransitionSafetyMargin,
           )
         : null;
-    final preparedBundle = recent ?? warmup;
+    NextEpisodeWarmupBundle? preparedBundle;
     final identity = episode.identityKey(
       subjectKey: widget.request.subject.identityKey,
     );
@@ -3548,15 +3970,18 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         minValidity: _episodeTransitionSafetyMargin,
       )) {
         if (line.episodeId != episode.id ||
+            LocalRouteRanker.instance.avoidForAutoplay(line) ||
             preparedLines.any(
               (entry) =>
                   entry.id == line.id || entry.url?.trim() == line.url?.trim(),
             )) {
           continue;
         }
+        preparedBundle ??= bundle;
         preparedLines.add(line);
         if (preparedLines.length == 2) break;
       }
+      if (preparedLines.length == 2) break;
     }
     final preparedLine = preparedLines.firstOrNull;
     _warmupTransitionPrimaryLineId = preparedLine?.id;
@@ -3608,7 +4033,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (preparedLine != null) {
       final cacheAge = DateTime.now().difference(preparedBundle!.preparedAt);
       _playbackTrace.record(
-        recent != null
+        identical(preparedBundle, recent)
             ? 'recent_episode_route_hit'
             : 'next_line_prefetch_cache_hit',
         fields: <String, Object?>{
@@ -3674,6 +4099,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       final opening = _openLine(
         preparedLine,
         force: true,
+        automatic: true,
         deferWarmupFallback:
             hasWarmupFallback && _currentSettings.autoSwitchLine,
       );
@@ -3718,6 +4144,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   void _selectLine(PlaybackLine line) {
+    if (!mounted || _leaving || line.episodeId != _episode.id) return;
+    if (_line?.id != line.id &&
+        _position > Duration.zero &&
+        PlaybackLineController.differentEdit(_duration, line)) {
+      _showPlayerToast('两条线路片长差异较大，按当前时间续播时剧情可能有偏差');
+    }
     _revealPlayerControls();
     _requestManualPlayback();
     _resetNextEpisodePrefetch();
@@ -3741,26 +4173,96 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   void _reportAdAndSwitchLine(PlaybackLine line) {
-    LocalRouteRanker.instance.markLineAsAd(line);
-    final reordered = rankPlaybackLinesForStartup(_lines);
-    PlaybackLine? replacement;
-    for (final candidate in reordered) {
-      if (candidate.id != line.id &&
-          _isPlayableLine(candidate) &&
-          !LocalRouteRanker.instance.isAdDemoted(candidate)) {
-        replacement = candidate;
-        break;
-      }
-    }
+    if (!mounted || _leaving || line.episodeId != _episode.id) return;
+    _cancelAdSwitch();
+    // A refreshed row can now point to a different CDN. Report the media
+    // actually playing, not an unplayed replacement with the same row ID.
+    final opened = _openedLine;
+    final active =
+        _line?.id == line.id &&
+        opened?.id == line.id &&
+        opened?.episodeId == line.episodeId;
+    _lineController.reportAd(active ? opened! : line);
     setState(() {
-      _lines = reordered;
-      _playerMessage = replacement != null
-          ? '已降权该广告线路，正在切换更干净的线路…'
-          : '已记录该线路含广告，后续将优先选择其他干净线路。';
+      _lines = rankPlaybackLinesForStartup(_lines);
     });
-    if (replacement != null && _line?.id == line.id) {
-      _selectLine(replacement);
+    if (_line?.id != line.id ||
+        !_appInForeground ||
+        _loadingLine ||
+        _playbackFailed ||
+        _sessionController.state.userIntent != PlaybackIntent.playing) {
+      _showPlayerToast('已标记，7 天内优先使用其他线路');
+      return;
     }
+    _resetNextEpisodePrefetch();
+    _clearWarmupTransitionState();
+    _pendingAdSwitch = (
+      serial: _openLineSerial,
+      timeout: Timer(
+        const Duration(seconds: 10),
+        () => _cancelAdSwitch(notify: true),
+      ),
+    );
+    if (_tryAdSwitch()) return;
+    _startExpandedLineLookup();
+    if (!_lineScanInProgress) _cancelAdSwitch();
+    _showPlayerToast(
+      _pendingAdSwitch == null ? '已标记，暂时没有其他合适的线路' : '已标记，正在查找其他线路',
+    );
+  }
+
+  void _cancelAdSwitch({bool notify = false}) {
+    final pending = _pendingAdSwitch;
+    if (pending == null) return;
+    pending.timeout.cancel();
+    _pendingAdSwitch = null;
+    if (notify &&
+        mounted &&
+        !_leaving &&
+        _appInForeground &&
+        pending.serial == _openLineSerial &&
+        !_playbackFailed) {
+      _showPlayerToast('暂时没找到其他合适的线路，继续播放当前视频');
+    }
+  }
+
+  // The next usable result may still be in flight when the user reports an
+  // ad. Keep watching until a different, verified stream is actually ready.
+  bool _tryAdSwitch() {
+    final pending = _pendingAdSwitch;
+    final current = _line;
+    if (pending == null ||
+        current == null ||
+        pending.serial != _openLineSerial ||
+        !_appInForeground ||
+        _leaving ||
+        _playbackFailed ||
+        _sessionController.state.userIntent != PlaybackIntent.playing) {
+      _cancelAdSwitch();
+      return false;
+    }
+    final active = _openedLine;
+    final playing = active != null && active.id == current.id
+        ? active
+        : current;
+    final replacement = _lineController.nextPlayableLine(
+      currentLine: playing,
+      currentDuration: _duration,
+      lines: rankPlaybackLinesForStartup(
+        _lines.where(
+          (candidate) =>
+              candidate.episodeId == _episode.id &&
+              candidate.clientResolver == null &&
+              candidate.url?.trim() != playing.url?.trim() &&
+              playbackLineCanStartImmediately(candidate),
+        ),
+      ),
+      excludeAds: true,
+    );
+    if (replacement == null) return false;
+    _cancelAdSwitch();
+    _selectLine(replacement);
+    return true;
   }
 
   Future<void> _pickLocalPlaybackFile() async {
@@ -4364,7 +4866,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         current != null &&
         _firstFrameTraceOpenSerial != _openLineSerial) {
       _webVideo.cancelStartupWatchdog();
-      _preferredProviderId = current.providerId;
       _recordFirstFrame(current);
       _scheduleSingleBackupLookup();
       _scheduleNextEpisodePrefetch();

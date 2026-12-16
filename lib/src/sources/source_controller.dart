@@ -198,11 +198,12 @@ final class SourceController {
   void startSubscriptionRefresh() {
     _subscriptionRefreshTimer?.cancel();
     final scope = _scope();
-    void refreshDue() {
+    void refreshDue({required bool periodic}) {
       if (!_isCurrent(scope.accountId, scope.contextVersion)) return;
       unawaited(
         _syncRemoteBootstrapIfNewer(
           scope,
+          forceRefresh: periodic,
         ).then<void>((_) {}, onError: (Object _, StackTrace _) {}),
       );
       unawaited(
@@ -215,9 +216,11 @@ final class SourceController {
 
     _subscriptionRefreshTimer = Timer.periodic(
       const Duration(hours: 1),
-      (_) => refreshDue(),
+      (_) => refreshDue(periodic: true),
     );
-    refreshDue();
+    // The account load may just have fetched this seed. Reuse that response
+    // now, but don't let it hide a newer server revision for the entire run.
+    refreshDue(periodic: false);
   }
 
   void dispose() {
@@ -943,11 +946,15 @@ final class SourceController {
   }
 
   Future<void> _syncRemoteBootstrapIfNewer(
-    ({String? accountId, int contextVersion}) scope,
-  ) async {
+    ({String? accountId, int contextVersion}) scope, {
+    required bool forceRefresh,
+  }) async {
     final communitySubscriptions = _communitySubscriptions;
     if (communitySubscriptions == null) return;
-    final seed = await _loadBootstrapSeed(communitySubscriptions);
+    final seed = await _loadBootstrapSeed(
+      communitySubscriptions,
+      forceRefresh: forceRefresh,
+    );
     if (seed.isEmpty) return;
     if (!_isCurrent(scope.accountId, scope.contextVersion)) return;
     await _mutate(scope, () async {

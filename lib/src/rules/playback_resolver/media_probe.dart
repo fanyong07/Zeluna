@@ -18,6 +18,52 @@ const _availableProbeCacheTtl = Duration(minutes: 2);
 const _failedProbeCacheTtl = Duration(seconds: 20);
 const _maxProbeCacheEntries = 256;
 
+/// Enrichment and mandatory verification belong to one request. Carry a
+/// complete child manifest forward and the verified segment size back. These
+/// are never shared between opens, clients, credentials or cancellation scopes.
+final class _HlsProbeSamples {
+  final _started = DateTime.now();
+  _PlayableProbeResponse? root;
+  ({Uri uri, _PlayableProbeResponse sample})? variant;
+  ({Uri uri, int? bytes})? segment;
+  bool largeOpening = false;
+  bool captionAdRisk = false;
+  double? singleVariantSeconds;
+
+  VerifiedVodManifests? forOpen(
+    PlaybackLine line,
+    Map<String, String> headers,
+  ) {
+    final first = root;
+    final child = variant;
+    if (first == null ||
+        !line.available ||
+        !line.clientVerified ||
+        line.isLive ||
+        line.publicHttpOnly ||
+        line.url == null ||
+        child != null &&
+            (!child.sample.sampleComplete || child.sample.redirected)) {
+      return null;
+    }
+    return VerifiedVodManifests.fromProbe(
+      root: Uri.parse(line.url!),
+      headers: headers,
+      started: _started,
+      response: first.response,
+      bytes: first.sample,
+      verifiedSegment: segment?.uri,
+      child: child == null
+          ? null
+          : (
+              uri: child.uri,
+              response: child.sample.response,
+              bytes: child.sample.sample,
+            ),
+    );
+  }
+}
+
 extension _MediaProbe on RulePlaybackResolver {
   Future<_PlayableProbeResult> _probePlayableUrl(
     http.Client client,
@@ -27,6 +73,7 @@ extension _MediaProbe on RulePlaybackResolver {
     bool forceRefresh = false,
     bool catalog = false,
     bool live = false,
+    _HlsProbeSamples? handoff,
   }) async {
     final target = Uri.tryParse(url);
     if (target == null || !target.hasScheme) {
@@ -82,6 +129,7 @@ extension _MediaProbe on RulePlaybackResolver {
         enrichMetadata: enrichMetadata,
         catalog: catalog,
         live: live,
+        handoff: handoff,
       ),
     );
     _probeRequests[inFlightKey] = request;
@@ -89,6 +137,15 @@ extension _MediaProbe on RulePlaybackResolver {
       final result = await request;
       _throwIfLookupCancelled(requestUri);
       if (cacheGeneration == _cacheGeneration) {
+        if (result.available &&
+            result.inspectedSegment &&
+            !live &&
+            !result.isLive) {
+          LocalRouteRanker.instance.recordCaptionProbe(
+            target,
+            captioned: result.captionAdRisk,
+          );
+        }
         _storeCacheValue(
           _probeCache,
           key,
@@ -132,6 +189,7 @@ extension _MediaProbe on RulePlaybackResolver {
     required bool enrichMetadata,
     required bool catalog,
     required bool live,
+    required _HlsProbeSamples? handoff,
   }) async {
     final stopwatch = Stopwatch()..start();
 
@@ -184,6 +242,7 @@ extension _MediaProbe on RulePlaybackResolver {
           response.headers['content-type'],
           utf8.decode(sample.sample, allowMalformed: true),
         );
+        final samples = handoff ?? _HlsProbeSamples();
         _ProbeMediaMetadata metadata;
         try {
           metadata = _mediaMetadataFromSample(sourceUri, sample);
@@ -193,6 +252,8 @@ extension _MediaProbe on RulePlaybackResolver {
               sourceUri: sourceUri,
               sourceHeaders: sourceHeaders,
               sample: sample,
+              metadata: metadata,
+              samples: samples,
             );
           }
         } catch (_) {
@@ -227,6 +288,7 @@ extension _MediaProbe on RulePlaybackResolver {
             sourceUri: sourceUri,
             sourceHeaders: sourceHeaders,
             metadata: metadata,
+            samples: samples,
           );
           if (hlsFailure != null) {
             return _PlayableProbeResult(
@@ -234,6 +296,23 @@ extension _MediaProbe on RulePlaybackResolver {
               hlsFailure,
               latency: totalLatency(),
             );
+          }
+          if (samples.largeOpening && metadata.variants.length <= 1) {
+            metadata = metadata.copyWith(
+              startupProfile: PlaybackStartupProfile.hlsLargeOpening,
+            );
+          }
+          if (handoff != null &&
+              !metadata.isLive &&
+              sample.sampleComplete &&
+              !sample.redirected &&
+              samples.segment != null) {
+            handoff.root = sample;
+          }
+          if (enrichMetadata &&
+              !metadata.isLive &&
+              metadata.sizeBytes == null) {
+            metadata = _estimateHlsSizeFromSegment(metadata, samples);
           }
         }
         if (metadata.format == 'DASH') {
@@ -257,6 +336,23 @@ extension _MediaProbe on RulePlaybackResolver {
           latency: totalLatency(),
           format: metadata.format,
           startupProfile: metadata.startupProfile,
+          // An MP4 movie header gives the whole presentation length even
+          // when only a small byte range was requested. HLS needs a complete
+          // media playlist. Compare with each episode outside the URL cache.
+          vodSeconds: live || metadata.isLive
+              ? null
+              : switch (metadata.format) {
+                  'MP4' => metadata.durationSeconds,
+                  'HLS' when sample.sampleComplete =>
+                    metadata.variantUri == null
+                        ? metadata.durationSeconds
+                        : samples.singleVariantSeconds,
+                  _ => null,
+                },
+          inspectedSegment: samples.segment != null,
+          captionAdRisk:
+              samples.captionAdRisk ||
+              LocalRouteRanker.knownCaptionHost(response.request?.url),
           sizeBytes: metadata.sizeBytes,
           sizeEstimated: metadata.sizeEstimated,
           videoWidth: metadata.videoWidth,
@@ -311,16 +407,15 @@ extension _MediaProbe on RulePlaybackResolver {
     required Uri sourceUri,
     required Map<String, String> sourceHeaders,
     required _PlayableProbeResponse sample,
+    required _ProbeMediaMetadata metadata,
+    required _HlsProbeSamples samples,
   }) async {
-    var metadata = _mediaMetadataFromSample(sourceUri, sample);
     final needsExpandedManifest =
         !sample.sampleComplete &&
         (metadata.format == 'HLS' || metadata.format == 'DASH');
     final needsExtraRequest =
         needsExpandedManifest ||
-        (metadata.format == 'HLS' &&
-            (metadata.variantUri != null ||
-                (!metadata.isLive && metadata.sampleSegmentUri != null)));
+        (metadata.format == 'HLS' && metadata.variantUri != null);
     if (!needsExtraRequest) return metadata;
     final enriched = await _metadataProbeLimiter.runIfAvailable(() async {
       final enrichmentStopwatch = Stopwatch()..start();
@@ -365,8 +460,11 @@ extension _MediaProbe on RulePlaybackResolver {
             timeout: requestTimeout(),
           );
           if (variantSample.response.statusCode >= 200 &&
-              variantSample.response.statusCode < 400) {
+              variantSample.response.statusCode < 300) {
             final media = _mediaMetadataFromSample(variantUri, variantSample);
+            if (variantSample.sampleComplete && !media.isLive) {
+              samples.variant = (uri: variantUri, sample: variantSample);
+            }
             var sizeBytes = media.sizeBytes;
             var sizeEstimated = media.sizeEstimated;
             final durationSeconds = media.durationSeconds;
@@ -391,15 +489,6 @@ extension _MediaProbe on RulePlaybackResolver {
             );
           }
         }
-        if (enriched.sizeBytes == null && !enriched.isLive) {
-          enriched = await _estimateHlsSizeFromSegment(
-            client,
-            metadata: enriched,
-            credentialSourceUri: sourceUri,
-            sourceHeaders: sourceHeaders,
-            timeout: requestTimeout(),
-          );
-        }
       } catch (_) {
         // 规格补全失败不影响线路可播放性，保留首个清单已经确认的信息。
       }
@@ -413,6 +502,7 @@ extension _MediaProbe on RulePlaybackResolver {
     required Uri sourceUri,
     required Map<String, String> sourceHeaders,
     required _ProbeMediaMetadata metadata,
+    required _HlsProbeSamples samples,
   }) async {
     final variants = metadata.variants.isNotEmpty
         ? metadata.variants.take(3).toList(growable: false)
@@ -425,6 +515,7 @@ extension _MediaProbe on RulePlaybackResolver {
         credentialSourceUri: sourceUri,
         sourceHeaders: sourceHeaders,
         metadata: metadata,
+        samples: samples,
       );
     }
 
@@ -436,15 +527,18 @@ extension _MediaProbe on RulePlaybackResolver {
           variant.uri,
           sourceHeaders,
         );
-        final variantSample = await _sendPlayableProbe(
-          client,
-          ruleRequestUri(variant.uri),
-          ruleRequestHeaders(
-            variant.uri,
-            _manifestProbeHeaders(variantHeaders),
-          ),
-          timeout: _playlistMetadataTimeout,
-        );
+        final read = samples.variant;
+        final variantSample = read != null && read.uri == variant.uri
+            ? read.sample
+            : await _sendPlayableProbe(
+                client,
+                ruleRequestUri(variant.uri),
+                ruleRequestHeaders(
+                  variant.uri,
+                  _manifestProbeHeaders(variantHeaders),
+                ),
+                timeout: _playlistMetadataTimeout,
+              );
         final validation = _validatePlayableSample(variant.uri, variantSample);
         if (variantSample.response.statusCode < 200 ||
             variantSample.response.statusCode >= 300 ||
@@ -461,8 +555,17 @@ extension _MediaProbe on RulePlaybackResolver {
           credentialSourceUri: variant.uri,
           sourceHeaders: variantHeaders,
           metadata: mediaMetadata,
+          samples: samples,
         );
-        if (failure == null) return null;
+        if (failure == null) {
+          samples.variant = (uri: variant.uri, sample: variantSample);
+          if (variants.length == 1 &&
+              variantSample.sampleComplete &&
+              !mediaMetadata.isLive) {
+            samples.singleVariantSeconds = mediaMetadata.durationSeconds;
+          }
+          return null;
+        }
         lastFailure = failure;
       } on TimeoutException {
         lastFailure = 'HLS 子清单或媒体分片验证超时。';
@@ -478,6 +581,7 @@ extension _MediaProbe on RulePlaybackResolver {
     required Uri credentialSourceUri,
     required Map<String, String> sourceHeaders,
     required _ProbeMediaMetadata metadata,
+    required _HlsProbeSamples samples,
   }) async {
     final candidates = metadata.segmentCandidates.isNotEmpty
         ? metadata.segmentCandidates.take(3).toList(growable: false)
@@ -531,6 +635,26 @@ extension _MediaProbe on RulePlaybackResolver {
             (_validatePlayableSample(segmentUri, segmentSample).available ||
                 (aes128KeyVerified &&
                     _isOpaqueEncryptedHlsSegment(segmentSample)))) {
+          final bytes = _responseTotalBytes(segmentSample.response);
+          samples.segment = (uri: segmentUri, bytes: bytes);
+          samples.captionAdRisk =
+              LocalRouteRanker.knownCaptionHost(segmentUri) ||
+              LocalRouteRanker.knownCaptionHost(
+                segmentSample.response.request?.url,
+              );
+          // Give lighter alternatives a brief chance on unusually demanding
+          // starts. Use the already verified segment, never the entire object
+          // behind a byte range or a short live window. Do not extrapolate
+          // this burst into a claimed bitrate for the entire programme.
+          final seconds = candidate.duration;
+          samples.largeOpening =
+              !metadata.isLive &&
+              bytes != null &&
+              bytes >= 3 * 1024 * 1024 &&
+              seconds != null &&
+              seconds.isFinite &&
+              seconds > 0 &&
+              bytes * 8 / seconds >= 8000000;
           return null;
         }
       } on TimeoutException {
@@ -600,41 +724,28 @@ extension _MediaProbe on RulePlaybackResolver {
     return null;
   }
 
-  Future<_ProbeMediaMetadata> _estimateHlsSizeFromSegment(
-    http.Client client, {
-    required _ProbeMediaMetadata metadata,
-    required Uri credentialSourceUri,
-    required Map<String, String> sourceHeaders,
-    required Duration timeout,
-  }) async {
-    final segmentUri = metadata.sampleSegmentUri;
+  _ProbeMediaMetadata _estimateHlsSizeFromSegment(
+    _ProbeMediaMetadata metadata,
+    _HlsProbeSamples samples,
+  ) {
+    final segment = samples.segment;
     final segmentDuration = metadata.sampleSegmentDurationSeconds;
     final totalDuration = metadata.durationSeconds;
-    if (segmentUri == null ||
+    if (segment == null ||
+        segment.uri != metadata.sampleSegmentUri ||
         segmentDuration == null ||
+        !segmentDuration.isFinite ||
         segmentDuration <= 0 ||
         totalDuration == null ||
+        !totalDuration.isFinite ||
         totalDuration <= 0) {
       return metadata;
     }
-    final segmentSample = await _sendPlayableProbe(
-      client,
-      ruleRequestUri(segmentUri),
-      ruleRequestHeaders(
-        segmentUri,
-        ruleChildHeaders(credentialSourceUri, segmentUri, sourceHeaders),
-      ),
-      timeout: timeout,
-    );
-    if (segmentSample.response.statusCode < 200 ||
-        segmentSample.response.statusCode >= 400) {
-      return metadata;
-    }
-    final segmentBytes = _responseTotalBytes(segmentSample.response);
+    final segmentBytes = segment.bytes;
     if (segmentBytes == null || segmentBytes <= 0) return metadata;
-    final estimatedBytes = (segmentBytes * totalDuration / segmentDuration)
-        .round();
-    return metadata.copyWith(sizeBytes: estimatedBytes, sizeEstimated: true);
+    final estimate = segmentBytes * totalDuration / segmentDuration;
+    if (!estimate.isFinite || estimate <= 0) return metadata;
+    return metadata.copyWith(sizeBytes: estimate.round(), sizeEstimated: true);
   }
 
   Future<_PlayableProbeResponse> _sendPlayableProbe(
@@ -686,6 +797,7 @@ extension _MediaProbe on RulePlaybackResolver {
       final stopwatch = Stopwatch()..start();
       var currentUri = requestUri;
       var currentHeaders = headers;
+      var redirected = false;
       late http.StreamedResponse response;
       for (var redirect = 0; ; redirect++) {
         if (sandboxedRule) {
@@ -723,6 +835,7 @@ extension _MediaProbe on RulePlaybackResolver {
           throw const HttpException('media redirect limit reached.');
         }
         final nextUri = currentUri.resolve(location.trim());
+        redirected = true;
         if (sandboxedRule) {
           _ensureSandboxedRuleUri(nextUri, RuleUrlPurpose.media);
         }
@@ -804,6 +917,7 @@ extension _MediaProbe on RulePlaybackResolver {
         sample: List<int>.unmodifiable(sample),
         latency: firstByteLatency ?? stopwatch.elapsed,
         sampleComplete: sampleComplete,
+        redirected: redirected,
       );
     }();
     try {
@@ -826,12 +940,14 @@ class _PlayableProbeResponse {
     this.sample = const [],
     this.latency,
     this.sampleComplete = false,
+    this.redirected = false,
   });
 
   final http.StreamedResponse response;
   final List<int> sample;
   final Duration? latency;
   final bool sampleComplete;
+  final bool redirected;
 }
 
 int? _responseTotalBytes(http.StreamedResponse response) {
@@ -926,6 +1042,9 @@ class _PlayableProbeResult {
     this.errorCategory = '',
     this.format,
     this.startupProfile = PlaybackStartupProfile.unknown,
+    this.captionAdRisk = false,
+    this.inspectedSegment = false,
+    this.vodSeconds,
     this.sizeBytes,
     this.sizeEstimated = false,
     this.videoWidth,
@@ -942,6 +1061,9 @@ class _PlayableProbeResult {
   final Duration? latency;
   final String? format;
   final String startupProfile;
+  final bool captionAdRisk;
+  final bool inspectedSegment;
+  final double? vodSeconds;
   final int? sizeBytes;
   final bool sizeEstimated;
   final int? videoWidth;

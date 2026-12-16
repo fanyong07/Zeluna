@@ -1,5 +1,6 @@
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/domain/client_media_resolver.dart';
+import 'package:anime/src/playback/local_route_ranker.dart';
 import 'package:anime/src/player/playback_line_display.dart';
 import 'package:anime/src/player/ui/playback_line_tile.dart';
 import 'package:flutter/gestures.dart';
@@ -8,6 +9,67 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('caption risks and general promotions have distinct warnings', (
+    tester,
+  ) async {
+    addTearDown(LocalRouteRanker.instance.resetForTesting);
+    for (final (host, warning) in [
+      ('v.bfvvs.example', '疑似字幕广告'),
+      ('v.dbokutv.example', '可能含推广'),
+      ('v.ordinary.example', null),
+    ]) {
+      final line = _line(url: 'https://$host/feature.m3u8');
+      await tester.pumpWidget(
+        _host(
+          SizedBox(
+            width: 280,
+            child: PlaybackLineTile(line: line, selected: true, compact: true),
+          ),
+          textScale: 1.35,
+        ),
+      );
+      final label = find.byKey(ValueKey('line-ad-risk-${line.id}'));
+      if (warning == null) {
+        expect(label, findsNothing);
+      } else {
+        expect(tester.widget<Text>(label).data, warning);
+      }
+      expect(tester.takeException(), isNull);
+    }
+  });
+
+  testWidgets(
+    'ad feedback stays separate from selecting a source on a narrow screen',
+    (tester) async {
+      final line = _line();
+      final ranker = LocalRouteRanker.instance;
+      addTearDown(ranker.resetForTesting);
+      var taps = 0;
+      Widget host(bool selected) => _host(
+        SizedBox(
+          width: 295,
+          child: PlaybackLineTile(
+            line: line,
+            selected: selected,
+            compact: true,
+            onTap: () => taps++,
+            onReportAd: () => ranker.markLineAsAd(line),
+          ),
+        ),
+        textScale: 1.25,
+      );
+      await tester.pumpWidget(host(true));
+      await tester.tap(find.text('有广告换线'));
+      await tester.pumpAndSettle();
+      expect(taps, 0);
+      expect(ranker.isAdDemoted(line), isTrue);
+      await tester.pumpWidget(host(false));
+      expect(find.text('已标记有广告'), findsOneWidget);
+      expect(find.text('标记有广告'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('latency thresholds retain semantic colors including selection', (
     tester,
   ) async {

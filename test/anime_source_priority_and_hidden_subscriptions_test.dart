@@ -18,6 +18,37 @@ void main() {
   });
 
   test(
+    'ordinary playback ignores unrelated managed endpoints without altering user rules',
+    () {
+      RulePlugin source(String name, int index, {bool managed = true}) => _rule(
+        id: 'community:$index',
+        name: name,
+        engine: 'animeko-http',
+        host: 'site-$index.example',
+        groupId: 'repo:animeko',
+        priority: index,
+        contentType: RuleContentType.anime,
+      ).copyWith(managedInternal: managed);
+      final rules = [
+        source('hanime1 1080p', 1),
+        source('hanime1one.me', 2),
+        source('风车动漫里番', 3),
+        source('风车动漫2', 4),
+        source('hanime1', 5, managed: false),
+      ];
+      final state = _approvedState(rules);
+      final repository = RulePluginRepository(extraRules: rules);
+      expect(repository.installedRules(state), hasLength(rules.length));
+      expect(
+        repository
+            .playbackRulesFor(state, RuleContentType.anime)
+            .map((r) => r.id),
+        unorderedEquals(['community:4', 'community:5']),
+      );
+    },
+  );
+
+  test(
     'anime quick lookup prioritizes dedicated anime rules over TVBox resource sites',
     () async {
       final requestedHosts = <String>[];

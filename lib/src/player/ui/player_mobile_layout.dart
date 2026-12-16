@@ -13,6 +13,7 @@ class _PortraitPlayerDetails extends StatefulWidget {
     required this.onEpisodeSelected,
     required this.onLinePanel,
     required this.onLineSelected,
+    required this.onReportAd,
   });
 
   final AnimeSubject subject;
@@ -26,6 +27,7 @@ class _PortraitPlayerDetails extends StatefulWidget {
   final ValueChanged<AnimeEpisode> onEpisodeSelected;
   final VoidCallback onLinePanel;
   final ValueChanged<PlaybackLine> onLineSelected;
+  final ValueChanged<PlaybackLine> onReportAd;
 
   @override
   State<_PortraitPlayerDetails> createState() => _PortraitPlayerDetailsState();
@@ -227,6 +229,7 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
                         selectedLineId: widget.line?.id,
                         failedLineIds: widget.failedLineIds,
                         onSelected: widget.onLineSelected,
+                        onReportAd: widget.onReportAd,
                       ),
                   ],
                 ),
@@ -247,11 +250,13 @@ class PortraitPlaybackLineList extends StatelessWidget {
     required this.selectedLineId,
     required this.failedLineIds,
     required this.onSelected,
+    this.onReportAd,
   });
   final List<PlaybackLine> lines;
   final String? selectedLineId;
   final Set<String> failedLineIds;
   final ValueChanged<PlaybackLine> onSelected;
+  final ValueChanged<PlaybackLine>? onReportAd;
 
   @override
   Widget build(BuildContext context) {
@@ -275,6 +280,10 @@ class PortraitPlaybackLineList extends StatelessWidget {
             selected: line.id == selectedLineId,
             failed: failedLineIds.contains(line.id),
             onTap: selectable ? () => onSelected(line) : null,
+            onReportAd:
+                selectable && line.id == selectedLineId && onReportAd != null
+                ? () => onReportAd!(line)
+                : null,
           );
         },
       ),
@@ -490,11 +499,13 @@ class _PortraitPlaybackLineRow extends StatelessWidget {
     required this.selected,
     required this.failed,
     required this.onTap,
+    required this.onReportAd,
   });
 
   final PlaybackLine line;
   final bool selected;
   final VoidCallback? onTap;
+  final VoidCallback? onReportAd;
   final bool failed;
 
   @override
@@ -504,6 +515,7 @@ class _PortraitPlaybackLineRow extends StatelessWidget {
       selected: selected,
       runtimeFailed: failed,
       onTap: onTap,
+      onReportAd: onReportAd,
       compact: true,
     );
   }

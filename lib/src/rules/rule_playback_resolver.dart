@@ -14,6 +14,8 @@ import '../core/network/network_http_client.dart';
 import '../domain/episode_matching.dart';
 import '../domain/anime_models.dart';
 import '../playback/catalog_short_clip.dart';
+import '../playback/local_route_ranker.dart';
+import '../playback/verified_vod_manifests.dart';
 import '../domain/subject_content_type.dart';
 import 'android_csp_bridge.dart';
 import 'animeko_webview_sniffer.dart';
@@ -71,6 +73,8 @@ class RulePlaybackResolver {
            animekoWebViewSniffer ?? createAnimekoWebViewSniffer();
 
   static const _desktopUserAgent = defaultMediaUserAgent;
+  // Keep the single-rule sibling wait inside the repository's quick budget.
+  static const quickRuleTimeout = Duration(milliseconds: 6500);
 
   final http.Client? _client;
   final http.Client? _rulePublicClient;
@@ -82,7 +86,46 @@ class RulePlaybackResolver {
   late final _pages = RulePageClient(timeout: timeout);
   final Map<String, _TimedCacheEntry<_PlayableProbeResult>> _probeCache = {};
   final Map<String, Future<_PlayableProbeResult>> _probeRequests = {};
-  // Keep one of the four wire slots for an explicit open/refresh. Inventory
+  // Never key these by URL. Even identical URLs in a different search, client
+  // or account must not be able to consume another line's response.
+  final _verifiedVod = Map<PlaybackLine, VerifiedVodManifests>.identity();
+  // Only a line qualified by this resolver's own public TVBox probe may
+  // repeat the optimization on an explicit recheck. Do not retain the line.
+  final _publicVod = Expando<({int generation, VerifiedVodRoot identity})>();
+  Timer? _vodExpiry;
+
+  VerifiedVodManifests? takeVerifiedVod(PlaybackLine line) {
+    final start = _verifiedVod.remove(line);
+    if (_verifiedVod.isEmpty) {
+      _vodExpiry?.cancel();
+      _vodExpiry = null;
+    }
+    return start == null || start.expired ? null : start;
+  }
+
+  VerifiedVodManifests? vodForNativeOpen(PlaybackLine line) {
+    final verified = takeVerifiedVod(line);
+    if (verified != null) return verified;
+    final previous = _publicVod[line];
+    if (previous == null || previous.generation != _cacheGeneration) {
+      return null;
+    }
+    return previous.identity.recheck(
+      Uri.parse(line.url!),
+      effectiveMediaRequestHeaders(line.headers),
+    );
+  }
+
+  void _rememberVod(PlaybackLine line, VerifiedVodManifests start) {
+    _publicVod[line] = (generation: _cacheGeneration, identity: start.identity);
+    _verifiedVod.removeWhere((_, old) => old.expired);
+    if (_verifiedVod.length >= 4) _verifiedVod.remove(_verifiedVod.keys.first);
+    _verifiedVod[line] = start;
+    _vodExpiry?.cancel();
+    _vodExpiry = Timer(VerifiedVodManifests.lifetime, _verifiedVod.clear);
+  }
+
+  // Reserve a wire slot for an explicit open/refresh. Inventory
   // expansion can enqueue dozens of slow candidates and must not delay the
   // selected route behind them. Total probe concurrency remains bounded.
   final _playableProbeLimiter = _AsyncLimiter(_maxConcurrentPlayableProbes - 1);
@@ -95,6 +138,9 @@ class RulePlaybackResolver {
   void clearCaches() {
     _cacheGeneration++;
     _pages.clearCaches();
+    _vodExpiry?.cancel();
+    _vodExpiry = null;
+    _verifiedVod.clear();
     _probeCache.clear();
     _probeRequests.clear();
   }
@@ -160,12 +206,21 @@ class RulePlaybackResolver {
         if (line.publicHttpOnly) {
           await _drpyRuntime.ensurePublicUri(target);
         }
+        final generation = _cacheGeneration;
+        final handoff =
+            forceRefresh &&
+                !line.isLive &&
+                !line.publicHttpOnly &&
+                _publicVod[line]?.generation == generation
+            ? _HlsProbeSamples()
+            : null;
         final probe = await runZoned(
           () => _probePlayableUrl(
             client,
             rawUrl,
             headers,
             catalog: line.sourceInventoryId.isNotEmpty,
+            handoff: handoff,
             live: line.isLive,
             enrichMetadata: enrichMetadata,
             forceRefresh: forceRefresh,
@@ -174,7 +229,13 @@ class RulePlaybackResolver {
               ? {_drpyPublicMediaProbeKey: true}
               : const <Object, Object?>{},
         );
-        return _copyPlaybackLineWithProbe(line, probe);
+        final result = _copyPlaybackLineWithProbe(line, probe);
+        if (generation == _cacheGeneration &&
+            cancellationToken?.isCancelled != true) {
+          final start = handoff?.forOpen(result, headers);
+          if (start != null) _rememberVod(result, start);
+        }
+        return result;
       } catch (error) {
         if (cancellationToken?.isCancelled ?? false) return line;
         return _copyPlaybackLineWithProbe(
@@ -283,6 +344,7 @@ class RulePlaybackResolver {
       final candidate = PlaybackLine(
         id: line.id,
         episodeId: line.episodeId,
+        catalogRuntime: line.catalogRuntime,
         providerId: line.providerId,
         providerName: line.providerName,
         title: line.title,
@@ -383,7 +445,7 @@ class RulePlaybackResolver {
           (isDrpy
               ? _drpyRuntime.createPublicHttpClient()
               : createUntrustedSourceHttpClient());
-      final started = Stopwatch()..start();
+      final started = resolveContext.lookupTimer;
       try {
         return switch (rule.engine.toLowerCase()) {
           'native' => await _resolveKazumi(
@@ -542,6 +604,12 @@ class RulePlaybackResolver {
     final normalizedUrl = _normalizePlayableUrl(url, referer);
     final lineHeaders = headers ?? _headers(rule: rule, referer: referer);
     final episodeKey = episode.identityKey();
+    // A complete response can still contain a truncated episode. Compare
+    // here, outside the URL probe cache, before the candidate wins a race.
+    final incomplete = incompleteCatalogEpisode(
+      episode.duration,
+      probe.vodSeconds,
+    );
     final detectedQuality = _probeResolutionLabel(
       probe.videoWidth,
       probe.videoHeight,
@@ -563,7 +631,8 @@ class RulePlaybackResolver {
           _resolutionLabelForUrl(normalizedUrl) ??
           (rule.tags.contains('4K') ? '4K/HD' : '分辨率未知'),
       format: probe.format ?? _formatForUrl(normalizedUrl, rule.engine),
-      url: normalizedUrl,
+      url: incomplete ? null : normalizedUrl,
+      catalogRuntime: episode.duration,
       headers: lineHeaders,
       latency: probe.latency,
       sizeLabel: _probeSizeLabel(probe),
@@ -576,12 +645,15 @@ class RulePlaybackResolver {
       isLive: probe.isLive,
       adaptive: probe.adaptive,
       publicHttpOnly: publicHttpOnly,
-      clientVerified: probe.available,
+      clientVerified: !incomplete && probe.available,
+      captionAdRisk: probe.captionAdRisk,
+      vodSeconds: probe.vodSeconds,
       startupProfile: probe.startupProfile,
       queryLocation: 'local',
       queried: true,
-      available: true,
-      message: '可以播放。',
+      available: !incomplete,
+      sourceErrorCategory: incomplete ? 'incomplete_episode' : '',
+      message: incomplete ? incompleteEpisodeMessage : '可以播放。',
     );
   }
 
@@ -686,11 +758,26 @@ PlaybackLine _copyPlaybackLineWithProbe(
   PlaybackLine line,
   _PlayableProbeResult probe,
 ) {
+  if (probe.available &&
+      !line.isLive &&
+      !probe.isLive &&
+      incompleteCatalogEpisode(line.catalogRuntime, probe.vodSeconds)) {
+    probe = _PlayableProbeResult(
+      false,
+      incompleteEpisodeMessage,
+      errorCategory: 'incomplete_episode',
+      latency: probe.latency,
+      format: probe.format,
+    );
+  }
   final detectedFormat = probe.format?.trim() ?? '';
-  final shortClip = probe.errorCategory == 'short_clip';
+  final shortClip =
+      probe.errorCategory == 'short_clip' ||
+      probe.errorCategory == 'incomplete_episode';
   return PlaybackLine(
     id: line.id,
     episodeId: line.episodeId,
+    catalogRuntime: line.catalogRuntime,
     providerId: line.providerId,
     providerName: line.providerName,
     title: line.title,
@@ -715,6 +802,8 @@ PlaybackLine _copyPlaybackLineWithProbe(
     serverVerified: !shortClip && line.serverVerified,
     requiresClientProbe: false,
     clientVerified: !shortClip && (probe.available || line.clientVerified),
+    captionAdRisk: probe.captionAdRisk || line.captionAdRisk,
+    vodSeconds: probe.vodSeconds ?? line.vodSeconds,
     startupProfile:
         probe.available &&
             probe.startupProfile != PlaybackStartupProfile.unknown
