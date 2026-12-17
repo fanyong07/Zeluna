@@ -11,7 +11,24 @@ import 'package:http/http.dart' as http;
 /// without scanning a directory on the scrolling/render path. A full digest
 /// in each entry prevents two URLs sharing a slot from showing the wrong art.
 class PosterByteCache {
-  PosterByteCache({required this.client, required this.root});
+  PosterByteCache({
+    required this.client,
+    required this.root,
+    this.memoryLimit = 0,
+  });
+  final int memoryLimit;
+  final _recent = <String, ({Uint8List bytes, int expires})>{};
+  int _used = 0;
+
+  void _remember(String key, Uint8List bytes, int expires) {
+    if (bytes.length > memoryLimit) return;
+    while (_recent.length >= 128 || _used + bytes.length > memoryLimit) {
+      _used -= _recent.remove(_recent.keys.first)!.bytes.length;
+    }
+    _recent[key] = (bytes: bytes.asUnmodifiableView(), expires: expires);
+    _used += bytes.length;
+  }
+
   final http.Client client;
   final Future<Directory> Function() root;
   final _pending = <String, Future<Uint8List>>{};
@@ -19,12 +36,26 @@ class PosterByteCache {
   static const _slotBytes = 512 * 1024, _headerBytes = 40;
   static const _responseLimit = 12 * 1024 * 1024;
 
-  Future<Uint8List> load(String url) => _pending.putIfAbsent(
-    url,
-    () => _load(url).whenComplete(() {
-      _pending.remove(url);
-    }),
-  );
+  Future<Uint8List> load(String url) {
+    final key = url.trim();
+    if (key.isEmpty) {
+      return Future.error(const FormatException('Artwork URL is empty.'));
+    }
+    final recent = _recent.remove(key);
+    if (recent != null) {
+      if (recent.expires > DateTime.now().millisecondsSinceEpoch) {
+        _recent[key] = recent;
+        return Future.value(recent.bytes);
+      }
+      _used -= recent.bytes.length;
+    }
+    return _pending.putIfAbsent(
+      key,
+      () => _load(key).whenComplete(() {
+        _pending.remove(key);
+      }),
+    );
+  }
 
   Future<File?> _slot(List<int> digest) async {
     try {
@@ -54,7 +85,8 @@ class PosterByteCache {
   }
 
   Future<void> invalidate(String url) async {
-    final digest = sha256.convert(utf8.encode(url)).bytes;
+    _used -= _recent.remove(url.trim())?.bytes.length ?? 0;
+    final digest = sha256.convert(utf8.encode(url.trim())).bytes;
     final file = await _slot(digest);
     if (file == null) return;
     try {
@@ -73,7 +105,9 @@ class PosterByteCache {
         if (data != null &&
             ByteData.sublistView(data).getInt64(32) >
                 DateTime.now().millisecondsSinceEpoch) {
-          return Uint8List.sublistView(data, _headerBytes);
+          final bytes = Uint8List.sublistView(data, _headerBytes);
+          _remember(url, bytes, ByteData.sublistView(data).getInt64(32));
+          return bytes.asUnmodifiableView();
         }
       } on FileSystemException {
         /* Fetch as usual. */
@@ -93,13 +127,12 @@ class PosterByteCache {
       },
     );
     final ttl = _freshSeconds(headers);
+    final expires = DateTime.now().millisecondsSinceEpoch + ttl * 1000;
     if (file != null && bytes.length <= _slotBytes && ttl > 0) {
       final data = Uint8List(_headerBytes + bytes.length)
         ..setAll(0, digest)
         ..setAll(_headerBytes, bytes);
-      ByteData.sublistView(
-        data,
-      ).setInt64(32, DateTime.now().millisecondsSinceEpoch + ttl * 1000);
+      ByteData.sublistView(data).setInt64(32, expires);
       final tmp = File(
         '${file.path}.$pid.${DateTime.now().microsecondsSinceEpoch}.tmp',
       );
@@ -114,7 +147,8 @@ class PosterByteCache {
         }
       }
     }
-    return bytes;
+    if (ttl > 0) _remember(url, bytes, expires);
+    return bytes.asUnmodifiableView();
   }
 
   Future<(Uint8List, Map<String, String>)> _download(
@@ -140,6 +174,7 @@ class PosterByteCache {
   int _freshSeconds(Map<String, String> headers) {
     final control = (headers['cache-control'] ?? '').toLowerCase();
     if (control.contains('no-store') ||
+        control.contains('private') ||
         control.contains('no-cache') ||
         headers.containsKey('set-cookie') ||
         headers['vary'] == '*' ||

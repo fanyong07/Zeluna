@@ -21,12 +21,52 @@ abstract interface class AppUpdateRepository {
 http.Client createAppUpdateHttpClient(
   NetworkRequestPolicy policy, {
   http.Client Function()? clientFactory,
-}) => RedirectingNetworkHttpClient(
-  inner: clientFactory == null
+  bool githubOnly = false,
+}) {
+  final transport = clientFactory == null
       ? createNetworkHttpClient(policy)
-      : PolicyHttpClient(inner: clientFactory(), policy: policy),
+      : PolicyHttpClient(inner: clientFactory(), policy: policy);
+  return _redirecting(transport, policy, githubOnly);
+}
+
+http.Client _redirecting(
+  http.Client transport,
+  NetworkRequestPolicy policy,
+  bool githubOnly,
+) => RedirectingNetworkHttpClient(
+  inner: githubOnly ? _GitHubTransport(transport) : transport,
   policy: policy,
 );
+
+// Check every request after redirect resolution, before it reaches the network.
+class _GitHubTransport extends http.BaseClient {
+  _GitHubTransport(this.inner);
+  final http.Client inner;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    final uri = request.url;
+    if (uri.scheme != 'https' ||
+        uri.port != 443 ||
+        uri.hasFragment ||
+        uri.userInfo.isNotEmpty ||
+        !(uri == ReleaseAppUpdateRepository.githubLatestEndpoint ||
+            (uri.host == 'github.com' &&
+                uri.path.startsWith('/fanyong07/Zeluna/releases/download/') &&
+                !uri.hasQuery) ||
+            const {
+              'release-assets.githubusercontent.com',
+              'objects.githubusercontent.com',
+              'github-releases.githubusercontent.com',
+            }.contains(uri.host))) {
+      throw invalidUpdateManifest;
+    }
+    return inner.send(request);
+  }
+
+  @override
+  void close() => inner.close();
+}
 
 class ReleaseAppUpdateRepository implements AppUpdateRepository {
   ReleaseAppUpdateRepository({
@@ -38,8 +78,10 @@ class ReleaseAppUpdateRepository implements AppUpdateRepository {
     ),
     this.checkTimeout = const Duration(seconds: 30),
   }) : _clientFactory = clientFactory,
-       _endpoint = endpoint ?? githubLatestEndpoint,
-       _manifestUrl = manifestUrl;
+       _endpoint = targetPlatform == 'windows'
+           ? githubLatestEndpoint
+           : endpoint ?? githubLatestEndpoint,
+       _manifestUrl = targetPlatform == 'windows' ? '' : manifestUrl;
 
   static final githubLatestEndpoint = Uri.parse(
     'https://api.github.com/repos/fanyong07/Zeluna/releases/latest',
@@ -49,8 +91,6 @@ class ReleaseAppUpdateRepository implements AppUpdateRepository {
   final Uri _endpoint;
   final String _manifestUrl;
   final String targetPlatform;
-  String _artifactName(String tag) =>
-      'Zeluna-$tag-${targetPlatform == 'windows' ? 'Windows.zip' : 'Android.apk'}';
   final Duration checkTimeout;
 
   @override
@@ -76,9 +116,10 @@ class ReleaseAppUpdateRepository implements AppUpdateRepository {
               inner: _clientFactory(),
               policy: appUpdateJsonPolicy,
             );
-      client = RedirectingNetworkHttpClient(
-        inner: policyClient,
-        policy: appUpdateJsonPolicy,
+      client = _redirecting(
+        policyClient,
+        appUpdateJsonPolicy,
+        targetPlatform == 'windows',
       );
       final activeClient = client;
       final work = () async {
@@ -94,7 +135,7 @@ class ReleaseAppUpdateRepository implements AppUpdateRepository {
         }
         try {
           final release = await _json(
-            activeClient,
+            targetPlatform == 'windows' ? policyClient : activeClient,
             _endpoint,
             operation,
             allowNotFound: true,
@@ -156,9 +197,9 @@ class ReleaseAppUpdateRepository implements AppUpdateRepository {
     final assets = release['assets'];
     if (assets is! List) throw invalidUpdateManifest;
     final manifestName = 'Zeluna-$tag-manifest.json';
-    final artifactName = _artifactName(tag);
     final manifestAsset = _exactAsset(assets, manifestName);
-    final artifactAsset = _exactAsset(assets, artifactName);
+    final selected = _preferredArtifact(assets, tag);
+    final artifactAsset = _exactAsset(assets, selected.name);
     final manifestSize = manifestAsset['size'];
     final artifactSize = artifactAsset['size'];
     if (manifestSize is! int ||
@@ -176,6 +217,7 @@ class ReleaseAppUpdateRepository implements AppUpdateRepository {
       tag,
       cancellation,
       notes: (body as String?) ?? '',
+      githubAsset: artifactAsset,
       manifestSize: manifestSize,
       artifactSize: artifactSize,
     );
@@ -230,12 +272,12 @@ class ReleaseAppUpdateRepository implements AppUpdateRepository {
     String tag,
     UpdateCancellation cancellation, {
     required String notes,
+    Map<String, dynamic>? githubAsset,
     int? manifestSize,
     int? artifactSize,
   }) async {
     final version = tag.substring(1);
     final manifestName = 'Zeluna-$tag-manifest.json';
-    final artifactName = _artifactName(tag);
     // The API's browser_download_url/url fields are never trusted as endpoints.
     final base = 'https://github.com/fanyong07/Zeluna/releases/download/$tag/';
     final manifest = (await _json(
@@ -261,7 +303,17 @@ class ReleaseAppUpdateRepository implements AppUpdateRepository {
     }
     final artifacts = manifest['artifacts'];
     if (artifacts is! List) throw invalidUpdateManifest;
-    final artifact = _exactAsset(artifacts, artifactName);
+    final selected = _preferredArtifact(artifacts, tag);
+    final artifact = _exactAsset(artifacts, selected.name);
+    if (githubAsset != null && githubAsset['name'] != selected.name) {
+      throw invalidUpdateManifest;
+    }
+    if (targetPlatform == 'windows' &&
+        githubAsset?['digest'] != null &&
+        githubAsset!['digest'] !=
+            'sha256:${artifact['sha256']}'.toLowerCase()) {
+      throw invalidUpdateManifest;
+    }
     if (artifact['bytes'] is! int ||
         (artifactSize != null && artifact['bytes'] != artifactSize) ||
         (targetPlatform == 'android' &&
@@ -276,10 +328,12 @@ class ReleaseAppUpdateRepository implements AppUpdateRepository {
       'version': version,
       'build_number': build,
       'apk': {
-        'url': '$base$artifactName',
+        'url': '$base${selected.name}',
         'sha256': artifact['sha256'],
         'bytes': artifact['bytes'],
-        if (targetPlatform == 'android') 'abis': artifact['native_abis'],
+        if (selected.kind.isWindows) 'kind': selected.kind.fileExtension,
+        if (selected.kind == UpdateArtifactKind.androidApk)
+          'abis': artifact['native_abis'],
         if (targetPlatform == 'android' && artifact.containsKey('min_sdk'))
           'min_sdk': artifact['min_sdk'],
       },
@@ -299,6 +353,26 @@ class ReleaseAppUpdateRepository implements AppUpdateRepository {
     return matches.single;
   }
 
+  ({String name, UpdateArtifactKind kind}) _preferredArtifact(
+    List values,
+    String tag,
+  ) {
+    if (targetPlatform == 'android') {
+      return (
+        name: 'Zeluna-$tag-Android.apk',
+        kind: UpdateArtifactKind.androidApk,
+      );
+    }
+    final exe = 'Zeluna-$tag-Windows.exe';
+    if (values.whereType<Map>().any((entry) => entry['name'] == exe)) {
+      return (name: exe, kind: UpdateArtifactKind.windowsExe);
+    }
+    return (
+      name: 'Zeluna-$tag-Windows.zip',
+      kind: UpdateArtifactKind.windowsZip,
+    );
+  }
+
   Future<Map<String, dynamic>?> _json(
     http.Client client,
     Uri uri,
@@ -312,6 +386,7 @@ class ReleaseAppUpdateRepository implements AppUpdateRepository {
       ..headers.addAll(const {
         'user-agent': 'Zeluna-App-Updater',
         'accept': 'application/json',
+        'cache-control': 'no-cache',
       });
     final response = await client.send(request);
     if (cancellation.isCancelled || response.statusCode != 200) {

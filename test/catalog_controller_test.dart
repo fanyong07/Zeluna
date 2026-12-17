@@ -934,6 +934,50 @@ void main() {
       expect(merged.summary, '这是一段完整的中文简介。');
     },
   );
+
+  test('catalog dedup does not merge same-title entries without cross-source proof', () {
+    const first = AnimeSubject(
+      id: 501,
+      title: '同名作品',
+      originalTitle: 'Same Title',
+      summary: '',
+      coverUrl: null,
+      bannerUrl: null,
+      date: '2026-01-01',
+      platform: 'TV',
+      language: '',
+      region: '',
+      status: '',
+      categories: [],
+      tags: [],
+      totalEpisodes: 12,
+      source: 'tmdb:tv',
+      stableKey: 'tmdb:tv:501',
+    );
+    const second = AnimeSubject(
+      id: 502,
+      title: '同名作品',
+      originalTitle: 'Same Title',
+      summary: '',
+      coverUrl: null,
+      bannerUrl: null,
+      date: '2026-01-01',
+      platform: 'TV',
+      language: '',
+      region: '',
+      status: '',
+      categories: [],
+      tags: [],
+      totalEpisodes: 12,
+      source: 'tmdb:tv',
+      stableKey: 'tmdb:tv:502',
+    );
+
+    expect(
+      uniqueCatalogSubjects([first, second], preferChinese: true),
+      hasLength(2),
+    );
+  });
 }
 
 AnimeSubject _numberedSubject(int id) => AnimeSubject.fromJson({

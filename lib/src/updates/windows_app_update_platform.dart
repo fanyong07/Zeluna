@@ -7,9 +7,29 @@ import 'package:path_provider/path_provider.dart';
 
 import 'app_update_models.dart';
 import 'app_update_platform.dart';
+import 'windows_update_lock_stub.dart'
+    if (dart.library.ffi) 'windows_update_lock.dart';
+
+typedef WindowsAppUpdateProcessLauncher =
+    Future<void> Function(String executable, List<String> arguments);
 
 class WindowsAppUpdatePlatform implements AppUpdatePlatform {
-  const WindowsAppUpdatePlatform();
+  const WindowsAppUpdatePlatform({WindowsAppUpdateProcessLauncher? launcher})
+    : _launcher = launcher;
+
+  final WindowsAppUpdateProcessLauncher? _launcher;
+
+  static Future<void> _startProcess(
+    String executable,
+    List<String> arguments,
+  ) async {
+    await Process.start(
+      executable,
+      arguments,
+      runInShell: false,
+      mode: ProcessStartMode.detached,
+    );
+  }
 
   @override
   Future<InstalledUpdateEnvironment> environment() async {
@@ -24,13 +44,13 @@ class WindowsAppUpdatePlatform implements AppUpdatePlatform {
     );
   }
 
-  Future<Directory> _updates() async => Directory.fromUri(
+  Future<Directory> updatesDirectory() async => Directory.fromUri(
     (await getApplicationSupportDirectory()).uri.resolve('updates/'),
   );
 
   @override
   Future<UpdateDownloadDirectory> downloadDirectory() async {
-    final dir = await (await _updates()).create(recursive: true);
+    final dir = await (await updatesDirectory()).create(recursive: true);
     final bytes = await const MethodChannel(
       'app.anime.anime/storage',
     ).invokeMethod<int>('getAvailableBytes', {'path': dir.path});
@@ -43,7 +63,7 @@ class WindowsAppUpdatePlatform implements AppUpdatePlatform {
   @override
   Future<void> verify(String path, UpdateRelease release) async {
     const failure = UpdateFailure('verification', '更新包校验失败，请重新下载');
-    final file = File(path);
+    final file = File(await _checkedPath(path, release));
     try {
       if (await FileSystemEntity.type(path, followLinks: false) !=
               FileSystemEntityType.file ||
@@ -62,29 +82,56 @@ class WindowsAppUpdatePlatform implements AppUpdatePlatform {
 
   @override
   Future<bool> install(String path, UpdateRelease release) async {
-    final root = await _updates();
-    final expected = File.fromUri(
-      root.uri.resolve('app-${release.buildNumber}-${release.sha256}.zip'),
-    ).absolute.path;
-    final file = File(path);
-    const invalid = UpdateFailure('storage_path', '更新包文件位置不正确，请重新下载');
-    if (path.toLowerCase() != expected.toLowerCase() ||
-        !await file.exists() ||
-        (await file.resolveSymbolicLinks()).toLowerCase() !=
-            expected.toLowerCase()) {
-      throw invalid;
-    }
-    await verify(path, release);
-    final explorer = File(
-      '${Platform.environment['SystemRoot']}\\explorer.exe',
-    );
-    if (!explorer.isAbsolute || !await explorer.exists()) {
-      throw const UpdateFailure('explorer', '找不到 Windows 资源管理器');
-    }
-    await Process.start(explorer.path, [
-      '/select,',
-      path,
-    ], mode: ProcessStartMode.detached);
+    final expected = await _checkedPath(path, release);
+    await withUpdateLock(expected, () async {
+      await verify(expected, release);
+      if (release.artifactKind == UpdateArtifactKind.windowsExe) {
+        // The interactive installer owns its confirmation flow. Passing no
+        // arguments prevents a cached path or release text from becoming a
+        // command-line instruction.
+        await (_launcher ?? _startProcess)(expected, const <String>[]);
+        return;
+      }
+      final systemRoot =
+          Platform.environment['SystemRoot'] ?? Platform.environment['WINDIR'];
+      if (systemRoot == null || systemRoot.isEmpty) {
+        throw const UpdateFailure('explorer', '找不到 Windows 资源管理器');
+      }
+      final explorer = File.fromUri(
+        Directory(systemRoot).uri.resolve('explorer.exe'),
+      );
+      if (!explorer.isAbsolute || !await explorer.exists()) {
+        throw const UpdateFailure('explorer', '找不到 Windows 资源管理器');
+      }
+      await (_launcher ?? _startProcess)(explorer.path, ['/select,', expected]);
+    });
     return true;
   }
+
+  Future<String> _checkedPath(String path, UpdateRelease release) async {
+    if (release.platform != 'windows' || !release.artifactKind.isWindows) {
+      throw invalidUpdateManifest;
+    }
+    final checked = UpdateRelease.fromJson(release.toJson());
+    final root = await updatesDirectory();
+    final expected = File.fromUri(
+      root.uri.resolve(checked.cacheName),
+    ).absolute.path;
+    const invalid = UpdateFailure('storage_path', '更新包文件位置不正确，请重新检查更新');
+    try {
+      if (_pathKey(path) != _pathKey(expected) ||
+          await FileSystemEntity.type(expected, followLinks: false) !=
+              FileSystemEntityType.file ||
+          _pathKey(await File(expected).resolveSymbolicLinks()) !=
+              _pathKey(expected)) {
+        throw invalid;
+      }
+    } on FileSystemException {
+      throw invalid;
+    }
+    return expected;
+  }
+
+  static String _pathKey(String value) =>
+      Platform.isWindows ? value.toLowerCase() : value;
 }

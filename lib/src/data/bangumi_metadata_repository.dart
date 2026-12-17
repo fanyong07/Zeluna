@@ -901,13 +901,18 @@ class BangumiMetadataRepository {
           .map((item) => _recommendationFromJson(item.cast<String, dynamic>()))
           .whereType<AnimeRecommendation>()
           .toList();
+      final sourceTotal = episodes.fold<int>(
+        0,
+        (largest, episode) => max(largest, episode.number),
+      );
+      final totalEpisodes = max(subject.totalEpisodes, sourceTotal);
 
       return AnimeDetailBundle(
         subject: subject.copyWith(
-          totalEpisodes: episodes.isEmpty
-              ? subject.totalEpisodes
-              : episodes.length,
-          status: episodes.isEmpty ? subject.status : '全${episodes.length}集',
+          totalEpisodes: episodes.isEmpty ? subject.totalEpisodes : totalEpisodes,
+          status: episodes.isEmpty
+              ? subject.status
+              : '全$totalEpisodes集',
         ),
         episodes: episodes.isEmpty
             ? _fallbackEpisodes(subject)
@@ -1221,10 +1226,14 @@ class BangumiMetadataRepository {
   ) {
     final ep = _intValue(json['ep']);
     final sort = _intValue(json['sort']);
-    final number = ep ?? sort ?? 0;
+    // Bangumi uses `sort` as the series-wide number and `ep` as the
+    // number within a part. Keep the stable source number for playback and
+    // expose the part number only as display metadata.
+    final number = sort ?? ep ?? 0;
+    final episodeId = _intValue(json['id']) ?? 0;
     final title = _bestChineseTitle(json['name_cn']);
     return AnimeEpisode(
-      id: _intValue(json['id']) ?? 0,
+      id: episodeId,
       subjectId: subject.id,
       number: number,
       title: title.startsWith('第') ? '' : title,
@@ -1234,6 +1243,10 @@ class BangumiMetadataRepository {
           _formatSeconds(_intValue(json['duration_seconds']) ?? 0),
       description: _cleanChineseDescription(json['desc']?.toString()),
       thumbnailUrl: subject.coverUrl,
+      stableKey: episodeId > 0
+          ? 'bangumi:${subject.id}:episode:$episodeId'
+          : null,
+      seasonEpisodeNumber: sort != null && ep != null && ep > 0 ? ep : null,
     );
   }
 

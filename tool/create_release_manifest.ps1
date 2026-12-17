@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string[]]$ArtifactPath,
-    [string]$OutputPath = "release/release-manifest.json",
+    [string]$OutputPath,
     [string]$Version,
     [string]$GateReceiptPath
 )
@@ -15,6 +15,7 @@ $releaseRoot = [System.IO.Path]::GetFullPath((Join-Path $projectRoot "release"))
 $pathComparison = [System.StringComparison]::OrdinalIgnoreCase
 . (Join-Path $PSScriptRoot 'release_gate.ps1')
 . (Join-Path $PSScriptRoot 'android_release_archive.ps1')
+. (Join-Path $PSScriptRoot 'windows_release_archive.ps1')
 
 function Resolve-ProjectFile([string]$Path, [string]$Label) {
     $candidate = if ([System.IO.Path]::IsPathRooted($Path)) {
@@ -39,6 +40,10 @@ function Read-Version {
     return $line.Matches[0].Groups[1].Value
 }
 
+$defaultVersion = Read-Version
+if ([string]::IsNullOrWhiteSpace($OutputPath)) {
+    $OutputPath = "release/Zeluna-v$(($defaultVersion -split '\+', 2)[0])-manifest.json"
+}
 $resolvedOutput = Resolve-ProjectFile $OutputPath "OutputPath"
 $outputPrefix = $releaseRoot.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
 if (-not $resolvedOutput.StartsWith($outputPrefix, $pathComparison)) {
@@ -67,7 +72,7 @@ foreach ($path in $ArtifactPath) {
 }
 
 $resolvedVersion = if ([string]::IsNullOrWhiteSpace($Version)) {
-    Read-Version
+    $defaultVersion
 } else {
     $Version.Trim()
 }
@@ -84,6 +89,19 @@ Assert-ZelunaCleanWorktree $projectRoot
 if ([string]$gate.version -ne $resolvedVersion) {
     throw 'Release gate version does not match pubspec.yaml.'
 }
+if ([string]$gate.git_sha -ne $commit) {
+    throw 'Release gate SHA does not match the manifest source HEAD.'
+}
+
+$publicVersion = ($resolvedVersion -split '\+', 2)[0]
+if ([System.IO.Path]::GetFileName($resolvedOutput) -cne "Zeluna-v$publicVersion-manifest.json") {
+    throw 'OutputPath must use the versioned GitHub manifest filename.'
+}
+
+$windowsArtifacts = @($resolvedArtifacts | Where-Object {
+    $_.Name -in @("Zeluna-v$publicVersion-Windows.zip", "Zeluna-v$publicVersion-Windows.exe")
+})
+Assert-ZelunaWindowsPair $windowsArtifacts $resolvedVersion $commit ([string]$gate.ci_run_id)
 
 foreach ($existingPath in Get-ChildItem -LiteralPath $releaseRoot -File -Filter '*manifest*.json' -ErrorAction SilentlyContinue) {
     try {
@@ -121,6 +139,21 @@ $artifacts = foreach ($artifact in $resolvedArtifacts | Sort-Object FullName) {
         $entry['legacy_debug_signing'] = [bool]$verified.legacy_debug_signing
         $entry['build_receipt_sha256'] = (Get-FileHash -LiteralPath $buildReceiptPath -Algorithm SHA256).Hash.ToLowerInvariant()
     }
+    elseif ($artifact.Extension -eq '.exe' -and
+        $artifact.Name -match '^Zeluna-v[0-9]+\.[0-9]+\.[0-9]+-Windows\.exe$') {
+        $buildReceiptPath = "$($artifact.FullName).build.json"
+        $verified = Read-ZelunaWindowsInstallerReceipt `
+            $artifact.FullName $buildReceiptPath $commit $resolvedVersion
+        $entry['target_platform'] = [string]$verified.target_platform
+        $entry['architecture'] = [string]$verified.architecture
+        $entry['installer'] = $true
+        $entry['install_scope'] = [string]$verified.install_scope
+        $entry['rollback'] = [string]$verified.rollback
+        $entry['compiler'] = [string]$verified.compiler
+        $entry['compiler_version'] = [string]$verified.compiler_version
+        $entry['payload_sha256'] = [string]$verified.payload_sha256
+        $entry['build_receipt_sha256'] = (Get-FileHash -LiteralPath $buildReceiptPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
     $entry
 }
 
@@ -139,5 +172,12 @@ $outputDirectory = Split-Path -Parent $resolvedOutput
 New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 $json = $manifest | ConvertTo-Json -Depth 5
 $utf8 = [System.Text.UTF8Encoding]::new($false)
-[System.IO.File]::WriteAllText($resolvedOutput, $json + [Environment]::NewLine, $utf8)
+$stream = [System.IO.File]::Open($resolvedOutput, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+try {
+    $bytes = $utf8.GetBytes($json + [Environment]::NewLine)
+    $stream.Write($bytes, 0, $bytes.Length)
+}
+finally {
+    $stream.Dispose()
+}
 Write-Output "Release manifest: $resolvedOutput"

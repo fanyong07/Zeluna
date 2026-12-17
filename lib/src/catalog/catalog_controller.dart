@@ -136,6 +136,7 @@ final class CatalogController {
   static const seriesMetadataCacheKey = 'metadata.cache.series';
   static const movieMetadataCacheKey = 'metadata.cache.movie';
   static const homeFeedCacheKey = 'metadata.cache.home';
+  static const scheduleCacheKey = 'metadata.cache.schedule';
 
   /// Full episode/cast bundles are heavier than home cards. Keep only recent
   /// details for this account, rather than every title opened in the session.
@@ -149,6 +150,8 @@ final class CatalogController {
   static const _metadataCacheLimit = 1200;
   static const _metadataCacheTtl = Duration(hours: 8);
   static const _sparseMetadataCacheTtl = Duration(minutes: 30);
+  static const _scheduleCacheVersion = 1;
+  static const _scheduleCacheTtl = Duration(hours: 1);
 
   final CatalogStorage _storage;
   final CatalogSnapshotPublisher _publishSnapshot;
@@ -176,6 +179,7 @@ final class CatalogController {
   final _metadataRefreshes = <String, Future<List<CatalogCandidate>>>{};
   final _latestMetadataRefreshes = <String, Future<List<CatalogCandidate>>>{};
   final _detailLoads = <int, Future<AnimeDetailBundle>>{};
+  final _scheduleLoads = <String, Future<Map<int, List<AnimeSubject>>>>{};
   // Insertion order is least-to-most recently accessed. Tokens also revoke an
   // evicted load's optional enrichment, even if a reload reuses its base object.
   final _detailRecency = <int, Object>{};
@@ -207,6 +211,7 @@ final class CatalogController {
     _detailGeneration++;
     _detailLoads.clear();
     _detailRecency.clear();
+    _scheduleLoads.clear();
     _metadataRefreshes.clear();
     _latestMetadataRefreshes.clear();
     await _writeQueue;
@@ -229,8 +234,22 @@ final class CatalogController {
         homeCandidates: {
           for (final type in SubjectContentType.values)
             type: _uniqueCandidates(
-              cachedCandidates[type]?.isNotEmpty == true
-                  ? cachedCandidates[type]!
+              (cachedCandidates[type] ?? const <CatalogCandidate>[])
+                      .where(
+                        (candidate) =>
+                            candidate.contentType == type &&
+                            subjectMatchesContentType(candidate.subject, type),
+                      )
+                      .isNotEmpty
+                  ? (cachedCandidates[type] ?? const <CatalogCandidate>[])
+                        .where(
+                          (candidate) =>
+                              candidate.contentType == type &&
+                              subjectMatchesContentType(
+                                candidate.subject,
+                                type,
+                              ),
+                        )
                   : fallbackCandidates[type] ?? const <CatalogCandidate>[],
             ),
         },
@@ -299,8 +318,14 @@ final class CatalogController {
     };
     if (type != SubjectContentType.anime && !_services.mediaMetadataEnabled) {
       return _uniqueCandidates([
-        ...cachedCandidates(type),
-        ...fallback.map((subject) => CatalogCandidate(subject: subject)),
+        ...cachedCandidates(type).where(
+          (candidate) =>
+              candidate.contentType == type &&
+              subjectMatchesContentType(candidate.subject, type),
+        ),
+        ..._subjectsOfType(fallback, type).map(
+          (subject) => CatalogCandidate(subject: subject, contentType: type),
+        ),
       ]);
     }
     return _metadataCandidates(
@@ -349,12 +374,65 @@ final class CatalogController {
     );
   }
 
-  Future<Map<int, List<AnimeSubject>>> weeklySchedule() async {
+  // The existing AnimeController facade forwards a zero-argument loader.
+  // Scope the bypass to this call, never to a global "next request".
+  static final _refreshScheduleKey = Object();
+  static Future<Map<int, List<AnimeSubject>>> refreshWeeklySchedule(
+    CatalogScheduleLoader load,
+  ) => runZoned(load, zoneValues: {_refreshScheduleKey: true});
+
+  Future<Map<int, List<AnimeSubject>>> weeklySchedule() {
     final scope = _scope();
-    final schedule =
-        await _loadSchedule?.call() ?? const <int, List<AnimeSubject>>{};
-    _ensureScope(scope);
-    return schedule;
+    final signature = _servicesSignature(_services);
+    final weekKey = _scheduleWeekKey(_now());
+    final operationKey = '${scope.epoch}|$weekKey|$signature';
+    final existing = _scheduleLoads[operationKey];
+    if (existing != null) return existing;
+    if (Zone.current[_refreshScheduleKey] != true) {
+      final cached = _readScheduleCache(signature, weekKey);
+      if (cached != null) return Future.value(cached);
+    }
+
+    late final Future<Map<int, List<AnimeSubject>>> task;
+    void checkCurrent() {
+      _ensureScope(scope);
+      if (!identical(_scheduleLoads[operationKey], task) ||
+          weekKey != _scheduleWeekKey(_now())) {
+        throw StateError('时间表已变化，请刷新');
+      }
+    }
+
+    Future<Map<int, List<AnimeSubject>>> fetch() async {
+      final raw =
+          await _loadSchedule?.call() ?? const <int, List<AnimeSubject>>{};
+      checkCurrent();
+      final schedule = _normalizeSchedule(raw);
+      if (schedule.isNotEmpty) {
+        try {
+          await _enqueueWrite(
+            scope,
+            scheduleCacheKey,
+            _scheduleCachePayload(
+              signature: signature,
+              weekKey: weekKey,
+              fetchedAt: _now().toUtc().toIso8601String(),
+              schedule: schedule,
+            ),
+          );
+        } catch (_) {
+          // A storage failure must not hide a successful calendar response.
+        }
+        checkCurrent();
+      }
+      return schedule;
+    }
+
+    task = fetch().whenComplete(() {
+      if (identical(_scheduleLoads[operationKey], task)) {
+        _scheduleLoads.remove(operationKey);
+      }
+    });
+    return _scheduleLoads[operationKey] = task;
   }
 
   Future<AnimeDetailBundle> detail(AnimeSubject subject) {
@@ -493,6 +571,7 @@ final class CatalogController {
     _detailGeneration++;
     _detailLoads.clear();
     _detailRecency.clear();
+    _scheduleLoads.clear();
     _metadataRefreshes.clear();
     _latestMetadataRefreshes.clear();
     _publish(scope, _snapshot.copyWith(selectedSubjects: const {}));
@@ -561,6 +640,7 @@ final class CatalogController {
     _detailRecency.clear();
     _metadataRefreshes.clear();
     _latestMetadataRefreshes.clear();
+    _scheduleLoads.clear();
   }
 
   Future<List<CatalogCandidate>> _metadataCandidates({
@@ -700,6 +780,100 @@ final class CatalogController {
     } catch (_) {
       return const _HomeFeedCacheSnapshot();
     }
+  }
+
+  Map<int, List<AnimeSubject>>? _readScheduleCache(
+    String signature,
+    String weekKey,
+  ) {
+    final Object? value;
+    try {
+      value = _storage.get(scheduleCacheKey);
+    } catch (_) {
+      return null;
+    }
+    if (value is! Map ||
+        value['version'] != _scheduleCacheVersion ||
+        value['signature']?.toString() != signature ||
+        value['weekKey']?.toString() != weekKey ||
+        value['days'] is! Map) {
+      return null;
+    }
+    final fetchedAt = DateTime.tryParse(value['fetchedAt']?.toString() ?? '');
+    if (fetchedAt == null) return null;
+    final age = _now().difference(fetchedAt);
+    if (age.isNegative || age >= _scheduleCacheTtl) return null;
+
+    final schedule = <int, List<AnimeSubject>>{};
+    final days = value['days'] as Map;
+    for (final entry in days.entries) {
+      final day = int.tryParse(entry.key.toString());
+      final rawItems = entry.value;
+      if (day == null || day < 0 || day > 6 || rawItems is! List) continue;
+      final subjects = <AnimeSubject>[];
+      for (final raw in rawItems) {
+        if (raw is! Map) continue;
+        try {
+          final subject = AnimeSubject.fromJson(raw.cast<String, dynamic>());
+          subjects.add(subject);
+        } catch (_) {
+          // Preserve the rest of a valid calendar when one row is malformed.
+        }
+      }
+      schedule[day] = subjects;
+    }
+    final result = _normalizeSchedule(schedule);
+    return result.isEmpty ? null : result;
+  }
+
+  Map<String, Object?> _scheduleCachePayload({
+    required String signature,
+    required String weekKey,
+    required String fetchedAt,
+    required Map<int, List<AnimeSubject>> schedule,
+  }) => {
+    'version': _scheduleCacheVersion,
+    'signature': signature,
+    'weekKey': weekKey,
+    'fetchedAt': fetchedAt,
+    'days': {
+      for (final entry in schedule.entries)
+        entry.key.toString(): entry.value
+            .map((subject) => subject.toJson())
+            .toList(growable: false),
+    },
+  };
+
+  Map<int, List<AnimeSubject>> _normalizeSchedule(
+    Map<int, List<AnimeSubject>> schedule,
+  ) {
+    final normalized = <int, List<AnimeSubject>>{};
+    for (final entry in schedule.entries) {
+      if (entry.key < 0 || entry.key > 6) continue;
+      final subjects = _uniqueSubjects(
+        entry.value.where((item) => item.id > 0),
+      );
+      if (subjects.isNotEmpty) normalized[entry.key] = subjects;
+    }
+    return _freezeSchedule(normalized);
+  }
+
+  Map<int, List<AnimeSubject>> _freezeSchedule(
+    Map<int, List<AnimeSubject>> schedule,
+  ) => Map.unmodifiable({
+    for (final entry in schedule.entries)
+      entry.key: List<AnimeSubject>.unmodifiable(entry.value),
+  });
+
+  String _scheduleWeekKey(DateTime value) {
+    final day = DateTime.utc(
+      value.year,
+      value.month,
+      value.day - value.weekday % 7,
+    );
+    final month = day.month.toString().padLeft(2, '0');
+    final date = day.day.toString().padLeft(2, '0');
+    return '${day.year}-$month-$date';
   }
 
   _SubjectCacheSnapshot _readSubjectCache(String key, String signature) {
@@ -1277,12 +1451,13 @@ List<AnimeSubject> uniqueCatalogSubjects(
   for (final subject in subjects) {
     if (subject.title.trim().isEmpty) continue;
     final keys = _subjectIdentityKeys(subject);
-    int? existingIndex;
-    for (final key in keys) {
-      final index = keyToIndex[key];
-      if (index != null) {
-        existingIndex = index;
-        break;
+    var existingIndex = keyToIndex[keys.first];
+    if (existingIndex == null) {
+      for (var index = 0; index < unique.length; index++) {
+        if (_canMergeCrossSource(unique[index], subject)) {
+          existingIndex = index;
+          break;
+        }
       }
     }
     if (existingIndex == null) {
@@ -1307,6 +1482,8 @@ List<AnimeSubject> uniqueCatalogSubjects(
 }
 
 Set<String> _subjectIdentityKeys(AnimeSubject subject) {
+  final stable = subject.identityKey.trim();
+  if (stable.isNotEmpty) return {'stable:$stable'};
   final kind = subjectContentTypeOf(subject).name;
   final year = subject.year == '未知' ? '' : subject.year;
   final titles = <String>{subject.title, subject.originalTitle}
@@ -1321,6 +1498,30 @@ Set<String> _subjectIdentityKeys(AnimeSubject subject) {
   if (keys.isEmpty) keys.add('$kind:$year:${subject.id}');
   return keys;
 }
+
+bool _canMergeCrossSource(AnimeSubject first, AnimeSubject second) {
+  if (_isDirectPlayable(first) == _isDirectPlayable(second)) return false;
+  if (subjectContentTypeOf(first) != subjectContentTypeOf(second)) return false;
+  final firstYear = first.year;
+  final secondYear = second.year;
+  if (firstYear != '未知' && secondYear != '未知' && firstYear != secondYear) {
+    return false;
+  }
+  final firstTitles = _normalizedSubjectTitles(first);
+  final secondTitles = _normalizedSubjectTitles(second);
+  return firstTitles.any(secondTitles.contains);
+}
+
+Set<String> _normalizedSubjectTitles(AnimeSubject subject) =>
+    {subject.title, subject.originalTitle}
+        .map(
+          (item) => item.toLowerCase().replaceAll(
+            RegExp(r'[^\p{L}\p{N}]', unicode: true),
+            '',
+          ),
+        )
+        .where((item) => item.isNotEmpty)
+        .toSet();
 
 AnimeSubject _mergeSubjects(
   AnimeSubject first,

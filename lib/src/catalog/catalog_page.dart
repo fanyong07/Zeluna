@@ -1365,6 +1365,7 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
     with SingleTickerProviderStateMixin {
   late final TabController _tabController;
   late Future<Map<int, List<AnimeSubject>>> _scheduleFuture;
+  Future<Map<int, List<AnimeSubject>>>? _inFlightSchedule;
 
   @override
   void initState() {
@@ -1374,17 +1375,15 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
       vsync: this,
       initialIndex: DateTime.now().weekday % 7,
     );
-    _scheduleFuture =
-        ref.read(animeControllerProvider.notifier).weeklySchedule()..ignore();
+    _scheduleFuture = _requestSchedule(refresh: false)..ignore();
   }
 
   void _reloadSchedule() => setState(() {
-    _scheduleFuture =
-        ref.read(animeControllerProvider.notifier).weeklySchedule()..ignore();
+    _scheduleFuture = _requestSchedule()..ignore();
   });
 
   Future<void> _refreshSchedule() async {
-    final future = ref.read(animeControllerProvider.notifier).weeklySchedule();
+    final future = _requestSchedule();
     setState(() {
       _scheduleFuture = future..ignore();
     });
@@ -1393,6 +1392,22 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
     } catch (_) {
       // Errors are handled by FutureBuilder.
     }
+  }
+
+  Future<Map<int, List<AnimeSubject>>> _requestSchedule({bool refresh = true}) {
+    final current = _inFlightSchedule;
+    if (current != null) return current;
+    final future = () async {
+      await ref.read(animeControllerProvider.future);
+      if (!mounted) return const <int, List<AnimeSubject>>{};
+      final load = ref.read(animeControllerProvider.notifier).weeklySchedule;
+      return refresh ? CatalogController.refreshWeeklySchedule(load) : load();
+    }();
+    _inFlightSchedule = future;
+    future.whenComplete(() {
+      if (identical(_inFlightSchedule, future)) _inFlightSchedule = null;
+    }).ignore();
+    return future;
   }
 
   @override
@@ -1447,7 +1462,9 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
                 ),
                 const SizedBox(height: 12),
                 Expanded(
-                  child: snapshot.connectionState == ConnectionState.waiting
+                  child:
+                      snapshot.connectionState == ConnectionState.waiting &&
+                          !snapshot.hasData
                       ? const PosterGridSkeleton(
                           count: 9,
                           padding: EdgeInsets.symmetric(vertical: 8),

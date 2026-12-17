@@ -5,6 +5,20 @@ const appUpdateMaxJsonBytes = 512 * 1024;
 const appUpdateMaxNotesLength = 20000;
 const appUpdatePackageName = 'app.anime.anime';
 
+enum UpdateArtifactKind { androidApk, windowsExe, windowsZip }
+
+extension UpdateArtifactKindDetails on UpdateArtifactKind {
+  String get fileExtension => switch (this) {
+    UpdateArtifactKind.androidApk => 'apk',
+    UpdateArtifactKind.windowsExe => 'exe',
+    UpdateArtifactKind.windowsZip => 'zip',
+  };
+
+  bool get isWindows =>
+      this == UpdateArtifactKind.windowsExe ||
+      this == UpdateArtifactKind.windowsZip;
+}
+
 const appUpdateJsonPolicy = NetworkRequestPolicy(
   service: NetworkServiceKind.metadataApi,
   httpsOnly: true,
@@ -24,12 +38,18 @@ class UpdateRelease {
     required this.bytes,
     required this.notes,
     this.platform = 'android',
+    UpdateArtifactKind? artifactKind,
     this.releasePage,
     this.abis = const [],
     this.minSdk,
-  });
+  }) : artifactKind =
+           artifactKind ??
+           (platform == 'windows'
+               ? UpdateArtifactKind.windowsZip
+               : UpdateArtifactKind.androidApk);
 
   final String platform;
+  final UpdateArtifactKind artifactKind;
   final String version;
   final int buildNumber;
   final Uri apkUri;
@@ -41,6 +61,18 @@ class UpdateRelease {
   final int? minSdk;
 
   String get displayVersion => 'v$version';
+
+  String get cacheName =>
+      'app-$buildNumber-$sha256.${artifactKind.fileExtension}';
+
+  bool matchesVerifiedArtifact(UpdateRelease other) =>
+      platform == other.platform &&
+      version == other.version &&
+      buildNumber == other.buildNumber &&
+      apkUri == other.apkUri &&
+      sha256 == other.sha256 &&
+      bytes == other.bytes &&
+      artifactKind == other.artifactKind;
 
   bool isNewerThan(String currentVersion, int currentBuild) {
     if (buildNumber <= currentBuild ||
@@ -67,6 +99,7 @@ class UpdateRelease {
       'url': apkUri.toString(),
       'sha256': sha256,
       'bytes': bytes,
+      if (platform == 'windows') 'kind': artifactKind.fileExtension,
       if (abis.isNotEmpty) 'abis': abis,
       if (minSdk != null) 'min_sdk': minSdk,
     },
@@ -96,9 +129,18 @@ class UpdateRelease {
     }
     final hash = apk['sha256'];
     final bytes = apk['bytes'];
+    final kind = apk['kind'];
     final abis = apk['abis'];
     final minSdk = apk['min_sdk'];
-    if (hash is! String ||
+    final artifactKind = switch (json['platform']) {
+      'android' when kind == null => UpdateArtifactKind.androidApk,
+      'windows' when kind == null || kind == 'zip' =>
+        UpdateArtifactKind.windowsZip,
+      'windows' when kind == 'exe' => UpdateArtifactKind.windowsExe,
+      _ => null,
+    };
+    if ((apk.containsKey('kind') && kind == null) ||
+        hash is! String ||
         !RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(hash) ||
         bytes is! int ||
         bytes <= 0 ||
@@ -112,11 +154,22 @@ class UpdateRelease {
                       !RegExp(r'^[a-zA-Z0-9_-]{1,64}$').hasMatch(abi),
                 ))) ||
         (apk.containsKey('min_sdk') &&
-            (minSdk is! int || minSdk <= 0 || minSdk > 0x7fffffff))) {
+            (minSdk is! int || minSdk <= 0 || minSdk > 0x7fffffff)) ||
+        artifactKind == null) {
       throw invalidUpdateManifest;
+    }
+    if (artifactKind.isWindows) {
+      final base = 'https://github.com/fanyong07/Zeluna/releases';
+      final name = 'Zeluna-v$version-Windows.${artifactKind.fileExtension}';
+      if (apk['url'] != '$base/download/v$version/$name' ||
+          (json.containsKey('release_page') &&
+              json['release_page'] != '$base/tag/v$version')) {
+        throw invalidUpdateManifest;
+      }
     }
     return UpdateRelease(
       platform: json['platform'] as String,
+      artifactKind: artifactKind,
       version: version,
       buildNumber: build,
       apkUri: parseUpdateUri(apk['url']),

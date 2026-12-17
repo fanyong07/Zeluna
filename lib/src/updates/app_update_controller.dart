@@ -145,10 +145,12 @@ class AppUpdateController extends ChangeNotifier {
             release = candidate;
             _path = pending['path'] as String;
             phase = AppUpdatePhase.ready;
-          } else if (!candidate.isNewerThan(
-            environment!.versionName,
-            environment!.versionCode,
-          )) {
+          } else if (installedPlatform == 'android' &&
+              candidate.platform == 'android' &&
+              !candidate.isNewerThan(
+                environment!.versionName,
+                environment!.versionCode,
+              )) {
             // Upgrades may kill the old process before it can remove its APK.
             // Delete only our strict filenames in the newly queried native dir.
             await _discardPrivate(pending['path'] as String);
@@ -179,7 +181,13 @@ class AppUpdateController extends ChangeNotifier {
   bool _compatible(UpdateRelease value) {
     final env = environment;
     if (env == null || env.packageName != appUpdatePackageName) return false;
-    if (value.platform == 'windows') return true;
+    if (env.sdkInt == 0) {
+      return value.platform == 'windows' && value.artifactKind.isWindows;
+    }
+    if (value.platform != 'android' ||
+        value.artifactKind != UpdateArtifactKind.androidApk) {
+      return false;
+    }
     return (value.minSdk == null || value.minSdk! <= env.sdkInt) &&
         (value.abis.isEmpty || value.abis.any(env.supportedAbis.contains));
   }
@@ -370,11 +378,28 @@ class AppUpdateController extends ChangeNotifier {
     }
     ++_generation;
     _operationActive = true;
+    final revalidation = _cancellation = UpdateCancellation();
     phase = AppUpdatePhase.openingInstaller;
     errorMessage = null;
     _notify();
     try {
-      final launched = await _platform.install(path, selected);
+      var verified = selected;
+      if (selected.platform == 'windows') {
+        final official = await _repository.check(revalidation);
+        revalidation.throwIfCancelled();
+        final env = await _platform.environment();
+        revalidation.throwIfCancelled();
+        environment = env;
+        if (official == null ||
+            !_compatible(official) ||
+            !official.isNewerThan(env.versionName, env.versionCode) ||
+            !selected.matchesVerifiedArtifact(official)) {
+          throw const UpdateFailure('release_changed', '官方更新信息已变化，请重新检查更新');
+        }
+        verified = official;
+        release = official;
+      }
+      final launched = await _platform.install(path, verified);
       if (_disposed) return;
       phase = launched
           ? AppUpdatePhase.installerOpened
@@ -382,7 +407,12 @@ class AppUpdateController extends ChangeNotifier {
     } catch (error) {
       if (!_disposed) {
         if (updateErrorInvalidatesPackage(error)) {
-          await _discardPrivate(path);
+          if (selected.platform == 'windows') {
+            // Never reuse persisted metadata for a retry or deletion.
+            release = null;
+          } else {
+            await _discardPrivate(path);
+          }
           if (_disposed) return;
           _path = null;
           try {
@@ -393,6 +423,7 @@ class AppUpdateController extends ChangeNotifier {
         errorMessage = updateErrorMessage(error);
       }
     } finally {
+      _cancellation = null;
       _operationActive = false;
       _notify();
     }
@@ -472,6 +503,7 @@ class AppUpdateController extends ChangeNotifier {
       await _downloader.discard(path, directory: directory.path);
       if (!_current(own)) return;
       _path = null;
+      if (release?.platform == 'windows') release = null;
       phase = release == null ? AppUpdatePhase.idle : AppUpdatePhase.available;
       await _persist();
       errorMessage = null;

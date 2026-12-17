@@ -27,7 +27,7 @@ class IoAppUpdateDownloader implements AppUpdateDownloader {
   final Duration totalTimeout;
   final Set<String> _ownedDirectories = {};
   static final _ownedName = RegExp(
-    r'^app-[1-9][0-9]*-[0-9a-f]{64}\.(?:apk|zip)(?:\.part)?$',
+    r'^app-[1-9][0-9]*-[0-9a-f]{64}\.(?:apk|exe|zip)(?:\.part)?$',
   );
 
   @override
@@ -66,8 +66,7 @@ class IoAppUpdateDownloader implements AppUpdateDownloader {
       final root = await _registerDirectory(directory);
       operation.throwIfCancelled();
       final windows = checked.platform == 'windows';
-      final basename =
-          'app-${checked.buildNumber}-${checked.sha256}.${windows ? 'zip' : 'apk'}';
+      final basename = checked.cacheName;
       finalPath = File.fromUri(Directory(root).uri.resolve(basename)).path;
       partPath = '$finalPath.part';
       await _removeOwnedFile(partPath);
@@ -89,11 +88,17 @@ class IoAppUpdateDownloader implements AppUpdateDownloader {
         allowSyntheticDns: true,
         rejectRedirects: false,
       );
-      client = createAppUpdateHttpClient(policy, clientFactory: _clientFactory);
+      client = createAppUpdateHttpClient(
+        policy,
+        clientFactory: _clientFactory,
+        githubOnly: windows,
+      );
       final request = http.Request('GET', checked.apkUri)
         ..headers.addAll({
           'user-agent': 'Zeluna-App-Updater',
-          'accept': windows
+          'accept': checked.artifactKind == UpdateArtifactKind.windowsExe
+              ? 'application/vnd.microsoft.portable-executable, application/octet-stream'
+              : windows
               ? 'application/zip'
               : 'application/vnd.android.package-archive',
           'accept-encoding': 'identity',

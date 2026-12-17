@@ -135,12 +135,14 @@ class ZelunaBackendCatalogRepository {
     if (detailed == null) return null;
     final rawEpisodes = json['episodes'];
     final episodes = <AnimeEpisode>[];
+    final seenNumbers = <int>{};
     if (rawEpisodes is List) {
       for (var index = 0; index < rawEpisodes.length; index++) {
         final raw = rawEpisodes[index];
         if (raw is! Map) continue;
         final item = raw.cast<Object?, Object?>();
         final number = _int(item['number'], fallback: index + 1);
+        if (number <= 0 || !seenNumbers.add(number)) continue;
         episodes.add(
           AnimeEpisode(
             id: _stableEpisodeId(detailed, number),
@@ -148,7 +150,7 @@ class ZelunaBackendCatalogRepository {
             number: number,
             seasonNumber: int.tryParse('${item['season_number'] ?? ''}'),
             seasonEpisodeNumber: int.tryParse(
-              '${item['episode_number'] ?? ''}',
+              '${item['episode_number'] ?? item['season_episode_number'] ?? ''}',
             ),
             title: item['title']?.toString() ?? '',
             airdate: _nullIfBlank(item['airdate']),

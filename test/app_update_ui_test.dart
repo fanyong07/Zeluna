@@ -14,6 +14,70 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
 void main() {
+  for (final installer in [true, false]) {
+    testWidgets(
+      'Windows confirmation and cancellation for installer=$installer',
+      (tester) async {
+        final f = _UiFixture();
+        addTearDown(f.controller.dispose);
+        final ext = installer ? 'exe' : 'zip';
+        f.platform.windows = true;
+        f.repository.result = UpdateRelease(
+          platform: 'windows',
+          artifactKind: installer
+              ? UpdateArtifactKind.windowsExe
+              : UpdateArtifactKind.windowsZip,
+          version: '1.3.2',
+          buildNumber: 88,
+          apkUri: Uri.parse(
+            'https://github.com/fanyong07/Zeluna/releases/download/v1.3.2/Zeluna-v1.3.2-Windows.$ext',
+          ),
+          bytes: 1024,
+          sha256: 'a' * 64,
+          notes: '',
+        );
+        await f.controller.check();
+        await f.controller.download();
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              appUpdateControllerProvider.overrideWithValue(f.controller),
+            ],
+            child: const MaterialApp(
+              home: Scaffold(
+                body: SingleChildScrollView(child: AppUpdateCard()),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final button = find.text(installer ? '启动安装器' : '打开更新包目录');
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.textContaining('关闭 Zeluna'),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+        expect(f.platform.installs, 0);
+        expect(f.repository.calls, 1);
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(installer ? '确认启动' : '确认打开'));
+        await tester.pumpAndSettle();
+        expect(f.repository.calls, 2);
+        expect(f.platform.installs, 1);
+        expect(
+          find.textContaining(installer ? '安装器已启动' : '已选中 ZIP'),
+          findsOneWidget,
+        );
+      },
+    );
+  }
   testWidgets('mobile card checks downloads and opens installer only on tap', (
     tester,
   ) async {
@@ -158,11 +222,12 @@ class _UiFixture {
 }
 
 class _Repository implements AppUpdateRepository {
+  UpdateRelease result = _release;
   int calls = 0;
   @override
   Future<UpdateRelease?> check(UpdateCancellation cancellation) async {
     calls++;
-    return _release;
+    return result;
   }
 }
 
@@ -179,6 +244,7 @@ class _Downloader implements AppUpdateDownloader {
 }
 
 class _Platform implements AppUpdatePlatform {
+  bool windows = false;
   bool allowed = true;
   int installs = 0, permissions = 0;
   @override
@@ -187,7 +253,7 @@ class _Platform implements AppUpdatePlatform {
         packageName: 'app.anime.anime',
         versionName: '1.3.1',
         versionCode: 87,
-        sdkInt: 35,
+        sdkInt: windows ? 0 : 35,
         supportedAbis: const ['arm64-v8a'],
         canRequestInstallPackages: allowed,
       );

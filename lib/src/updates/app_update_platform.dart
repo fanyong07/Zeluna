@@ -86,7 +86,11 @@ class AndroidAppUpdatePlatform implements AppUpdatePlatform {
 
 bool updateErrorInvalidatesPackage(Object error) =>
     error is UpdateFailure &&
-        const {'verification', 'storage_path'}.contains(error.code) ||
+        const {
+          'verification',
+          'storage_path',
+          'release_changed',
+        }.contains(error.code) ||
     error is PlatformException &&
         const {
           'update_invalid_path',

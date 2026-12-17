@@ -66,6 +66,13 @@ try {
         -ExpectedMessage 'Refusing to overwrite immutable release output' `
         -SentinelPath $windowsPath
 
+    $windowsInstallerPath = Join-Path $testRoot "Zeluna-v$publicVersion-Windows.exe"
+    [System.IO.File]::WriteAllText($windowsInstallerPath, 'windows-installer-sentinel')
+    Assert-ImmutableRefusal `
+        -Action { & (Join-Path $projectRoot 'tool\package_windows_release.ps1') -SkipBuild -DeliveryDirectory $testRoot } `
+        -ExpectedMessage 'Refusing to overwrite immutable release output' `
+        -SentinelPath $windowsInstallerPath
+
     [System.IO.File]::WriteAllText($manifestPath, 'manifest-sentinel')
     Assert-ImmutableRefusal `
         -Action {

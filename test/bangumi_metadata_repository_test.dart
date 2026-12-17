@@ -894,6 +894,47 @@ void main() {
       expect(detail.episodes[2].title, isEmpty);
     },
   );
+
+  test('detail keeps Bangumi sort as the stable series number', () async {
+    const subjectId = 316247;
+    final repository = BangumiMetadataRepository(
+      client: MockClient((request) async {
+        if (request.url.path == '/v0/subjects/$subjectId') {
+          return _jsonResponse(
+            _subjectJson(
+              subjectId,
+              'Part Two',
+              '2020-01-01',
+              'Animation',
+              'Re:Zero',
+              score: 8,
+            ),
+          );
+        }
+        if (request.url.path == '/v0/episodes') {
+          return _jsonResponse({
+            'data': [
+              {'id': 9001, 'ep': 1, 'sort': 39, 'name_cn': '第一集'},
+              {'id': 9002, 'ep': 12, 'sort': 50, 'name_cn': '第十二集'},
+            ],
+            'total': 2,
+            'limit': 100,
+          });
+        }
+        return _jsonListResponse(const []);
+      }),
+    );
+
+    final detail = await repository.detail(subjectId);
+
+    expect(detail.subject.totalEpisodes, 50);
+    expect(detail.episodes.map((episode) => episode.number), [39, 50]);
+    expect(
+      detail.episodes.map((episode) => episode.seasonEpisodeNumber),
+      [1, 12],
+    );
+    expect(detail.episodes.first.identityKey(), 'bangumi:316247:episode:9001');
+  });
 }
 
 Map<String, Object?> _subjectJson(

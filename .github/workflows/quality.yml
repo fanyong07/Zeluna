@@ -194,6 +194,9 @@ jobs:
       - name: Verify Windows release package contents
         shell: pwsh
         run: ./tool/ci/test_windows_package_contents.ps1
+      - name: Verify Windows installer recovery and ZIP migration
+        shell: pwsh
+        run: ./tool/ci/test_windows_installer.ps1
       - name: Exercise local WebView fork lifecycle
         timeout-minutes: 15
         run: flutter test integration_test/animeko_webview_sniffer_integration_test.dart -d windows --reporter compact
@@ -226,7 +229,7 @@ jobs:
       - run: flutter pub get --enforce-lockfile
       - name: Test repository policy and size-accounting tools
         run: python3 -m unittest discover -s tool/ci -p 'test_*.py'
-      - name: Test Android update feed generator
+      - name: Test Android and Windows update feed generator
         run: python3 -m unittest discover -s tool/tests -p 'test_*.py'
       - name: Verify repository artifact policy
         run: python3 tool/ci/repository_gate.py --root .
