@@ -909,10 +909,10 @@ class BangumiMetadataRepository {
 
       return AnimeDetailBundle(
         subject: subject.copyWith(
-          totalEpisodes: episodes.isEmpty ? subject.totalEpisodes : totalEpisodes,
-          status: episodes.isEmpty
-              ? subject.status
-              : '全$totalEpisodes集',
+          totalEpisodes: episodes.isEmpty
+              ? subject.totalEpisodes
+              : totalEpisodes,
+          status: episodes.isEmpty ? subject.status : '全$totalEpisodes集',
         ),
         episodes: episodes.isEmpty
             ? _fallbackEpisodes(subject)
