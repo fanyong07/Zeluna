@@ -448,7 +448,7 @@ class _PortraitEpisodeCard extends StatelessWidget {
                             ),
                             child: Text(
                               episode.duration.trim().isEmpty
-                                  ? '第${episode.number}集'
+                                  ? '第${episode.displayNumber}集'
                                   : episode.duration,
                               style: const TextStyle(
                                 color: Colors.white,

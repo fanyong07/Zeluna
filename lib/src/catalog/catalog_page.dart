@@ -533,14 +533,16 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
       _sortMode != CatalogSortMode.recommended ||
       _type != '全部' ||
       _language != '全部' ||
-      _year != '全部';
-  CatalogQuery get _query => CatalogQuery(
+      _year != '全部' ||
+      _playbackFilter == _PlaybackFilter.playable;
+  CatalogQuery get _requestedQuery => CatalogQuery(
     contentType: _subjectContentTypeFor(widget.kind),
     sort: _sortMode,
     genre: _type,
     language: _language,
     year: int.tryParse(_year.replaceAll('年', '')),
   );
+  CatalogQuery get _query => catalogQueryForProvider(_requestedQuery);
   final _searchController = TextEditingController();
 
   @override
@@ -693,7 +695,7 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
                             onYearChanged: (value) =>
                                 _changeFilters(() => _year = value),
                             onPlaybackFilterChanged: (value) =>
-                                setState(() => _playbackFilter = value),
+                                _changeFilters(() => _playbackFilter = value),
                           ),
                         ),
                         SliverToBoxAdapter(
@@ -877,6 +879,9 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
   String get _emptyMessage {
     if (_playbackFilter == _PlaybackFilter.playable) {
       return '当前筛选条件下没有可播放内容，切回“全部”能看到所有内容。';
+    }
+    if (isRegionCatalogGenre(_type)) {
+      return '当前片库没有识别为$_type的作品，换个分类或稍后刷新试试。';
     }
     return switch (widget.kind) {
       MetadataHubKind.anime => '这里还没有匹配的番剧，换个筛选条件或稍后刷新试试。',
@@ -1071,16 +1076,11 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
 
   List<AnimeSubject> _filterSubjects(List<AnimeSubject> subjects) => subjects
       .where((subject) {
-        if (!subjectMatchesContentType(
-          subject,
-          _subjectContentTypeFor(widget.kind),
-        )) {
+        if (!catalogSubjectMatchesQuery(subject, _requestedQuery)) {
           return false;
         }
-        // Full-catalogue conditions were applied before pagination by the loader.
-        // A second approximate tag/title filter here used to discard valid results.
         return _playbackFilter != _PlaybackFilter.playable ||
-            hasKnownDirectPlayback(subject);
+            hasCatalogPlaybackCandidate(subject);
       })
       .toList(growable: false);
 
@@ -4112,7 +4112,7 @@ class _EpisodeGrid extends StatelessWidget {
                       child: Row(
                         children: [
                           Text(
-                            '${episode.number}',
+                            '${episode.displayNumber}',
                             style: Theme.of(context).textTheme.titleLarge
                                 ?.copyWith(
                                   color: index == 0
@@ -4125,7 +4125,7 @@ class _EpisodeGrid extends StatelessWidget {
                           Expanded(
                             child: Text(
                               episode.title.trim().isEmpty
-                                  ? '第${episode.number}集'
+                                  ? '第${episode.displayNumber}集'
                                   : episode.title,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,

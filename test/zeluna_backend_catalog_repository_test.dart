@@ -144,6 +144,35 @@ void main() {
     expect(await repository.detail(_bangumiSubject()), isNull);
   });
 
+  test('后台只返回部分真实分集时保留已加载分集和总集数', () async {
+    final client = MockClient((request) async {
+      expect(request.url.path, '/api/v3/catalog/subject/bangumi:590786');
+      return _jsonResponse({
+        'stable_id': 'bangumi:590786',
+        'title': '分批加载的动画',
+        'genres': const ['剧情'],
+        'total_episodes': 1350,
+        'episodes': [
+          _episodeJson(number: 39, title: '第三十九集'),
+          _episodeJson(number: 40, title: '第四十集'),
+        ],
+        'detail_complete': false,
+      });
+    });
+    addTearDown(client.close);
+    final repository = ZelunaBackendCatalogRepository(
+      baseUrl: 'https://backend.example',
+      client: client,
+    );
+
+    final detail = await repository.detail(_bangumiSubject());
+
+    expect(detail, isNotNull);
+    expect(detail!.subject.totalEpisodes, 1350);
+    expect(detail.episodes.map((episode) => episode.number), [39, 40]);
+    expect(detail.episodes.map((episode) => episode.title), ['第三十九集', '第四十集']);
+  });
+
   test('完整后台详情会补齐简介分类和占位集数', () async {
     final client = MockClient((request) async {
       expect(request.url.path, '/api/v3/catalog/subject/bangumi:590786');

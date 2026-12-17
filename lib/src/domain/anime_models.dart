@@ -232,8 +232,16 @@ class AnimeEpisode {
     );
   }
 
+  /// The number shown to viewers. Bangumi can expose a series-wide `sort`
+  /// together with a part-local `ep`. Playback keeps [number] as the stable
+  /// source number, while the UI should show the local number when it exists.
+  int get displayNumber =>
+      seasonEpisodeNumber != null && seasonEpisodeNumber! > 0
+      ? seasonEpisodeNumber!
+      : number;
+
   String get displayTitle =>
-      title.trim().isEmpty ? '第$number集' : '第$number集 $title';
+      title.trim().isEmpty ? '第$displayNumber集' : '第$displayNumber集 $title';
 
   Map<String, dynamic> toJson({String? subjectKey}) => {
     'id': id,

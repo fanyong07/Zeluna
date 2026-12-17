@@ -130,10 +130,11 @@ class ZelunaBackendCatalogRepository {
     final decoded = jsonDecode(utf8.decode(response.bodyBytes));
     if (decoded is! Map) return null;
     final json = decoded.cast<Object?, Object?>();
-    if (json['detail_complete'] != true) return null;
+    final rawEpisodes = json['episodes'];
+    final hasEpisodeRows = rawEpisodes is List && rawEpisodes.isNotEmpty;
+    if (json['detail_complete'] != true && !hasEpisodeRows) return null;
     final detailed = _subject(json);
     if (detailed == null) return null;
-    final rawEpisodes = json['episodes'];
     final episodes = <AnimeEpisode>[];
     final seenEpisodeKeys = <String>{};
     final isMovie = subjectContentTypeOf(detailed) == SubjectContentType.movie;
@@ -177,7 +178,8 @@ class ZelunaBackendCatalogRepository {
         if (isMovie) break;
       }
     }
-    if (episodes.isEmpty && (isMovie || detailed.totalEpisodes > 0)) {
+    final hasRealEpisodes = episodes.isNotEmpty;
+    if (!hasRealEpisodes && (isMovie || detailed.totalEpisodes > 0)) {
       final placeholderCount = isMovie ? 1 : detailed.totalEpisodes;
       for (var number = 1; number <= placeholderCount; number++) {
         episodes.add(
@@ -193,8 +195,18 @@ class ZelunaBackendCatalogRepository {
         );
       }
     }
+    final declaredTotal = detailed.totalEpisodes;
+    final observedTotal = episodes.fold<int>(
+      0,
+      (largest, episode) => largest > episode.number ? largest : episode.number,
+    );
+    final totalEpisodes = isMovie
+        ? 1
+        : hasRealEpisodes
+        ? (declaredTotal > observedTotal ? declaredTotal : observedTotal)
+        : episodes.length;
     return AnimeDetailBundle(
-      subject: detailed.copyWith(totalEpisodes: episodes.length),
+      subject: detailed.copyWith(totalEpisodes: totalEpisodes),
       episodes: List.unmodifiable(
         isMovie ? episodes : inferSeasonEpisodeNumbers(episodes),
       ),

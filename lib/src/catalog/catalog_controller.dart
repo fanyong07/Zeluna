@@ -10,6 +10,7 @@ import '../domain/subject_content_type.dart';
 import '../recommendations/recommendation_models.dart';
 import '../settings/settings_controller.dart';
 import 'catalog_query.dart';
+import 'subject_playability.dart';
 export 'catalog_query.dart';
 
 abstract interface class CatalogStorage {
@@ -71,6 +72,96 @@ typedef CatalogDetailEnricher =
     );
 typedef CatalogPlaybackPrefetcher =
     void Function(AnimeSubject subject, List<AnimeEpisode> episodes);
+
+const _regionCatalogGenres = <String>{'美剧', '英剧', '日剧', '韩剧'};
+
+bool isRegionCatalogGenre(String genre) => _regionCatalogGenres.contains(genre);
+
+/// Region genres are provider-facing labels in the UI, while catalogue
+/// providers commonly store the same fact in either region or language.
+/// Query the broad page first so a missing provider-side region mapping cannot
+/// turn a valid category into an empty page.
+CatalogQuery catalogQueryForProvider(CatalogQuery query) {
+  if (!_regionCatalogGenres.contains(query.genre)) return query;
+  return CatalogQuery(
+    contentType: query.contentType,
+    sort: query.sort,
+    language: query.language,
+    year: query.year,
+  );
+}
+
+/// Applies the original catalogue query after the provider page has arrived.
+/// This keeps the category meaning stable across Bangumi, TMDB and fallback
+/// data with different region representations.
+bool catalogSubjectMatchesQuery(AnimeSubject subject, CatalogQuery query) {
+  if (!subjectMatchesContentType(subject, query.contentType)) return false;
+  if (!_regionCatalogGenres.contains(query.genre)) {
+    // Genre, language, year and sort are applied by the provider for ordinary
+    // catalogue pages. Keep this client-side boundary limited to the media
+    // type so partial provider fixtures and paged responses remain visible.
+    return true;
+  }
+  return query.matches(subject, matchGenre: false) &&
+      _matchesRegionCatalogGenre(subject, query.genre);
+}
+
+/// A catalogue item with a stable provider identity can enter the playback
+/// resolver through the backend or enabled rules. It is therefore eligible
+/// for the catalogue's playback filter even when it has no direct media URL
+/// on the metadata card. The actual route remains verified by the player.
+bool hasCatalogPlaybackCandidate(AnimeSubject subject) {
+  if (subject.id <= 0) return false;
+  if (hasKnownDirectPlayback(subject)) return true;
+  final source = subject.source.trim().toLowerCase();
+  return source == 'bangumi' ||
+      source.startsWith('bangumi:') ||
+      source.startsWith('tmdb:');
+}
+
+bool _matchesRegionCatalogGenre(AnimeSubject subject, String genre) {
+  final region = subject.region.trim().toLowerCase();
+  final aliases = switch (genre) {
+    '美剧' => const [
+      'us',
+      'usa',
+      'united states',
+      'united states of america',
+      'america',
+      '美国',
+    ],
+    '英剧' => const ['gb', 'gbr', 'uk', 'united kingdom', 'england', '英国'],
+    '日剧' => const ['jp', 'jpn', 'japan', '日本'],
+    '韩剧' => const [
+      'kr',
+      'kor',
+      'korea',
+      'south korea',
+      'republic of korea',
+      '韩国',
+      '한국',
+    ],
+    _ => const <String>[],
+  };
+  if (aliases.any((alias) => _regionContainsAlias(region, alias))) {
+    return true;
+  }
+  final language = switch (genre) {
+    '美剧' || '英剧' => '英语',
+    '日剧' => '日语',
+    '韩剧' => '韩语',
+    _ => '',
+  };
+  return language.isNotEmpty && matchesCatalogLanguage(subject, language);
+}
+
+bool _regionContainsAlias(String region, String alias) {
+  if (region.isEmpty) return false;
+  if (alias.length <= 3) {
+    return region.split(RegExp(r'[-_/;,\s]+')).contains(alias);
+  }
+  return region == alias || region.contains(alias);
+}
 
 final class CatalogSnapshot {
   const CatalogSnapshot({
@@ -362,13 +453,15 @@ final class CatalogController {
     final scope = _scope();
     final loader = _loadQuery;
     if (loader == null) throw StateError('片库查询暂不可用');
-    final page = await loader(query, _services, cursor);
+    final page = await loader(
+      catalogQueryForProvider(query),
+      _services,
+      cursor,
+    );
     _ensureScope(scope);
     return CatalogPageResult(
       subjects: page.subjects
-          .where(
-            (subject) => subjectMatchesContentType(subject, query.contentType),
-          )
+          .where((subject) => catalogSubjectMatchesQuery(subject, query))
           .toList(growable: false),
       nextCursor: page.nextCursor,
     );

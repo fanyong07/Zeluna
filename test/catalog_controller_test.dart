@@ -888,6 +888,40 @@ void main() {
   });
 
   test(
+    'Korean drama queries use a broad page and keep Korean metadata matches',
+    () async {
+      final seenGenres = <String>[];
+      final controller = _controller(
+        _MemoryCatalogStorage(),
+        loadQuery: (query, _, _) async {
+          seenGenres.add(query.genre);
+          if (query.genre != '全部') {
+            return const CatalogPageResult(subjects: []);
+          }
+          return const CatalogPageResult(
+            subjects: [_koreanSeriesWithoutRegion, _englishSeries],
+          );
+        },
+      );
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(
+        accountId: 'one',
+        contextVersion: 1,
+        services: const ExternalServiceSettings(),
+        fallbackHomeFeed: _feed,
+      );
+
+      final result = await controller.queryCatalog(
+        const CatalogQuery(contentType: SubjectContentType.series, genre: '韩剧'),
+      );
+
+      expect(seenGenres, ['全部']);
+      expect(result.subjects.map((subject) => subject.id), [901]);
+      expect(result.nextCursor, isNull);
+    },
+  );
+
+  test(
     'catalog dedup keeps direct identity and preferred Chinese metadata',
     () {
       const direct = AnimeSubject(
@@ -935,49 +969,52 @@ void main() {
     },
   );
 
-  test('catalog dedup does not merge same-title entries without cross-source proof', () {
-    const first = AnimeSubject(
-      id: 501,
-      title: '同名作品',
-      originalTitle: 'Same Title',
-      summary: '',
-      coverUrl: null,
-      bannerUrl: null,
-      date: '2026-01-01',
-      platform: 'TV',
-      language: '',
-      region: '',
-      status: '',
-      categories: [],
-      tags: [],
-      totalEpisodes: 12,
-      source: 'tmdb:tv',
-      stableKey: 'tmdb:tv:501',
-    );
-    const second = AnimeSubject(
-      id: 502,
-      title: '同名作品',
-      originalTitle: 'Same Title',
-      summary: '',
-      coverUrl: null,
-      bannerUrl: null,
-      date: '2026-01-01',
-      platform: 'TV',
-      language: '',
-      region: '',
-      status: '',
-      categories: [],
-      tags: [],
-      totalEpisodes: 12,
-      source: 'tmdb:tv',
-      stableKey: 'tmdb:tv:502',
-    );
+  test(
+    'catalog dedup does not merge same-title entries without cross-source proof',
+    () {
+      const first = AnimeSubject(
+        id: 501,
+        title: '同名作品',
+        originalTitle: 'Same Title',
+        summary: '',
+        coverUrl: null,
+        bannerUrl: null,
+        date: '2026-01-01',
+        platform: 'TV',
+        language: '',
+        region: '',
+        status: '',
+        categories: [],
+        tags: [],
+        totalEpisodes: 12,
+        source: 'tmdb:tv',
+        stableKey: 'tmdb:tv:501',
+      );
+      const second = AnimeSubject(
+        id: 502,
+        title: '同名作品',
+        originalTitle: 'Same Title',
+        summary: '',
+        coverUrl: null,
+        bannerUrl: null,
+        date: '2026-01-01',
+        platform: 'TV',
+        language: '',
+        region: '',
+        status: '',
+        categories: [],
+        tags: [],
+        totalEpisodes: 12,
+        source: 'tmdb:tv',
+        stableKey: 'tmdb:tv:502',
+      );
 
-    expect(
-      uniqueCatalogSubjects([first, second], preferChinese: true),
-      hasLength(2),
-    );
-  });
+      expect(
+        uniqueCatalogSubjects([first, second], preferChinese: true),
+        hasLength(2),
+      );
+    },
+  );
 }
 
 AnimeSubject _numberedSubject(int id) => AnimeSubject.fromJson({
@@ -1127,6 +1164,42 @@ const _movieSubject = AnimeSubject(
   tags: [],
   totalEpisodes: 1,
   source: 'tmdb:movie:3',
+);
+
+const _koreanSeriesWithoutRegion = AnimeSubject(
+  id: 901,
+  title: '地区缺失的韩剧',
+  originalTitle: 'Korean Series Without Region',
+  summary: '测试语言字段足以识别韩剧。',
+  coverUrl: null,
+  bannerUrl: null,
+  date: '2026-01-01',
+  platform: 'TV',
+  language: 'ko',
+  region: '',
+  status: '连载中',
+  categories: [],
+  tags: [],
+  totalEpisodes: 12,
+  source: 'tmdb:series:901',
+);
+
+const _englishSeries = AnimeSubject(
+  id: 902,
+  title: 'English Series',
+  originalTitle: 'English Series',
+  summary: '测试非韩剧不会混入结果。',
+  coverUrl: null,
+  bannerUrl: null,
+  date: '2026-01-01',
+  platform: 'TV',
+  language: 'en',
+  region: 'United States',
+  status: 'Ended',
+  categories: [],
+  tags: [],
+  totalEpisodes: 12,
+  source: 'tmdb:series:902',
 );
 
 const _episode = AnimeEpisode(

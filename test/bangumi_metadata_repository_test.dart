@@ -929,10 +929,12 @@ void main() {
 
     expect(detail.subject.totalEpisodes, 50);
     expect(detail.episodes.map((episode) => episode.number), [39, 50]);
-    expect(
-      detail.episodes.map((episode) => episode.seasonEpisodeNumber),
-      [1, 12],
-    );
+    expect(detail.episodes.map((episode) => episode.seasonEpisodeNumber), [
+      1,
+      12,
+    ]);
+    expect(detail.episodes.map((episode) => episode.displayNumber), [1, 12]);
+    expect(detail.episodes.first.displayTitle, '第1集');
     expect(detail.episodes.first.identityKey(), 'bangumi:316247:episode:9001');
   });
 }

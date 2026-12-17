@@ -1114,6 +1114,38 @@ void main() {
     expect(find.text('The Godfather'), findsNothing);
   });
 
+  testWidgets(
+    'playable filter loads backend catalogue entries instead of only direct sources',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            animeControllerProvider.overrideWith(
+              _BackendPlayableCatalogController.new,
+            ),
+          ],
+          child: const MaterialApp(
+            home: MetadataHubPage(kind: MetadataHubKind.movie),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('更多筛选'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilterChip, '可播放'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('后端测试电影'), findsWidgets);
+      expect(find.text('Inception'), findsNothing);
+      expect(find.text('可播放'), findsWidgets);
+    },
+  );
+
   testWidgets('metadata refresh waits for the controller to be ready', (
     tester,
   ) async {
@@ -2277,6 +2309,20 @@ class _PersonalizationDisabledAnimeController extends _FakeAnimeController {
   );
 }
 
+class _BackendPlayableCatalogController extends _FakeAnimeController {
+  @override
+  Future<List<AnimeSubject>> movieSubjects({
+    bool waitForRefresh = false,
+    CatalogSortMode sort = CatalogSortMode.recommended,
+  }) async => const [_movieSubject];
+
+  @override
+  Future<CatalogPageResult> queryCatalog(
+    CatalogQuery query, {
+    String? cursor,
+  }) async => const CatalogPageResult(subjects: [_backendPlayableMovieSubject]);
+}
+
 class _PrefetchedLineAnimeController extends _FakeAnimeController {
   @override
   PlaybackLine? prefetchedLineForEpisode(
@@ -2669,6 +2715,24 @@ const _playableMovieSubject = AnimeSubject(
   tags: [AnimeTag(name: 'Internet Archive')],
   totalEpisodes: 1,
   source: 'archive:public-domain-test-short',
+);
+
+const _backendPlayableMovieSubject = AnimeSubject(
+  id: 70002,
+  title: '后端测试电影',
+  originalTitle: 'Backend Playback Test Movie',
+  summary: '来自后端播放目录的测试影片。',
+  coverUrl: null,
+  bannerUrl: null,
+  date: '2025-06-01',
+  platform: 'Movie',
+  language: 'English',
+  region: 'United States',
+  status: '电影',
+  categories: [AnimeCategory(name: '纪录片')],
+  tags: [AnimeTag(name: 'TMDB')],
+  totalEpisodes: 1,
+  source: 'tmdb:movie:70002',
 );
 
 const _feed = AnimeHomeFeed(

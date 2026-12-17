@@ -324,7 +324,7 @@ class _EpisodePanel extends StatelessWidget {
                     SizedBox(
                       width: 34,
                       child: Text(
-                        episode.number.toString().padLeft(2, '0'),
+                        episode.displayNumber.toString().padLeft(2, '0'),
                         style: Theme.of(context).textTheme.titleMedium
                             ?.copyWith(
                               color: active
