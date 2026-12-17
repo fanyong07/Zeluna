@@ -281,6 +281,7 @@ class AnimeEpisode {
 List<AnimeEpisode> inferSeasonEpisodeNumbers(List<AnimeEpisode> episodes) {
   if (episodes.length < 2 ||
       episodes.any((e) => e.seasonEpisodeNumber != null) ||
+      episodes.any((e) => e.seasonNumber == null || e.seasonNumber! < 1) ||
       episodes.map((e) => e.seasonNumber).toSet().length != 1) {
     return episodes;
   }

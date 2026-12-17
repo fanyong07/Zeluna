@@ -1196,7 +1196,7 @@ class _PlaybackInfoContent extends StatelessWidget {
 
   String get _contentTitle {
     final title = subject?.title.trim();
-    final episodeText = episode == null ? '' : ' · 第${episode!.number}集';
+    final episodeText = episode == null ? '' : ' · 第${episode!.displayNumber}集';
     if (title == null || title.isEmpty) return '未选择内容$episodeText';
     return '$title$episodeText';
   }

@@ -35,6 +35,15 @@ void main() {
     expect(controller.preferredPlayableLine([other, sameTag]), same(other));
   });
 
+  test('server-only startup prefers the fastest measured route', () {
+    final controller = PlaybackLineController();
+    addTearDown(controller.dispose);
+    final slow = _line('slow', 'slow-source', latencyMs: 1800);
+    final fast = _line('fast', 'fast-source', latencyMs: 120);
+
+    expect(controller.preferredPlayableLine([slow, fast]), same(fast));
+  });
+
   test('caption mirrors stay manual even after a fresh search', () {
     final controller = PlaybackLineController();
     addTearDown(controller.dispose);

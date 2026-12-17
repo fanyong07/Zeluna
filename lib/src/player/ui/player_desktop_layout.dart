@@ -457,7 +457,7 @@ class _DesktopEpisodeGrid extends StatelessWidget {
               onTap: () => onSelected(ep),
               child: Center(
                 child: Text(
-                  ep.number.toString().padLeft(2, '0'),
+                  ep.displayNumber.toString().padLeft(2, '0'),
                   style: Theme.of(context).textTheme.labelLarge?.copyWith(
                     color: isSelected ? scheme.onPrimary : AppColors.theaterInk,
                     fontWeight: FontWeight.w700,

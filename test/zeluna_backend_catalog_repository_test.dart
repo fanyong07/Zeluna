@@ -173,6 +173,80 @@ void main() {
     expect(detail.episodes.map((episode) => episode.title), ['第三十九集', '第四十集']);
   });
 
+  test('后台部分详情没有声明总集数时不把窗口末集误报成总集数', () async {
+    final client = MockClient((request) async {
+      return _jsonResponse({
+        'stable_id': 'bangumi:590786',
+        'title': '未完成详情',
+        'genres': const [],
+        'total_episodes': 0,
+        'episodes': [
+          _episodeJson(number: 39, title: '第三十九集'),
+          _episodeJson(number: 40, title: '第四十集'),
+        ],
+        'detail_complete': false,
+      });
+    });
+    addTearDown(client.close);
+    final repository = ZelunaBackendCatalogRepository(
+      baseUrl: 'https://backend.example',
+      client: client,
+    );
+
+    final detail = await repository.detail(_bangumiSubject());
+
+    expect(detail, isNotNull);
+    expect(detail!.subject.totalEpisodes, 0);
+    expect(detail.episodes.map((episode) => episode.displayNumber), [39, 40]);
+  });
+
+  test('有季号但缺少季内集号时不会把绝对集号改成第一二集', () async {
+    final client = MockClient((request) async {
+      return _jsonResponse({
+        'stable_id': 'tmdb:tv:42',
+        'title': '跨季测试剧集',
+        'genres': const [],
+        'total_episodes': 40,
+        'episodes': [
+          _episodeJson(number: 39, season: 2, title: '第三十九集'),
+          _episodeJson(number: 40, season: 2, title: '第四十集'),
+        ],
+        'detail_complete': false,
+      });
+    });
+    addTearDown(client.close);
+    final repository = ZelunaBackendCatalogRepository(
+      baseUrl: 'https://backend.example',
+      client: client,
+    );
+    const subject = AnimeSubject(
+      id: 42,
+      title: '跨季测试剧集',
+      originalTitle: 'Seasoned Test Series',
+      summary: '',
+      coverUrl: null,
+      bannerUrl: null,
+      date: null,
+      platform: 'TV',
+      language: 'zh',
+      region: 'CN',
+      status: '',
+      categories: [],
+      tags: [],
+      totalEpisodes: 0,
+      source: 'tmdb:series:42',
+    );
+
+    final detail = await repository.detail(subject);
+
+    expect(detail, isNotNull);
+    expect(detail!.episodes.map((episode) => episode.number), [39, 40]);
+    expect(detail.episodes.map((episode) => episode.seasonEpisodeNumber), [
+      null,
+      null,
+    ]);
+  });
+
   test('完整后台详情会补齐简介分类和占位集数', () async {
     final client = MockClient((request) async {
       expect(request.url.path, '/api/v3/catalog/subject/bangumi:590786');
@@ -280,6 +354,51 @@ void main() {
       firstByIdentity.values.map((episode) => episode.id).toSet(),
       hasLength(4),
     );
+  });
+
+  test('缺少季内集号时仍按季隔离相同绝对集号', () async {
+    final client = MockClient((request) async {
+      return _jsonResponse({
+        'stable_id': 'tmdb:tv:43',
+        'title': '缺少季内号的剧集',
+        'genres': const [],
+        'total_episodes': 2,
+        'episodes': [
+          _episodeJson(number: 1, season: 1, title: '第一季第一集'),
+          _episodeJson(number: 1, season: 2, title: '第二季第一集'),
+        ],
+        'detail_complete': true,
+      });
+    });
+    addTearDown(client.close);
+    final repository = ZelunaBackendCatalogRepository(
+      baseUrl: 'https://backend.example',
+      client: client,
+    );
+    const subject = AnimeSubject(
+      id: 43,
+      title: '缺少季内号的剧集',
+      originalTitle: 'Missing Relative Episode Series',
+      summary: '',
+      coverUrl: null,
+      bannerUrl: null,
+      date: null,
+      platform: 'TV',
+      language: 'zh',
+      region: 'CN',
+      status: '',
+      categories: [],
+      tags: [],
+      totalEpisodes: 0,
+      source: 'tmdb:series:43',
+    );
+
+    final detail = await repository.detail(subject);
+
+    expect(detail, isNotNull);
+    expect(detail!.episodes, hasLength(2));
+    expect(detail.episodes.map((episode) => episode.seasonNumber), [1, 2]);
+    expect(detail.episodes.map((episode) => episode.id).toSet(), hasLength(2));
   });
 
   test('TMDB 电影详情始终只保留一个正片项', () async {

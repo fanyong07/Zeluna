@@ -72,8 +72,14 @@ try {
     }
 
     $target = Join-Path $testRoot 'Zeluna 测试'
+    # A pre-created empty directory is a common first-install choice and must
+    # not leave a rollback directory with no marker after activation.
+    New-Item -ItemType Directory -Path $target | Out-Null
     if ((Invoke-Installer $installerOne @('/test-install', $target)) -ne 0) {
         throw 'Isolated first install failed.'
+    }
+    if (@(Get-ChildItem -LiteralPath $testRoot -Directory -Filter 'Zeluna 测试.rollback-*').Count -ne 0) {
+        throw 'First install in an empty directory left an orphan rollback directory.'
     }
     if (-not (Test-Path -LiteralPath (Join-Path $target 'Zeluna-installation.json') -PathType Leaf)) {
         throw 'First install marker is missing.'
@@ -109,6 +115,9 @@ try {
     if ((Get-Content -LiteralPath (Join-Path $target 'Zeluna.exe.WebView2\Default\History') -Raw) -ne 'user-data-sentinel') {
         throw 'Upgrade did not preserve WebView2 user data.'
     }
+    if (@(Get-ChildItem -LiteralPath $testRoot -Directory -Filter 'Zeluna 测试.rollback-*').Count -ne 1) {
+        throw 'Upgrade did not retain exactly one last-known-good rollback directory.'
+    }
 
     [IO.File]::WriteAllText("$webViewData\History", 'latest-data')
     if ((Invoke-Installer $installerTwo @('/test-rollback', $target)) -ne 0) {
@@ -119,6 +128,10 @@ try {
     }
     if ((Get-Content -LiteralPath (Join-Path $target 'Zeluna.exe.WebView2\Default\History') -Raw) -ne 'latest-data') {
         throw 'Rollback did not preserve WebView2 user data.'
+    }
+    if (@(Get-ChildItem -LiteralPath $testRoot -Directory -Filter 'Zeluna 测试.rollback-*').Count -ne 0 -or
+        @(Get-ChildItem -LiteralPath $testRoot -Directory -Filter 'Zeluna 测试.replaced-*').Count -ne 0) {
+        throw 'Rollback did not clean obsolete sibling directories.'
     }
 
     if ((Get-Content "$target\Zeluna-installation.json" -Raw | ConvertFrom-Json).version -ne $versionOne) {

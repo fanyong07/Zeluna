@@ -63,6 +63,30 @@ void main() {
       [ep(26), ep(27, relative: 7)],
       [ep(26), ep(27, season: 3)],
       [ep(1), ep(2)],
+      [
+        AnimeEpisode(
+          id: 1039,
+          subjectId: 1,
+          number: 39,
+          title: '第三十九集',
+          seasonNumber: null,
+          seasonEpisodeNumber: null,
+          airdate: null,
+          duration: '',
+          description: '',
+        ),
+        AnimeEpisode(
+          id: 1040,
+          subjectId: 1,
+          number: 40,
+          title: '第四十集',
+          seasonNumber: null,
+          seasonEpisodeNumber: null,
+          airdate: null,
+          duration: '',
+          description: '',
+        ),
+      ],
     ]) {
       expect(inferSeasonEpisodeNumbers(nonSeason), same(nonSeason));
     }

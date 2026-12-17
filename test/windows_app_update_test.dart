@@ -185,7 +185,7 @@ void main() {
   );
 
   test(
-    'confirmed EXE retries online and launches only verified bytes without arguments',
+    'confirmed EXE retries online and launches only verified bytes in the current install directory',
     () async {
       var checks = 0;
       var offline = false;
@@ -237,7 +237,12 @@ void main() {
       await Future.wait([controller.install(), controller.install()]);
       expect(checks, 3);
       expect(calls.single.$1, file.path);
-      expect(calls.single.$2, isEmpty);
+      expect(calls.single.$2, hasLength(2));
+      expect(calls.single.$2.first, '/target');
+      expect(
+        calls.single.$2[1],
+        File(Platform.resolvedExecutable).parent.absolute.path,
+      );
       await file.writeAsBytes([77, 90, 0, 0]);
       await controller.install();
       expect(checks, 4);

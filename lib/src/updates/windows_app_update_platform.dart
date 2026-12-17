@@ -86,10 +86,10 @@ class WindowsAppUpdatePlatform implements AppUpdatePlatform {
     await withUpdateLock(expected, () async {
       await verify(expected, release);
       if (release.artifactKind == UpdateArtifactKind.windowsExe) {
-        // The interactive installer owns its confirmation flow. Passing no
-        // arguments prevents a cached path or release text from becoming a
-        // command-line instruction.
-        await (_launcher ?? _startProcess)(expected, const <String>[]);
+        // Keep the installer UI, but seed it with the directory of the
+        // running executable so custom install paths are preserved.
+        final target = File(Platform.resolvedExecutable).parent.absolute.path;
+        await (_launcher ?? _startProcess)(expected, ['/target', target]);
         return;
       }
       final systemRoot =

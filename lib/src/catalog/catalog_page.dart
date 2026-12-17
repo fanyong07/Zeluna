@@ -4687,7 +4687,7 @@ class _ScheduleRightRail extends ConsumerWidget {
                         tracker.statusFor(item, state.history).shortBadge ??
                         (item.episode == null
                             ? null
-                            : '看到第${item.episode!.number}集'),
+                            : '看到第${item.episode!.displayNumber}集'),
                   ),
             ],
           ),

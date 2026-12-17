@@ -99,6 +99,46 @@ void main() {
     },
   );
 
+  test(
+    'a backend route leaves a short window for an independent faster rule',
+    () async {
+      final harness = await _PlaybackHarness.create(
+        playbackResponse: (_) async => http.Response(
+          jsonEncode([
+            {
+              'url': 'https://backend.example/slow.m3u8',
+              'source': 'maccms:slow',
+              'format': 'hls',
+              'status': 'server_verified',
+              'available': true,
+              'discovery_pending': true,
+              'stale': true,
+            },
+          ]),
+          200,
+        ),
+        ruleId: 'test:faster-independent-rule',
+      );
+      addTearDown(harness.dispose);
+
+      final lines = await harness.controller.linesForEpisodeMode(
+        _subject,
+        _episode,
+      );
+
+      expect(
+        lines.map((line) => line.providerId),
+        contains('zeluna:site:slow'),
+      );
+      expect(
+        lines.map((line) => line.providerId),
+        contains('test:faster-independent-rule'),
+        reason:
+            'the first backend route must not cancel an independent source immediately',
+      );
+    },
+  );
+
   test('a ready rule line wins after the slow backend head start', () async {
     final backendResponse = Completer<http.Response>();
     final harness = await _PlaybackHarness.create(
@@ -166,9 +206,10 @@ void main() {
         _episode,
       );
 
-      expect(first.single.serverVerified, isTrue);
-      expect(prefetched?.id, first.single.id);
-      expect(second.single.id, first.single.id);
+      expect(first, isNotEmpty);
+      expect(first.any((line) => line.serverVerified), isTrue);
+      expect(prefetched?.id, isNotNull);
+      expect(second.map((line) => line.id), contains(prefetched?.id));
       expect(harness.quickPlaybackRequests, 1);
       expect(harness.resolver.calls, 0);
     },
@@ -306,7 +347,10 @@ void main() {
         _subject,
         _episode,
       );
-      expect(retry.single.url, 'https://cdn.example/cancelled.m3u8');
+      expect(
+        retry.any((line) => line.url == 'https://cdn.example/cancelled.m3u8'),
+        isTrue,
+      );
       expect(harness.quickPlaybackRequests, 2);
     },
   );

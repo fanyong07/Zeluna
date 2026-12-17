@@ -147,15 +147,18 @@ final class PlaybackLineController {
 
   PlaybackLine? preferredPlayableLine(List<PlaybackLine> lines) {
     final ranker = LocalRouteRanker.instance;
-    PlaybackLine? first;
-    PlaybackLine? sameProvider;
+    final candidates = <PlaybackLine>[];
     for (final line in ranker.fallbacksLast(lines)) {
       if (failedLineIds.contains(line.id) ||
           _wasReported(line) ||
           ranker.manualOnly(line)) {
         continue;
       }
-      first ??= line;
+      candidates.add(line);
+    }
+    if (candidates.isEmpty) return null;
+    PlaybackLine? sameProvider;
+    for (final line in candidates) {
       if (line.providerId == preferredProviderId &&
           !ranker.avoidForAutoplay(line)) {
         if (_preferredMirror == null ||
@@ -165,7 +168,36 @@ final class PlaybackLineController {
         sameProvider ??= line;
       }
     }
-    return sameProvider ?? first;
+    if (sameProvider != null) return sameProvider;
+
+    // A server-side verification can succeed while the viewer's network sees
+    // a slow or blocked CDN. Prefer a route already checked on this device,
+    // then the fastest measured response instead of source order.
+    var best = candidates.first;
+    for (final candidate in candidates.skip(1)) {
+      if (_preferredLineScore(candidate) < _preferredLineScore(best)) {
+        best = candidate;
+      }
+    }
+    return best;
+  }
+
+  int _preferredLineScore(PlaybackLine line) {
+    final ranker = LocalRouteRanker.instance;
+    final autoplayPenalty = ranker.autoplayPenalty(line);
+    final verification = line.clientVerified
+        ? 0
+        : line.serverVerified
+        ? 1
+        : 2;
+    final immediate = playbackLineCanStartImmediately(line) ? 0 : 1;
+    final reserve = ranker.needsStartupReserve(line) ? 1 : 0;
+    final latency = (line.latency?.inMilliseconds ?? 30000).clamp(0, 30000);
+    return autoplayPenalty * 1000000 +
+        verification * 5000 +
+        immediate * 10000 +
+        reserve * 5000 +
+        latency;
   }
 
   // A limited backup must not shorten the waiting window of a healthy open.

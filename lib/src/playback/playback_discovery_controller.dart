@@ -35,6 +35,11 @@ const _maxBackgroundHttpProbes = 12;
 const _maxBackgroundWebViewResolves = 3;
 const _skipBackgroundWebViewPlayableThreshold = 6;
 const _maxBackgroundProbeConcurrency = 4;
+// Let the first usable route share a short window with independent routes.
+// This prevents a quick endpoint from committing to its first source while a
+// second source is already in flight, without making a genuinely empty or
+// single-source lookup wait for the full rule timeout.
+const _interactiveAlternativeSettleWindow = Duration(milliseconds: 650);
 
 /// Runs every supplied playback probe with a small concurrency window and
 /// emits each result as soon as it finishes. This keeps a large route
@@ -664,6 +669,8 @@ final class PlaybackDiscoveryController {
     var backendLines = const <PlaybackLine>[];
     var probedBackendLines = const <PlaybackLine>[];
     var ruleLines = const <PlaybackLine>[];
+    var alternativeSettleStarted = false;
+    var alternativeSettleEligible = false;
 
     List<PlaybackLine> finish(List<PlaybackLine> lines) {
       if (!lookupWorkStopped) {
@@ -682,8 +689,6 @@ final class PlaybackDiscoveryController {
       (line) => line.available && (line.url?.trim().isNotEmpty ?? false),
     );
     final ranker = LocalRouteRanker.instance;
-    bool hasPreferredRoute(Iterable<PlaybackLine> lines) =>
-        hasPlayableLine(lines.where((line) => !ranker.avoidForAutoplay(line)));
     List<PlaybackLine> currentLines() {
       return mergePlaybackLines(<PlaybackLine>[
         ...backendLines,
@@ -738,6 +743,33 @@ final class PlaybackDiscoveryController {
       );
     }
 
+    void startAlternativeSettleWindow(List<PlaybackLine> lines) {
+      if (expandAll ||
+          alternativeSettleStarted ||
+          !alternativeSettleEligible ||
+          pending.isEmpty ||
+          !hasPlayableLine(lines)) {
+        return;
+      }
+      final playableCount = lines
+          .where(
+            (line) => line.available && (line.url?.trim().isNotEmpty ?? false),
+          )
+          .length;
+      if (playableCount < 2 && !pending.containsKey('probe')) return;
+      alternativeSettleStarted = true;
+      pending.putIfAbsent(
+        'alternative-settle',
+        () => tagged(
+          'alternative-settle',
+          Future<List<PlaybackLine>>.delayed(
+            _interactiveAlternativeSettleWindow,
+            () => const [],
+          ),
+        ),
+      );
+    }
+
     void startRules() {
       pending.putIfAbsent(
         'rules',
@@ -756,6 +788,15 @@ final class PlaybackDiscoveryController {
 
     void startBackendCandidateProbe() {
       if (backendLines.isEmpty || pending.containsKey('probe')) return;
+      final threshold = _now().add(const Duration(seconds: 15));
+      final hasCandidate = backendLines.any(
+        (line) =>
+            line.requiresClientProbe &&
+            ((line.url?.trim().isNotEmpty ?? false) ||
+                line.clientResolver != null) &&
+            (line.expiresAt == null || line.expiresAt!.isAfter(threshold)),
+      );
+      if (!hasCandidate) return;
       pending['probe'] = tagged(
         'probe',
         _probeBackendClientCandidates(
@@ -789,9 +830,20 @@ final class PlaybackDiscoveryController {
       if (firstEvent.kind == 'backend') {
         backendLines = firstEvent.lines;
         final merged = currentLines();
-        if (!expandAll && hasPreferredRoute(merged)) return finish(merged);
+        alternativeSettleEligible = true;
         startBackendCandidateProbe();
+        if (!expandAll &&
+            hasPlayableLine(merged) &&
+            !pending.containsKey('probe')) {
+          // Keep the original low-latency path for a single already usable
+          // server route. The settle window is only needed when device-side
+          // verification or an independent route can actually improve it.
+          return finish(merged);
+        }
         startRules();
+        // Do not publish the first server route as final while independent
+        // rules or client probes can still produce a cleaner/faster route.
+        startAlternativeSettleWindow(merged);
         allowAlternative(merged);
       } else {
         pending['backend'] = backendEvent;
@@ -806,6 +858,7 @@ final class PlaybackDiscoveryController {
         switch (event.kind) {
           case 'backend':
             backendLines = event.lines;
+            alternativeSettleEligible = true;
             startBackendCandidateProbe();
           case 'probe':
             probedBackendLines = event.lines;
@@ -831,11 +884,22 @@ final class PlaybackDiscoveryController {
         }
         final merged = currentLines();
         if (!expandAll && hasPlayableLine(merged)) {
-          if (hasPreferredRoute(merged) ||
+          final routeCount = merged
+              .where(
+                (line) =>
+                    line.available && (line.url?.trim().isNotEmpty ?? false),
+              )
+              .map((line) => line.id)
+              .toSet()
+              .length;
+          if (routeCount >= 2 ||
+              event.kind == 'rules' ||
+              event.kind == 'alternative-settle' ||
               event.kind == 'ad-grace' ||
               pending.keys.every((key) => key == 'ad-grace')) {
             return finish(ranker.fallbacksLast(merged));
           }
+          startAlternativeSettleWindow(merged);
           allowAlternative(merged);
         }
       }
@@ -870,6 +934,8 @@ final class PlaybackDiscoveryController {
     });
     var stopped = false;
     var preferredHeadStartElapsed = lookupIntent == PlaybackLookupIntent.warmup;
+    var alternativeSettleElapsed = false;
+    var alternativeSettleStarted = false;
     var fallbackWorkStarted = false;
     var backendStarted = false;
     var backendLines = const <PlaybackLine>[];
@@ -1020,6 +1086,15 @@ final class PlaybackDiscoveryController {
 
     void startBackendCandidateProbe() {
       if (backendLines.isEmpty || pending.containsKey('probe')) return;
+      final threshold = _now().add(const Duration(seconds: 15));
+      final hasCandidate = backendLines.any(
+        (line) =>
+            line.requiresClientProbe &&
+            ((line.url?.trim().isNotEmpty ?? false) ||
+                line.clientResolver != null) &&
+            (line.expiresAt == null || line.expiresAt!.isAfter(threshold)),
+      );
+      if (!hasCandidate) return;
       pending['probe'] = tagged(
         'probe',
         _probeBackendClientCandidates(
@@ -1029,6 +1104,32 @@ final class PlaybackDiscoveryController {
           // A remembered provider must not hide later usable candidates.
           cancellationToken: workToken,
         ).onError((_, _) => const <PlaybackLine>[]),
+      );
+    }
+
+    void startAlternativeSettleWindow(List<PlaybackLine> lines) {
+      if (lookupIntent == PlaybackLookupIntent.warmup ||
+          alternativeSettleStarted ||
+          !fallbackWorkStarted ||
+          pending.isEmpty ||
+          lines.isEmpty) {
+        return;
+      }
+      final playable = lines.where(
+        (line) => line.available && (line.url?.trim().isNotEmpty ?? false),
+      );
+      if (!playable.any((_) => true)) return;
+      if (playable.length < 2 && !pending.containsKey('probe')) return;
+      alternativeSettleStarted = true;
+      pending.putIfAbsent(
+        'alternative-settle',
+        () => tagged(
+          'alternative-settle',
+          Future<List<PlaybackLine>>.delayed(
+            _interactiveAlternativeSettleWindow,
+            () => const [],
+          ),
+        ),
       );
     }
 
@@ -1131,9 +1232,12 @@ final class PlaybackDiscoveryController {
           case 'preferred-head-start':
             preferredHeadStartElapsed = true;
             startFallbackWork();
+          case 'alternative-settle':
+            alternativeSettleElapsed = true;
         }
         final lines = currentVerifiedLines();
         if (lines.isNotEmpty) onVerifiedLines?.call(lines);
+        startAlternativeSettleWindow(lines);
         if (lines.isNotEmpty &&
             lines.every(LocalRouteRanker.instance.avoidForAutoplay)) {
           if (event.kind == 'ad-grace') return finish(lines);
@@ -1154,7 +1258,13 @@ final class PlaybackDiscoveryController {
           );
           continue;
         }
-        if (shouldReturn(lines)) return finish(lines);
+        if (shouldReturn(lines) &&
+            (alternativeSettleElapsed ||
+                event.kind == 'preferred-rule' ||
+                (event.kind == 'backend' && !pending.containsKey('probe')) ||
+                lines.map((line) => line.id).toSet().length >= 2)) {
+          return finish(lines);
+        }
       }
 
       return finish(

@@ -54,7 +54,14 @@ internal static class InstallerProgram
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new InstallerForm(_metadata));
+            Application.Run(new InstallerForm(_metadata, null));
+            return 0;
+        }
+        if (args.Length == 2 && args[0].Equals("/target", StringComparison.OrdinalIgnoreCase))
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new InstallerForm(_metadata, NormalizeTarget(args[1])));
             return 0;
         }
 
@@ -208,6 +215,7 @@ internal static class InstallerProgram
             using (var writer = new StreamWriter(output, new UTF8Encoding(false)))
                 writer.WriteLine(Json.Serialize(marker));
             Swap(target, stage, backup, simulateFailure);
+            if (upgrade) CleanupSiblingArtifacts(target, backup);
         }
         finally
         {
@@ -222,6 +230,25 @@ internal static class InstallerProgram
         var backup = FindLatestRollback(target);
         if (backup == null) throw new InstallerException("没有可用的 Zeluna 回滚版本。");
         Swap(target, backup, target + ".replaced-" + Guid.NewGuid().ToString("N"), false);
+        CleanupSiblingArtifacts(target, null);
+    }
+
+    private static void CleanupSiblingArtifacts(string target, string preserve)
+    {
+        var parent = Directory.GetParent(target);
+        if (parent == null || !parent.Exists) return;
+        var prefix = Path.GetFileName(target) + ".";
+        foreach (var path in Directory.GetDirectories(parent.FullName))
+        {
+            var name = Path.GetFileName(path);
+            if ((!name.StartsWith(prefix + "rollback-", StringComparison.OrdinalIgnoreCase) &&
+                 !name.StartsWith(prefix + "replaced-", StringComparison.OrdinalIgnoreCase)) ||
+                (preserve != null && path.Equals(preserve, StringComparison.OrdinalIgnoreCase)))
+                continue;
+            var info = new DirectoryInfo(path);
+            if ((info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+            Directory.Delete(path, true);
+        }
     }
 
     // All moves are between siblings on the same volume. The marker travels
@@ -230,6 +257,15 @@ internal static class InstallerProgram
     {
         EnsureApplicationClosed(target);
         if (!Directory.Exists(target)) { Directory.Move(next, target); return; }
+        // A user may choose a directory that was created in advance. Treat an
+        // empty directory as a first install so it never becomes an orphaned
+        // rollback directory with no marker pointing to it.
+        if (!Directory.EnumerateFileSystemEntries(target).Any())
+        {
+            Directory.Delete(target);
+            Directory.Move(next, target);
+            return;
+        }
         var moved = new Stack<string>();
         Directory.Move(target, backup);
         try
@@ -444,6 +480,30 @@ internal static class InstallerProgram
         public InstallerException(string message) : base(message) { }
     }
 
+    private static void LaunchInstalledAndVerify(string target)
+    {
+        var process = Process.Start(new ProcessStartInfo(Path.Combine(target, "Zeluna.exe"))
+        {
+            WorkingDirectory = target,
+            UseShellExecute = true,
+        });
+        if (process == null) throw new InstallerException("无法启动新版本 Zeluna。");
+        using (process)
+        {
+            if (!process.WaitForExit(15000)) return;
+            // A clean user close during the first-run window is a successful
+            // launch. Only a non-zero exit is evidence of a startup crash.
+            if (process.ExitCode == 0) return;
+            var rollback = FindLatestRollback(target);
+            if (rollback != null)
+            {
+                Rollback(target);
+                throw new InstallerException("新版本启动失败，已自动恢复上一版本。");
+            }
+            throw new InstallerException("新版本启动失败，请重新安装。");
+        }
+    }
+
     private sealed class InstallerForm : Form
     {
 
@@ -452,7 +512,7 @@ internal static class InstallerProgram
         private readonly Button _install;
         private readonly Button _rollback;
 
-        public InstallerForm(InstallerMetadata version)
+        public InstallerForm(InstallerMetadata version, string initialTarget)
         {
             Font = new Font("Microsoft YaHei UI", 9);
             Text = ProductName + " 安装器";
@@ -492,7 +552,7 @@ internal static class InstallerProgram
             {
                 Location = new Point(24, 134),
                 Size = new Size(390, 23),
-                Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", ProductName),
+                Text = initialTarget ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", ProductName),
             };
             Controls.Add(_target);
 
@@ -568,11 +628,7 @@ internal static class InstallerProgram
                 Install(target);
                 if (_launch.Checked)
                 {
-                    Process.Start(new ProcessStartInfo(Path.Combine(target, "Zeluna.exe"))
-                    {
-                        WorkingDirectory = target,
-                        UseShellExecute = true,
-                    });
+                    LaunchInstalledAndVerify(target);
                 }
                 MessageBox.Show(this, "Zeluna 已安装完成。", ProductName, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 Close();

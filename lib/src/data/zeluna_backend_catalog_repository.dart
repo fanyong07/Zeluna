@@ -132,7 +132,8 @@ class ZelunaBackendCatalogRepository {
     final json = decoded.cast<Object?, Object?>();
     final rawEpisodes = json['episodes'];
     final hasEpisodeRows = rawEpisodes is List && rawEpisodes.isNotEmpty;
-    if (json['detail_complete'] != true && !hasEpisodeRows) return null;
+    final detailComplete = json['detail_complete'] == true;
+    if (!detailComplete && !hasEpisodeRows) return null;
     final detailed = _subject(json);
     if (detailed == null) return null;
     final episodes = <AnimeEpisode>[];
@@ -200,15 +201,25 @@ class ZelunaBackendCatalogRepository {
       0,
       (largest, episode) => largest > episode.number ? largest : episode.number,
     );
+    // A partial response often contains only the requested window, such as
+    // episodes 39 and 40. Its largest observed number is not a total count.
+    // Trust the provider's declared total for partial data and infer from the
+    // rows only after the backend explicitly marks the detail complete.
     final totalEpisodes = isMovie
         ? 1
-        : hasRealEpisodes
-        ? (declaredTotal > observedTotal ? declaredTotal : observedTotal)
-        : episodes.length;
+        : declaredTotal > 0
+        ? (detailComplete && observedTotal > declaredTotal
+              ? observedTotal
+              : declaredTotal)
+        : detailComplete
+        ? observedTotal
+        : 0;
     return AnimeDetailBundle(
       subject: detailed.copyWith(totalEpisodes: totalEpisodes),
       episodes: List.unmodifiable(
-        isMovie ? episodes : inferSeasonEpisodeNumbers(episodes),
+        isMovie || !detailComplete
+            ? episodes
+            : inferSeasonEpisodeNumbers(episodes),
       ),
       characters: const [],
       staff: const [],
@@ -450,8 +461,10 @@ String _stableEpisodeKey(
   final subjectKey =
       stableSubjectId(subject) ??
       stableSubjectKey(source: subject.source, identifier: subject.id);
-  final normalizedNumber = seasonNumber != null && seasonEpisodeNumber != null
-      ? 'season:$seasonNumber:episode:$seasonEpisodeNumber'
+  final normalizedNumber = seasonNumber != null
+      ? seasonEpisodeNumber != null
+            ? 'season:$seasonNumber:episode:$seasonEpisodeNumber'
+            : 'season:$seasonNumber:number:$number'
       : number;
   return stableEpisodeKey(
     subjectKey: subjectKey,
