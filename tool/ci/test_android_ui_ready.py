@@ -105,6 +105,29 @@ class AndroidHomeReadinessTests(unittest.TestCase):
             ):
                 wait_for_home(output, 0.05)
 
+    def test_direct_dump_fallback_reads_current_tree_when_remote_file_fails(self):
+        calls = []
+
+        def adb(command, **kwargs):
+            calls.append(command[1:])
+            if command[1:3] == ["exec-out", "uiautomator"]:
+                return subprocess.CompletedProcess(
+                    command,
+                    0,
+                    stdout=HOME + "UI hierchary dumped to: /dev/tty\n",
+                )
+            raise subprocess.CalledProcessError(1, command)
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "ui.xml"
+            with patch("subprocess.run", side_effect=adb):
+                wait_for_home(output, 2)
+            self.assertEqual(output.read_text(encoding="utf-8"), HOME)
+            self.assertIn(
+                ["exec-out", "uiautomator", "dump", "/dev/tty"],
+                calls,
+            )
+
     def test_rejects_non_positive_or_unbounded_timeout(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "ui.xml"

@@ -33,6 +33,17 @@ def is_home_visible(xml: str) -> bool:
     return {"首页", "新番时间表"} <= labels and bool(labels & {"我的", "我的内容"})
 
 
+def _extract_ui_xml(output: str) -> str:
+    """Keep only the XML when uiautomator appends its status line."""
+    start = output.find("<?xml")
+    if start < 0:
+        start = output.find("<hierarchy")
+    end = output.rfind("</hierarchy>")
+    if start < 0 or end < start:
+        return ""
+    return output[start : end + len("</hierarchy>")]
+
+
 def wait_for_home(output: Path, timeout: float, adb: str = "adb") -> None:
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be finite and positive")
@@ -56,9 +67,20 @@ def wait_for_home(output: Path, timeout: float, adb: str = "adb") -> None:
     while time.monotonic() < deadline:
         try:
             # A failed dump must never reuse a previous orientation's UI tree.
-            run("shell", "rm", "-f", REMOTE_XML)
-            run("shell", "uiautomator", "dump", REMOTE_XML)
-            xml = run("exec-out", "cat", REMOTE_XML)
+            try:
+                run("shell", "rm", "-f", REMOTE_XML)
+                run("shell", "uiautomator", "dump", REMOTE_XML)
+                xml = run("exec-out", "cat", REMOTE_XML)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                # Some API 35 images report a successful uiautomator dump but
+                # intermittently fail to expose the remote file through adb.
+                # Read the same current tree directly and never reuse a stale
+                # file from an earlier orientation.
+                xml = _extract_ui_xml(
+                    run("exec-out", "uiautomator", "dump", "/dev/tty")
+                )
+                if not xml:
+                    raise
             output.write_text(xml, encoding="utf-8")
             if is_home_visible(xml) and time.monotonic() < deadline:
                 return
