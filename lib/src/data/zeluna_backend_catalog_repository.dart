@@ -135,33 +135,51 @@ class ZelunaBackendCatalogRepository {
     if (detailed == null) return null;
     final rawEpisodes = json['episodes'];
     final episodes = <AnimeEpisode>[];
-    final seenNumbers = <int>{};
+    final seenEpisodeKeys = <String>{};
+    final isMovie = subjectContentTypeOf(detailed) == SubjectContentType.movie;
     if (rawEpisodes is List) {
       for (var index = 0; index < rawEpisodes.length; index++) {
         final raw = rawEpisodes[index];
         if (raw is! Map) continue;
         final item = raw.cast<Object?, Object?>();
         final number = _int(item['number'], fallback: index + 1);
-        if (number <= 0 || !seenNumbers.add(number)) continue;
+        if (number <= 0) continue;
+        final seasonNumber = _positiveInt(item['season_number']);
+        final seasonEpisodeNumber = _positiveInt(
+          item['episode_number'] ?? item['season_episode_number'],
+        );
+        final effectiveNumber = isMovie ? 1 : number;
+        final effectiveSeasonNumber = isMovie ? null : seasonNumber;
+        final effectiveSeasonEpisodeNumber = isMovie
+            ? null
+            : seasonEpisodeNumber;
+        final episodeKey = _stableEpisodeKey(
+          detailed,
+          effectiveNumber,
+          seasonNumber: effectiveSeasonNumber,
+          seasonEpisodeNumber: effectiveSeasonEpisodeNumber,
+        );
+        if (!seenEpisodeKeys.add(episodeKey)) continue;
         episodes.add(
           AnimeEpisode(
-            id: _stableEpisodeId(detailed, number),
+            id: stableInt63(episodeKey),
             subjectId: detailed.id,
-            number: number,
-            seasonNumber: int.tryParse('${item['season_number'] ?? ''}'),
-            seasonEpisodeNumber: int.tryParse(
-              '${item['episode_number'] ?? item['season_episode_number'] ?? ''}',
-            ),
+            number: effectiveNumber,
+            stableKey: episodeKey,
+            seasonNumber: effectiveSeasonNumber,
+            seasonEpisodeNumber: effectiveSeasonEpisodeNumber,
             title: item['title']?.toString() ?? '',
             airdate: _nullIfBlank(item['airdate']),
             duration: item['duration']?.toString() ?? '',
             description: item['summary']?.toString() ?? '',
           ),
         );
+        if (isMovie) break;
       }
     }
-    if (episodes.isEmpty && detailed.totalEpisodes > 0) {
-      for (var number = 1; number <= detailed.totalEpisodes; number++) {
+    if (episodes.isEmpty && (isMovie || detailed.totalEpisodes > 0)) {
+      final placeholderCount = isMovie ? 1 : detailed.totalEpisodes;
+      for (var number = 1; number <= placeholderCount; number++) {
         episodes.add(
           AnimeEpisode(
             id: _stableEpisodeId(detailed, number),
@@ -178,9 +196,7 @@ class ZelunaBackendCatalogRepository {
     return AnimeDetailBundle(
       subject: detailed.copyWith(totalEpisodes: episodes.length),
       episodes: List.unmodifiable(
-        subjectContentTypeOf(detailed) == SubjectContentType.movie
-            ? episodes
-            : inferSeasonEpisodeNumbers(episodes),
+        isMovie ? episodes : inferSeasonEpisodeNumbers(episodes),
       ),
       characters: const [],
       staff: const [],
@@ -410,12 +426,30 @@ String? stableSubjectId(AnimeSubject subject) {
 }
 
 int _stableEpisodeId(AnimeSubject subject, int number) {
+  return stableInt63(_stableEpisodeKey(subject, number));
+}
+
+String _stableEpisodeKey(
+  AnimeSubject subject,
+  int number, {
+  int? seasonNumber,
+  int? seasonEpisodeNumber,
+}) {
   final subjectKey =
       stableSubjectId(subject) ??
       stableSubjectKey(source: subject.source, identifier: subject.id);
-  return stableInt63(
-    stableEpisodeKey(subjectKey: subjectKey, normalizedNumber: number),
+  final normalizedNumber = seasonNumber != null && seasonEpisodeNumber != null
+      ? 'season:$seasonNumber:episode:$seasonEpisodeNumber'
+      : number;
+  return stableEpisodeKey(
+    subjectKey: subjectKey,
+    normalizedNumber: normalizedNumber,
   );
+}
+
+int? _positiveInt(Object? value) {
+  final parsed = _int(value);
+  return parsed > 0 ? parsed : null;
 }
 
 int _int(Object? value, {int fallback = 0}) =>
