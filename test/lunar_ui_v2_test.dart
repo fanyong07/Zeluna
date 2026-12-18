@@ -96,7 +96,8 @@ void main() {
     expect(find.byType(AppChrome), findsOneWidget);
     expect(find.text('私有媒体库'), findsOneWidget);
     expect(find.text('Emby 302 直连'), findsOneWidget);
-    expect(find.text('Alist / WebDAV'), findsOneWidget);
+    expect(find.text('OpenList / AList 网盘 302'), findsOneWidget);
+    expect(find.text('WebDAV'), findsOneWidget);
     expect(find.text('添加媒体库'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });

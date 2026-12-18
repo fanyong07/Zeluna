@@ -74,12 +74,14 @@ class _MediaLibraryPageState extends ConsumerState<MediaLibraryPage> {
   Color _kindColor(MediaLibraryKind kind) => switch (kind) {
     MediaLibraryKind.emby => AppColors.success,
     MediaLibraryKind.jellyfin => AppColors.violet,
+    MediaLibraryKind.alist => AppColors.cyan,
     MediaLibraryKind.webdav => AppColors.cyan,
   };
 
   IconData _kindIcon(MediaLibraryKind kind) => switch (kind) {
     MediaLibraryKind.emby => Icons.dns_rounded,
     MediaLibraryKind.jellyfin => Icons.video_library_rounded,
+    MediaLibraryKind.alist => Icons.cloud_download_rounded,
     MediaLibraryKind.webdav => Icons.cloud_queue_rounded,
   };
 
@@ -125,7 +127,8 @@ class _MediaLibraryPageState extends ConsumerState<MediaLibraryPage> {
                         children: const [
                           SmallBadge(label: 'Emby 302 直连'),
                           SmallBadge(label: 'Jellyfin'),
-                          SmallBadge(label: 'Alist / WebDAV'),
+                          SmallBadge(label: 'OpenList / AList 网盘 302'),
+                          SmallBadge(label: 'WebDAV'),
                           SmallBadge(label: '局域网 HTTP'),
                         ],
                       ),
@@ -189,7 +192,7 @@ class _MediaLibraryPageState extends ConsumerState<MediaLibraryPage> {
                                 ),
                                 const SizedBox(height: 2),
                                 Text(
-                                  '点击上方「添加媒体库」接入 Emby、Jellyfin、Alist 或 WebDAV。',
+                                  '点击上方「添加媒体库」接入 Emby、Jellyfin、OpenList / AList 或 WebDAV。',
                                   style: Theme.of(context).textTheme.bodySmall,
                                 ),
                               ],
@@ -300,7 +303,9 @@ class _LibraryEditorState extends State<_LibraryEditor> {
   );
   final _username = TextEditingController();
   final _secret = TextEditingController();
-  bool _usePasswordAuth = false;
+  late bool _usePasswordAuth =
+      widget.library?.kind == MediaLibraryKind.alist &&
+      (widget.library?.usesPasswordAuth ?? false);
   String? _error;
   String? _testMessage;
   bool _testing = false;
@@ -327,7 +332,9 @@ class _LibraryEditorState extends State<_LibraryEditor> {
       final message = await widget.adapter.testConnection(
         kind: _kind,
         endpoint: _endpoint.text,
-        username: _username.text,
+        username: _kind == MediaLibraryKind.alist && !_usePasswordAuth
+            ? ''
+            : _username.text,
         secret: _secret.text,
         usePasswordAuth: _kind != MediaLibraryKind.webdav && _usePasswordAuth,
       );
@@ -368,15 +375,21 @@ class _LibraryEditorState extends State<_LibraryEditor> {
           username: _username.text,
           password: _secret.text,
         );
-        secret = auth.token;
-        userId = auth.userId;
+        if (_kind != MediaLibraryKind.alist) {
+          secret = auth.token;
+          userId = auth.userId;
+        }
       }
       final saved = await widget.adapter.saveLibrary(
         replaceId: widget.library?.id,
         name: _name.text,
         kind: _kind,
         endpoint: _endpoint.text,
-        username: _kind == MediaLibraryKind.webdav ? _username.text : '',
+        username:
+            _kind == MediaLibraryKind.webdav ||
+                (_kind == MediaLibraryKind.alist && _usePasswordAuth)
+            ? _username.text
+            : '',
         secret: secret,
         userId: userId,
       );
@@ -397,6 +410,7 @@ class _LibraryEditorState extends State<_LibraryEditor> {
   @override
   Widget build(BuildContext context) {
     final isDav = _kind == MediaLibraryKind.webdav;
+    final isAlist = _kind == MediaLibraryKind.alist;
     final showUsername = isDav || _usePasswordAuth;
     return AlertDialog(
       scrollable: true,
@@ -408,10 +422,14 @@ class _LibraryEditorState extends State<_LibraryEditor> {
           children: [
             DropdownButtonFormField<MediaLibraryKind>(
               initialValue: _kind,
+              isExpanded: true,
               decoration: const InputDecoration(labelText: '类型'),
               items: [
                 for (final kind in MediaLibraryKind.values)
-                  DropdownMenuItem(value: kind, child: Text(kind.label)),
+                  DropdownMenuItem(
+                    value: kind,
+                    child: Text(kind.label, overflow: TextOverflow.ellipsis),
+                  ),
               ],
               onChanged: _busy
                   ? null
@@ -425,9 +443,15 @@ class _LibraryEditorState extends State<_LibraryEditor> {
             if (!isDav) ...[
               const SizedBox(height: 12),
               SegmentedButton<bool>(
-                segments: const [
-                  ButtonSegment(value: false, label: Text('API 密钥')),
-                  ButtonSegment(value: true, label: Text('账号密码登录')),
+                segments: [
+                  ButtonSegment(
+                    value: false,
+                    label: Text(isAlist ? '访问 Token' : 'API 密钥'),
+                  ),
+                  ButtonSegment(
+                    value: true,
+                    label: Text(isAlist ? '账号密码' : '账号密码登录'),
+                  ),
                 ],
                 selected: {_usePasswordAuth},
                 onSelectionChanged: _busy
@@ -456,6 +480,8 @@ class _LibraryEditorState extends State<_LibraryEditor> {
                 labelText: isDav ? 'WebDAV 目录地址' : '服务器地址',
                 hintText: isDav
                     ? 'http://192.168.1.2:5244/dav/影视/'
+                    : isAlist
+                    ? 'http://192.168.1.2:5244/'
                     : 'http://192.168.1.2:8096/',
               ),
             ),
@@ -480,13 +506,17 @@ class _LibraryEditorState extends State<_LibraryEditor> {
               decoration: InputDecoration(
                 labelText: isDav
                     ? '密码（匿名可留空）'
+                    : isAlist
+                    ? (_usePasswordAuth ? '密码' : '访问 Token')
                     : (_usePasswordAuth ? '密码' : 'API 密钥'),
               ),
             ),
             const SizedBox(height: 14),
             Text(
               isDav
-                  ? '支持局域网 HTTP 或 HTTPS，支持 Alist 网盘 302 直链。支持「剧名/Season 1/01.mkv」、「[字幕组] 剧名 - 01.mkv」、「剧名.S01E01.mkv」等命名。'
+                  ? '支持局域网 HTTP 或 HTTPS，支持 WebDAV 目录扫描。'
+                  : isAlist
+                  ? '支持 OpenList / AList 原生 API，可接入夸克、UC、115、阿里云盘等挂载，搜索后直连 302 原盘。Token 模式可匿名访问。'
                   : '支持局域网 HTTP 或 HTTPS，支持 Emby 302 直链。账号密码登录仅保存服务端签发的令牌，不保存密码。',
               style: Theme.of(context).textTheme.bodySmall,
             ),

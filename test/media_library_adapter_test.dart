@@ -634,6 +634,234 @@ void main() {
       expect(wires, before);
     },
   );
+  test('OpenList search and get resolve a season episode raw URL', () async {
+    final requests = <String>[];
+    final adapter = MediaLibraryAdapter(
+      createClient: () => MockClient((request) async {
+        requests.add(request.url.path);
+        if (request.url.path.endsWith('/api/auth/login')) {
+          expect(jsonDecode(request.body), {
+            'username': 'viewer',
+            'password': 'fixture-alist',
+          });
+          return http.Response(
+            jsonEncode({
+              'data': {'token': 'fixture-token'},
+            }),
+            200,
+          );
+        }
+        expect(request.headers['authorization'], 'fixture-token');
+        if (request.url.path.endsWith('/api/fs/search')) {
+          return http.Response(
+            jsonEncode({
+              'code': 200,
+              'data': {
+                'content': [
+                  {
+                    'name': 'Sample Series S01E02 1080p.mkv',
+                    'parent': '/anime',
+                  },
+                  {
+                    'name': 'Sample Series S01E03 1080p.mkv',
+                    'parent': '/anime',
+                  },
+                ],
+              },
+            }),
+            200,
+          );
+        }
+        expect(request.url.path, '/alist/api/fs/get');
+        expect(jsonDecode(request.body)['path'], contains('S01E02'));
+        return http.Response(
+          jsonEncode({
+            'code': 200,
+            'data': {'raw_url': 'https://cdn.example.test/sample-02.mkv'},
+          }),
+          200,
+        );
+      }),
+    );
+    await _add(
+      adapter,
+      kind: MediaLibraryKind.alist,
+      endpoint: 'https://nas.local/alist',
+    );
+    final line = await adapter
+        .lookup(
+          _subject('Sample Series', source: 'bangumi'),
+          _episode(number: 2, season: 1, seasonEpisode: 2),
+        )
+        .single;
+    expect(line, isA<MediaLibraryPlaybackLine>());
+    expect(line.url, 'https://cdn.example.test/sample-02.mkv');
+    expect(adapter.playbackRequestFor(line).headers, isEmpty);
+    expect(requests, contains('/alist/api/auth/login'));
+    expect(requests, contains('/alist/api/fs/search'));
+    expect(requests, contains('/alist/api/fs/get'));
+  });
+
+  test('OpenList endpoint rejects embedded credentials', () async {
+    await expectLater(
+      MediaLibraryAdapter().testConnection(
+        kind: MediaLibraryKind.alist,
+        endpoint: 'https://user:pass@nas.local/alist',
+        secret: 'token',
+      ),
+      throwsA(isA<FormatException>()),
+    );
+  });
+
+  test('OpenList does not accept an HTTP 200 error envelope', () async {
+    final adapter = MediaLibraryAdapter(
+      createClient: () => MockClient((request) async {
+        expect(request.headers['authorization'], 'fixture-token');
+        return http.Response(
+          jsonEncode({'code': 500, 'message': 'backend unavailable'}),
+          200,
+        );
+      }),
+    );
+    await expectLater(
+      adapter.testConnection(
+        kind: MediaLibraryKind.alist,
+        endpoint: 'https://nas.local/alist',
+        secret: 'fixture-token',
+      ),
+      throwsA(isA<FormatException>()),
+    );
+  });
+
+  test(
+    'OpenList account JWT is renewed after its short expiry window',
+    () async {
+      var now = DateTime(2026, 12, 19, 12);
+      var loginCalls = 0;
+      final adapter = MediaLibraryAdapter(
+        now: () => now,
+        createClient: () => MockClient((request) async {
+          if (request.url.path.endsWith('/api/auth/login')) {
+            loginCalls++;
+            final expiry = now.add(const Duration(minutes: 1));
+            final payload = base64Url.encode(
+              utf8.encode(
+                jsonEncode({'exp': expiry.millisecondsSinceEpoch ~/ 1000}),
+              ),
+            );
+            return http.Response(
+              jsonEncode({
+                'code': 200,
+                'data': {'token': 'e.$payload.s'},
+              }),
+              200,
+            );
+          }
+          expect(request.headers['authorization'], startsWith('e.'));
+          if (request.url.path.endsWith('/api/fs/search')) {
+            return http.Response(
+              jsonEncode({
+                'code': 200,
+                'data': {
+                  'content': [
+                    {'name': 'Sample Series S01E01.mkv', 'parent': '/anime'},
+                  ],
+                },
+              }),
+              200,
+            );
+          }
+          return http.Response(
+            jsonEncode({
+              'code': 200,
+              'data': {'raw_url': 'https://cdn.example.test/sample.mkv'},
+            }),
+            200,
+          );
+        }),
+      );
+      await _add(
+        adapter,
+        kind: MediaLibraryKind.alist,
+        endpoint: 'https://nas.local/alist',
+      );
+      await adapter
+          .lookup(_subject('Sample Series', source: 'bangumi'), _episode())
+          .single;
+      expect(loginCalls, 1);
+      now = now.add(const Duration(minutes: 2));
+      await adapter
+          .lookup(_subject('Sample Series', source: 'bangumi'), _episode())
+          .single;
+      expect(loginCalls, 2);
+    },
+  );
+
+  test(
+    'OpenList / AList skips trailers and matches fansub bracketed episodes',
+    () async {
+      final fetchedPaths = <String>[];
+      final adapter = MediaLibraryAdapter(
+        createClient: () => MockClient((request) async {
+          if (request.url.path.endsWith('/api/fs/search')) {
+            return http.Response(
+              jsonEncode({
+                'code': 200,
+                'data': {
+                  'content': [
+                    {
+                      'name': '[VCB-Studio] Frieren [PV01][1080p].mkv',
+                      'parent': '/anime/Frieren',
+                    },
+                    {
+                      'name': '[VCB-Studio] Frieren [01][1080p].mkv',
+                      'parent': '/anime/Frieren',
+                    },
+                    {
+                      'name': '[VCB-Studio] Frieren [03][1080p].mkv',
+                      'parent': '/anime/Frieren',
+                    },
+                  ],
+                },
+              }),
+              200,
+            );
+          }
+          if (request.url.path.endsWith('/api/fs/get')) {
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            fetchedPaths.add(body['path'].toString());
+            return http.Response(
+              jsonEncode({
+                'code': 200,
+                'data': {'raw_url': 'https://cdn.example.test/frieren-03.mkv'},
+              }),
+              200,
+            );
+          }
+          return http.Response('not found', 404);
+        }),
+      );
+      expect(
+        await adapter.saveLibrary(
+          name: 'Cloud OpenList',
+          kind: MediaLibraryKind.alist,
+          endpoint: 'https://nas.local/alist',
+          secret: 'alist-token',
+        ),
+        isTrue,
+      );
+      final line = await adapter
+          .lookup(
+            _subject('Frieren', source: 'bangumi'),
+            _episode(number: 3, season: 1, seasonEpisode: 3),
+          )
+          .single;
+      expect(line.url, 'https://cdn.example.test/frieren-03.mkv');
+      expect(fetchedPaths, [
+        '/anime/Frieren/[VCB-Studio] Frieren [03][1080p].mkv',
+      ]);
+    },
+  );
 }
 
 Future<void> _add(

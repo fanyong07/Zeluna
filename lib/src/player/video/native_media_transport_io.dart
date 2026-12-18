@@ -312,6 +312,7 @@ class NativeMediaBridge {
     this._policy,
     this._clientFactory,
     this._onFailure,
+    this._privateLibraryOrigin,
     this._originalFileOnly,
     this._manifestOnly,
     this._readAhead,
@@ -327,6 +328,7 @@ class NativeMediaBridge {
   final bool _manifestOnly;
   final bool _readAhead;
   final bool _recoverPublicMp4;
+  final Uri? _privateLibraryOrigin;
   _Mp4Opening? _mp4Opening;
   bool _pausePrefetch = false;
   final _healthyBuffer = Stopwatch();
@@ -476,7 +478,10 @@ class NativeMediaBridge {
             rejectRedirects: false,
           );
     policy.ensureUriAllowed(source);
-    policy.ensureHeadersAllowed(source, headers);
+    final safeHeaders = privateLibraryOrigin == null
+        ? Map<String, String>.from(headers)
+        : headersForNetworkRedirect(privateLibraryOrigin, source, headers);
+    policy.ensureHeadersAllowed(source, safeHeaders);
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.idleTimeout = _idleTimeout;
     final bridge = NativeMediaBridge._(
@@ -484,6 +489,7 @@ class NativeMediaBridge {
       policy,
       clientFactory,
       onFailure,
+      privateLibraryOrigin,
       privateLibraryOrigin != null,
       // Direct child requests would lose Origin. Route every URI through
       // this open's checked client without changing its request identity.
@@ -494,7 +500,7 @@ class NativeMediaBridge {
     bridge._resumePosition = resumePosition;
     bridge.uri = bridge._register(
       source,
-      headers,
+      safeHeaders,
       playlist: playlist || manifestOnly,
     );
     server.listen(bridge._handle, onError: (Object _) {});
@@ -513,9 +519,13 @@ class NativeMediaBridge {
         'Manifest-only bridge does not proxy media segments.',
       );
     }
+    final origin = _privateLibraryOrigin;
+    final safeHeaders = origin == null
+        ? Map<String, String>.from(headers)
+        : headersForNetworkRedirect(origin, target, headers);
     _policy.ensureUriAllowed(target);
-    _policy.ensureHeadersAllowed(target, headers);
-    final sorted = headers.entries.toList()
+    _policy.ensureHeadersAllowed(target, safeHeaders);
+    final sorted = safeHeaders.entries.toList()
       ..sort((a, b) => a.key.compareTo(b.key));
     final key = jsonEncode([
       target.toString(),
@@ -535,7 +545,7 @@ class NativeMediaBridge {
       _resourceIds[key] = id;
       _resources[id] = _Resource(
         target,
-        Map.unmodifiable(headers),
+        Map.unmodifiable(safeHeaders),
         playlist,
         segment,
       );

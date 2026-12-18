@@ -274,6 +274,39 @@ void main() {
     },
   );
 
+  test(
+    'private library raw CDN targets strip library credentials before the first request',
+    () async {
+      final origin = Uri.parse('https://library.local:8443/alist/');
+      final cdn = Uri.parse('https://cdn.cloud.example/file.mkv');
+      final requests = <http.BaseRequest>[];
+      final bridge = await NativeMediaBridge.start(
+        cdn,
+        privateLibraryOrigin: origin,
+        headers: {'Authorization': 'fixture-token'},
+        clientFactory: () => MockClient((request) async {
+          requests.add(request);
+          expect(request.headers['authorization'], isNull);
+          expect(request.headers['range'], 'bytes=0-15');
+          return http.Response(
+            'cloud bytes',
+            206,
+            headers: {'content-type': 'video/x-matroska'},
+          );
+        }),
+      );
+      addTearDown(bridge.dispose);
+      final client = http.Client();
+      addTearDown(client.close);
+      final response = await client.get(
+        bridge.uri,
+        headers: {'Range': 'bytes=0-15'},
+      );
+      expect(response.statusCode, 206);
+      expect(requests.single.url, cdn);
+    },
+  );
+
   final root = Uri.parse('https://media.example.test/start.m3u8');
   late http.Client local;
   setUp(() => local = http.Client());

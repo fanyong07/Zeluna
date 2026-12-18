@@ -123,6 +123,16 @@ class NetworkRequestPolicy {
 
   bool get allowsCleartext => !httpsOnly;
 
+  /// Private media libraries may return a public cloud URL. Keep the LAN
+  /// origin reachable while still applying public DNS/SSRF checks to that
+  /// cross-origin hop.
+  bool requiresPublicDnsValidation(Uri uri) {
+    final origin = _privateMediaOrigin;
+    return origin != null &&
+        allowCrossOriginPublicRedirect &&
+        !_sameOrigin(origin, uri);
+  }
+
   void ensureUriAllowed(Uri uri) {
     final scheme = uri.scheme.toLowerCase();
     if (!uri.hasAuthority ||

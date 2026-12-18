@@ -51,13 +51,18 @@ IOClient _createIOClient(NetworkRequestPolicy policy, bool Function() closed) {
     ..autoUncompress = true
     ..connectionTimeout = policy.requestTimeout
     ..findProxy = (_) => 'DIRECT';
-  if (!policy.allowPrivateNetwork) {
+  if (!policy.allowPrivateNetwork || policy.allowCrossOriginPublicRedirect) {
     ioClient.connectionFactory = (uri, proxyHost, proxyPort) async {
       if (proxyHost != null || proxyPort != null) {
         throw const SocketException('Network proxies are disabled.');
       }
       policy.ensureUriAllowed(uri);
-      final addresses = await _publicAddresses(uri, policy);
+      final publicValidation =
+          !policy.allowPrivateNetwork ||
+          policy.requiresPublicDnsValidation(uri);
+      final addresses = publicValidation
+          ? await _publicAddresses(uri, policy)
+          : await InternetAddress.lookup(uri.host);
       // A pending DNS lookup is not yet tracked by HttpClient.close.
       if (closed()) throw const SocketException('Connection cancelled');
       final port = uri.hasPort

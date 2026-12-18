@@ -82,4 +82,32 @@ void main() {
       );
     },
   );
+
+  test('private library validates DNS on public cross-origin CDN targets', () {
+    final origin = Uri.parse('http://192.168.1.10:5244/alist/');
+    final policy = NetworkRequestPolicy.privateMediaLibrary(
+      origin: origin,
+      maxResponseBytes: 1024,
+      requestTimeout: const Duration(seconds: 1),
+      allowCrossOriginPublicRedirect: true,
+    );
+    expect(
+      policy.requiresPublicDnsValidation(
+        Uri.parse('https://cdn.example.test/video.mkv'),
+      ),
+      isTrue,
+    );
+    expect(
+      policy.requiresPublicDnsValidation(origin.resolve('api/fs/get')),
+      isFalse,
+    );
+    expect(
+      isResolvedNetworkAddressAllowed(
+        Uri.parse('https://cdn.example.test/video.mkv'),
+        policy,
+        InternetAddress('169.254.169.254'),
+      ),
+      isFalse,
+    );
+  });
 }

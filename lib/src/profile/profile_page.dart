@@ -585,7 +585,7 @@ class _ProfileShortcutSection extends StatelessWidget {
           icon: Icons.video_library_outlined,
           accent: AppColors.cyan,
           title: '私有媒体库',
-          value: 'Emby / Jellyfin / Alist / WebDAV',
+          value: 'Emby / Jellyfin / OpenList / AList / WebDAV',
           onTap: () => context.push('/settings/media-sources'),
         ),
       _ShortcutTile(

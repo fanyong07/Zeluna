@@ -22,7 +22,8 @@ final mediaLibraryAdapterProvider = Provider<MediaLibraryAdapter?>(
 enum MediaLibraryKind {
   emby('Emby'),
   jellyfin('Jellyfin'),
-  webdav('WebDAV / Alist');
+  alist('OpenList / AList 网盘'),
+  webdav('WebDAV');
 
   const MediaLibraryKind(this.label);
   final String label;
@@ -49,6 +50,10 @@ final class MediaLibraryConfig {
       if (_username.contains(':') || (hasUser != hasSecret)) {
         throw const FormatException('请输入有效的 WebDAV 用户名和密码，或留空以匿名访问');
       }
+    } else if (kind == MediaLibraryKind.alist) {
+      if (_username.contains(':') || _secret.contains('\n')) {
+        throw const FormatException('请输入有效的 OpenList / AList 凭据');
+      }
     } else if (!RegExp(r'^[A-Za-z0-9._~-]+$').hasMatch(_secret)) {
       throw const FormatException('请输入有效的 API 密钥或访问令牌');
     }
@@ -61,6 +66,8 @@ final class MediaLibraryConfig {
   final String _username;
   final String _secret;
   final String userId;
+
+  bool get usesPasswordAuth => _username.isNotEmpty;
 
   factory MediaLibraryConfig._fromRecord(Map<String, dynamic> record) =>
       MediaLibraryConfig._(
@@ -90,6 +97,10 @@ final class MediaLibraryConfig {
           'MediaBrowser Token="$_secret", Client="Zeluna", '
           'Device="Zeluna", DeviceId="$id", Version="1"',
     },
+    MediaLibraryKind.alist =>
+      _username.isEmpty && _secret.isNotEmpty
+          ? {'Authorization': _secret}
+          : const {},
     MediaLibraryKind.webdav =>
       _username.isEmpty && _secret.isEmpty
           ? const {}
@@ -165,6 +176,7 @@ final class MediaLibraryAdapter {
   bool _writing = false;
   final _davIndexes =
       <String, ({DateTime expires, Future<List<Uri>> entries})>{};
+  final _alistTokens = <String, ({String token, DateTime expires})>{};
 
   /// Null means the secure store could not be read, not an empty library list.
   Future<List<MediaLibraryConfig>?> libraries() {
@@ -227,6 +239,17 @@ final class MediaLibraryAdapter {
     final cleanUser = username.trim();
     if (cleanUser.isEmpty) throw const FormatException('请输入用户名');
     final uri = _libraryEndpoint(endpoint);
+    if (kind == MediaLibraryKind.alist) {
+      return _withOriginClient(uri, (client) async {
+        final token = await _authenticateAlistWithClient(
+          client,
+          uri,
+          cleanUser,
+          password,
+        );
+        return (token: token, userId: '');
+      });
+    }
     final deviceId = List.generate(
       8,
       (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
@@ -317,6 +340,50 @@ final class MediaLibraryAdapter {
           throw FormatException('WebDAV 请求失败：HTTP ${response.statusCode}');
         });
       }
+      if (kind == MediaLibraryKind.alist) {
+        final preview = MediaLibraryConfig._(
+          id: 'probe',
+          name: 'probe',
+          kind: kind,
+          endpoint: endpoint,
+          username: username,
+          secret: secret,
+        );
+        final watch = Stopwatch()..start();
+        return await _withClient(preview, (client) async {
+          var token = preview._username.isEmpty ? preview._secret : '';
+          if (preview._username.isNotEmpty) {
+            token = await _authenticateAlistWithClient(
+              client,
+              preview.endpoint,
+              preview._username,
+              preview._secret,
+            );
+          }
+          final headers = {if (token.isNotEmpty) 'Authorization': token};
+          var response = await client.get(
+            preview.endpoint.resolve('api/public/settings'),
+            headers: headers,
+          );
+          if (response.statusCode == 404 || response.statusCode == 405) {
+            response = await client.post(
+              preview.endpoint.resolve('api/fs/list'),
+              headers: {...headers, 'Content-Type': 'application/json'},
+              body: jsonEncode({'path': '/', 'password': ''}),
+            );
+          }
+          if (response.statusCode == 200) {
+            _alistDecode(response);
+            return '${kind.label} 连接成功 (${watch.elapsedMilliseconds} ms)';
+          }
+          if (response.statusCode == 401 || response.statusCode == 403) {
+            throw const FormatException('OpenList / AList 凭据无效或没有访问权限');
+          }
+          throw FormatException(
+            'OpenList / AList 返回 HTTP ${response.statusCode}',
+          );
+        });
+      }
       if (usePasswordAuth) {
         await authenticateApiUser(
           kind: kind,
@@ -402,6 +469,7 @@ final class MediaLibraryAdapter {
           .timeout(_storageTimeout);
       _configured = List.unmodifiable(next);
       _davIndexes.remove(id);
+      _alistTokens.remove(id);
       return true;
     } catch (_) {
       return false;
@@ -418,7 +486,19 @@ final class MediaLibraryAdapter {
         ?.where((item) => item.id == line._libraryId)
         .firstOrNull;
     if (library == null) throw StateError('媒体库已变更，请重新查线');
-    return (origin: library.endpoint, headers: library._requestHeaders());
+    var headers = library._requestHeaders();
+    if (library.kind == MediaLibraryKind.alist &&
+        library._username.isNotEmpty) {
+      final cached = _alistTokens[library.id];
+      if (cached != null && cached.expires.isAfter(_now())) {
+        headers = {'Authorization': cached.token};
+      }
+    }
+    final target = Uri.tryParse(line.url ?? '');
+    if (target != null) {
+      headers = headersForNetworkRedirect(library.endpoint, target, headers);
+    }
+    return (origin: library.endpoint, headers: headers);
   }
 
   /// Emit matches as libraries finish. A bad credential or offline server
@@ -456,6 +536,17 @@ final class MediaLibraryAdapter {
       final dav = library.kind == MediaLibraryKind.webdav;
       final target = dav
           ? _findDavFile(await _davIndex(library, forceRefresh), match)
+          : library.kind == MediaLibraryKind.alist
+          ? await _withClient(
+              library,
+              (client) async => _findAlistVideo(
+                client,
+                library,
+                match,
+                headers: await _alistHeaders(client, library),
+              ),
+              rejectRedirects: false,
+            )
           : await _withClient(
               library,
               (client) => _findApiVideo(client, library, match),
@@ -480,19 +571,48 @@ final class MediaLibraryAdapter {
     MediaLibraryConfig library,
     Future<T> Function(http.Client) run, {
     Duration overallTimeout = const Duration(seconds: 12),
-  }) =>
-      _withOriginClient(library.endpoint, run, overallTimeout: overallTimeout);
+    bool rejectRedirects = true,
+  }) => _withOriginClient(
+    library.endpoint,
+    run,
+    overallTimeout: overallTimeout,
+    rejectRedirects: rejectRedirects,
+  );
+
+  Future<Map<String, String>> _alistHeaders(
+    http.Client client,
+    MediaLibraryConfig library,
+  ) async {
+    if (library._username.isEmpty) return library._requestHeaders();
+    final cached = _alistTokens[library.id];
+    if (cached != null && cached.expires.isAfter(_now())) {
+      return {'Authorization': cached.token};
+    }
+    final token = await _authenticateAlistWithClient(
+      client,
+      library.endpoint,
+      library._username,
+      library._secret,
+    );
+    _alistTokens[library.id] = (
+      token: token,
+      expires: _alistTokenExpiry(token, _now()),
+    );
+    return {'Authorization': token};
+  }
 
   Future<T> _withOriginClient<T>(
     Uri origin,
     Future<T> Function(http.Client) run, {
     Duration overallTimeout = const Duration(seconds: 12),
+    bool rejectRedirects = true,
   }) async {
     final policy = NetworkRequestPolicy.privateMediaLibrary(
       origin: origin,
       maxResponseBytes: 4 * 1024 * 1024,
       requestTimeout: const Duration(seconds: 6),
       httpsOnly: false,
+      rejectRedirects: rejectRedirects,
     );
     final wire = _createClient?.call();
     final client = wire == null
@@ -531,6 +651,67 @@ final class MediaLibraryAdapter {
       rethrow;
     }
   }
+}
+
+Future<String> _authenticateAlistWithClient(
+  http.Client client,
+  Uri endpoint,
+  String username,
+  String password,
+) async {
+  final response = await client.post(
+    endpoint.resolve('api/auth/login'),
+    headers: const {'Content-Type': 'application/json; charset=utf-8'},
+    body: jsonEncode({'username': username, 'password': password}),
+  );
+  if (response.statusCode == 401 || response.statusCode == 403) {
+    throw const FormatException('OpenList / AList 用户名或密码错误');
+  }
+  if (response.statusCode != 200) {
+    throw FormatException('OpenList / AList 登录失败：HTTP ${response.statusCode}');
+  }
+  final decoded = _alistDecode(response);
+  final data = decoded['data'];
+  final map = data is Map<String, dynamic> ? data : decoded;
+  final token = (map['token'] ?? map['access_token'] ?? map['accessToken'])
+      ?.toString()
+      .trim();
+  if (token == null || token.isEmpty) {
+    throw const FormatException('OpenList / AList 未返回访问令牌');
+  }
+  return token;
+}
+
+DateTime _alistTokenExpiry(String token, DateTime now) {
+  var expiry = now.add(const Duration(minutes: 20));
+  final parts = token.split('.');
+  if (parts.length < 2) return now.add(const Duration(minutes: 10));
+  try {
+    final normalized = base64Url.normalize(parts[1]);
+    final payload = jsonDecode(utf8.decode(base64Url.decode(normalized)));
+    final exp = payload is Map ? int.tryParse('${payload['exp']}') : null;
+    if (exp == null) return now.add(const Duration(minutes: 10));
+    final jwtExpiry = DateTime.fromMillisecondsSinceEpoch(exp * 1000);
+    final safeExpiry = jwtExpiry.subtract(const Duration(seconds: 30));
+    if (safeExpiry.isBefore(now)) return now;
+    if (safeExpiry.isBefore(expiry)) expiry = safeExpiry;
+  } catch (_) {
+    return now.add(const Duration(minutes: 10));
+  }
+  return expiry;
+}
+
+Map<String, dynamic> _alistDecode(http.Response response) {
+  final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+  if (decoded is! Map<String, dynamic>) {
+    throw const FormatException('OpenList / AList 响应格式异常');
+  }
+  final code = decoded['code'];
+  final numericCode = code == null ? null : int.tryParse('$code');
+  if (code != null && numericCode != 200) {
+    throw FormatException('OpenList / AList 返回错误码：$code');
+  }
+  return decoded;
 }
 
 Uri _libraryEndpoint(String endpoint) {
@@ -702,6 +883,199 @@ Future<Uri?> _findApiVideo(
       .replace(queryParameters: {'static': 'true'});
 }
 
+final _alistSeason = RegExp(
+  r'(?:^|[^a-z])s(?:eason)?\s*0*(\d+)',
+  caseSensitive: false,
+);
+final _alistEpisode = RegExp(r'(?:^|[^a-z])e\s*0*(\d+)', caseSensitive: false);
+final _alistChineseSeason = RegExp(r'第\s*0*(\d+)\s*季');
+final _alistChineseEpisode = RegExp(r'第\s*0*(\d+)\s*集');
+
+String _alistItemPath(
+  Map<String, dynamic> item,
+  String name, {
+  required String parent,
+}) {
+  final direct = '${item['path'] ?? item['full_path'] ?? ''}'.trim();
+  if (direct.isNotEmpty) return direct.startsWith('/') ? direct : '/$direct';
+  final parentValue = item['parent'];
+  final rawParent = parentValue is Map
+      ? '${parentValue['path'] ?? parentValue['parent'] ?? parent}'
+      : '${parentValue ?? item['parent_path'] ?? item['parentPath'] ?? parent}';
+  final trimmedParent = rawParent.trim();
+  final base = trimmedParent.isEmpty ? '/' : trimmedParent;
+  final normalized = base.endsWith('/')
+      ? base.substring(0, base.length - 1)
+      : base;
+  return '${normalized.isEmpty ? '/' : normalized}/$name';
+}
+
+Future<Uri?> _findAlistVideo(
+  http.Client client,
+  MediaLibraryConfig library,
+  _LibraryMatch match, {
+  required Map<String, String> headers,
+}) async {
+  final candidates = <Map<String, dynamic>>[];
+  final seen = <String>{};
+  for (final query in match.queries) {
+    final response = await client.post(
+      library.endpoint.resolve('api/fs/search'),
+      headers: {...headers, 'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'parent': '/',
+        'keywords': query,
+        'scope': 0,
+        'page': 1,
+        'per_page': 100,
+      }),
+    );
+    if (response.statusCode != 200) continue;
+    final decoded = _alistDecode(response);
+    final root = decoded['data'];
+    final data = root is Map<String, dynamic> ? root : decoded;
+    final content = data['content'] ?? data['items'] ?? data['results'];
+    if (content is! List) continue;
+    for (final item in content.whereType<Map<String, dynamic>>()) {
+      final name = '${item['name'] ?? item['title'] ?? ''}'.trim();
+      final path = _alistItemPath(item, name, parent: '/');
+      if (path.isEmpty || name.isEmpty || item['is_dir'] == true) continue;
+      if (_videoExtension(name) == null || !seen.add(path)) continue;
+      if (_alistMatches(match, name, path)) candidates.add(item);
+    }
+  }
+  if (candidates.isEmpty) return null;
+  candidates.sort(
+    (a, b) => _alistMatchScore(match, b).compareTo(_alistMatchScore(match, a)),
+  );
+  final firstName =
+      '${candidates.first['name'] ?? candidates.first['title'] ?? ''}'.trim();
+  final path = _alistItemPath(candidates.first, firstName, parent: '/');
+  final response = await client.post(
+    library.endpoint.resolve('api/fs/get'),
+    headers: {...headers, 'Content-Type': 'application/json'},
+    body: jsonEncode({'path': path}),
+  );
+  if (response.statusCode >= 300 && response.statusCode < 400) {
+    final location = response.headers['location']?.trim();
+    if (location == null || location.isEmpty) return null;
+    return _validatedAlistTarget(library, library.endpoint.resolve(location));
+  }
+  if (response.statusCode != 200) return null;
+  final decoded = _alistDecode(response);
+  final root = decoded['data'];
+  final data = root is Map<String, dynamic> ? root : decoded;
+  final raw = '${data['raw_url'] ?? data['rawUrl'] ?? data['url'] ?? ''}'
+      .trim();
+  final sign = '${data['sign'] ?? ''}'.trim();
+  Uri? target;
+  if (raw.isNotEmpty) {
+    target = Uri.tryParse(raw);
+    if (target != null && !target.hasScheme) {
+      target = library.endpoint.resolve(raw);
+    }
+  } else {
+    final encoded = path
+        .split('/')
+        .where((part) => part.isNotEmpty)
+        .map(Uri.encodeComponent)
+        .join('/');
+    target = library.endpoint
+        .resolve('d/$encoded')
+        .replace(queryParameters: sign.isEmpty ? null : {'sign': sign});
+  }
+  return _validatedAlistTarget(library, target);
+}
+
+Uri? _validatedAlistTarget(MediaLibraryConfig library, Uri? target) {
+  if (target == null ||
+      (target.scheme != 'http' && target.scheme != 'https') ||
+      target.host.isEmpty ||
+      target.userInfo.isNotEmpty) {
+    return null;
+  }
+  try {
+    NetworkRequestPolicy.privateMediaLibrary(
+      origin: library.endpoint,
+      maxResponseBytes: 4 * 1024 * 1024,
+      requestTimeout: const Duration(seconds: 6),
+      httpsOnly: false,
+      allowCrossOriginPublicRedirect: true,
+    ).ensureUriAllowed(target);
+  } on NetworkSecurityException {
+    return null;
+  }
+  return target;
+}
+
+({int? season, int? episode}) _alistSeasonEpisode(String name, String path) {
+  final dot = name.lastIndexOf('.');
+  final stem = dot > 0 ? name.substring(0, dot) : name;
+  final text = '$name $path';
+  final parsedDav = _extractDavEpisodeNumber(stem);
+
+  int? season = parsedDav?.season;
+  if (season == null) {
+    final seasonMatch =
+        _alistSeason.firstMatch(text) ?? _alistChineseSeason.firstMatch(text);
+    season = int.tryParse(seasonMatch?.group(1) ?? '');
+  }
+  if (season == null) {
+    for (final segment in path.split('/')) {
+      final folder = _davSeasonFolder.firstMatch(segment.trim());
+      if (folder != null) {
+        season = _parseSeasonNumberText(
+          folder.group(1) ?? folder.group(2) ?? '',
+        );
+        if (season != null) break;
+      }
+    }
+  }
+
+  final nameEpisodeMatch =
+      _alistEpisode.firstMatch(stem) ?? _alistChineseEpisode.firstMatch(stem);
+  final pathEpisodeMatch =
+      _alistEpisode.firstMatch(path) ?? _alistChineseEpisode.firstMatch(path);
+  final episode =
+      int.tryParse(nameEpisodeMatch?.group(1) ?? '') ??
+      parsedDav?.episode ??
+      int.tryParse(pathEpisodeMatch?.group(1) ?? '');
+
+  return (season: season, episode: episode);
+}
+
+bool _alistMatches(_LibraryMatch match, String name, String path) {
+  final dot = name.lastIndexOf('.');
+  final stem = dot > 0 ? name.substring(0, dot) : name;
+  if (_davTrailer.hasMatch(stem)) return false;
+  final key = _titleKey(name);
+  if (!match.names.any(
+    (query) => key.contains(query) || _titleKey(path).contains(query),
+  )) {
+    return false;
+  }
+  final parsed = _alistSeasonEpisode(name, path);
+  if (match.movie) return parsed.episode == null;
+  if (parsed.season != null && parsed.season != match.season) return false;
+  if (parsed.episode != null && parsed.episode != match.number) return false;
+  return parsed.episode == null || parsed.episode == match.number;
+}
+
+int _alistMatchScore(_LibraryMatch match, Map<String, dynamic> item) {
+  final name = '${item['name'] ?? item['title'] ?? ''}'.trim();
+  final path = _alistItemPath(item, name, parent: '/');
+  final parsed = _alistSeasonEpisode(name, path);
+  var score = 0;
+  if (!match.movie && parsed.episode == match.number) score += 16;
+  if (!match.movie && parsed.season == match.season) score += 8;
+  final text = '$name $path'.toLowerCase();
+  if (text.contains('s${match.season.toString().padLeft(2, '0')}')) score += 4;
+  if (text.contains('e${match.number.toString().padLeft(2, '0')}')) score += 4;
+  if (text.contains('第${match.season}季')) score += 4;
+  if (text.contains('第${match.number}集')) score += 4;
+  return score;
+}
+
 String? _itemTmdb(Map<String, dynamic> item) {
   final ids = item['ProviderIds'];
   if (ids is! Map<String, dynamic>) return null;
@@ -753,6 +1127,7 @@ const _videoExtensions = {
   'wmv',
   'ts',
   'm2ts',
+  'm3u8',
   'mpg',
   'mpeg',
 };
