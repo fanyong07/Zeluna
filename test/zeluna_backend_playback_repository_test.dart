@@ -104,6 +104,42 @@ void main() {
     'format': 'mp4',
     'size_bytes': 412 * 1024 * 1024,
   };
+  test('backend playback drops adult and specialty providers', () async {
+    final repo = ZelunaBackendPlaybackRepository(
+      baseUrl: 'https://backend.example.com',
+      client: MockClient(
+        (_) async => _jsonResponse([
+          {
+            ...feature,
+            'title': 'clean',
+            'provider_id': 'crawler.clean',
+            'provider_name': 'Clean source',
+          },
+          {
+            ...feature,
+            'title': 'adult-id',
+            'provider_id': 'hanime1_1080p',
+            'provider_name': 'hanime1',
+          },
+          {
+            ...feature,
+            'title': 'adult-embed',
+            'provider_id': 'hembed.com',
+            'provider_name': 'hembed.com',
+          },
+          {
+            ...feature,
+            'title': 'adult-cn',
+            'provider_id': 'specialty',
+            'provider_name': '里番',
+          },
+        ]),
+      ),
+    );
+    addTearDown(repo.dispose);
+    final lines = await repo.linesForEpisode(subject, episode);
+    expect(lines.map((line) => line.title), ['clean']);
+  });
   const placeholder = {
     'source': 'pending-site',
     'source_inventory_entry': true,

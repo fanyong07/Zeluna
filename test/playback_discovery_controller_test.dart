@@ -1921,10 +1921,12 @@ void main() {
       }
       order.clear();
       await all.linesForEpisodeMode(_subject, _episodeFor(3));
-      expect(order, [
-        fallback.id,
-        preferred.id,
-      ], reason: 'two failures demote the preferred rule');
+      expect(
+        order,
+        [fallback.id],
+        reason:
+            'two failures cool down and skip the preferred rule in quick lookup',
+      );
       controller.applyRuleState(
         state.copyWith(enabledIds: {}),
         contextVersion: 1,

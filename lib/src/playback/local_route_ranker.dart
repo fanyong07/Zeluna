@@ -89,6 +89,23 @@ final class LocalRouteRanker {
     '2k-dongman',
     'agedm',
     'age动漫',
+    'zakoway',
+    'blbl',
+    'dm84',
+    'mutefun',
+    'dalvdm',
+    'dilidili',
+    'senzhiwu',
+    'senfun',
+    'xinyouku',
+    'youknow',
+    'mifun',
+    '7sefun',
+    'qisefan',
+    'lumanman',
+    'lmm',
+    'byteimg',
+    'bytecdn',
   ];
 
   static const _resourceCollectionProviderTokens = <String>[
@@ -194,8 +211,9 @@ final class LocalRouteRanker {
   /// subtitle ads into video streams.
   static bool isResourceCollectionLine(PlaybackLine line) {
     if (line is MediaLibraryPlaybackLine) return false;
+    final rawUrl = (line.url ?? '').trim();
     final idTokens =
-        '${line.providerId} ${line.providerName} ${line.sourceName}'
+        '${line.providerId} ${line.providerName} ${line.sourceName} $rawUrl'
             .toLowerCase();
     if (_resourceCollectionProviderTokens.any(idTokens.contains)) {
       return true;
@@ -433,6 +451,25 @@ final class LocalRouteRanker {
     'ffzy-online5',
   };
 
+  static final _burnedInAdHostPatterns = <RegExp>[
+    RegExp(r'^modujx\d+$'),
+    RegExp(r'^ukubf\d+$'),
+    RegExp(r'^(?:lz-?cdn\d*|cdnlz\d*)$'),
+    RegExp(r'^ffzy-?(?:play|online)\w*$'),
+    RegExp(r'^(?:dzzybf|bdzybf)\d+$'),
+    RegExp(
+      r'^(?:bfvvs|bfikuncdn|gsuus|guoluche|maowushi|xluuss|subokk|hhuus|kuktxu|jisuzyv|maoyanplay)$',
+    ),
+    RegExp(r'^yzzy\d*-play$'),
+    RegExp(r'^hdzyk-cdn$'),
+    RegExp(r'^play-cdn\d+$'),
+  ];
+
+  static final _promotionHostPatterns = <RegExp>[
+    RegExp(r'^ryplay\d+$'),
+    RegExp(r'^dbokutv$'),
+  ];
+
   // A server playlist can remove inserted segments, but it cannot remove
   // text already encoded into a picture. Match only observed provider IDs on
   // this path. The gateway hostname and display names are shared by peers.
@@ -446,7 +483,14 @@ final class LocalRouteRanker {
 
   static bool knownCaptionHost(Uri? uri) {
     if (uri == null || uri.host.isEmpty) return false;
-    if (_burnedInAdHosts.contains(_deliveryLabel(uri))) return true;
+    final label = _deliveryLabel(uri);
+    if (label != null &&
+        (_burnedInAdHosts.contains(label) ||
+            _burnedInAdHostPatterns.any(
+              (pattern) => pattern.hasMatch(label),
+            ))) {
+      return true;
+    }
     // Exact delivery host observed with repeated gambling overlays in the
     // Windows movie run. The QA log retains only a SHA-256 prefix.
     final host = uri.host.toLowerCase();
@@ -487,7 +531,12 @@ final class LocalRouteRanker {
       return RouteAdRisk.burnedIn;
     }
     if (knownCaptionHost(uri)) return RouteAdRisk.burnedIn;
-    if (_promotionHosts.contains(_deliveryLabel(uri))) {
+    final deliveryLabel = _deliveryLabel(uri);
+    if (deliveryLabel != null &&
+        (_promotionHosts.contains(deliveryLabel) ||
+            _promotionHostPatterns.any(
+              (pattern) => pattern.hasMatch(deliveryLabel),
+            ))) {
       return RouteAdRisk.promotion;
     }
     return RouteAdRisk.unknown;
@@ -565,7 +614,7 @@ final class LocalRouteRanker {
     if (rawUrl.startsWith('file://')) return RouteCleanlinessTier.clean;
     if (isResourceCollectionLine(line)) return RouteCleanlinessTier.cleanable;
     final idTokens =
-        '${line.providerId} ${line.providerName} ${line.sourceName}'
+        '${line.providerId} ${line.providerName} ${line.sourceName} $rawUrl'
             .toLowerCase();
     if (_cleanProviderTokens.any(idTokens.contains)) {
       return RouteCleanlinessTier.clean;

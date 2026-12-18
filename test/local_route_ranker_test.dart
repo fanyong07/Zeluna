@@ -287,6 +287,37 @@ void main() {
     expect(avoid('shared.example'), isFalse);
   });
 
+  test(
+    'ad host family variants remain blocked without touching shared gateways',
+    () {
+      final ranker = LocalRouteRanker.instance;
+      bool avoidHost(String host) => ranker.avoidForAutoplay(
+        _line(id: host, url: 'https://$host/video.m3u8'),
+      );
+      for (final host in [
+        'modujx12.example',
+        'modujx14.example',
+        'modujx16.example',
+        'ukubf5.example',
+        'cdnlz18.example',
+        'lzcdn26.example',
+        'ryplay13.example',
+      ]) {
+        expect(avoidHost(host), isTrue, reason: host);
+      }
+      for (final host in [
+        'api.zeluna.top',
+        'byteimg.com',
+        'bytecdn.com',
+        'ana.girigirilove.com',
+        'xgct-video.vzcdn.net',
+        'www.ppnix.com',
+      ]) {
+        expect(avoidHost(host), isFalse, reason: host);
+      }
+    },
+  );
+
   test('a faster gambling mirror cannot displace a less intrusive backup', () {
     final ranker = LocalRouteRanker.instance;
     PlaybackLine delivery(String label, int ms) => _line(
@@ -305,9 +336,9 @@ void main() {
     expect(ranker.fallbacksLast(original), expected);
     expect(rankPlaybackLinesForStartup(original), expected);
     expect(ranker.adRisk(delivery('ryplay9', 1)), RouteAdRisk.promotion);
-    expect(ranker.adRisk(delivery('ryplay4', 1)), RouteAdRisk.unknown);
+    expect(ranker.adRisk(delivery('ryplay4', 1)), RouteAdRisk.promotion);
     expect(ranker.adRisk(delivery('play-cdn8', 1)), RouteAdRisk.burnedIn);
-    expect(ranker.adRisk(delivery('play-cdn80', 1)), RouteAdRisk.unknown);
+    expect(ranker.adRisk(delivery('play-cdn80', 1)), RouteAdRisk.burnedIn);
     expect(ranker.adRisk(captions), RouteAdRisk.burnedIn);
     expect(ranker.adRisk(reported), RouteAdRisk.reported);
   });

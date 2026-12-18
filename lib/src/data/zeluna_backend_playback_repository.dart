@@ -11,6 +11,7 @@ import '../playback/catalog_short_clip.dart';
 import '../domain/client_media_resolver.dart';
 import '../domain/subject_content_type.dart';
 import '../rules/rule_playback_resolver.dart';
+import '../rules/rule_plugin_repository.dart';
 import 'playback_source_repository.dart';
 
 class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
@@ -275,6 +276,18 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
         final item = entry.$2;
         if (item is! Map) continue;
         final json = item.cast<Object?, Object?>();
+        // The backend aggregates hosted rules and may still contain a
+        // specialty/adult provider while its inventory is being rolled over.
+        // Apply the same centralized policy as managed rules before exposing
+        // any line to autoplay or the normal route list.
+        if (isSpecialtyAdultProvider(
+          json['provider_id']?.toString() ?? '',
+          json['provider_name']?.toString() ?? '',
+          json['source_name']?.toString() ?? json['source']?.toString() ?? '',
+          json['url']?.toString(),
+        )) {
+          continue;
+        }
         final inventoryEntry = json['source_inventory_entry'] == true;
         final clientResolver =
             inventoryEntry ||

@@ -185,6 +185,10 @@ final class PlaybackLineController {
   int _preferredLineScore(PlaybackLine line) {
     final ranker = LocalRouteRanker.instance;
     final autoplayPenalty = ranker.autoplayPenalty(line);
+    // Tier 0 direct/library routes must win over generic MacCMS fallbacks
+    // whenever both are otherwise playable. Keep the multiplier above
+    // verification and latency terms while preserving ad-risk precedence.
+    final cleanliness = ranker.cleanlinessTierOf(line).index;
     final verification = line.clientVerified
         ? 0
         : line.serverVerified
@@ -194,6 +198,7 @@ final class PlaybackLineController {
     final reserve = ranker.needsStartupReserve(line) ? 1 : 0;
     final latency = (line.latency?.inMilliseconds ?? 30000).clamp(0, 30000);
     return autoplayPenalty * 1000000 +
+        cleanliness * 100000 +
         verification * 5000 +
         immediate * 10000 +
         reserve * 5000 +

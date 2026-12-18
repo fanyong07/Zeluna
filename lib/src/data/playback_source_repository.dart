@@ -4,6 +4,7 @@ import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:http/http.dart' as http;
 
 import '../core/network/network_http_client.dart';
@@ -34,9 +35,10 @@ const _defaultProgressiveDiscoveryTimeSlice = Duration(seconds: 16);
 const _defaultProgressiveVerificationTimeSlice = Duration(seconds: 24);
 const _availableRuleCacheTtl = Duration(minutes: 3);
 const _unavailableRuleCacheTtl = Duration(seconds: 20);
-const _ruleHealthTtl = Duration(minutes: 30);
+const _ruleHealthTtl = Duration(days: 2);
 const _maxCachedRuleLookups = 256;
-const _maxRuleHealthEntries = 128;
+const _maxRuleHealthEntries = 256;
+const _ruleHealthSettingsKey = 'playback.ruleHealth';
 
 enum PlaybackLineLookupPhase { discovery, verification, complete }
 
@@ -330,6 +332,7 @@ class RulePlaybackSourceRepository
         _defaultProgressiveDiscoveryRuleTimeout,
     Duration progressiveVerificationRuleTimeout = _expandedRuleTimeout,
     String cacheNamespace = 'shared',
+    Box<dynamic>? settings,
   }) : assert(progressiveDiscoveryTimeSlice > Duration.zero),
        assert(progressiveVerificationTimeSlice > Duration.zero),
        assert(progressiveDiscoveryRuleTimeout > Duration.zero),
@@ -342,7 +345,9 @@ class RulePlaybackSourceRepository
        _progressiveVerificationTimeSlice = progressiveVerificationTimeSlice,
        _progressiveDiscoveryRuleTimeout = progressiveDiscoveryRuleTimeout,
        _progressiveVerificationRuleTimeout = progressiveVerificationRuleTimeout,
-       _cacheNamespace = cacheNamespace;
+       _cacheNamespace = cacheNamespace {
+    if (settings != null) loadRuleHealthFromSettings(settings);
+  }
 
   final RulePluginRepository _repository;
   final RulePluginState _ruleState;
@@ -363,6 +368,7 @@ class RulePlaybackSourceRepository
       LinkedHashMap<String, _RuleHealth>();
   static int _runtimeCacheGeneration = 0;
   static int _ruleForceRefreshGeneration = 0;
+  static Box<dynamic>? _ruleHealthSettings;
   final Expando<int> _preparedForceRefreshOperations = Expando<int>();
 
   static void clearRuntimeCaches() {
@@ -370,7 +376,84 @@ class RulePlaybackSourceRepository
     _ruleForceRefreshGeneration++;
     _ruleLookupCache.clear();
     _inFlightRuleLookups.clear();
+    // The durable Hive snapshot is kept. A newly created repository reloads it
+    // while tests and account switches get a clean in-memory cache.
     _ruleHealth.clear();
+  }
+
+  /// Restores bounded, anonymous rule health from the existing Hive settings
+  /// box. No playback URL, header or credential is persisted.
+  void loadRuleHealthFromSettings(Box<dynamic> settings) {
+    if (!settings.isOpen) return;
+    _ruleHealthSettings = settings;
+    // Reloading the same box must be idempotent. Clear the in-memory view so
+    // removed or malformed persisted entries cannot survive a later refresh.
+    _ruleHealth.clear();
+    final saved = settings.get(_ruleHealthSettingsKey);
+    if (saved is! Map) return;
+    final latestAllowed = DateTime.now().add(const Duration(days: 1));
+    for (final entry in saved.entries) {
+      final key = entry.key;
+      final value = entry.value;
+      if (key is! String || value is! Map) continue;
+      final failures = (_nonNegativeInt(value['consecutiveFailures']) ?? 0)
+          .clamp(0, 255)
+          .toInt();
+      DateTime? validDate(Object? raw) {
+        final date = _dateFromMs(raw);
+        return date == null || date.isAfter(latestAllowed) ? null : date;
+      }
+
+      final successAt = validDate(value['lastSuccessAtMs']);
+      final failureAt = validDate(value['lastFailureAtMs']);
+      final rawLatency = _nonNegativeInt(value['emaLatencyMs']);
+      final latencyMs = rawLatency != null && rawLatency >= 10
+          ? rawLatency.clamp(10, 30000).toInt()
+          : null;
+      if (successAt == null && failureAt == null && failures == 0) continue;
+      _ruleHealth[key] = _RuleHealth(
+        lastSuccessAt: successAt,
+        lastFailureAt: failureAt,
+        latency: latencyMs == null ? null : Duration(milliseconds: latencyMs),
+        consecutiveFailures: failures,
+      );
+    }
+    while (_ruleHealth.length > _maxRuleHealthEntries) {
+      _ruleHealth.remove(_ruleHealth.keys.first);
+    }
+  }
+
+  static int? _nonNegativeInt(Object? value) {
+    final parsed = value is num ? value.toInt() : int.tryParse('$value');
+    return parsed == null || parsed < 0 ? null : parsed;
+  }
+
+  static DateTime? _dateFromMs(Object? value) {
+    final parsed = _nonNegativeInt(value);
+    return parsed == null || parsed == 0
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(parsed);
+  }
+
+  void _persistRuleHealth() {
+    final settings = _ruleHealthSettings;
+    if (settings == null || !settings.isOpen) return;
+    final now = DateTime.now();
+    _ruleHealth.removeWhere((_, health) {
+      final latest = health.lastFailureAt ?? health.lastSuccessAt;
+      return latest != null && now.difference(latest) > _ruleHealthTtl;
+    });
+    final encoded = <String, Map<String, Object?>>{};
+    for (final entry in _ruleHealth.entries) {
+      final health = entry.value;
+      encoded[entry.key] = {
+        'consecutiveFailures': health.consecutiveFailures,
+        'lastSuccessAtMs': health.lastSuccessAt?.millisecondsSinceEpoch,
+        'lastFailureAtMs': health.lastFailureAt?.millisecondsSinceEpoch,
+        'emaLatencyMs': health.latency?.inMilliseconds,
+      };
+    }
+    unawaited(settings.put(_ruleHealthSettingsKey, encoded).onError((_, _) {}));
   }
 
   @override
@@ -482,13 +565,25 @@ class RulePlaybackSourceRepository
     final provider = providerId.trim();
     if (provider.isEmpty) return const [];
     final type = _contentTypeFor(subject);
+    final enabledRules = _repository.playbackRulesFor(_ruleState, type);
+    final requestedRule = enabledRules
+        .where((rule) => rule.id == provider)
+        .toList(growable: false);
+    // A remembered provider can be unavailable for hours after repeated
+    // failures. Let the caller's fallback branch handle a healthy sibling
+    // instead of probing this one rule in isolation again. If every enabled
+    // rule is cooling, _selectLookupRules deliberately keeps a single
+    // fallback candidate so users still get a result.
+    if (!forceRefresh &&
+        requestedRule.any(_isCooling) &&
+        enabledRules.any((rule) => rule.id != provider && !_isCooling(rule))) {
+      return const [];
+    }
     final rules = _selectLookupRules(
-      _repository
-          .playbackRulesFor(_ruleState, type)
-          .where((rule) => rule.id == provider)
-          .toList(growable: false),
+      requestedRule,
       expandAll: false,
       contentType: type,
+      forceRefresh: forceRefresh,
     );
     if (rules.isEmpty) return const [];
     final forceRefreshGeneration = _prepareForceRefresh(
@@ -535,6 +630,7 @@ class RulePlaybackSourceRepository
           .toList(growable: false),
       expandAll: false,
       contentType: type,
+      forceRefresh: forceRefresh,
     );
     if (rules.isEmpty) return const [];
     final forceRefreshGeneration = _prepareForceRefresh(
@@ -1149,7 +1245,16 @@ class RulePlaybackSourceRepository
           }
           return immutableLines;
         })
-        .catchError((Object _) => const <PlaybackLine>[])
+        .catchError((Object error) {
+          if (stopwatch.isRunning) stopwatch.stop();
+          if (cacheGeneration == _runtimeCacheGeneration &&
+              lookupRefreshGeneration == _ruleForceRefreshGeneration &&
+              !(cancellationToken?.isCancelled ?? false) &&
+              error is! TimeoutException) {
+            _rememberRuleHealth(rule, false, stopwatch.elapsed);
+          }
+          return const <PlaybackLine>[];
+        })
         .whenComplete(() {
           if (identical(_inFlightRuleLookups[inFlightKey], lookup)) {
             _inFlightRuleLookups.remove(inFlightKey);
@@ -1213,7 +1318,14 @@ class RulePlaybackSourceRepository
     _ruleHealth[key] = available
         ? _RuleHealth(
             lastSuccessAt: DateTime.now(),
-            latency: latency,
+            latency: previous?.latency == null
+                ? latency
+                : Duration(
+                    milliseconds:
+                        (previous!.latency!.inMilliseconds * 0.7 +
+                                latency.inMilliseconds * 0.3)
+                            .round(),
+                  ),
             consecutiveFailures: 0,
           )
         : _RuleHealth(
@@ -1225,6 +1337,7 @@ class RulePlaybackSourceRepository
     while (_ruleHealth.length > _maxRuleHealthEntries) {
       _ruleHealth.remove(_ruleHealth.keys.first);
     }
+    _persistRuleHealth();
   }
 
   List<RulePlugin> _selectLookupRules(
@@ -1232,15 +1345,19 @@ class RulePlaybackSourceRepository
     required bool expandAll,
     String? preferredProviderId,
     RuleContentType? contentType,
+    bool forceRefresh = false,
   }) {
     if (rules.isEmpty) return const [];
     final validRules = rules.where(_isValidLookupRule).toList();
+    final candidates = expandAll || forceRefresh
+        ? validRules
+        : _skipCoolingRules(validRules);
     final preferred = LocalRouteRanker.instance.preferredProvider(
       preferredProviderId,
     );
-    final penalties = _lookupPenalties(validRules);
+    final penalties = _lookupPenalties(candidates);
     final preferDedicatedAnime = contentType == RuleContentType.anime;
-    final sorted = [...validRules]
+    final sorted = [...candidates]
       ..sort((a, b) {
         final penalty = penalties[a]!.compareTo(penalties[b]!);
         if (penalty != 0) return penalty;
@@ -1259,8 +1376,13 @@ class RulePlaybackSourceRepository
             a,
           ).compareTo(_quickSearchRank(b));
           if (quickSearch != 0) return quickSearch;
-          final health = _ruleHealthRank(a).compareTo(_ruleHealthRank(b));
-          if (health != 0) return health;
+        }
+        // Expanded lookup still visits every rule, but a repeatedly failed
+        // source should remain behind a healthy sibling for deterministic
+        // progressive ordering and the legacy health-demotion contract.
+        final health = _ruleHealthRank(a).compareTo(_ruleHealthRank(b));
+        if (health != 0) return health;
+        if (!expandAll) {
           final latency = _knownLatency(a).compareTo(_knownLatency(b));
           if (latency != 0) return latency;
         }
@@ -1365,6 +1487,14 @@ class RulePlaybackSourceRepository
       }
     }
     return selected;
+  }
+
+  List<RulePlugin> _skipCoolingRules(List<RulePlugin> rules) {
+    if (rules.isEmpty) return rules;
+    final available = rules.where((rule) => !_isCooling(rule)).toList();
+    // Preserve a usable fallback when every source is cooling. This avoids an
+    // empty result while still keeping healthy sources first whenever present.
+    return available.isEmpty ? rules : available;
   }
 
   Iterable<RulePlugin> _managedAnimeAlternatives(
@@ -1553,6 +1683,22 @@ class RulePlaybackSourceRepository
     return 1;
   }
 
+  Duration _cooldownFor(int consecutiveFailures) {
+    if (consecutiveFailures >= 4) return const Duration(hours: 12);
+    if (consecutiveFailures >= 3) return const Duration(hours: 3);
+    if (consecutiveFailures >= 2) return const Duration(minutes: 30);
+    return Duration.zero;
+  }
+
+  bool _isCooling(RulePlugin rule) {
+    final health = _activeRuleHealth(rule);
+    final failureAt = health?.lastFailureAt;
+    if (health == null || failureAt == null) return false;
+    final cooldown = _cooldownFor(health.consecutiveFailures);
+    return cooldown > Duration.zero &&
+        DateTime.now().isBefore(failureAt.add(cooldown));
+  }
+
   int _knownLatency(RulePlugin rule) {
     return _activeRuleHealth(rule)?.latency?.inMilliseconds ?? 1 << 30;
   }
@@ -1591,9 +1737,11 @@ class RulePlaybackSourceRepository
   }
 
   String _ruleHealthKey(RulePlugin rule) {
-    return '$_cacheNamespace|${_ruleConfigDigest(rule)}|'
+    final raw =
+        '$_cacheNamespace|${_ruleConfigDigest(rule)}|'
         '${rule.contentType.name}|${rule.id}|${rule.version}|'
         '${rule.updatedAt.microsecondsSinceEpoch}';
+    return sha256.convert(utf8.encode(raw)).toString();
   }
 
   String _successfulRuleLookupCacheKey(

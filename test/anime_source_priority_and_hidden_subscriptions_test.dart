@@ -209,7 +209,7 @@ void main() {
         title: 'iKun资源',
         quality: '1080P',
         format: 'HLS',
-        url: 'https://vip.lzcdn.test/ep1.m3u8',
+        url: 'https://ikun.cdn.test/ep1.m3u8',
         available: true,
         serverVerified: true,
         latency: Duration(milliseconds: 180),

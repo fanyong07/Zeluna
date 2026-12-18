@@ -7,6 +7,34 @@ import 'csp_rule_support.dart';
 import 'rule_models.dart';
 import 'rule_security.dart';
 
+/// Returns whether a provider is an adult/specialty feed that must not be
+/// included in the general catalogue or backend playback response.
+bool isSpecialtyAdultProvider(
+  String providerId,
+  String providerName,
+  String sourceName,
+  String? url,
+) {
+  final value = [
+    providerId,
+    providerName,
+    sourceName,
+    url ?? '',
+  ].join(' ').trim().toLowerCase();
+  if (value.isEmpty) return false;
+  return RegExp(
+        r'(^|[^a-z0-9])hanime1(?:[_-]?(?:1080p|720p))?',
+      ).hasMatch(value) ||
+      value.contains('hanimeone') ||
+      value.contains('hembed.com') ||
+      value.contains('里番') ||
+      value.contains('裏番') ||
+      value.contains('成人') ||
+      value.contains('伦理') ||
+      value.contains('倫理') ||
+      value.contains('福利');
+}
+
 class RulePluginRepository {
   const RulePluginRepository({this.extraRules = const []});
 
@@ -86,10 +114,12 @@ class RulePluginRepository {
   // there. Leave explicitly installed user repositories and settings intact.
   static bool _specialtyManagedFeed(RulePlugin rule) {
     if (!rule.managedInternal) return false;
-    final name = rule.name.trim().toLowerCase();
-    return name.contains('里番') ||
-        name.contains('裏番') ||
-        RegExp(r'^hanime1(?:\b|\d|one)').hasMatch(name);
+    return isSpecialtyAdultProvider(
+      rule.id,
+      rule.name,
+      rule.name,
+      rule.baseUrl,
+    );
   }
 
   RulePluginState defaultState() {

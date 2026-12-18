@@ -44,6 +44,24 @@ void main() {
     expect(controller.preferredPlayableLine([slow, fast]), same(fast));
   });
 
+  test('tier zero clean providers outrank faster generic collection feeds', () {
+    final controller = PlaybackLineController();
+    addTearDown(controller.dispose);
+    final generic = _line(
+      'generic',
+      'tvbox',
+      url: 'https://collector.example/generic.m3u8',
+      latencyMs: 20,
+    );
+    final clean = _line(
+      'clean',
+      'zakoway',
+      url: 'https://zakoway.example/clean.m3u8',
+      latencyMs: 900,
+    );
+    expect(controller.preferredPlayableLine([generic, clean]), same(clean));
+  });
+
   test('caption mirrors stay manual even after a fresh search', () {
     final controller = PlaybackLineController();
     addTearDown(controller.dispose);
