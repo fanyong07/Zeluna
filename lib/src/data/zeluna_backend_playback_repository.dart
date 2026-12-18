@@ -167,6 +167,10 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
         subjectContentTypeOf(subject) != SubjectContentType.movie;
     final query = {
       if (hasRelative) 'season_episode': '$relative',
+      if (subjectContentTypeOf(subject) != SubjectContentType.movie &&
+          episode.seasonNumber != null &&
+          episode.seasonNumber! > 0)
+        'season_number': '${episode.seasonNumber}',
       'episode': '${episode.number}',
       'title': subject.title,
       'original_title': subject.originalTitle,

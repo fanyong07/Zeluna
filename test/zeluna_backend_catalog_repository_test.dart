@@ -247,6 +247,79 @@ void main() {
     ]);
   });
 
+  test(
+    'Bangumi source episode id keeps detail and metadata episode identity aligned',
+    () async {
+      final client = MockClient((request) async {
+        return _jsonResponse({
+          'stable_id': 'bangumi:316247',
+          'title': 'Re:Zero part two',
+          'genres': const [],
+          'total_episodes': 50,
+          'episodes': [
+            {
+              'number': 39,
+              'source_episode_id': '994750',
+              'season_episode_number': 1,
+              'title': 'Part episode 1',
+            },
+          ],
+          'detail_complete': false,
+        });
+      });
+      addTearDown(client.close);
+      final repository = ZelunaBackendCatalogRepository(
+        baseUrl: 'https://backend.example',
+        client: client,
+      );
+      final detail = await repository.detail(_bangumiSubject());
+      expect(detail, isNotNull);
+      expect(
+        detail!.episodes.single.stableKey,
+        'bangumi:316247:episode:994750',
+      );
+      expect(detail.episodes.single.id, 994750);
+    },
+  );
+
+  test(
+    'complete local Bangumi split part exposes local total while preserving source numbers',
+    () async {
+      final client = MockClient((request) async {
+        return _jsonResponse({
+          'stable_id': 'bangumi:316247',
+          'title': 'Re:Zero part two',
+          'genres': const [],
+          'total_episodes': 50,
+          'episodes': [
+            for (var index = 1; index <= 12; index++)
+              {
+                'number': index + 38,
+                'source_episode_id': '${994749 + index}',
+                'season_episode_number': index,
+                'title': 'Part episode $index',
+              },
+          ],
+          'detail_complete': false,
+        });
+      });
+      addTearDown(client.close);
+      final repository = ZelunaBackendCatalogRepository(
+        baseUrl: 'https://backend.example',
+        client: client,
+      );
+      final detail = await repository.detail(_bangumiSubject());
+      expect(detail, isNotNull);
+      expect(detail!.subject.totalEpisodes, 12);
+      expect(detail.episodes.map((episode) => episode.number), [
+        for (var index = 39; index <= 50; index++) index,
+      ]);
+      expect(detail.episodes.map((episode) => episode.displayNumber), [
+        for (var index = 1; index <= 12; index++) index,
+      ]);
+    },
+  );
+
   test('完整后台详情会补齐简介分类和占位集数', () async {
     final client = MockClient((request) async {
       expect(request.url.path, '/api/v3/catalog/subject/bangumi:590786');

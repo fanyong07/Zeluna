@@ -107,9 +107,7 @@ void main() {
         tester.getTopLeft(find.byType(PosterCard).first).dy,
         lessThan(460),
       );
-      expect(find.text('日语'), findsNothing);
-      await tester.tap(find.text('更多筛选'));
-      await tester.pumpAndSettle();
+      expect(find.text('更多筛选'), findsNothing);
       expect(find.text('日语'), findsOneWidget);
       await tester.tap(find.widgetWithText(FilterChip, '日语'));
       await tester.pumpAndSettle();

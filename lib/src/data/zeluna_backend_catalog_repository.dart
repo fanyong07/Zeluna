@@ -155,16 +155,21 @@ class ZelunaBackendCatalogRepository {
         final effectiveSeasonEpisodeNumber = isMovie
             ? null
             : seasonEpisodeNumber;
-        final episodeKey = _stableEpisodeKey(
-          detailed,
-          effectiveNumber,
-          seasonNumber: effectiveSeasonNumber,
-          seasonEpisodeNumber: effectiveSeasonEpisodeNumber,
-        );
+        final sourceEpisodeId = _positiveInt(item['source_episode_id']);
+        final hasBangumiEpisodeId =
+            detailed.source == 'bangumi' && sourceEpisodeId != null;
+        final episodeKey = hasBangumiEpisodeId
+            ? 'bangumi:${detailed.id}:episode:$sourceEpisodeId'
+            : _stableEpisodeKey(
+                detailed,
+                effectiveNumber,
+                seasonNumber: effectiveSeasonNumber,
+                seasonEpisodeNumber: effectiveSeasonEpisodeNumber,
+              );
         if (!seenEpisodeKeys.add(episodeKey)) continue;
         episodes.add(
           AnimeEpisode(
-            id: stableInt63(episodeKey),
+            id: hasBangumiEpisodeId ? sourceEpisodeId : stableInt63(episodeKey),
             subjectId: detailed.id,
             number: effectiveNumber,
             stableKey: episodeKey,
@@ -205,15 +210,22 @@ class ZelunaBackendCatalogRepository {
     // episodes 39 and 40. Its largest observed number is not a total count.
     // Trust the provider's declared total for partial data and infer from the
     // rows only after the backend explicitly marks the detail complete.
+    final splitPartTotal = _splitPartEpisodeTotal(
+      detailed,
+      episodes,
+      declaredTotal: declaredTotal,
+      detailComplete: detailComplete,
+    );
     final totalEpisodes = isMovie
         ? 1
-        : declaredTotal > 0
-        ? (detailComplete && observedTotal > declaredTotal
-              ? observedTotal
-              : declaredTotal)
-        : detailComplete
-        ? observedTotal
-        : 0;
+        : splitPartTotal ??
+              (declaredTotal > 0
+                  ? (detailComplete && observedTotal > declaredTotal
+                        ? observedTotal
+                        : declaredTotal)
+                  : detailComplete
+                  ? observedTotal
+                  : 0);
     return AnimeDetailBundle(
       subject: detailed.copyWith(totalEpisodes: totalEpisodes),
       episodes: List.unmodifiable(
@@ -446,6 +458,39 @@ String? stableSubjectId(AnimeSubject subject) {
     return ('tmdb:${parts[1] == 'tv' ? 'series' : 'movie'}:$id', id);
   }
   return null;
+}
+
+int? _splitPartEpisodeTotal(
+  AnimeSubject subject,
+  List<AnimeEpisode> episodes, {
+  required int declaredTotal,
+  required bool detailComplete,
+}) {
+  if (detailComplete || subject.source != 'bangumi' || declaredTotal <= 0) {
+    return null;
+  }
+  final localNumbers = episodes
+      .map((episode) => episode.seasonEpisodeNumber)
+      .whereType<int>()
+      .where((number) => number > 0)
+      .toSet();
+  if (localNumbers.isEmpty || localNumbers.length != episodes.length) {
+    return null;
+  }
+  final sourceNumbers = episodes.map((episode) => episode.number).toList();
+  final minSourceNumber = sourceNumbers.reduce((a, b) => a < b ? a : b);
+  final maxLocal = localNumbers.reduce((a, b) => a > b ? a : b);
+  if (maxLocal <= 0 ||
+      localNumbers.length != maxLocal ||
+      !localNumbers.contains(1) ||
+      declaredTotal <= maxLocal ||
+      minSourceNumber <= maxLocal) {
+    return null;
+  }
+  for (var number = 1; number <= maxLocal; number++) {
+    if (!localNumbers.contains(number)) return null;
+  }
+  return maxLocal;
 }
 
 int _stableEpisodeId(AnimeSubject subject, int number) {

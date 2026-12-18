@@ -100,6 +100,10 @@ AnimeSubject _publicSubjectMetadata(
     SubjectContentType.series => '剧集',
     SubjectContentType.movie => '电影',
   };
+  final publicPlatform = _publicPlatformLabel(
+    subject.platform,
+    fallback: platformFallback,
+  );
   return AnimeSubject(
     id: subject.id,
     title: subject.title,
@@ -110,10 +114,11 @@ AnimeSubject _publicSubjectMetadata(
     coverUrl: subject.coverUrl,
     bannerUrl: subject.bannerUrl,
     date: subject.date,
-    platform: _publicPlatformLabel(
-      subject.platform,
-      fallback: platformFallback,
-    ),
+    platform:
+        contentType == SubjectContentType.movie &&
+            publicPlatform.trim().toUpperCase() == 'TV'
+        ? '电影'
+        : publicPlatform,
     language: subject.language,
     region: _publicMetadataValue(subject.region),
     status: _publicStatusLabel(subject.status),
@@ -205,6 +210,7 @@ String _publicStatusLabel(String raw) {
     'cancelled': '已取消',
     'canceled': '已取消',
     'hiatus': '休止中',
+    'released': '已上映',
   };
   return labels[normalized] ?? _publicMetadataValue(raw);
 }
@@ -234,6 +240,8 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
   Widget build(BuildContext context) {
     return AsyncAnimeGate(
       builder: (context, state) {
+        final desktop =
+            MediaQuery.sizeOf(context).width >= AppBreakpoints.desktop;
         return AppChrome(
           active: _chromeDestination,
           searchController: _searchController,
@@ -243,22 +251,26 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
               builder: (context) => DetailPage(subject: subject),
             ),
           ),
-          trailing: AppIconButton(
-            icon: Icons.calendar_month_outlined,
-            tooltip: '新番时间表',
-            size: 40,
-            onPressed: () => context.push('/schedule'),
-          ),
+          trailing: desktop
+              ? null
+              : AppIconButton(
+                  icon: Icons.calendar_month_outlined,
+                  tooltip: '新番时间表',
+                  size: 40,
+                  onPressed: () => context.push('/schedule'),
+                ),
           compactAction: AppIconButton(
             icon: Icons.calendar_month_outlined,
             tooltip: '新番时间表',
             size: 40,
             onPressed: () => context.push('/schedule'),
           ),
-          bottomPlayer: _MiniNowPlaying(
-            subject: state.homeFeed.hero,
-            progress: _historyPlaybackProgress(state.history),
-          ),
+          bottomPlayer: state.history.isEmpty
+              ? null
+              : _MiniNowPlaying(
+                  subject: state.history.first.subject,
+                  progress: _historyPlaybackProgress(state.history),
+                ),
           child: _body(
             state.homeFeed,
             history: state.history,
@@ -619,10 +631,12 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
             tooltip: '刷新列表',
             onPressed: _reloadSubjects,
           ),
-          bottomPlayer: _MiniNowPlaying(
-            subject: state.homeFeed.hero,
-            progress: _historyPlaybackProgress(state.history),
-          ),
+          bottomPlayer: state.history.isEmpty
+              ? null
+              : _MiniNowPlaying(
+                  subject: state.history.first.subject,
+                  progress: _historyPlaybackProgress(state.history),
+                ),
           child: FutureBuilder<List<AnimeSubject>>(
             future: _subjectsFuture ??= _loadSubjects(ref),
             builder: (context, snapshot) {
@@ -1308,32 +1322,33 @@ class _InlineFilterPanel extends StatelessWidget {
     ];
     return Column(
       children: [
-        rows.first,
-        Theme(
-          data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
-          child: ExpansionTile(
-            key: ValueKey(
-              compact ? 'mobileMetadataFilters' : 'desktopMetadataFilters',
+        if (compact) ...[
+          rows.first,
+          Theme(
+            data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+            child: ExpansionTile(
+              key: const ValueKey('mobileMetadataFilters'),
+              dense: true,
+              visualDensity: VisualDensity.compact,
+              tilePadding: EdgeInsets.zero,
+              childrenPadding: const EdgeInsets.only(bottom: 6),
+              title: Text(
+                '更多筛选',
+                style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              subtitle:
+                  language == '全部' &&
+                      year == '全部' &&
+                      playbackFilter == _PlaybackFilter.all
+                  ? null
+                  : Text('$language · $year · ${playbackFilter.label}'),
+              children: rows.skip(1).toList(growable: false),
             ),
-            dense: true,
-            visualDensity: VisualDensity.compact,
-            tilePadding: EdgeInsets.zero,
-            childrenPadding: const EdgeInsets.only(bottom: 6),
-            title: Text(
-              '更多筛选',
-              style: Theme.of(
-                context,
-              ).textTheme.labelLarge?.copyWith(color: scheme.onSurfaceVariant),
-            ),
-            subtitle:
-                language == '全部' &&
-                    year == '全部' &&
-                    playbackFilter == _PlaybackFilter.all
-                ? null
-                : Text('$language · $year · ${playbackFilter.label}'),
-            children: rows.skip(1).toList(growable: false),
           ),
-        ),
+        ] else
+          ...rows,
         Divider(
           height: 1,
           thickness: 0.75,
@@ -1366,6 +1381,7 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
   late final TabController _tabController;
   late Future<Map<int, List<AnimeSubject>>> _scheduleFuture;
   Future<Map<int, List<AnimeSubject>>>? _inFlightSchedule;
+  final _searchController = TextEditingController();
 
   @override
   void initState() {
@@ -1413,15 +1429,34 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
   @override
   void dispose() {
     _tabController.dispose();
+    _searchController.dispose();
     super.dispose();
+  }
+
+  void _openSearch(String keyword) {
+    final query = keyword.trim();
+    if (query.isEmpty) return;
+    Navigator.of(
+      context,
+    ).push(MaterialPageRoute(builder: (context) => SearchPage(keyword: query)));
   }
 
   @override
   Widget build(BuildContext context) {
+    final desktop = MediaQuery.sizeOf(context).width >= AppBreakpoints.desktop;
     return AppChrome(
       active: ChromeDestination.schedule,
       title: '新番时间表',
-      showSearch: false,
+      showSearch: desktop,
+      searchController: desktop ? _searchController : null,
+      onSearch: desktop ? _openSearch : null,
+      onOpenSuggestion: desktop
+          ? (subject) => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (context) => DetailPage(subject: subject),
+              ),
+            )
+          : null,
       trailing: AppIconButton(
         icon: Icons.refresh_rounded,
         tooltip: '刷新时间表',
@@ -1432,7 +1467,7 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
         tooltip: '刷新时间表',
         onPressed: _reloadSchedule,
       ),
-      onBack: () => safeNavigateBack(context),
+      onBack: desktop ? null : () => safeNavigateBack(context),
       rightRail: AsyncAnimeGate(
         builder: (context, state) => _ScheduleRightRail(state: state),
       ),
@@ -2033,6 +2068,17 @@ class _DetailPageState extends ConsumerState<DetailPage> {
               staff: const [],
               recommendations: const [],
             );
+        final showCharacters = bundle.characters.isNotEmpty;
+        final showStaff = bundle.staff.isNotEmpty;
+        final showRecommendations = bundle.recommendations.isNotEmpty;
+        final showEpisodes =
+            subjectContentTypeOf(bundle.subject) != SubjectContentType.movie ||
+            bundle.episodes.length > 1;
+        final detailTabCount =
+            (showEpisodes ? 2 : 1) +
+            (showCharacters ? 1 : 0) +
+            (showStaff ? 1 : 0) +
+            (showRecommendations ? 1 : 0);
         final following = selected.following;
         final collected = selected.collected;
         final historyEntry = selected.history;
@@ -2086,16 +2132,18 @@ class _DetailPageState extends ConsumerState<DetailPage> {
         }
 
         return DefaultTabController(
-          length: 5,
+          length: detailTabCount,
           child: AppChrome(
             active: _activeForSubject(bundle.subject),
             showSearch: false,
             title: bundle.subject.title,
             onBack: () => safeNavigateBack(context),
-            bottomPlayer: _MiniNowPlaying(
-              subject: bundle.subject,
-              progress: historyEntry?.playbackProgress,
-            ),
+            bottomPlayer: historyEntry == null
+                ? null
+                : _MiniNowPlaying(
+                    subject: historyEntry.subject,
+                    progress: historyEntry.playbackProgress,
+                  ),
             child: NestedScrollView(
               key: const ValueKey('detailUnifiedScroll'),
               headerSliverBuilder: (context, innerBoxIsScrolled) => [
@@ -2164,7 +2212,13 @@ class _DetailPageState extends ConsumerState<DetailPage> {
                 ),
                 SliverPersistentHeader(
                   pinned: true,
-                  delegate: _DetailTabsHeaderDelegate(compact: compact),
+                  delegate: _DetailTabsHeaderDelegate(
+                    compact: compact,
+                    showCharacters: showCharacters,
+                    showStaff: showStaff,
+                    showRecommendations: showRecommendations,
+                    showEpisodes: showEpisodes,
+                  ),
                 ),
               ],
               body: Padding(
@@ -2179,24 +2233,27 @@ class _DetailPageState extends ConsumerState<DetailPage> {
                     : TabBarView(
                         children: [
                           _DetailInfo(bundle: bundle),
-                          _EpisodeGrid(
-                            bundle: bundle,
-                            onPlay: play,
-                            onBatch: canBatch ? batchDownload : null,
-                          ),
-                          _CharacterGrid(items: bundle.characters),
-                          _StaffGrid(items: bundle.staff),
-                          _RecommendationGrid(
-                            items: bundle.recommendations,
-                            onOpen: (item) {
-                              Navigator.of(context).pushReplacement(
-                                MaterialPageRoute(
-                                  builder: (context) =>
-                                      DetailPage(subject: item.subject),
-                                ),
-                              );
-                            },
-                          ),
+                          if (showEpisodes)
+                            _EpisodeGrid(
+                              bundle: bundle,
+                              onPlay: play,
+                              onBatch: canBatch ? batchDownload : null,
+                            ),
+                          if (showCharacters)
+                            _CharacterGrid(items: bundle.characters),
+                          if (showStaff) _StaffGrid(items: bundle.staff),
+                          if (showRecommendations)
+                            _RecommendationGrid(
+                              items: bundle.recommendations,
+                              onOpen: (item) {
+                                Navigator.of(context).pushReplacement(
+                                  MaterialPageRoute(
+                                    builder: (context) =>
+                                        DetailPage(subject: item.subject),
+                                  ),
+                                );
+                              },
+                            ),
                         ],
                       ),
               ),
@@ -2233,6 +2290,7 @@ class _HomeCategoryBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final desktop = MediaQuery.sizeOf(context).width >= AppBreakpoints.desktop;
     return SizedBox(
       height: 36,
       child: ListView(
@@ -2247,13 +2305,14 @@ class _HomeCategoryBar extends StatelessWidget {
                 onTap: () => onChanged(tab),
               ),
             ),
-          _CategoryChip(
-            label: '新番时间表',
-            icon: Icons.calendar_today_rounded,
-            selected: false,
-            subtleColor: scheme.surfaceContainerLow,
-            onTap: onSchedule,
-          ),
+          if (!desktop)
+            _CategoryChip(
+              label: '新番时间表',
+              icon: Icons.calendar_today_rounded,
+              selected: false,
+              subtleColor: scheme.surfaceContainerLow,
+              onTap: onSchedule,
+            ),
         ],
       ),
     );
@@ -3261,10 +3320,12 @@ class _HeroBannerSlide extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final display = _publicSubjectMetadata(context, subject);
+    final contentType = subjectContentTypeOf(subject);
+    final isMovie = contentType == SubjectContentType.movie;
     final metadata = [
       subject.year,
       if (display.region.isNotEmpty) display.region,
-      if (subject.totalEpisodes > 0) '全${subject.totalEpisodes}集',
+      if (!isMovie && subject.totalEpisodes > 0) '全${subject.totalEpisodes}集',
     ].join(' · ');
     final hasRating = shouldShowPosterRating(
       score: subject.ratingScore,
@@ -3622,10 +3683,12 @@ class _DetailHero extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final display = _publicSubjectMetadata(context, subject);
+    final contentType = subjectContentTypeOf(subject);
+    final isMovie = contentType == SubjectContentType.movie;
     final metadata = [
       subject.year,
       if (display.region.isNotEmpty) display.region,
-      if (subject.totalEpisodes > 0) '全${subject.totalEpisodes}集',
+      if (!isMovie && subject.totalEpisodes > 0) '全${subject.totalEpisodes}集',
     ].join(' · ');
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -3682,7 +3745,15 @@ class _DetailHero extends StatelessWidget {
         final secondary = <Widget>[
           secondaryAction(
             following ? Icons.check_rounded : Icons.add_rounded,
-            following ? '已追番' : '追番',
+            following
+                ? (isMovie
+                      ? '已想看'
+                      : '已${contentType == SubjectContentType.series ? '追剧' : '追番'}')
+                : (isMovie
+                      ? '想看'
+                      : contentType == SubjectContentType.series
+                      ? '追剧'
+                      : '追番'),
             onFollowing,
             active: following,
           ),
@@ -3909,7 +3980,17 @@ class _DetailHero extends StatelessWidget {
 }
 
 class _DetailTabs extends StatelessWidget {
-  const _DetailTabs();
+  const _DetailTabs({
+    required this.showEpisodes,
+    required this.showCharacters,
+    required this.showStaff,
+    required this.showRecommendations,
+  });
+
+  final bool showEpisodes;
+  final bool showCharacters;
+  final bool showStaff;
+  final bool showRecommendations;
 
   @override
   Widget build(BuildContext context) {
@@ -3938,19 +4019,29 @@ class _DetailTabs extends StatelessWidget {
       labelPadding: EdgeInsets.symmetric(horizontal: compact ? 14 : 18),
       tabs: [
         Tab(height: compact ? 44 : 52, text: '简介'),
-        Tab(height: compact ? 44 : 52, text: '选集'),
-        Tab(height: compact ? 44 : 52, text: '角色'),
-        Tab(height: compact ? 44 : 52, text: '职员'),
-        Tab(height: compact ? 44 : 52, text: '推荐'),
+        if (showEpisodes) Tab(height: compact ? 44 : 52, text: '选集'),
+        if (showCharacters) Tab(height: compact ? 44 : 52, text: '角色'),
+        if (showStaff) Tab(height: compact ? 44 : 52, text: '职员'),
+        if (showRecommendations) Tab(height: compact ? 44 : 52, text: '推荐'),
       ],
     );
   }
 }
 
 class _DetailTabsHeaderDelegate extends SliverPersistentHeaderDelegate {
-  const _DetailTabsHeaderDelegate({required this.compact});
+  const _DetailTabsHeaderDelegate({
+    required this.compact,
+    required this.showEpisodes,
+    required this.showCharacters,
+    required this.showStaff,
+    required this.showRecommendations,
+  });
 
   final bool compact;
+  final bool showEpisodes;
+  final bool showCharacters;
+  final bool showStaff;
+  final bool showRecommendations;
 
   /// Text-only row; no icon stack, no card chrome.
   double get _extent => compact ? 48.0 : 56.0;
@@ -3972,9 +4063,14 @@ class _DetailTabsHeaderDelegate extends SliverPersistentHeaderDelegate {
       color: scheme.surfaceContainerLowest,
       child: Padding(
         padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 16),
-        child: const Align(
+        child: Align(
           alignment: Alignment.bottomLeft,
-          child: _DetailTabs(),
+          child: _DetailTabs(
+            showEpisodes: showEpisodes,
+            showCharacters: showCharacters,
+            showStaff: showStaff,
+            showRecommendations: showRecommendations,
+          ),
         ),
       ),
     );
@@ -3982,7 +4078,11 @@ class _DetailTabsHeaderDelegate extends SliverPersistentHeaderDelegate {
 
   @override
   bool shouldRebuild(covariant _DetailTabsHeaderDelegate oldDelegate) {
-    return oldDelegate.compact != compact;
+    return oldDelegate.compact != compact ||
+        oldDelegate.showEpisodes != showEpisodes ||
+        oldDelegate.showCharacters != showCharacters ||
+        oldDelegate.showStaff != showStaff ||
+        oldDelegate.showRecommendations != showRecommendations;
   }
 }
 

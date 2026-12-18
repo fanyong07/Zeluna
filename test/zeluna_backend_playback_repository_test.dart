@@ -184,9 +184,11 @@ void main() {
             calls.add(query['episode']!);
             if (calls.length == 1) {
               expect(query['season_episode'], '2');
+              expect(query['season_number'], '2');
               return _jsonResponse([miss, placeholder]);
             }
             expect(query.containsKey('season_episode'), isFalse);
+            expect(query['season_number'], '2');
             return _jsonResponse([
               feature,
               {

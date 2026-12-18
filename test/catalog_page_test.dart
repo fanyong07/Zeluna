@@ -154,8 +154,7 @@ void main() {
           );
       addTearDown(() => _QueryTrackingController.loader = null);
       await _mountQueryHub(tester);
-      await tester.tap(find.text('更多筛选'));
-      await tester.pumpAndSettle();
+      expect(find.text('更多筛选'), findsNothing);
       await tester.tap(find.widgetWithText(FilterChip, '2026年'));
       await tester.pumpAndSettle();
       expect(_QueryTrackingController.requests.last.$1.year, 2026);
@@ -887,7 +886,9 @@ void main() {
     );
     await tester.pump();
 
-    await tester.tap(find.byTooltip('新番时间表'));
+    expect(find.byTooltip('新番时间表'), findsNothing);
+    expect(find.text('新番时间表'), findsOneWidget);
+    await tester.tap(find.text('新番时间表'));
     await tester.pumpAndSettle();
 
     expect(find.text('新番时间表'), findsWidgets);
@@ -965,7 +966,7 @@ void main() {
     );
     await tester.pump();
 
-    await tester.tap(find.byTooltip('新番时间表'));
+    await tester.tap(find.text('新番时间表'));
     await tester.pumpAndSettle();
     final strip = find.byWidgetPredicate(
       (widget) =>
@@ -1075,8 +1076,7 @@ void main() {
     await tester.tap(find.text('美剧').last);
     await tester.pumpAndSettle();
     expect(find.text('本地化美剧'), findsWidgets);
-    await tester.tap(find.text('更多筛选'));
-    await tester.pumpAndSettle();
+    expect(find.text('更多筛选'), findsNothing);
     await tester.tap(find.text('英语').last);
     await tester.pumpAndSettle();
     expect(find.text('本地化美剧'), findsWidgets);
@@ -1090,8 +1090,7 @@ void main() {
     expect(find.text('剧场版测试片'), findsNothing);
     expect(find.text('公版测试短片'), findsWidgets);
     expect(find.text('本地化电影'), findsWidgets);
-    await tester.tap(find.text('更多筛选'));
-    await tester.pumpAndSettle();
+    expect(find.text('更多筛选'), findsNothing);
     expect(find.text('可播放'), findsWidgets);
     expect(find.text('规则查源'), findsNothing);
     expect(find.text('2013年'), findsOneWidget);
@@ -1135,8 +1134,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('更多筛选'));
-      await tester.pumpAndSettle();
+      expect(find.text('更多筛选'), findsNothing);
       await tester.tap(find.widgetWithText(FilterChip, '可播放'));
       await tester.pumpAndSettle();
 
