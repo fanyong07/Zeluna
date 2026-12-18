@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import '../accounts/account_controller.dart';
 import '../accounts/local_account_repository.dart';
 import '../core/identity/stable_identity.dart';
+import '../core/network/network_http_client.dart';
 import '../rules/bundled_community_subscriptions.dart';
 import '../rules/rule_importer.dart';
 import '../rules/rule_models.dart';
@@ -69,6 +70,48 @@ final class RuleRepositoryRefreshResult {
   bool get hasRemoteRepositories => repositoryCount > 0;
 }
 
+enum RuleHealthStatus { healthy, slow, unreachable }
+
+final class RuleHealthProbeResult {
+  const RuleHealthProbeResult({
+    required this.ruleId,
+    required this.ruleName,
+    required this.status,
+    this.latencyMs,
+    this.statusCode,
+    this.error,
+    this.probeGeneration,
+    this.accountId,
+    this.contextVersion,
+  });
+
+  final String ruleId;
+  final String ruleName;
+  final RuleHealthStatus status;
+  final int? latencyMs;
+  final int? statusCode;
+  final String? error;
+  final int? probeGeneration;
+  final String? accountId;
+  final int? contextVersion;
+
+  bool get isHealthy => status == RuleHealthStatus.healthy;
+  bool get shouldDisable => status == RuleHealthStatus.unreachable;
+
+  String get label {
+    if (latencyMs != null && status == RuleHealthStatus.healthy) {
+      return '${latencyMs}ms 正常';
+    }
+    if (latencyMs != null && status == RuleHealthStatus.slow) {
+      return '${latencyMs}ms 慢速';
+    }
+    return '不可达';
+  }
+}
+
+typedef RuleHealthProbe =
+    Future<RuleHealthProbeResult> Function(RulePlugin rule, Duration timeout);
+
 /// Owns account-scoped rule inventory, permissions, source-catalog state,
 /// ordered persistence, repository imports, and guarded source hydration.
 ///
@@ -85,6 +128,7 @@ final class SourceController {
     BundledCommunitySubscriptionRepository? communitySubscriptions,
     String? Function()? resolveBootstrapEndpoint,
     http.Client Function()? bootstrapHttpClient,
+    RuleHealthProbe? ruleHealthProbe,
     DateTime Function()? now,
   }) : _storage = storage,
        _catalogRepository = catalogRepository,
@@ -94,6 +138,7 @@ final class SourceController {
        _communitySubscriptions = communitySubscriptions,
        _resolveBootstrapEndpoint = resolveBootstrapEndpoint,
        _bootstrapHttpClient = bootstrapHttpClient,
+       _ruleHealthProbe = ruleHealthProbe ?? _defaultRuleHealthProbe,
        _now = now ?? DateTime.now;
 
   final SourceStorage _storage;
@@ -104,6 +149,7 @@ final class SourceController {
   final BundledCommunitySubscriptionRepository? _communitySubscriptions;
   final String? Function()? _resolveBootstrapEndpoint;
   final http.Client Function()? _bootstrapHttpClient;
+  final RuleHealthProbe _ruleHealthProbe;
   final DateTime Function() _now;
   static const _subscriptionRefreshInterval = Duration(hours: 6);
 
@@ -115,13 +161,168 @@ final class SourceController {
   var _hydrationVersion = 0;
   Future<void> _mutationQueue = Future<void>.value();
   Timer? _subscriptionRefreshTimer;
+  final Map<String, RuleHealthProbeResult> _lastRuleHealth =
+      <String, RuleHealthProbeResult>{};
+  int _ruleHealthProbeGeneration = 0;
 
   SourceSnapshot get snapshot => _snapshot;
   String? get accountId => _accountId;
   int get contextVersion => _contextVersion;
   bool get isLoaded => _loaded;
+  Map<String, RuleHealthProbeResult> get lastRuleHealth =>
+      Map.unmodifiable(_lastRuleHealth);
 
   Future<void> settleWrites() => _mutationQueue;
+
+  /// Probes enabled, natively executable rules with a small bounded pool.
+  /// Results are kept in memory for the management page and never include
+  /// credentials or playback URLs.
+  Future<List<RuleHealthProbeResult>> probeEnabledRulePlugins({
+    Duration timeout = const Duration(seconds: 5),
+    int concurrency = 6,
+  }) async {
+    final generation = ++_ruleHealthProbeGeneration;
+    final probeAccountId = _accountId;
+    final probeContextVersion = _contextVersion;
+    final probeScopeVersion = _loadVersion;
+    final current = _snapshot.rulePlugins;
+    final repository = repositoryFor(current);
+    final visibleRules = visibleUserRules(
+      repository.installedRules(current),
+      repositories: current.repositories,
+    );
+    final rules = visibleRules
+        .where(
+          (rule) =>
+              current.isEnabled(rule.id) &&
+              rule.searchable &&
+              rule.canResolveNatively &&
+              !isSpecialtyAdultProvider(
+                rule.id,
+                rule.name,
+                rule.name,
+                rule.baseUrl,
+              ),
+        )
+        .toList(growable: false);
+    if (rules.isEmpty) {
+      _lastRuleHealth.clear();
+      return const <RuleHealthProbeResult>[];
+    }
+    final results = List<RuleHealthProbeResult?>.filled(rules.length, null);
+    var next = 0;
+    Future<void> worker() async {
+      while (true) {
+        if (generation != _ruleHealthProbeGeneration) return;
+        final index = next++;
+        if (index >= rules.length) return;
+        RuleHealthProbeResult result;
+        try {
+          result = await _ruleHealthProbe(rules[index], timeout);
+        } catch (error) {
+          result = RuleHealthProbeResult(
+            ruleId: rules[index].id,
+            ruleName: rules[index].name,
+            status: RuleHealthStatus.unreachable,
+            error: error.toString(),
+          );
+        }
+        results[index] = result;
+      }
+    }
+
+    final workerCount = concurrency < 1
+        ? 1
+        : (concurrency > rules.length ? rules.length : concurrency);
+    await Future.wait(
+      List<Future<void>>.generate(workerCount, (_) => worker()),
+    );
+    if (generation != _ruleHealthProbeGeneration ||
+        probeScopeVersion != _loadVersion ||
+        !_isCurrent(probeAccountId, probeContextVersion)) {
+      return const <RuleHealthProbeResult>[];
+    }
+    final completed = results
+        .whereType<RuleHealthProbeResult>()
+        .map(
+          (result) => RuleHealthProbeResult(
+            ruleId: result.ruleId,
+            ruleName: result.ruleName,
+            status: result.status,
+            latencyMs: result.latencyMs,
+            statusCode: result.statusCode,
+            error: result.error,
+            probeGeneration: generation,
+            accountId: probeAccountId,
+            contextVersion: probeContextVersion,
+          ),
+        )
+        .toList();
+    _lastRuleHealth
+      ..clear()
+      ..addEntries(completed.map((result) => MapEntry(result.ruleId, result)));
+    return List<RuleHealthProbeResult>.unmodifiable(completed);
+  }
+
+  /// Requests cancellation of the current health batch. An in-flight HTTP
+  /// request is still bounded by its per-rule timeout, while queued probes do
+  /// not start after this call.
+  void cancelRuleHealthProbe() => _ruleHealthProbeGeneration++;
+
+  Future<int> disableFailedRulePlugins(
+    Iterable<RuleHealthProbeResult> results,
+  ) async {
+    final materialized = results.toList(growable: false);
+    if (materialized.any(
+      (result) =>
+          result.probeGeneration != null &&
+          (result.probeGeneration != _ruleHealthProbeGeneration ||
+              result.accountId != _accountId ||
+              result.contextVersion != _contextVersion),
+    )) {
+      return 0;
+    }
+    final ids = materialized
+        .where((result) => result.shouldDisable)
+        .map((result) => result.ruleId)
+        .toSet();
+    if (ids.isEmpty) return 0;
+    await setInstalledRulePluginsEnabled(ids, false);
+    return ids.length;
+  }
+
+  // Friendly names for callers outside the source domain.
+  Future<List<RuleHealthProbeResult>> checkRuleHealth({
+    Duration timeout = const Duration(seconds: 5),
+    int concurrency = 6,
+  }) => probeEnabledRulePlugins(timeout: timeout, concurrency: concurrency);
+
+  Future<int> disableFailedRules(Iterable<RuleHealthProbeResult> results) =>
+      disableFailedRulePlugins(results);
+
+  Future<bool> refreshManagedCommunityRules() async {
+    final communitySubscriptions = _communitySubscriptions;
+    if (communitySubscriptions == null || !_loaded) return false;
+    final scope = _scope();
+    final seed = await _loadBootstrapSeed(
+      communitySubscriptions,
+      forceRefresh: true,
+    );
+    if (seed.isEmpty || !_isCurrent(scope.accountId, scope.contextVersion)) {
+      return false;
+    }
+    await _mutate(scope, () async {
+      if (!_isCurrent(scope.accountId, scope.contextVersion)) return;
+      final current = _snapshot.rulePlugins;
+      final updated = _applyCommunitySubscriptionSeed(
+        current,
+        seed,
+        refreshExisting: true,
+      );
+      await _replaceRulePlugins(scope, updated);
+    });
+    return _isCurrent(scope.accountId, scope.contextVersion);
+  }
 
   RulePluginRepository repositoryFor(RulePluginState state) =>
       RulePluginRepository(extraRules: state.customRules);
@@ -132,6 +333,8 @@ final class SourceController {
   }) {
     _subscriptionRefreshTimer?.cancel();
     final loadVersion = ++_loadVersion;
+    _ruleHealthProbeGeneration++;
+    _lastRuleHealth.clear();
     return _enqueue(() async {
       _loaded = false;
       _accountId = accountId;
@@ -225,6 +428,8 @@ final class SourceController {
 
   void dispose() {
     _subscriptionRefreshTimer?.cancel();
+    _ruleHealthProbeGeneration++;
+    _lastRuleHealth.clear();
     _loaded = false;
     _loadVersion++;
   }
@@ -543,7 +748,28 @@ final class SourceController {
     RuleRepositoryRecord? refreshing,
   }) async {
     _ensureScope(scope);
-    if (bundle.rules.isEmpty) {
+    final sourceUrl = bundle.sourceUrl.trim();
+    final importedBundle = sourceUrl.isNotEmpty
+        ? RuleImportBundle(
+            name: bundle.name,
+            sourceUrl: bundle.sourceUrl,
+            managedInternal: bundle.managedInternal,
+            rules: bundle.rules
+                .where(
+                  (rule) => !isSpecialtyAdultProvider(
+                    rule.id,
+                    rule.name,
+                    rule.name,
+                    rule.baseUrl,
+                  ),
+                )
+                .toList(growable: false),
+          )
+        : bundle;
+    // A refresh with only rejected entries still has to replace the prior
+    // subscription so stale adult rules cannot survive indefinitely. A new
+    // all-rejected import remains a no-op and does not create an empty record.
+    if (importedBundle.rules.isEmpty && refreshing == null) {
       return RuleImportResult(
         repositoryName: bundle.name,
         ruleCount: 0,
@@ -552,7 +778,6 @@ final class SourceController {
     }
     return _mutate(scope, () async {
       final current = _snapshot.rulePlugins;
-      final sourceUrl = bundle.sourceUrl.trim();
       final recordId = sourceUrl.isEmpty
           ? 'clipboard:${_stableRuleBundleId(bundle)}'
           : 'url:${_stableRuleRepositoryId(sourceUrl)}';
@@ -576,7 +801,7 @@ final class SourceController {
       final replaceSubscription = subscribed && (enable || refreshing != null);
       final prior = {for (final rule in current.customRules) rule.id: rule};
       final importedRules = [
-        for (final rule in bundle.rules)
+        for (final rule in importedBundle.rules)
           // Refresh cannot take over a rule owned by another subscription or
           // add unselected entries to a legacy, install-only repository.
           if (refreshing == null ||
@@ -658,7 +883,7 @@ final class SourceController {
       );
       return RuleImportResult(
         repositoryName: bundle.name,
-        ruleCount: bundle.rules.length,
+        ruleCount: importedBundle.rules.length,
         installedCount: effectiveRuleIds.length,
         enabledCount: _snapshot.rulePlugins.enabledIds
             .intersection(approvedIds)
@@ -742,10 +967,12 @@ final class SourceController {
     BundledCommunitySubscriptionSeed seed, {
     bool respectUninstalled = true,
     bool forceEnableSeeded = false,
+    bool refreshExisting = false,
   }) {
     final upgradingExistingSeed =
-        current.communitySeedVersion > 0 &&
-        current.communitySeedVersion < seed.version;
+        refreshExisting ||
+        (current.communitySeedVersion > 0 &&
+            current.communitySeedVersion < seed.version);
     final existingCustom = {
       for (final rule in current.customRules) rule.id: rule,
     };
@@ -772,7 +999,21 @@ final class SourceController {
 
     for (final bundle in seed.bundles) {
       final sourceUrl = bundle.sourceUrl.trim();
-      if (sourceUrl.isEmpty || bundle.rules.isEmpty) continue;
+      final filteredRules = bundle.rules
+          .where(
+            (rule) => !isSpecialtyAdultProvider(
+              rule.id,
+              rule.name,
+              rule.name,
+              rule.baseUrl,
+            ),
+          )
+          .toList(growable: false);
+      // A manual refresh must also be able to clear a subscription whose
+      // current revision contains only rejected adult entries.
+      if (sourceUrl.isEmpty || (filteredRules.isEmpty && !refreshExisting)) {
+        continue;
+      }
       final recordId = 'url:${_stableRuleRepositoryId(sourceUrl)}';
       final alreadySubscribed = repositories.any(
         (record) => record.id == recordId || record.url.trim() == sourceUrl,
@@ -780,7 +1021,7 @@ final class SourceController {
       if (alreadySubscribed && !forceEnableSeeded && !upgradingExistingSeed) {
         continue;
       }
-      final newBundleRuleIds = {for (final rule in bundle.rules) rule.id};
+      final newBundleRuleIds = {for (final rule in filteredRules) rule.id};
       if (alreadySubscribed && (upgradingExistingSeed || forceEnableSeeded)) {
         // Prune dead or duplicate rules previously seeded for this subscription
         // that were curated out in the newer seed revision.
@@ -802,7 +1043,7 @@ final class SourceController {
         }
       }
       final rawIds = <String>[];
-      for (final rule in bundle.rules) {
+      for (final rule in filteredRules) {
         rawIds.add(rule.id);
         final isManaged = bundle.managedInternal || rule.managedInternal;
         if (!alreadySubscribed ||
@@ -1039,4 +1280,70 @@ String _stableRuleBundleId(RuleImportBundle bundle) {
   return stableDigest(
     'rule-bundle|$stableIdentityVersion|${bundle.name.trim()}|${identities.join('|')}',
   ).substring(0, 32);
+}
+
+Future<RuleHealthProbeResult> _defaultRuleHealthProbe(
+  RulePlugin rule,
+  Duration timeout,
+) async {
+  final rawUrl = rule.baseUrl.trim().isNotEmpty
+      ? rule.baseUrl.trim()
+      : rule.searchUrl.trim();
+  final uri = Uri.tryParse(rawUrl);
+  if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+    return RuleHealthProbeResult(
+      ruleId: rule.id,
+      ruleName: rule.name,
+      status: RuleHealthStatus.unreachable,
+      error: 'invalid-url',
+    );
+  }
+  final stopwatch = Stopwatch()..start();
+  final client = createUntrustedSourceHttpClient(
+    timeout: timeout,
+    maxResponseBytes: 64 * 1024,
+  );
+  try {
+    const headers = {
+      'Accept': 'application/json, text/plain, */*',
+      'User-Agent': 'Zeluna-RuleHealth/1',
+    };
+    // A health check only needs connection and response headers. HEAD avoids
+    // pulling a potentially large rule page into memory. A few providers
+    // reject HEAD, so fall back to a one-byte range request.
+    var response = await client.head(uri, headers: headers).timeout(timeout);
+    if (response.statusCode == 405 ||
+        response.statusCode == 501 ||
+        response.statusCode == 403) {
+      response = await client
+          .get(uri, headers: {...headers, 'Range': 'bytes=0-0'})
+          .timeout(timeout);
+    }
+    final latencyMs = stopwatch.elapsedMilliseconds;
+    final status = response.statusCode >= 200 && response.statusCode < 400
+        ? latencyMs >= 1500
+              ? RuleHealthStatus.slow
+              : RuleHealthStatus.healthy
+        : RuleHealthStatus.unreachable;
+    return RuleHealthProbeResult(
+      ruleId: rule.id,
+      ruleName: rule.name,
+      status: status,
+      latencyMs: latencyMs,
+      statusCode: response.statusCode,
+      error: status == RuleHealthStatus.unreachable
+          ? 'http-${response.statusCode}'
+          : null,
+    );
+  } catch (error) {
+    return RuleHealthProbeResult(
+      ruleId: rule.id,
+      ruleName: rule.name,
+      status: RuleHealthStatus.unreachable,
+      latencyMs: stopwatch.elapsedMilliseconds,
+      error: error.toString(),
+    );
+  } finally {
+    client.close();
+  }
 }

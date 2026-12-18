@@ -520,6 +520,289 @@ void main() {
     expect(controller.snapshot.rulePlugins.customRules, isEmpty);
     expect(storage.values['account.account-b.rulePlugins'], isNull);
   });
+
+  test(
+    'rule health probe is bounded and failed rules can be disabled',
+    () async {
+      final healthy = _fixtureManagedRule(
+        id: 'custom:health:healthy',
+        name: 'healthy',
+        host: 'healthy.example',
+        managedInternal: false,
+      );
+      final failed = _fixtureManagedRule(
+        id: 'custom:health:failed',
+        name: 'failed',
+        host: 'failed.example',
+        managedInternal: false,
+      );
+      final storage = _MemorySourceStorage({
+        'account.account-a.rulePlugins': RulePluginState(
+          installedIds: {healthy.id, failed.id},
+          enabledIds: {healthy.id, failed.id},
+          customRules: [healthy, failed],
+        ).toJson(),
+      });
+      var active = 0;
+      var peak = 0;
+      final controller = SourceController(
+        storage: storage,
+        catalogRepository: const _EmptyCatalogRepository(),
+        sourceRuleBridge: const SourceRuleBridge(),
+        publishSnapshot: (_) {},
+        ruleHealthProbe: (rule, _) async {
+          active++;
+          peak = active > peak ? active : peak;
+          await Future<void>.delayed(const Duration(milliseconds: 1));
+          active--;
+          return RuleHealthProbeResult(
+            ruleId: rule.id,
+            ruleName: rule.name,
+            status: rule.id == failed.id
+                ? RuleHealthStatus.unreachable
+                : RuleHealthStatus.healthy,
+            latencyMs: 320,
+          );
+        },
+      );
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(
+        accountId: 'account-a',
+        contextVersion: 1,
+      );
+      await controller.approveRulePluginPermissionsAndEnable(healthy.id);
+      await controller.approveRulePluginPermissionsAndEnable(failed.id);
+      final results = await controller.probeEnabledRulePlugins(concurrency: 1);
+      expect(
+        results.map((result) => result.ruleId),
+        containsAll([healthy.id, failed.id]),
+      );
+      expect(peak, 1);
+      expect(
+        results
+            .singleWhere((result) => result.ruleId == failed.id)
+            .shouldDisable,
+        isTrue,
+      );
+      expect(await controller.disableFailedRulePlugins(results), 1);
+      expect(controller.snapshot.rulePlugins.enabledIds, contains(healthy.id));
+      expect(
+        controller.snapshot.rulePlugins.enabledIds,
+        isNot(contains(failed.id)),
+      );
+    },
+  );
+
+  test('external subscription import removes adult specialty rules', () async {
+    final clean = _subscriptionRule('clean');
+    final adult = _fixtureManagedRule(
+      id: 'hanime1_1080p',
+      name: 'hanime1_1080p',
+      host: 'adult.example',
+    );
+    final controller = SourceController(
+      storage: _MemorySourceStorage(),
+      catalogRepository: const _EmptyCatalogRepository(),
+      sourceRuleBridge: const SourceRuleBridge(),
+      publishSnapshot: (_) {},
+    );
+    addTearDown(controller.dispose);
+    await controller.loadForAccount(accountId: 'account-a', contextVersion: 1);
+    final result = await controller.importSelectedRulePlugins(
+      repositoryName: 'subscription',
+      sourceUrl: 'https://subscription.example/rules.json',
+      rules: [clean, adult],
+    );
+    expect(result.ruleCount, 1);
+    expect(
+      controller.snapshot.rulePlugins.customRules.map((rule) => rule.id),
+      contains(clean.id),
+    );
+    expect(
+      controller.snapshot.rulePlugins.customRules.map((rule) => rule.id),
+      isNot(contains(adult.id)),
+    );
+  });
+
+  test(
+    'manual managed refresh replaces stale entries and filters adult rules',
+    () async {
+      final oldRule = _fixtureManagedRule(
+        id: 'managed:old',
+        name: 'Old managed rule',
+        host: 'old.example',
+      );
+      final adultRule = _fixtureManagedRule(
+        id: 'hanime1_720p',
+        name: 'hanime1_720p',
+        host: 'adult.example',
+      );
+      final freshRule = _fixtureManagedRule(
+        id: 'managed:fresh',
+        name: 'Fresh managed rule',
+        host: 'fresh.example',
+      );
+      final initial = BundledCommunitySubscriptionSeed(
+        version: currentCommunitySubscriptionSeedVersion,
+        generatedAt: DateTime.utc(2026, 12, 1),
+        bundles: [
+          RuleImportBundle(
+            name: 'managed',
+            sourceUrl: 'zeluna://managed/fixture',
+            managedInternal: true,
+            rules: [oldRule, adultRule],
+          ),
+        ],
+      );
+      final refreshed = BundledCommunitySubscriptionSeed(
+        version: currentCommunitySubscriptionSeedVersion,
+        generatedAt: DateTime.utc(2026, 12, 2),
+        bundles: [
+          RuleImportBundle(
+            name: 'managed',
+            sourceUrl: 'zeluna://managed/fixture',
+            managedInternal: true,
+            rules: [freshRule],
+          ),
+        ],
+      );
+      final controller = SourceController(
+        storage: _MemorySourceStorage(),
+        catalogRepository: const _EmptyCatalogRepository(),
+        sourceRuleBridge: const SourceRuleBridge(),
+        publishSnapshot: (_) {},
+        communitySubscriptions: _SequencedCommunityRepository(
+          initial,
+          refreshed,
+        ),
+        resolveBootstrapEndpoint: () => 'https://api.zeluna.example',
+      );
+      addTearDown(controller.dispose);
+
+      await controller.loadForAccount(
+        accountId: 'account-a',
+        contextVersion: 1,
+      );
+      expect(
+        controller.snapshot.rulePlugins.customRules.map((rule) => rule.id),
+        contains(oldRule.id),
+      );
+      expect(
+        controller.snapshot.rulePlugins.customRules.map((rule) => rule.id),
+        isNot(contains(adultRule.id)),
+      );
+
+      expect(await controller.refreshManagedCommunityRules(), isTrue);
+      expect(
+        controller.snapshot.rulePlugins.customRules.map((rule) => rule.id),
+        contains(freshRule.id),
+      );
+      expect(
+        controller.snapshot.rulePlugins.customRules.map((rule) => rule.id),
+        isNot(contains(oldRule.id)),
+      );
+    },
+  );
+
+  test(
+    'cancelling a health probe discards in-flight and queued results',
+    () async {
+      final started = Completer<void>();
+      final release = Completer<void>();
+      final rule = _fixtureManagedRule(
+        id: 'custom:health:cancelled',
+        name: 'cancelled',
+        host: 'cancelled.example',
+        managedInternal: false,
+      );
+      final controller = SourceController(
+        storage: _MemorySourceStorage({
+          'account.account-a.rulePlugins': RulePluginState(
+            installedIds: {rule.id},
+            enabledIds: {rule.id},
+            customRules: [rule],
+          ).toJson(),
+        }),
+        catalogRepository: const _EmptyCatalogRepository(),
+        sourceRuleBridge: const SourceRuleBridge(),
+        publishSnapshot: (_) {},
+        ruleHealthProbe: (rule, _) async {
+          if (!started.isCompleted) started.complete();
+          await release.future;
+          return RuleHealthProbeResult(
+            ruleId: rule.id,
+            ruleName: rule.name,
+            status: RuleHealthStatus.healthy,
+            latencyMs: 1,
+          );
+        },
+      );
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(
+        accountId: 'account-a',
+        contextVersion: 1,
+      );
+      await controller.approveRulePluginPermissionsAndEnable(rule.id);
+      final probing = controller.probeEnabledRulePlugins(concurrency: 1);
+      await started.future;
+      controller.cancelRuleHealthProbe();
+      release.complete();
+      expect(await probing, isEmpty);
+      expect(controller.lastRuleHealth, isEmpty);
+    },
+  );
+
+  test(
+    'health results from a previous account are ignored after switching',
+    () async {
+      final started = Completer<void>();
+      final release = Completer<void>();
+      final rule = _fixtureManagedRule(
+        id: 'custom:health:account-switch',
+        name: 'account-switch',
+        host: 'switch.example',
+        managedInternal: false,
+      );
+      final controller = SourceController(
+        storage: _MemorySourceStorage({
+          'account.account-a.rulePlugins': RulePluginState(
+            installedIds: {rule.id},
+            enabledIds: {rule.id},
+            customRules: [rule],
+          ).toJson(),
+        }),
+        catalogRepository: const _EmptyCatalogRepository(),
+        sourceRuleBridge: const SourceRuleBridge(),
+        publishSnapshot: (_) {},
+        ruleHealthProbe: (rule, _) async {
+          if (!started.isCompleted) started.complete();
+          await release.future;
+          return RuleHealthProbeResult(
+            ruleId: rule.id,
+            ruleName: rule.name,
+            status: RuleHealthStatus.healthy,
+            latencyMs: 1,
+          );
+        },
+      );
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(
+        accountId: 'account-a',
+        contextVersion: 1,
+      );
+      await controller.approveRulePluginPermissionsAndEnable(rule.id);
+      final probing = controller.probeEnabledRulePlugins(concurrency: 1);
+      await started.future;
+      await controller.loadForAccount(
+        accountId: 'account-b',
+        contextVersion: 2,
+      );
+      release.complete();
+      expect(await probing, isEmpty);
+      expect(controller.lastRuleHealth, isEmpty);
+      expect(controller.accountId, 'account-b');
+    },
+  );
 }
 
 final class _RefreshTrackingRepository
@@ -535,6 +818,21 @@ final class _RefreshTrackingRepository
     refresh.add(forceRefresh);
     return const BundledCommunitySubscriptionSeed.empty();
   }
+}
+
+final class _SequencedCommunityRepository
+    extends BundledCommunitySubscriptionRepository {
+  _SequencedCommunityRepository(this.initial, this.refreshed);
+
+  final BundledCommunitySubscriptionSeed initial;
+  final BundledCommunitySubscriptionSeed refreshed;
+
+  @override
+  Future<BundledCommunitySubscriptionSeed> loadSeed({
+    String? backendBaseUrl,
+    http.Client? client,
+    bool forceRefresh = false,
+  }) async => forceRefresh ? refreshed : initial;
 }
 
 class _MemorySourceStorage implements SourceStorage {
@@ -743,6 +1041,7 @@ RulePlugin _fixtureManagedRule({
   required String id,
   required String name,
   required String host,
+  bool managedInternal = true,
 }) => RulePlugin(
   id: id,
   name: name,
@@ -758,5 +1057,5 @@ RulePlugin _fixtureManagedRule({
   searchable: true,
   quickSearch: true,
   filterable: false,
-  managedInternal: true,
+  managedInternal: managedInternal,
 );

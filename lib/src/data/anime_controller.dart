@@ -52,7 +52,8 @@ import 'tmdb_credential_store.dart';
 import 'zeluna_backend_catalog_repository.dart';
 import 'zeluna_backend_playback_repository.dart';
 
-export '../sources/source_controller.dart' show RuleRepositoryRefreshResult;
+export '../sources/source_controller.dart'
+    show RuleHealthProbeResult, RuleHealthStatus, RuleRepositoryRefreshResult;
 export '../playback/playback_discovery_controller.dart'
     show
         probePlaybackLinesProgressively,
@@ -1390,6 +1391,23 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   Future<RuleRepositoryRefreshResult> refreshRuleRepositories() =>
       _sourceDomain.refreshRuleRepositories();
 
+  Future<bool> refreshManagedCommunityRules() =>
+      _sourceDomain.refreshManagedCommunityRules();
+
+  Future<List<RuleHealthProbeResult>> probeEnabledRulePlugins({
+    Duration timeout = const Duration(seconds: 5),
+    int concurrency = 6,
+  }) => _sourceDomain.probeEnabledRulePlugins(
+    timeout: timeout,
+    concurrency: concurrency,
+  );
+
+  Future<int> disableFailedRulePlugins(
+    Iterable<RuleHealthProbeResult> results,
+  ) => _sourceDomain.disableFailedRulePlugins(results);
+
+  void cancelRuleHealthProbe() => _sourceDomain.cancelRuleHealthProbe();
+
   Future<void> setAllInstalledRulePluginsEnabled(bool enabled) =>
       _sourceDomain.setAllInstalledRulePluginsEnabled(enabled);
 
@@ -1428,6 +1446,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
         repository: _ruleRepositoryFor(value),
         ruleState: value,
         resolver: ref.read(rulePlaybackResolverProvider),
+        settings: _settings,
       );
 
   Future<bool> toggleFavorite(AnimeSubject subject) =>

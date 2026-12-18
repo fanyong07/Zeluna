@@ -43,6 +43,58 @@ class RuleManagementPage extends ConsumerStatefulWidget {
 class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
   final Set<RuleContentType> _expandedGroups = <RuleContentType>{};
   final Set<RuleContentType> _refreshingGroups = <RuleContentType>{};
+  final Map<String, RuleHealthProbeResult> _healthResults =
+      <String, RuleHealthProbeResult>{};
+  String? _healthAccountId;
+  bool _checkingHealth = false;
+
+  Future<void> _checkRuleHealth() async {
+    if (_checkingHealth) return;
+    setState(() => _checkingHealth = true);
+    try {
+      final results = await ref
+          .read(animeControllerProvider.notifier)
+          .probeEnabledRulePlugins();
+      if (!mounted) return;
+      setState(() {
+        _healthResults
+          ..clear()
+          ..addEntries(
+            results.map((result) => MapEntry(result.ruleId, result)),
+          );
+      });
+      final failed = results.where((result) => result.shouldDisable).toList();
+      if (failed.isNotEmpty && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('体检完成，${failed.length} 条规则不可达'),
+            action: SnackBarAction(
+              label: '禁用失效源',
+              onPressed: () async {
+                await ref
+                    .read(animeControllerProvider.notifier)
+                    .disableFailedRulePlugins(failed);
+                if (mounted) {
+                  setState(() {
+                    for (final result in failed) {
+                      _healthResults.remove(result.ruleId);
+                    }
+                  });
+                }
+              },
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _checkingHealth = false);
+    }
+  }
+
+  void _cancelRuleHealth() {
+    ref.read(animeControllerProvider.notifier).cancelRuleHealthProbe();
+    if (mounted) setState(() => _checkingHealth = false);
+  }
 
   Future<void> _refreshGroup(RuleContentType type) async {
     if (_refreshingGroups.contains(type)) return;
@@ -58,6 +110,11 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
   Widget build(BuildContext context) {
     return AsyncAnimeGate(
       builder: (context, state) {
+        final accountId = state.accountSession.current?.id;
+        if (_healthAccountId != accountId) {
+          _healthAccountId = accountId;
+          _healthResults.clear();
+        }
         final repository = RulePluginRepository(
           extraRules: state.rulePlugins.customRules,
         );
@@ -117,6 +174,8 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
         final topActions = _RuleTopActions(
           onRefresh: () => _refreshRules(context, ref),
           onAdd: () => _showImportSheet(context, ref),
+          onHealth: _checkingHealth ? _cancelRuleHealth : _checkRuleHealth,
+          checkingHealth: _checkingHealth,
         );
         final rulesByType = <RuleContentType, List<RulePlugin>>{
           for (final type in RuleContentType.values)
@@ -298,6 +357,7 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
                             return _InstalledRuleRow(
                               rule: rule,
                               enabled: state.rulePlugins.isEnabled(rule.id),
+                              health: _healthResults[rule.id],
                               onToggle: (value) =>
                                   _toggleRulePluginWithApproval(
                                     context,
@@ -421,16 +481,31 @@ class _RuleRepositoryPageState extends ConsumerState<RuleRepositoryPage> {
 }
 
 class _RuleTopActions extends StatelessWidget {
-  const _RuleTopActions({this.onRefresh, this.onAdd});
+  const _RuleTopActions({
+    this.onRefresh,
+    this.onAdd,
+    this.onHealth,
+    this.checkingHealth = false,
+  });
 
   final VoidCallback? onRefresh;
   final VoidCallback? onAdd;
+  final VoidCallback? onHealth;
+  final bool checkingHealth;
 
   @override
   Widget build(BuildContext context) {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (onHealth != null)
+          _RoundToolButton(
+            icon: checkingHealth
+                ? Icons.hourglass_top_rounded
+                : Icons.speed_rounded,
+            tooltip: checkingHealth ? '体检中' : '一键测速体检',
+            onTap: onHealth!,
+          ),
         if (onRefresh != null)
           _RoundToolButton(
             icon: Icons.refresh_rounded,
@@ -812,12 +887,14 @@ class _InstalledRuleRow extends StatelessWidget {
   const _InstalledRuleRow({
     required this.rule,
     required this.enabled,
+    this.health,
     required this.onToggle,
     required this.onRemove,
   });
 
   final RulePlugin rule;
   final bool enabled;
+  final RuleHealthProbeResult? health;
   final ValueChanged<bool> onToggle;
   final VoidCallback onRemove;
 
@@ -847,7 +924,30 @@ class _InstalledRuleRow extends StatelessWidget {
                     : _surfaceMuted(context),
               ),
               const SizedBox(width: 12),
-              Expanded(child: _RuleCardText(rule: rule)),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _RuleCardText(rule: rule),
+                    if (health != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                          health!.label,
+                          style: Theme.of(context).textTheme.labelSmall
+                              ?.copyWith(
+                                color:
+                                    health!.status == RuleHealthStatus.healthy
+                                    ? Colors.green.shade700
+                                    : health!.status == RuleHealthStatus.slow
+                                    ? Colors.orange.shade700
+                                    : Theme.of(context).colorScheme.error,
+                              ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
               Tooltip(
                 message: canExecute ? '开启或关闭这个规则' : rule.executionStatus.label,
                 child: Switch(
@@ -2370,19 +2470,27 @@ Future<void> _refreshRules(
   WidgetRef ref, {
   String? groupLabel,
 }) async {
+  final managedRefreshed = await ref
+      .read(animeControllerProvider.notifier)
+      .refreshManagedCommunityRules();
   final result = await ref
       .read(animeControllerProvider.notifier)
       .refreshRuleRepositories();
   if (!context.mounted) return;
   final prefix = groupLabel == null ? '播放规则' : '$groupLabel规则';
   if (!result.hasRemoteRepositories) {
-    _showSnack(context, '$prefix已同步到当前内置版本');
+    _showSnack(
+      context,
+      managedRefreshed ? '$prefix与托管规则已更新' : '$prefix已同步到当前内置版本',
+    );
     return;
   }
   if (result.failedCount == 0) {
     _showSnack(
       context,
-      '已更新$prefix · ${result.refreshedCount} 个仓库，${result.ruleCount} 条规则',
+      managedRefreshed
+          ? '已更新$prefix与托管规则 · ${result.refreshedCount} 个仓库，${result.ruleCount} 条规则'
+          : '已更新$prefix · ${result.refreshedCount} 个仓库，${result.ruleCount} 条规则',
     );
     return;
   }

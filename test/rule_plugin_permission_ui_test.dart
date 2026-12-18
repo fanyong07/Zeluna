@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/rules/rule_models.dart';
@@ -104,11 +106,55 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('确认规则权限'), findsNothing);
   });
+
+  testWidgets('health check exposes cancellation while the batch is running', (
+    tester,
+  ) async {
+    final controller = _PermissionUiAnimeController();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [animeControllerProvider.overrideWith(() => controller)],
+        child: const MaterialApp(home: RuleManagementPage()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('一键测速体检'));
+    await tester.pump();
+    expect(find.byTooltip('体检中'), findsOneWidget);
+    await tester.tap(find.byTooltip('体检中'));
+    expect(controller.healthCancelCalls, 1);
+    controller.completeHealthProbe();
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('一键测速体检'), findsOneWidget);
+  });
 }
 
 class _PermissionUiAnimeController extends AnimeController {
   var confirmations = 0;
+  var healthCancelCalls = 0;
   List<RulePlugin> confirmedRules = [];
+  Completer<List<RuleHealthProbeResult>>? _healthProbe;
+
+  @override
+  Future<List<RuleHealthProbeResult>> probeEnabledRulePlugins({
+    Duration timeout = const Duration(seconds: 5),
+    int concurrency = 6,
+  }) {
+    _healthProbe = Completer<List<RuleHealthProbeResult>>();
+    return _healthProbe!.future;
+  }
+
+  @override
+  void cancelRuleHealthProbe() {
+    healthCancelCalls++;
+  }
+
+  void completeHealthProbe() {
+    if (!(_healthProbe?.isCompleted ?? true)) {
+      _healthProbe!.complete(const <RuleHealthProbeResult>[]);
+    }
+  }
 
   @override
   Future<RuleImportResult> importSelectedRulePlugins({
