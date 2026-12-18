@@ -11,6 +11,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using Microsoft.Win32;
+using System.Threading.Tasks;
 
 internal static class InstallerProgram
 {
@@ -23,6 +25,7 @@ internal static class InstallerProgram
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
 
     private static InstallerMetadata _metadata;
+    private static bool _testMode;
 
     [STAThread]
     private static int Main(string[] args)
@@ -47,6 +50,7 @@ internal static class InstallerProgram
 
     private static int Run(string[] args)
     {
+        _testMode = args.Length > 0 && args[0].StartsWith("/test-", StringComparison.OrdinalIgnoreCase);
         _metadata = ReadEmbeddedMetadata();
         VerifyEmbeddedPayload();
 
@@ -54,26 +58,44 @@ internal static class InstallerProgram
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new InstallerForm(_metadata, null));
+            Application.Run(new InstallerForm(_metadata, null, null));
             return 0;
         }
-        if (args.Length == 2 && args[0].Equals("/target", StringComparison.OrdinalIgnoreCase))
+        if (args.Length >= 2 && args[0].Equals("/target", StringComparison.OrdinalIgnoreCase))
         {
+            if (args.Length != 2 && args.Length != 4 ||
+                (args.Length == 4 && !args[2].Equals("/wait-pid", StringComparison.OrdinalIgnoreCase)))
+                throw new InstallerException("安装器参数不正确。");
+            int? waitPid = null;
+            if (args.Length == 4) waitPid = ParseWaitPid(args[3]);
+            var target = NormalizeTarget(args[1]);
+            if (waitPid.HasValue) ValidateWaitPid(waitPid.Value, target);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new InstallerForm(_metadata, NormalizeTarget(args[1])));
+            Application.Run(new InstallerForm(_metadata, target, waitPid));
+            return 0;
+        }
+
+        if (args.Length == 2 && args[0].Equals("/uninstall", StringComparison.OrdinalIgnoreCase))
+        {
+            Uninstall(NormalizeTarget(args[1]));
             return 0;
         }
 
 #if INSTALLER_TEST
+        if (args.Length == 2 && args[0].Equals("/test-invalid-wait", StringComparison.OrdinalIgnoreCase))
+        {
+            try { ParseWaitPid(args[1]); return 1; }
+            catch (InstallerException) { return 0; }
+        }
         if (args.Length == 2 && args[0] == "/test-failure")
         {
-            Install(NormalizeTarget(args[1]), true);
+            Install(NormalizeTarget(args[1]), true, null, false);
             return 0;
         }
         if (args.Length == 2 && args[0].Equals("/test-install", StringComparison.OrdinalIgnoreCase))
         {
-            Install(NormalizeTarget(args[1]));
+            Install(NormalizeTarget(args[1]), false, null, false);
             return 0;
         }
         if (args.Length == 2 && args[0].Equals("/test-rollback", StringComparison.OrdinalIgnoreCase))
@@ -87,6 +109,37 @@ internal static class InstallerProgram
             return 0;
         }
         throw new InstallerException("不支持的安装器参数。");
+    }
+
+    private static int ParseWaitPid(string value)
+    {
+        int pid;
+        if (!Int32.TryParse(value, out pid) || pid <= 0)
+            throw new InstallerException("等待的进程号无效。");
+        return pid;
+    }
+
+    private static void ValidateWaitPid(int pid, string target)
+    {
+        try
+        {
+            using (var process = Process.GetProcessById(pid))
+            {
+                var path = process.MainModule == null ? null : process.MainModule.FileName;
+                var executable = Path.Combine(target, "Zeluna.exe");
+                if (path == null || !path.Equals(executable, StringComparison.OrdinalIgnoreCase))
+                    throw new InstallerException("等待的进程不属于当前 Zeluna 安装目录。");
+            }
+        }
+        catch (ArgumentException)
+        {
+            // The process may exit between the app launching the installer and
+            // this validation. That is safe because no process remains to wait.
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            throw new InstallerException("无法验证等待的 Zeluna 进程。");
+        }
     }
 
     private static InstallerMetadata ReadEmbeddedMetadata()
@@ -189,8 +242,13 @@ internal static class InstallerProgram
 
     private static readonly string[] UserFolders = { "Zeluna.exe.WebView2", "Zeluna.user-data", "userdata" };
 
-    private static void Install(string target, bool simulateFailure = false)
+    private static void Install(string target, bool simulateFailure = false, int? waitPid = null, bool createDesktopShortcut = true, Action<string> report = null)
     {
+        if (waitPid.HasValue)
+        {
+            if (report != null) report("正在等待旧版本退出…");
+            WaitForProcessExit(waitPid.Value, target);
+        }
         EnsureApplicationClosed(target);
         bool upgrade = Directory.Exists(target) && Directory.EnumerateFileSystemEntries(target).Any();
         if (upgrade)
@@ -204,6 +262,7 @@ internal static class InstallerProgram
         Directory.CreateDirectory(stage);
         try
         {
+            if (report != null) report("正在解压与切换文件…");
             ExtractPayload(stage);
             CheckProgram(stage);
             var marker = new {
@@ -216,12 +275,110 @@ internal static class InstallerProgram
                 writer.WriteLine(Json.Serialize(marker));
             Swap(target, stage, backup, simulateFailure);
             if (upgrade) CleanupSiblingArtifacts(target, backup);
+            if (!_testMode)
+            {
+                InstallUninstaller(target);
+                RegisterUninstall(target);
+                CreateShortcut(target, false);
+                if (createDesktopShortcut) CreateShortcut(target, true);
+            }
         }
         finally
         {
             // Only a newly extracted stage, never a live or previous installation.
             if (Directory.Exists(stage) && !UserFolders.Any(n => Directory.Exists(Path.Combine(stage, n))))
                 Directory.Delete(stage, true);
+        }
+    }
+
+    private static void WaitForProcessExit(int pid, string target)
+    {
+        ValidateWaitPid(pid, target);
+        try
+        {
+            using (var process = Process.GetProcessById(pid))
+            {
+                if (!process.WaitForExit(15000))
+                    throw new InstallerException("Zeluna 仍在运行，请关闭后重试安装。");
+            }
+        }
+        catch (ArgumentException) { }
+    }
+
+    private static void CreateShortcut(string target, bool desktop)
+    {
+        var root = desktop
+            ? Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft\\Windows\\Start Menu\\Programs");
+        Directory.CreateDirectory(root);
+        var shortcut = Path.Combine(root, ProductName + ".lnk");
+        object shell = null;
+        object link = null;
+        try
+        {
+            shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+            link = shell.GetType().InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { shortcut });
+            link.GetType().InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, link, new object[] { Path.Combine(target, "Zeluna.exe") });
+            link.GetType().InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, link, new object[] { target });
+            link.GetType().InvokeMember("IconLocation", System.Reflection.BindingFlags.SetProperty, null, link, new object[] { Path.Combine(target, "Zeluna.exe") + ",0" });
+            link.GetType().InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, link, null);
+        }
+        finally
+        {
+            if (link != null && System.Runtime.InteropServices.Marshal.IsComObject(link))
+                System.Runtime.InteropServices.Marshal.ReleaseComObject(link);
+            if (shell != null && System.Runtime.InteropServices.Marshal.IsComObject(shell))
+                System.Runtime.InteropServices.Marshal.ReleaseComObject(shell);
+        }
+    }
+
+    private static void RegisterUninstall(string target)
+    {
+        using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\Zeluna"))
+        {
+            key.SetValue("DisplayName", ProductName);
+            key.SetValue("DisplayVersion", "v" + _metadata.Version.Split('+')[0]);
+            key.SetValue("Publisher", ProductName);
+            key.SetValue("InstallLocation", target);
+            key.SetValue("DisplayIcon", Path.Combine(target, "Zeluna.exe"));
+            var command = Path.Combine(target, "Zeluna-uninstall.cmd");
+            key.SetValue("UninstallString", "cmd.exe /c \"\"" + command + "\" /uninstall \"" + target + "\"\"");
+            key.SetValue("NoModify", 1, RegistryValueKind.DWord);
+            key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+        }
+    }
+
+    private static void InstallUninstaller(string target)
+    {
+        var destination = Path.Combine(target, "Zeluna-uninstall.cmd");
+        var script = "@echo off\r\n" +
+            "if /I not \"%~1\"==\"/uninstall\" exit /b 2\r\n" +
+            "set \"ZELUNA_ROOT=%~dp0\"\r\n" +
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$root=[IO.Path]::GetFullPath($args[0]).TrimEnd('\\','/'); $exe=Join-Path $root 'Zeluna.exe'; if (Get-Process -Name 'Zeluna' -ErrorAction SilentlyContinue | Where-Object { try { $_.MainModule.FileName -ieq $exe } catch { $true } }) { Write-Error 'Zeluna is running.'; exit 1 }; Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Zeluna.lnk') -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'Microsoft\\Windows\\Start Menu\\Programs\\Zeluna.lnk') -Force -ErrorAction SilentlyContinue; Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -notin @('Zeluna.exe.WebView2','Zeluna.user-data','userdata') } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Zeluna' -Recurse -Force -ErrorAction SilentlyContinue; if (-not (Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $root -Force -ErrorAction SilentlyContinue }\" \"%ZELUNA_ROOT%\"\r\n";
+        File.WriteAllText(destination, script, Encoding.ASCII);
+    }
+
+    private static void Uninstall(string target)
+    {
+        EnsureApplicationClosed(target);
+        foreach (var path in new[] {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), ProductName + ".lnk"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft\\Windows\\Start Menu\\Programs", ProductName + ".lnk")
+        }) if (File.Exists(path)) File.Delete(path);
+        Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\Zeluna", false);
+        if (Directory.Exists(target))
+        {
+            foreach (var entry in Directory.EnumerateFileSystemEntries(target))
+            {
+                var name = Path.GetFileName(entry);
+                if (UserFolders.Contains(name, StringComparer.OrdinalIgnoreCase)) continue;
+                if (Directory.Exists(entry)) Directory.Delete(entry, true);
+                else if (File.Exists(entry)) File.Delete(entry);
+            }
+            if (!Directory.EnumerateFileSystemEntries(target).Any())
+            {
+                Directory.Delete(target, false);
+            }
         }
     }
 
@@ -508,19 +665,26 @@ internal static class InstallerProgram
     {
 
         private readonly TextBox _target;
+        private readonly Button _browse;
         private readonly CheckBox _launch;
         private readonly Button _install;
+        private readonly Button _cancel;
         private readonly Button _rollback;
+        private readonly CheckBox _desktopShortcut;
+        private readonly ProgressBar _progress;
+        private readonly Label _status;
+        private readonly int? _waitPid;
 
-        public InstallerForm(InstallerMetadata version, string initialTarget)
+        public InstallerForm(InstallerMetadata version, string initialTarget, int? waitPid)
         {
+            _waitPid = waitPid;
             Font = new Font("Microsoft YaHei UI", 9);
             Text = ProductName + " 安装器";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(540, 250);
+            ClientSize = new Size(540, 300);
 
             var title = new Label
             {
@@ -556,14 +720,14 @@ internal static class InstallerProgram
             };
             Controls.Add(_target);
 
-            var browse = new Button
+            _browse = new Button
             {
                 Location = new Point(424, 133),
                 Size = new Size(90, 25),
                 Text = "浏览...",
             };
-            browse.Click += Browse;
-            Controls.Add(browse);
+            _browse.Click += Browse;
+            Controls.Add(_browse);
 
             _launch = new CheckBox
             {
@@ -574,9 +738,35 @@ internal static class InstallerProgram
             };
             Controls.Add(_launch);
 
+            _desktopShortcut = new CheckBox
+            {
+                AutoSize = true,
+                Location = new Point(250, 174),
+                Text = "创建桌面快捷方式",
+                Checked = true,
+            };
+            Controls.Add(_desktopShortcut);
+
+            _status = new Label
+            {
+                AutoSize = false,
+                Location = new Point(24, 205),
+                Size = new Size(490, 20),
+                Visible = false,
+            };
+            Controls.Add(_status);
+            _progress = new ProgressBar
+            {
+                Location = new Point(24, 228),
+                Size = new Size(490, 14),
+                Style = ProgressBarStyle.Marquee,
+                Visible = false,
+            };
+            Controls.Add(_progress);
+
             _rollback = new Button
             {
-                Location = new Point(24, 210),
+                Location = new Point(24, 263),
                 Size = new Size(105, 28),
                 Text = "回滚上一版本",
                 Visible = false,
@@ -586,7 +776,7 @@ internal static class InstallerProgram
 
             _install = new Button
             {
-                Location = new Point(334, 210),
+                Location = new Point(334, 263),
                 Size = new Size(85, 28),
                 Text = "安装",
                 DialogResult = DialogResult.None,
@@ -594,16 +784,16 @@ internal static class InstallerProgram
             _install.Click += InstallClicked;
             Controls.Add(_install);
 
-            var cancel = new Button
+            _cancel = new Button
             {
-                Location = new Point(429, 210),
+                Location = new Point(429, 263),
                 Size = new Size(85, 28),
                 Text = "取消",
                 DialogResult = DialogResult.Cancel,
             };
-            Controls.Add(cancel);
+            Controls.Add(_cancel);
             AcceptButton = _install;
-            CancelButton = cancel;
+            CancelButton = _cancel;
             _target.TextChanged += delegate { RefreshRollbackState(); };
             Shown += delegate { RefreshRollbackState(); };
         }
@@ -623,15 +813,17 @@ internal static class InstallerProgram
             try
             {
                 var target = NormalizeTarget(_target.Text);
-                _install.Enabled = false;
-                _rollback.Enabled = false;
-                Install(target);
-                if (_launch.Checked)
+                var createDesktop = _desktopShortcut.Checked;
+                var launch = _launch.Checked;
+                BeginOperation("正在校验安装包…", () =>
                 {
-                    LaunchInstalledAndVerify(target);
-                }
-                MessageBox.Show(this, "Zeluna 已安装完成。", ProductName, MessageBoxButtons.OK, MessageBoxIcon.Information);
-                Close();
+                    Install(target, false, _waitPid, createDesktop, SetStatus);
+                    if (launch)
+                    {
+                        SetStatus("正在启动新版本检查…");
+                        LaunchInstalledAndVerify(target);
+                    }
+                }, "Zeluna 已安装完成。", "安装失败");
             }
             catch (Exception error)
             {
@@ -647,11 +839,7 @@ internal static class InstallerProgram
             {
                 var target = NormalizeTarget(_target.Text);
                 if (MessageBox.Show(this, "将恢复上一版本程序文件，用户数据不会删除。继续吗？", ProductName, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-                _install.Enabled = false;
-                _rollback.Enabled = false;
-                Rollback(target);
-                MessageBox.Show(this, "已回滚到上一版本。", ProductName, MessageBoxButtons.OK, MessageBoxIcon.Information);
-                Close();
+                BeginOperation("正在回滚程序文件…", () => Rollback(target), "已回滚到上一版本。", "回滚失败");
             }
             catch (Exception error)
             {
@@ -659,6 +847,52 @@ internal static class InstallerProgram
                 RefreshRollbackState();
                 MessageBox.Show(this, error.Message, ProductName + " 回滚失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
+        }
+
+        private void BeginOperation(string status, Action action, string success, string failure)
+        {
+            _install.Enabled = false;
+            _cancel.Enabled = false;
+            _browse.Enabled = false;
+            _rollback.Enabled = false;
+            _target.Enabled = false;
+            _desktopShortcut.Enabled = false;
+            _launch.Enabled = false;
+            _progress.Visible = true;
+            _status.Visible = true;
+            _status.Text = status;
+            Task.Run(action).ContinueWith(task =>
+            {
+                if (IsDisposed) return;
+                BeginInvoke((Action)(() =>
+                {
+                    _progress.Visible = false;
+                    _status.Visible = false;
+                    if (task.IsFaulted)
+                    {
+                        _install.Enabled = true;
+                        _cancel.Enabled = true;
+                        _browse.Enabled = true;
+                        _target.Enabled = true;
+                        _desktopShortcut.Enabled = true;
+                        _launch.Enabled = true;
+                        RefreshRollbackState();
+                        var message = task.Exception == null ? "发生未知错误。" : task.Exception.GetBaseException().Message;
+                        MessageBox.Show(this, message, ProductName + " " + failure, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                    else
+                    {
+                        MessageBox.Show(this, success, ProductName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        Close();
+                    }
+                }));
+            }, TaskScheduler.Default);
+        }
+
+        private void SetStatus(string status)
+        {
+            if (IsDisposed) return;
+            BeginInvoke((Action)(() => { if (!IsDisposed) _status.Text = status; }));
         }
 
         private void RefreshRollbackState()

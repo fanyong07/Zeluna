@@ -145,8 +145,9 @@ class AppUpdateController extends ChangeNotifier {
             release = candidate;
             _path = pending['path'] as String;
             phase = AppUpdatePhase.ready;
-          } else if (installedPlatform == 'android' &&
-              candidate.platform == 'android' &&
+          } else if ((installedPlatform == 'android' ||
+                  installedPlatform == 'windows') &&
+              candidate.platform == installedPlatform &&
               !candidate.isNewerThan(
                 environment!.versionName,
                 environment!.versionCode,

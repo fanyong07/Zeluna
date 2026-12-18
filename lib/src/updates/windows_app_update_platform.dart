@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
@@ -12,12 +13,21 @@ import 'windows_update_lock_stub.dart'
 
 typedef WindowsAppUpdateProcessLauncher =
     Future<void> Function(String executable, List<String> arguments);
+typedef WindowsAppUpdateExit = Future<void> Function();
 
 class WindowsAppUpdatePlatform implements AppUpdatePlatform {
-  const WindowsAppUpdatePlatform({WindowsAppUpdateProcessLauncher? launcher})
-    : _launcher = launcher;
+  const WindowsAppUpdatePlatform({
+    WindowsAppUpdateProcessLauncher? launcher,
+    WindowsAppUpdateExit? exitProcess,
+  }) : _launcher = launcher,
+       _exitProcess = exitProcess ?? _defaultExitProcess;
 
   final WindowsAppUpdateProcessLauncher? _launcher;
+  final WindowsAppUpdateExit _exitProcess;
+
+  static Future<void> _defaultExitProcess() async {
+    await ServicesBinding.instance.exitApplication(ui.AppExitType.required);
+  }
 
   static Future<void> _startProcess(
     String executable,
@@ -89,7 +99,16 @@ class WindowsAppUpdatePlatform implements AppUpdatePlatform {
         // Keep the installer UI, but seed it with the directory of the
         // running executable so custom install paths are preserved.
         final target = File(Platform.resolvedExecutable).parent.absolute.path;
-        await (_launcher ?? _startProcess)(expected, ['/target', target]);
+        await (_launcher ?? _startProcess)(expected, [
+          '/target',
+          target,
+          '/wait-pid',
+          '$pid',
+        ]);
+        // The installer waits for this process before swapping files.  Exit
+        // only after Process.start has completed, so a failed launch leaves
+        // the current app and downloaded package intact for retry.
+        if (Platform.isWindows) await _exitProcess();
         return;
       }
       final systemRoot =

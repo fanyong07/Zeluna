@@ -57,7 +57,7 @@ void main() {
         expect(
           find.descendant(
             of: find.byType(AlertDialog),
-            matching: find.textContaining('关闭 Zeluna'),
+            matching: find.textContaining(installer ? '自动退出' : '关闭 Zeluna'),
           ),
           findsOneWidget,
         );

@@ -237,12 +237,14 @@ void main() {
       await Future.wait([controller.install(), controller.install()]);
       expect(checks, 3);
       expect(calls.single.$1, file.path);
-      expect(calls.single.$2, hasLength(2));
+      expect(calls.single.$2, hasLength(4));
       expect(calls.single.$2.first, '/target');
       expect(
         calls.single.$2[1],
         File(Platform.resolvedExecutable).parent.absolute.path,
       );
+      expect(calls.single.$2[2], '/wait-pid');
+      expect(int.tryParse(calls.single.$2[3]), greaterThan(0));
       await file.writeAsBytes([77, 90, 0, 0]);
       await controller.install();
       expect(checks, 4);
@@ -444,8 +446,11 @@ void main() {
   );
 }
 
+Future<void> _noopWindowsExit() async {}
+
 class _Platform extends WindowsAppUpdatePlatform {
-  const _Platform(this.dir, {super.launcher});
+  const _Platform(this.dir, {super.launcher})
+    : super(exitProcess: _noopWindowsExit);
   @override
   Future<Directory> updatesDirectory() async => dir;
   final Directory dir;

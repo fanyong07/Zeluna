@@ -72,6 +72,12 @@ try {
     }
 
     $target = Join-Path $testRoot 'Zeluna 测试'
+    # The wait-pid contract is parsed before any UI is shown and must reject
+    # non-positive or non-numeric values without touching the host install.
+    $invalidWait = Invoke-Installer $installerOne @('/test-invalid-wait', '0')
+    if ($invalidWait -ne 0) { throw 'Invalid wait-pid was accepted.' }
+    $invalidWait = Invoke-Installer $installerOne @('/test-invalid-wait', 'not-a-pid')
+    if ($invalidWait -ne 0) { throw 'Non-numeric wait-pid was accepted.' }
     # A pre-created empty directory is a common first-install choice and must
     # not leave a rollback directory with no marker after activation.
     New-Item -ItemType Directory -Path $target | Out-Null

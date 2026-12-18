@@ -199,7 +199,7 @@ class _AppUpdateCardState extends ConsumerState<AppUpdateCard> {
                     windows
                         ? (ready
                               ? windowsExe
-                                    ? '确认后将联网核对 GitHub 官方清单和文件。安装器打开后，请关闭 Zeluna。'
+                                    ? '确认后将联网核对 GitHub 官方清单和文件。安装器启动后，应用会自动退出并在安装完成后重启。'
                                     : '确认后将联网核对 GitHub 官方清单和 ZIP 文件。打开目录后，请关闭 Zeluna，再手动解压。'
                               : '下载后将校验 SHA-256，不会自动覆盖程序文件。')
                         : permission
@@ -251,7 +251,7 @@ class _AppUpdateCardState extends ConsumerState<AppUpdateCard> {
         AppUpdatePhase.installerOpened =>
           windows
               ? value.release?.artifactKind == UpdateArtifactKind.windowsExe
-                    ? '安装器已启动，请关闭 Zeluna 后按提示完成安装'
+                    ? '安装器已启动，应用将自动退出并在安装完成后重启'
                     : '已选中 ZIP，请关闭 Zeluna 后手动解压'
               : '已打开系统安装界面，请完成安装；取消后可再次打开',
         AppUpdatePhase.failed => '更新操作未完成',
@@ -275,7 +275,7 @@ class _AppUpdateCardState extends ConsumerState<AppUpdateCard> {
           title: Text(executable ? '启动 Windows 安装器' : '打开 Windows 更新包'),
           content: Text(
             executable
-                ? '将从 GitHub 重新获取官方清单，校验 ${release.displayVersion} 的安装包。安装器打开后，请关闭 Zeluna，再按提示安装。'
+                ? '将从 GitHub 重新获取官方清单，校验 ${release.displayVersion} 的安装包。安装器启动后应用会自动退出，并在安装完成后重启。'
                 : '将从 GitHub 重新获取官方清单，校验 ${release.displayVersion} 的 ZIP 并打开所在目录。请关闭 Zeluna 后手动解压。',
           ),
           actions: [
