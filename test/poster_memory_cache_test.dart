@@ -61,4 +61,19 @@ void main() {
     await cache.load('$base/private');
     expect(calls, 8);
   });
+
+  test('zero memory limit skips in-memory retention safely', () async {
+    final cache = PosterByteCache(
+      memoryLimit: 0,
+      root: () async => throw const FileSystemException(),
+      client: MockClient(
+        (_) async => http.Response.bytes(
+          [1],
+          200,
+          headers: {'content-type': 'image/png', 'cache-control': 'max-age=60'},
+        ),
+      ),
+    );
+    expect(await cache.load('https://example.test/a'), [1]);
+  });
 }

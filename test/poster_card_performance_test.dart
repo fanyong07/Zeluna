@@ -181,6 +181,40 @@ void main() {
     expect(anilist.last, contains('/cover/large/'));
   });
 
+  test(
+    'Bangumi http cover is upgraded and sized from the large cover path',
+    () {
+      final candidates = posterImageCandidates(
+        'http://lain.bgm.tv/pic/cover/c/1c/b4/390200_Z9jPp.jpg',
+        targetPixelWidth: 350,
+        catalogProxyBase: Uri.parse('https://catalog.example'),
+      );
+      expect(candidates.first, contains('/api/v3/catalog/image?'));
+      final proxied = Uri.parse(candidates.first);
+      expect(
+        proxied.queryParameters['url'],
+        'https://lain.bgm.tv/r/400/pic/cover/l/1c/b4/390200_Z9jPp.jpg',
+      );
+      expect(
+        candidates.where(
+          (item) => RegExp(r'/r/\d+/pic/cover/c/').hasMatch(item),
+        ),
+        isEmpty,
+      );
+      expect(
+        candidates,
+        contains('https://lain.bgm.tv/pic/cover/c/1c/b4/390200_Z9jPp.jpg'),
+      );
+      expect(
+        createPosterImageProvider(
+          Uri.parse(candidates.first).queryParameters['url']!,
+          allowHtmlFallback: false,
+        ),
+        isA<PosterImageProvider>(),
+      );
+    },
+  );
+
   test('small TMDB portraits and banners keep their original as fallback', () {
     const base = 'https://image.tmdb.org/t/p';
     expect(posterImageCandidates('$base/w500/a.jpg', targetPixelWidth: 160), [

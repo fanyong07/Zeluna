@@ -77,18 +77,11 @@ const _regionCatalogGenres = <String>{'美剧', '英剧', '日剧', '韩剧'};
 
 bool isRegionCatalogGenre(String genre) => _regionCatalogGenres.contains(genre);
 
-/// Region genres are provider-facing labels in the UI, while catalogue
-/// providers commonly store the same fact in either region or language.
-/// Query the broad page first so a missing provider-side region mapping cannot
-/// turn a valid category into an empty page.
+/// Region genres are provider-facing labels in the UI and are understood by
+/// the catalogue endpoint. Keep the original query intact so the server can
+/// apply its complete region-aware index before any local fallback filtering.
 CatalogQuery catalogQueryForProvider(CatalogQuery query) {
-  if (!_regionCatalogGenres.contains(query.genre)) return query;
-  return CatalogQuery(
-    contentType: query.contentType,
-    sort: query.sort,
-    language: query.language,
-    year: query.year,
-  );
+  return query;
 }
 
 /// Applies the original catalogue query after the provider page has arrived.
@@ -146,6 +139,9 @@ bool _matchesRegionCatalogGenre(AnimeSubject subject, String genre) {
   if (aliases.any((alias) => _regionContainsAlias(region, alias))) {
     return true;
   }
+  // A populated region is authoritative. Falling back to language here would
+  // make US and GB English-language titles match both regional categories.
+  if (region.isNotEmpty) return false;
   final language = switch (genre) {
     '美剧' || '英剧' => '英语',
     '日剧' => '日语',

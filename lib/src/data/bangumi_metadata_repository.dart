@@ -1192,9 +1192,9 @@ class BangumiMetadataRepository {
       originalTitle: originalTitle,
       summary: _cleanChineseSummary(json['summary']?.toString()),
       coverUrl:
-          _blankToNull(images['common']?.toString()) ??
-          _blankToNull(images['large']?.toString()) ??
-          _blankToNull(json['image']?.toString()),
+          _normalizeArtworkUrl(images['common']) ??
+          _normalizeArtworkUrl(images['large']) ??
+          _normalizeArtworkUrl(json['image']),
       bannerUrl: null,
       date: date,
       platform: platform,
@@ -1232,6 +1232,9 @@ class BangumiMetadataRepository {
     final number = sort ?? ep ?? 0;
     final episodeId = _intValue(json['id']) ?? 0;
     final title = _bestChineseTitle(json['name_cn']);
+    final stableKey = episodeId > 0
+        ? 'bangumi:${subject.id}:episode:$episodeId'
+        : null;
     return AnimeEpisode(
       id: episodeId,
       subjectId: subject.id,
@@ -1243,9 +1246,7 @@ class BangumiMetadataRepository {
           _formatSeconds(_intValue(json['duration_seconds']) ?? 0),
       description: _cleanChineseDescription(json['desc']?.toString()),
       thumbnailUrl: subject.coverUrl,
-      stableKey: episodeId > 0
-          ? 'bangumi:${subject.id}:episode:$episodeId'
-          : null,
+      stableKey: stableKey,
       seasonEpisodeNumber: sort != null && ep != null && ep > 0 ? ep : null,
     );
   }
@@ -1488,10 +1489,22 @@ class BangumiMetadataRepository {
 
   String? _imageFrom(Object? images) {
     final map = _map(images);
-    return _blankToNull(map['large']?.toString()) ??
-        _blankToNull(map['medium']?.toString()) ??
-        _blankToNull(map['grid']?.toString()) ??
-        _blankToNull(map['small']?.toString());
+    return _normalizeArtworkUrl(map['large']) ??
+        _normalizeArtworkUrl(map['medium']) ??
+        _normalizeArtworkUrl(map['grid']) ??
+        _normalizeArtworkUrl(map['small']);
+  }
+
+  String? _normalizeArtworkUrl(Object? raw) {
+    final value = _blankToNull(raw?.toString());
+    if (value == null) return null;
+    final uri = Uri.tryParse(value);
+    if (uri == null || uri.scheme != 'http') return value;
+    if (uri.host.toLowerCase() != 'lain.bgm.tv' &&
+        uri.host.toLowerCase() != 'api.bgm.tv') {
+      return value;
+    }
+    return uri.replace(scheme: 'https').toString();
   }
 
   String _bestTitle(Object? cn, Object? original) {

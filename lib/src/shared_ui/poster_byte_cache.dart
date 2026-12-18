@@ -21,8 +21,11 @@ class PosterByteCache {
   int _used = 0;
 
   void _remember(String key, Uint8List bytes, int expires) {
-    if (bytes.length > memoryLimit) return;
-    while (_recent.length >= 128 || _used + bytes.length > memoryLimit) {
+    if (memoryLimit <= 0 || bytes.isEmpty || bytes.length > memoryLimit) return;
+    final previous = _recent.remove(key);
+    if (previous != null) _used -= previous.bytes.length;
+    while (_recent.isNotEmpty &&
+        (_recent.length >= 128 || _used + bytes.length > memoryLimit)) {
       _used -= _recent.remove(_recent.keys.first)!.bytes.length;
     }
     _recent[key] = (bytes: bytes.asUnmodifiableView(), expires: expires);

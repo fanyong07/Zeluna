@@ -888,16 +888,13 @@ void main() {
   });
 
   test(
-    'Korean drama queries use a broad page and keep Korean metadata matches',
+    'region drama queries preserve provider genre and keep Korean metadata matches',
     () async {
       final seenGenres = <String>[];
       final controller = _controller(
         _MemoryCatalogStorage(),
         loadQuery: (query, _, _) async {
           seenGenres.add(query.genre);
-          if (query.genre != '全部') {
-            return const CatalogPageResult(subjects: []);
-          }
           return const CatalogPageResult(
             subjects: [_koreanSeriesWithoutRegion, _englishSeries],
           );
@@ -915,11 +912,62 @@ void main() {
         const CatalogQuery(contentType: SubjectContentType.series, genre: '韩剧'),
       );
 
-      expect(seenGenres, ['全部']);
+      expect(seenGenres, ['韩剧']);
       expect(result.subjects.map((subject) => subject.id), [901]);
       expect(result.nextCursor, isNull);
     },
   );
+
+  test('all regional drama genres are forwarded to the provider', () async {
+    final seenGenres = <String>[];
+    final controller = _controller(
+      _MemoryCatalogStorage(),
+      loadQuery: (query, _, _) async {
+        seenGenres.add(query.genre);
+        return const CatalogPageResult(subjects: []);
+      },
+    );
+    addTearDown(controller.dispose);
+    await controller.loadForAccount(
+      accountId: 'one',
+      contextVersion: 1,
+      services: const ExternalServiceSettings(),
+      fallbackHomeFeed: _feed,
+    );
+    for (final genre in const ['韩剧', '美剧', '英剧', '日剧']) {
+      await controller.queryCatalog(
+        CatalogQuery(contentType: SubjectContentType.series, genre: genre),
+      );
+    }
+    expect(seenGenres, ['韩剧', '美剧', '英剧', '日剧']);
+  });
+
+  test('English regional genres never cross-match populated regions', () {
+    final us = AnimeSubject.fromJson({
+      ..._englishSeries.toJson(),
+      'region': 'US',
+      'language': 'en',
+    });
+    final gb = AnimeSubject.fromJson({
+      ..._englishSeries.toJson(),
+      'region': 'GB',
+      'language': 'en',
+    });
+    expect(
+      catalogSubjectMatchesQuery(
+        us,
+        const CatalogQuery(contentType: SubjectContentType.series, genre: '英剧'),
+      ),
+      isFalse,
+    );
+    expect(
+      catalogSubjectMatchesQuery(
+        gb,
+        const CatalogQuery(contentType: SubjectContentType.series, genre: '美剧'),
+      ),
+      isFalse,
+    );
+  });
 
   test(
     'catalog dedup keeps direct identity and preferred Chinese metadata',

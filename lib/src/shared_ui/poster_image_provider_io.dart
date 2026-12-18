@@ -20,7 +20,7 @@ final _client = IOClient(
 final _cache = PosterByteCache(
   client: _client,
   root: getApplicationCacheDirectory,
-  memoryLimit: 8 * 1024 * 1024,
+  memoryLimit: 24 * 1024 * 1024,
 );
 
 ImageProvider<Object> createPosterImageProvider(

@@ -743,11 +743,11 @@ List<String> posterImageCandidates(
   Uri? catalogProxyBase,
   Iterable<String> fallbackValues = const [],
 }) {
-  final source = value.trim();
+  final source = _normalizeArtworkUrl(value.trim());
   if (!_isNetworkUrl(source)) return const [];
   final upstream = <String>{};
   for (final rawValue in [source, ...fallbackValues]) {
-    final candidate = rawValue.trim();
+    final candidate = _normalizeArtworkUrl(rawValue.trim());
     if (!_isNetworkUrl(candidate)) continue;
     upstream.addAll(_sizedPosterCandidates(candidate, targetPixelWidth));
   }
@@ -783,8 +783,9 @@ List<String> posterImageCandidates(
 }
 
 List<String> _sizedPosterCandidates(String value, int? targetPixelWidth) {
-  final uri = Uri.tryParse(value);
-  if (uri == null) return [value];
+  final normalized = _normalizeArtworkUrl(value);
+  final uri = Uri.tryParse(normalized);
+  if (uri == null) return [normalized];
   final candidates = <String>{};
   final host = uri.host.toLowerCase();
   final width = targetPixelWidth ?? 400;
@@ -792,7 +793,9 @@ List<String> _sizedPosterCandidates(String value, int? targetPixelWidth) {
   if (host == 'lain.bgm.tv') {
     final coverAt = uri.path.indexOf('/pic/cover/');
     if (coverAt >= 0) {
-      final coverPath = uri.path.substring(coverAt);
+      final coverPath = uri.path
+          .substring(coverAt)
+          .replaceFirst(RegExp(r'^/pic/cover/(?:l|c|m|s|g)/'), '/pic/cover/l/');
       final size = switch (width) {
         <= 200 => 200,
         <= 400 => 400,
@@ -869,8 +872,16 @@ List<String> _sizedPosterCandidates(String value, int? targetPixelWidth) {
     }
   }
 
-  candidates.add(value);
+  candidates.add(normalized);
   return candidates.toList(growable: false);
+}
+
+String _normalizeArtworkUrl(String value) {
+  final uri = Uri.tryParse(value);
+  if (uri == null || uri.scheme != 'http') return value;
+  final host = uri.host.toLowerCase();
+  if (host != 'lain.bgm.tv' && host != 'api.bgm.tv') return value;
+  return uri.replace(scheme: 'https').toString();
 }
 
 String _imageProxyUrl(String value, Uri baseUri) {
