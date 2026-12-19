@@ -627,4 +627,52 @@ void main() {
       await body.close();
     }
   });
+
+  test(
+    'classifies high-speed object-store CDNs and curated anime sites as clean',
+    () {
+      final ranker = LocalRouteRanker();
+      final xhs = _line(
+        id: 'cyx-8',
+        providerId: 'cyx-8',
+        providerName: 'cyx-8',
+        url: 'https://picasso-static.xiaohongshu.com/file/abc/index.m3u8',
+      );
+      final akamai = _line(
+        id: 'mh-6',
+        providerId: 'mh-6',
+        providerName: 'mh-6',
+        url: 'https://p16-sg-default.akamaized.net/obj/survey/ep1.txt',
+      );
+      final byteimg = _line(
+        id: 'fi-22',
+        providerId: 'fi-22',
+        providerName: 'fi-22',
+        url: 'https://p6-imcloud.byteimg.com/tos-cn/ep1.image',
+      );
+      final curated = _line(
+        id: 'aniwatch',
+        providerId: 'managed:curated:1',
+        providerName: 'AniWatch',
+        url: 'https://www.aniwatch.top/ep1.m3u8',
+      );
+      final resource = _line(
+        id: 'maccms',
+        providerId: 'aggregate.maccms',
+        providerName: '豪华资源',
+        url: 'https://media.example/ep1.m3u8',
+      );
+
+      for (final fast in [xhs, akamai, byteimg]) {
+        expect(ranker.cleanlinessTierOf(fast), RouteCleanlinessTier.clean);
+        expect(LocalRouteRanker.isHighSpeedObjectStoreLine(fast), isTrue);
+      }
+      expect(ranker.cleanlinessTierOf(curated), RouteCleanlinessTier.clean);
+      expect(LocalRouteRanker.isHighSpeedObjectStoreLine(curated), isFalse);
+      expect(
+        ranker.cleanlinessTierOf(resource),
+        RouteCleanlinessTier.cleanable,
+      );
+    },
+  );
 }

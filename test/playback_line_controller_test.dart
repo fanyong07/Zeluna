@@ -500,6 +500,42 @@ void main() {
       same(second),
     );
   });
+
+  test(
+    'preferredPlayableLine prioritizes high-speed object-store CDNs over slower dedicated sites and MacCMS',
+    () {
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+      final maccms = _line(
+        'maccms',
+        'aggregate.maccms',
+        sourceName: '豪华资源',
+        url: 'https://media.example/maccms.m3u8',
+        latencyMs: 120,
+        clientVerified: true,
+      );
+      final dedicated = _line(
+        'girigiri',
+        'girigiri',
+        sourceName: 'giriGiriLove',
+        url: 'https://ani.girigirilove.com/ep1.m3u8',
+        latencyMs: 250,
+        clientVerified: true,
+      );
+      final objectStore = _line(
+        'xhs',
+        'cyx-8',
+        sourceName: 'cyx-8',
+        url: 'https://picasso-static.xiaohongshu.com/file/abc/index.m3u8',
+        latencyMs: 600,
+        clientVerified: true,
+      );
+      expect(
+        controller.preferredPlayableLine([maccms, dedicated, objectStore]),
+        same(objectStore),
+      );
+    },
+  );
 }
 
 PlaybackLine _line(

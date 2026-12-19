@@ -104,9 +104,59 @@ final class LocalRouteRanker {
     'qisefan',
     'lumanman',
     'lmm',
+    'aniwatch',
+    'anime7',
+    'bilfun',
+    'milimili',
+    'dmmiku',
+    'akianime',
+    'yinhuadm',
+    '聚合线路',
     'byteimg',
     'bytecdn',
+    'xiaohongshu',
+    'xhscdn',
+    'akamaized',
+    'capcutvod',
+    'vzcdn',
+    'scsusercontent',
+    'inkwai',
+    'bytednsdoc',
+    'toutiaoimg',
+    'kwimgs',
+    'topbuzzcdn',
+    'hypstarcdn',
+    'lemon8cdn',
+    'muscdn',
   ];
+
+  static const _highSpeedObjectStoreHosts = <String>[
+    'xiaohongshu.com',
+    'xhscdn.com',
+    'akamaized.net',
+    'byteimg.com',
+    'bytecdn.com',
+    'capcutvod.com',
+    'vzcdn.net',
+    'scsusercontent.cn',
+    'inkwai.com',
+    'bytednsdoc.com',
+    'toutiaoimg.com',
+    'kwimgs.com',
+    'topbuzzcdn.com',
+    'hypstarcdn.com',
+    'lemon8cdn.com',
+    'muscdn.com',
+  ];
+
+  static bool isHighSpeedObjectStoreLine(PlaybackLine line) {
+    if (line is MediaLibraryPlaybackLine) return false;
+    final host = hostOf(line.url);
+    if (host.isEmpty) return false;
+    return _highSpeedObjectStoreHosts.any(
+      (suffix) => host == suffix || host.endsWith('.$suffix'),
+    );
+  }
 
   static const _resourceCollectionProviderTokens = <String>[
     'maccms',

@@ -4,6 +4,7 @@ import '../../core/identity/stable_identity.dart';
 import '../../domain/anime_models.dart';
 import '../../playback/local_route_ranker.dart';
 import '../../playback/playback_request_identity.dart';
+import '../../sources/media_library_adapter.dart';
 import '../playback_line_display.dart';
 
 /// Owns mutable line-selection state and all asynchronous lookup handles.
@@ -197,12 +198,19 @@ final class PlaybackLineController {
     final immediate = playbackLineCanStartImmediately(line) ? 0 : 1;
     final reserve = ranker.needsStartupReserve(line) ? 1 : 0;
     final latency = (line.latency?.inMilliseconds ?? 30000).clamp(0, 30000);
+    final priorityBonus = line is MediaLibraryPlaybackLine
+        ? -3000
+        : (autoplayPenalty == 0 &&
+              LocalRouteRanker.isHighSpeedObjectStoreLine(line))
+        ? -1500
+        : 0;
     return autoplayPenalty * 1000000 +
         cleanliness * 100000 +
         verification * 5000 +
         immediate * 10000 +
         reserve * 5000 +
-        latency;
+        latency +
+        priorityBonus;
   }
 
   // A limited backup must not shorten the waiting window of a healthy open.
