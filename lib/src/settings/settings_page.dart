@@ -756,7 +756,7 @@ class PlaybackSettingsView extends StatelessWidget {
                           ),
                           SettingsSwitchRow(
                             title: '失败时自动换线',
-                            subtitle: '播放失败时自动尝试其他可用线路',
+                            subtitle: '起播或报错中断时自动切换备用线路（缓冲卡顿不自动换线）',
                             value: settings.autoSwitchLine,
                             onChanged: (value) => onChanged(
                               settings.copyWith(autoSwitchLine: value),

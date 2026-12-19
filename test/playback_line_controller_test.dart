@@ -536,6 +536,38 @@ void main() {
       );
     },
   );
+
+  test(
+    'preferredPlayableLine prioritizes domestic China-direct CDNs over overseas object stores even with higher server-side latency',
+    () {
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+      final overseas = _line(
+        'vzcdn',
+        'crawler:xgcartoon',
+        sourceName: 'xgcartoon',
+        url: 'https://xgct-video.vzcdn.net/ep1/playlist.m3u8',
+        latencyMs: 538,
+        serverVerified: true,
+        clientVerified: false,
+      );
+      final domestic = _line(
+        'xhs-domestic',
+        '源A-9',
+        sourceName: '源A-9',
+        url: 'https://hey-video-qn.xhscdn.com/video/ep1',
+        latencyMs: 3288,
+        serverVerified: true,
+        clientVerified: false,
+      );
+      expect(LocalRouteRanker.isDomesticDirectCdnLine(domestic), isTrue);
+      expect(LocalRouteRanker.isDomesticDirectCdnLine(overseas), isFalse);
+      expect(
+        controller.preferredPlayableLine([overseas, domestic]),
+        same(domestic),
+      );
+    },
+  );
 }
 
 PlaybackLine _line(

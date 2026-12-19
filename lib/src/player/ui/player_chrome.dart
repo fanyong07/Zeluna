@@ -347,6 +347,7 @@ class PlayerBottomBar extends StatelessWidget {
     required this.onSendDanmaku,
     required this.onEpisodePanel,
     required this.onLinePanel,
+    this.onNextLine,
   });
 
   final List<SkipSegment> skipSegments;
@@ -379,6 +380,7 @@ class PlayerBottomBar extends StatelessWidget {
   final ValueChanged<String> onSendDanmaku;
   final VoidCallback onEpisodePanel;
   final VoidCallback onLinePanel;
+  final VoidCallback? onNextLine;
 
   @override
   Widget build(BuildContext context) {
@@ -483,6 +485,7 @@ class PlayerBottomBar extends StatelessWidget {
               onDanmakuEnabledChanged: onDanmakuEnabledChanged,
               onEpisodePanel: onEpisodePanel,
               onLinePanel: onLinePanel,
+              onNextLine: onNextLine,
             ),
         ],
       ),
@@ -519,6 +522,7 @@ class _UnifiedPlayerControls extends StatelessWidget {
     this.onDanmakuEnabledChanged,
     required this.onEpisodePanel,
     required this.onLinePanel,
+    this.onNextLine,
   });
 
   final DanmakuSettings danmaku;
@@ -548,6 +552,7 @@ class _UnifiedPlayerControls extends StatelessWidget {
   final ValueChanged<bool>? onDanmakuEnabledChanged;
   final VoidCallback onEpisodePanel;
   final VoidCallback onLinePanel;
+  final VoidCallback? onNextLine;
 
   @override
   Widget build(BuildContext context) {
@@ -750,6 +755,26 @@ class _UnifiedPlayerControls extends StatelessWidget {
                 ),
               ),
             ),
+            if (!narrow && onNextLine != null) ...[
+              Tooltip(
+                message: '切换下一条线路',
+                child: IconButton(
+                  key: const ValueKey('playerQuickNextLineButton'),
+                  onPressed: onNextLine,
+                  icon: const Icon(
+                    Icons.swap_horiz_rounded,
+                    color: AppColors.theaterInk,
+                    size: 19,
+                  ),
+                  constraints: const BoxConstraints.tightFor(
+                    width: 34,
+                    height: 36,
+                  ),
+                  padding: EdgeInsets.zero,
+                  visualDensity: VisualDensity.compact,
+                ),
+              ),
+            ],
             SizedBox(width: gap),
             _VolumeButton(
               volume: volume,

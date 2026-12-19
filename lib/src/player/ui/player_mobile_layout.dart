@@ -270,10 +270,7 @@ class PortraitPlaybackLineList extends StatelessWidget {
             const Divider(height: 1, color: AppColors.theaterBorder),
         itemBuilder: (_, index) {
           final line = visible[index];
-          final selectable =
-              line.available &&
-              (line.url?.isNotEmpty ?? false) &&
-              !failedLineIds.contains(line.id);
+          final selectable = _canSelectPlaybackLine(line);
           return _PortraitPlaybackLineRow(
             key: ValueKey('portrait-route-${line.id}'),
             line: line,
@@ -281,7 +278,7 @@ class PortraitPlaybackLineList extends StatelessWidget {
             failed: failedLineIds.contains(line.id),
             onTap: selectable ? () => onSelected(line) : null,
             onReportAd:
-                selectable && line.id == selectedLineId && onReportAd != null
+                line.available && line.id == selectedLineId && onReportAd != null
                 ? () => onReportAd!(line)
                 : null,
           );

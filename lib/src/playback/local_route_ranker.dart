@@ -128,26 +128,53 @@ final class LocalRouteRanker {
     'hypstarcdn',
     'lemon8cdn',
     'muscdn',
+    'aliyuncs',
+    'yximgs',
+    'ctyun',
+    'jxdunrui',
+    'myqcloud',
+    'bcebos',
+    'shihuocdn',
+  ];
+
+  static const _domesticDirectCdnHosts = <String>[
+    'xiaohongshu.com',
+    'xhscdn.com',
+    'byteimg.com',
+    'bytednsdoc.com',
+    'toutiaoimg.com',
+    'aliyuncs.com',
+    'yximgs.com',
+    'kwimgs.com',
+    'inkwai.com',
+    'ctyun.cn',
+    'jxdunrui.top',
+    'myqcloud.com',
+    'bcebos.com',
+    'scsusercontent.cn',
+    'shihuocdn.cn',
   ];
 
   static const _highSpeedObjectStoreHosts = <String>[
-    'xiaohongshu.com',
-    'xhscdn.com',
+    ..._domesticDirectCdnHosts,
     'akamaized.net',
-    'byteimg.com',
     'bytecdn.com',
     'capcutvod.com',
     'vzcdn.net',
-    'scsusercontent.cn',
-    'inkwai.com',
-    'bytednsdoc.com',
-    'toutiaoimg.com',
-    'kwimgs.com',
     'topbuzzcdn.com',
     'hypstarcdn.com',
     'lemon8cdn.com',
     'muscdn.com',
   ];
+
+  static bool isDomesticDirectCdnLine(PlaybackLine line) {
+    if (line is MediaLibraryPlaybackLine) return false;
+    final host = hostOf(line.url);
+    if (host.isEmpty) return false;
+    return _domesticDirectCdnHosts.any(
+      (suffix) => host == suffix || host.endsWith('.$suffix'),
+    );
+  }
 
   static bool isHighSpeedObjectStoreLine(PlaybackLine line) {
     if (line is MediaLibraryPlaybackLine) return false;

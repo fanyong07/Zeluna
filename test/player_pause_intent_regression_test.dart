@@ -1736,6 +1736,71 @@ void main() {
       expect(titleWidget.style?.color, AppColors.theaterInk);
     },
   );
+  testWidgets(
+    'buffering stall does not auto-switch line even when autoSwitchLine is enabled',
+    (tester) async {
+      final fixture = await _mount(
+        tester,
+        account: _PauseAccount(
+          online: true,
+          autoSwitch: true,
+          quick: [_primary, _backup],
+        ),
+      );
+      expect(fixture.engine.opens, hasLength(1));
+      fixture.engine.progress(const Duration(seconds: 15));
+      fixture.engine.buffered(const Duration(seconds: 15));
+      await tester.pump();
+      // Simulate prolonged buffering stall with no position advance.
+      fixture.engine.setBuffering(true);
+      for (var i = 0; i < 15; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect(
+        fixture.engine.opens,
+        hasLength(1),
+        reason: 'Buffering stalls must never auto-switch away from active line',
+      );
+      expect(fixture.engine.opens.single.uri, Media(_primary.url!).uri);
+    },
+  );
+  testWidgets(
+    'manual next line button and failure rollback button work smoothly',
+    (tester) async {
+      final account = _PauseAccount(
+        online: true,
+        autoSwitch: false,
+        quick: [_primary, _backup],
+      );
+      final fixture = await _mount(
+        tester,
+        viewport: const Size(1280, 720),
+        account: account,
+      );
+      fixture.engine.progress(const Duration(seconds: 42));
+      await tester.pump();
+
+      final nextBtn = find.byKey(const ValueKey('playerQuickNextLineButton'));
+      expect(nextBtn, findsOneWidget);
+      fixture.engine.failNextOpen = true;
+      await tester.tap(nextBtn);
+      await tester.pump();
+      await tester.pump();
+      expect(fixture.engine.opens.last.uri, _backup.url);
+
+      // Because position > 0 with an alternative, failure surfaces immediately
+      // with one-click rollback to the previous working line.
+      await tester.pump();
+      final prevBtn = find.byKey(
+        const ValueKey('playerSurfacePreviousLineButton'),
+      );
+      expect(prevBtn, findsOneWidget);
+      await tester.tap(prevBtn);
+      await tester.pump();
+      await tester.pump();
+      expect(fixture.engine.opens.last.uri, Media(_primary.url!).uri);
+    },
+  );
 }
 
 const _primary = PlaybackLine(
@@ -1983,6 +2048,11 @@ class _RecordingEngine extends PlatformPlayer {
   void buffered(Duration value) {
     state = state.copyWith(buffer: value);
     bufferController.add(value);
+  }
+
+  void setBuffering(bool value) {
+    state = state.copyWith(buffering: value);
+    bufferingController.add(value);
   }
 
   @override

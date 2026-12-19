@@ -14,6 +14,9 @@ class _ResponsivePlayerLayout extends StatelessWidget {
     required this.lines,
     required this.failedLineIds,
     required this.loadingLines,
+    this.loadingSelectedLine = false,
+    this.testingSpeed = false,
+    this.onSpeedTest,
     required this.onEpisodePanel,
     required this.onEpisodeSelected,
     required this.onLinePanel,
@@ -33,6 +36,9 @@ class _ResponsivePlayerLayout extends StatelessWidget {
   final List<PlaybackLine> lines;
   final Set<String> failedLineIds;
   final bool loadingLines;
+  final bool loadingSelectedLine;
+  final bool testingSpeed;
+  final VoidCallback? onSpeedTest;
   final VoidCallback onEpisodePanel;
   final ValueChanged<AnimeEpisode> onEpisodeSelected;
   final VoidCallback onLinePanel;
@@ -92,6 +98,9 @@ class _ResponsivePlayerLayout extends StatelessWidget {
       lines: lines,
       failedLineIds: failedLineIds,
       loadingLines: loadingLines,
+      loadingSelectedLine: loadingSelectedLine,
+      testingSpeed: testingSpeed,
+      onSpeedTest: onSpeedTest,
       onToggleTheaterMode: onToggleTheaterMode,
       onEpisodePanel: onEpisodePanel,
       onEpisodeSelected: onEpisodeSelected,
@@ -116,6 +125,9 @@ class _DesktopTheaterLayout extends StatefulWidget {
     required this.lines,
     required this.failedLineIds,
     required this.loadingLines,
+    this.loadingSelectedLine = false,
+    this.testingSpeed = false,
+    this.onSpeedTest,
     required this.onToggleTheaterMode,
     required this.onEpisodePanel,
     required this.onEpisodeSelected,
@@ -132,6 +144,9 @@ class _DesktopTheaterLayout extends StatefulWidget {
   final List<PlaybackLine> lines;
   final Set<String> failedLineIds;
   final bool loadingLines;
+  final bool loadingSelectedLine;
+  final bool testingSpeed;
+  final VoidCallback? onSpeedTest;
   final VoidCallback? onToggleTheaterMode;
   final VoidCallback onEpisodePanel;
   final ValueChanged<AnimeEpisode> onEpisodeSelected;
@@ -303,6 +318,28 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                         onTap: () => setState(() => _sidebarTab = 1),
                       ),
                       const Spacer(),
+                      if (_sidebarTab == 1 && widget.onSpeedTest != null)
+                        IconButton(
+                          key: const ValueKey('desktopSidebarSpeedTestButton'),
+                          tooltip: widget.testingSpeed ? '本机测速中…' : '本机测速',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: widget.testingSpeed
+                              ? null
+                              : widget.onSpeedTest,
+                          icon: widget.testingSpeed
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.speed_rounded,
+                                  size: 16,
+                                  color: AppColors.theaterMuted,
+                                ),
+                        ),
                       IconButton(
                         tooltip: _sidebarTab == 0 ? '展开全部选集' : '管理线路',
                         visualDensity: VisualDensity.compact,
@@ -350,13 +387,13 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                           ),
                           itemBuilder: (_, index) {
                             final line = displayLines[index];
-                            final selectable =
-                                line.available &&
-                                (line.url?.isNotEmpty ?? false) &&
-                                !widget.failedLineIds.contains(line.id);
+                            final selectable = _canSelectPlaybackLine(line);
                             return PlaybackLineTile(
                               line: line,
                               selected: line.id == widget.line?.id,
+                              loading:
+                                  widget.loadingSelectedLine &&
+                                  line.id == widget.line?.id,
                               runtimeFailed: widget.failedLineIds.contains(
                                 line.id,
                               ),
@@ -364,7 +401,7 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                                   ? () => widget.onLineSelected(line)
                                   : null,
                               onReportAd:
-                                  selectable && line.id == widget.line?.id
+                                  line.available && line.id == widget.line?.id
                                   ? () => widget.onReportAd(line)
                                   : null,
                               compact: true,

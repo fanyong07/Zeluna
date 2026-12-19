@@ -44,6 +44,7 @@ class PlaybackLineTile extends StatelessWidget {
     super.key,
     required this.line,
     this.selected = false,
+    this.loading = false,
     this.runtimeFailed = false,
     this.onTap,
     this.onReportAd,
@@ -53,6 +54,7 @@ class PlaybackLineTile extends StatelessWidget {
 
   final PlaybackLine line;
   final bool selected;
+  final bool loading;
   final bool runtimeFailed;
   final VoidCallback? onTap;
   final VoidCallback? onReportAd;
@@ -178,14 +180,30 @@ class PlaybackLineTile extends StatelessWidget {
                                 horizontal: 7,
                                 vertical: 1.5,
                               ),
-                              child: Text(
-                                '当前',
-                                key: ValueKey('line-selected-${line.id}'),
-                                style: textStyle.copyWith(
-                                  color: accent,
-                                  fontWeight: FontWeight.w800,
-                                  fontSize: 10.5,
-                                ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (loading) ...[
+                                    SizedBox(
+                                      width: 9,
+                                      height: 9,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 1.6,
+                                        color: accent,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 4),
+                                  ],
+                                  Text(
+                                    loading ? '切换中' : '当前',
+                                    key: ValueKey('line-selected-${line.id}'),
+                                    style: textStyle.copyWith(
+                                      color: accent,
+                                      fontWeight: FontWeight.w800,
+                                      fontSize: 10.5,
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                           ),

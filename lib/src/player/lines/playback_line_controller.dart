@@ -199,7 +199,10 @@ final class PlaybackLineController {
     final reserve = ranker.needsStartupReserve(line) ? 1 : 0;
     final latency = (line.latency?.inMilliseconds ?? 30000).clamp(0, 30000);
     final priorityBonus = line is MediaLibraryPlaybackLine
-        ? -3000
+        ? -10000
+        : (autoplayPenalty == 0 &&
+              LocalRouteRanker.isDomesticDirectCdnLine(line))
+        ? -6000
         : (autoplayPenalty == 0 &&
               LocalRouteRanker.isHighSpeedObjectStoreLine(line))
         ? -1500
