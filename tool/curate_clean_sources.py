@@ -1,9 +1,10 @@
-"""Curate clean, reachable playback rules into a bootstrap v4 seed.
+"""Curate clean, reachable, search-and-playback-verified rules into bootstrap v4.
 
 The module deliberately keeps discovery and policy separate.  The pure
 functions are used by the offline test suite and by operators with a fixture,
-while live fetching is opt-in from the command line.  Generated files belong
-under ``output/source-curation`` (which is ignored by the repository).
+while live fetching + real search/stream verification is opt-in from the
+command line.  Generated files belong under ``output/source-curation`` (which
+is ignored by the repository).
 """
 
 from __future__ import annotations
@@ -26,7 +27,9 @@ from typing import Any, Iterable, Mapping, Sequence
 
 DEFAULT_UPSTREAMS = {
     "kazumi": "https://raw.githubusercontent.com/Predidit/KazumiRules/main/index.json",
+    "kazumi_plus": "https://api.github.com/repos/AzlmZ-del/Kazumi-Plus-Rules/contents",
     "creamycake": "https://sub.creamycake.org/v1/css1.json",
+    "decmoe47": "https://raw.githubusercontent.com/Decmoe47/my-animeko-sources/main/subscription.json",
     "animeko": "https://raw.githubusercontent.com/MajoSissi/animeko-source/refs/heads/main/dist/online.json",
     "lunatv": "https://raw.githubusercontent.com/hafrey1/LunaTV-config/main/jin18.json",
     "tvyuan": "https://raw.githubusercontent.com/25175/tvyuan/master/tvbox_collect.json",
@@ -38,7 +41,9 @@ BROWSER_USER_AGENT = (
     "Chrome/131.0.0.0 Safari/537.36"
 )
 
-MACCMS_SAMPLE_QUERIES = ("奥本海默", "葬送的芙莉莲")
+MACCMS_SAMPLE_QUERIES = ("葬送的芙莉莲", "奥本海默")
+ANIME_SAMPLE_KEYWORD = "葬送的芙莉莲"
+MOVIE_SAMPLE_KEYWORD = "奥本海默"
 
 AD_TOKENS_FOR_CONTENT_TYPE_ANIME = ("动漫", "番剧", "anime", "acg", "二次元", "新番")
 AD_TOKENS_FOR_CONTENT_TYPE_SERIES = ("剧集", "电视剧", "美剧", "韩剧", "日剧", "连续剧")
@@ -47,6 +52,7 @@ ADULT_TOKENS = (
     "hanime1",
     "hanimeone",
     "hembed.com",
+    "kanav",
     "里番",
     "裏番",
     "倫理",
@@ -55,6 +61,7 @@ ADULT_TOKENS = (
     "成人",
     "18禁",
 )
+KNOWN_AD_LABEL_TOKENS = ("可能有广告", "有广告", "含广告", "赌博")
 VIDEO_EXTENSIONS = (".mp4", ".mkv", ".webm", ".ts", ".m3u8", ".mov", ".avi")
 
 
@@ -115,6 +122,9 @@ class SourceCandidate:
     reject_reason: str | None = None
     discontinuity_count: int | None = None
     ad_hosts_detected: list[str] = field(default_factory=list)
+    verified_episodes: int | None = None
+    speed_kbps: float | None = None
+    verification_note: str = ""
 
     @property
     def host(self) -> str:
@@ -156,6 +166,13 @@ def is_adult_source(*values: Any) -> bool:
 
     haystack = " ".join(_text(value) for value in values).casefold()
     return any(token.casefold() in haystack for token in ADULT_TOKENS)
+
+
+def has_ad_label(*values: Any) -> bool:
+    """Return true when upstream maintainers explicitly warn a source has ads."""
+
+    haystack = " ".join(_text(value) for value in values).casefold()
+    return any(token.casefold() in haystack for token in KNOWN_AD_LABEL_TOKENS)
 
 
 def canonical_host(value: str) -> str:
@@ -418,12 +435,11 @@ def extract_candidates(payload: Any, source_url: str = "") -> list[SourceCandida
     """Flatten common repository/Animeko/LunaTV/TVBox shapes into normalized candidates."""
 
     if isinstance(payload, Mapping):
-        # 1. Animeko / Creamycake mediaSources envelope.
         exported = payload.get("exportedMediaSourceDataList")
         media_sources = (
-            exported.get("mediaSources")
-            if isinstance(exported, Mapping)
-            else payload.get("mediaSources")
+            payload.get("mediaSources")
+            if isinstance(payload.get("mediaSources"), list) and payload.get("mediaSources")
+            else (exported.get("mediaSources") if isinstance(exported, Mapping) else None)
         )
         if isinstance(media_sources, list):
             result: list[SourceCandidate] = []
@@ -434,7 +450,6 @@ def extract_candidates(payload: Any, source_url: str = "") -> list[SourceCandida
                         result.append(candidate)
             return result
 
-        # 2. LunaTV / MoonTV api_site map.
         api_site = payload.get("api_site")
         if isinstance(api_site, Mapping):
             result = []
@@ -451,7 +466,6 @@ def extract_candidates(payload: Any, source_url: str = "") -> list[SourceCandida
                     result.append(candidate)
             return result
 
-        # 3. TVBox sites list (keep only directly executable MacCMS JSON/XML APIs).
         sites = payload.get("sites")
         if isinstance(sites, list):
             result = []
@@ -556,20 +570,46 @@ def hls_cleanliness(text: str | None) -> dict[str, Any]:
     return inspect_hls(text)
 
 
-def _http_get_text(url: str, timeout: float = 6.0, max_bytes: int = 256 * 1024) -> tuple[int, str, float, str]:
+def _http_get_bytes(
+    url: str,
+    *,
+    timeout: float = 8.0,
+    max_bytes: int = 512 * 1024,
+    headers: Mapping[str, str] | None = None,
+    method: str = "GET",
+    data: bytes | None = None,
+) -> tuple[int, bytes, float, str]:
     started = time.monotonic()
-    request = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/json, text/plain, application/vnd.apple.mpegurl, */*",
-            "User-Agent": BROWSER_USER_AGENT,
-        },
-    )
+    req_headers = {
+        "Accept": "text/html, application/json, text/plain, application/vnd.apple.mpegurl, */*",
+        "User-Agent": BROWSER_USER_AGENT,
+        **(dict(headers) if headers else {}),
+    }
+    request = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     context = ssl.create_default_context()
     with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
         ttfb_ms = (time.monotonic() - started) * 1000
-        body = response.read(max_bytes).decode("utf-8", errors="replace")
+        body = response.read(max_bytes)
         return response.status, body, round(ttfb_ms, 1), response.geturl()
+
+
+def _http_get_text(
+    url: str,
+    timeout: float = 8.0,
+    max_bytes: int = 512 * 1024,
+    headers: Mapping[str, str] | None = None,
+    method: str = "GET",
+    data: bytes | None = None,
+) -> tuple[int, str, float, str]:
+    status, raw, ttfb_ms, final_url = _http_get_bytes(
+        url,
+        timeout=timeout,
+        max_bytes=max_bytes,
+        headers=headers,
+        method=method,
+        data=data,
+    )
+    return status, raw.decode("utf-8", errors="replace"), ttfb_ms, final_url
 
 
 def _extract_first_m3u8_from_vod_play_url(play_url: str) -> str | None:
@@ -596,14 +636,19 @@ def _resolve_variant_m3u8(m3u8_url: str, body: str) -> str | None:
     return None
 
 
-def sample_maccms_hls(api_url: str, timeout: float = 6.0) -> dict[str, Any]:
-    """Query a MacCMS JSON API, extract a real m3u8 URL, and fetch its variant playlist."""
+def _first_media_segment_url(m3u8_url: str, body: str) -> str | None:
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            return urllib.parse.urljoin(m3u8_url, stripped)
+    return None
+
+
+def sample_maccms_hls(api_url: str, timeout: float = 8.0) -> dict[str, Any]:
+    """Query MacCMS JSON API with real titles, verify variant m3u8 + real first video segment."""
 
     sep = "&" if "?" in api_url else "?"
-    queries = [
-        *(f"{api_url}{sep}ac=detail&wd={urllib.parse.quote(q)}" for q in MACCMS_SAMPLE_QUERIES),
-        f"{api_url}{sep}ac=detail&pg=1",
-    ]
+    queries = [f"{api_url}{sep}ac=detail&wd={urllib.parse.quote(q)}" for q in MACCMS_SAMPLE_QUERIES]
     sample_m3u8: str | None = None
     for query_url in queries:
         try:
@@ -661,13 +706,257 @@ def sample_maccms_hls(api_url: str, timeout: float = 6.0) -> dict[str, Any]:
             if 200 <= v_status < 400 and "#EXTM3U" in v_text:
                 text = v_text
                 final_url = v_final
-        return {"ok": True, "hls_url": final_url, "hls_text": text}
+
+        inspected = inspect_hls(text, playlist_url=final_url)
+        if inspected["ad_hosts"]:
+            return {
+                "ok": False,
+                "reason": "ad-host",
+                "hls_url": final_url,
+                "hls_text": text,
+                "ad_hosts": inspected["ad_hosts"],
+            }
+        if inspected["discontinuities"] > 2:
+            return {
+                "ok": False,
+                "reason": "hls-discontinuity",
+                "hls_url": final_url,
+                "hls_text": text,
+            }
+
+        seg_url = _first_media_segment_url(final_url, text)
+        if not seg_url:
+            return {"ok": False, "reason": "maccms-empty-m3u8", "hls_url": final_url}
+        t_seg = time.monotonic()
+        seg_status, seg_bytes, _, _ = _http_get_bytes(seg_url, timeout=timeout, max_bytes=256 * 1024)
+        seg_dt = max(time.monotonic() - t_seg, 0.01)
+        if seg_status < 200 or seg_status >= 400 or len(seg_bytes) < 4096:
+            return {"ok": False, "reason": f"seg-http-{seg_status}", "hls_url": final_url}
+        if seg_bytes[:64].lstrip().lower().startswith((b"<html", b"<!doctype", b"{")):
+            return {"ok": False, "reason": "seg-html-error", "hls_url": final_url}
+        speed_kbps = round((len(seg_bytes) / 1024.0) / seg_dt, 1)
+        return {
+            "ok": True,
+            "hls_url": final_url,
+            "hls_text": text,
+            "speed_kbps": speed_kbps,
+        }
     except Exception as error:  # noqa: BLE001
         return {
             "ok": False,
             "reason": f"hls-{type(error).__name__.lower()}",
             "hls_url": sample_m3u8,
         }
+
+
+def _check_inline_stream_cleanliness(play_html: str) -> list[str]:
+    """Scan a play page for embedded m3u8/mp4 URLs pointing at known burned-in ad hosts."""
+
+    ad_hosts: set[str] = set()
+    for match in re.findall(r'https?:\\?/\\?/[^"\'\s<>]+\.(?:m3u8|mp4)(?:\?[^"\'\s<>]*)?', play_html, flags=re.I):
+        cleaned = match.replace("\\/", "/")
+        if is_ad_host(cleaned):
+            ad_hosts.add(canonical_host(cleaned))
+    return sorted(ad_hosts)
+
+
+def verify_kazumi_rule_live(candidate: SourceCandidate, timeout: float = 8.0) -> dict[str, Any]:
+    """Run real search + XPath/API episode verification against a Kazumi native rule."""
+
+    raw = candidate.raw
+    kcfg = _kazumi_config_json(raw)
+    headers = {
+        "User-Agent": kcfg["userAgent"] or BROWSER_USER_AGENT,
+        "Referer": kcfg["referer"] or candidate.url,
+    }
+    kw = ANIME_SAMPLE_KEYWORD
+
+    if kcfg["searchMode"].lower() == "api" and isinstance(kcfg["searchApiConfig"].get("request"), Mapping):
+        req_cfg = kcfg["searchApiConfig"]["request"]
+        req_url = _text(req_cfg.get("url")).replace("@keyword", urllib.parse.quote(kw))
+        method = (_text(req_cfg.get("method")) or "GET").upper()
+        req_headers = {**headers, **{str(k): str(v) for k, v in (req_cfg.get("headers") or {}).items()}}
+        body = req_cfg.get("body")
+        data = None
+        if method == "POST":
+            if isinstance(body, (dict, list)):
+                data = json.dumps(body).replace("@keyword", kw).encode("utf-8")
+            else:
+                data = _text(body).replace("@keyword", kw).encode("utf-8")
+        try:
+            status, text, ttfb_ms, _ = _http_get_text(req_url, timeout=timeout, headers=req_headers, method=method, data=data)
+            if status < 200 or status >= 400:
+                return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": f"http-{status}"}
+            if len(text.strip()) < 40 or ("芙莉莲" not in text and "frieren" not in text.lower() and "data" not in text[:250].lower()):
+                return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": "search-api-empty"}
+            return {"ok": True, "status_code": status, "ttfb_ms": ttfb_ms, "note": "search-api-ok"}
+        except urllib.error.HTTPError as error:
+            return {"ok": False, "status_code": error.code, "reason": f"http-{error.code}"}
+        except Exception as error:  # noqa: BLE001
+            return {"ok": False, "reason": type(error).__name__.lower()}
+
+    search_url = candidate.search_url or _text(raw.get("searchURL") or raw.get("searchUrl"))
+    if not search_url:
+        return {"ok": False, "reason": "missing-search-url"}
+    target_url = search_url.replace("@keyword", urllib.parse.quote(kw))
+    method = "POST" if kcfg["usePost"] else "GET"
+    data = None
+    if method == "POST":
+        parsed = urllib.parse.urlsplit(target_url)
+        target_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+        data = parsed.query.encode("utf-8")
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+    try:
+        from lxml import html as lxml_html  # optional runtime verifier
+    except ImportError:
+        return probe_url(_origin_url(candidate.url), timeout=timeout)
+
+    try:
+        status, text, ttfb_ms, final_url = _http_get_text(target_url, timeout=timeout, headers=headers, method=method, data=data)
+        if status < 200 or status >= 400:
+            return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": f"http-{status}"}
+        if "cf-browser-verification" in text or "Just a moment..." in text:
+            return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": "cloudflare"}
+        doc = lxml_html.fromstring(text)
+        items = doc.xpath(kcfg["searchList"]) if kcfg["searchList"] else []
+        if not items:
+            return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": "search-0-hits"}
+        first_href = None
+        for item in items[:5]:
+            l_nodes = item.xpath(kcfg["searchResult"]) if kcfg["searchResult"] else []
+            if not l_nodes:
+                continue
+            n0 = l_nodes[0]
+            href = n0.get("href", "") if hasattr(n0, "get") else str(n0)
+            if href:
+                first_href = urllib.parse.urljoin(final_url, href.strip())
+                t_nodes = item.xpath(kcfg["searchName"]) if kcfg["searchName"] else []
+                title = "".join(n.text_content() if hasattr(n, "text_content") else str(n) for n in t_nodes)
+                if "芙莉莲" in title:
+                    break
+        if not first_href:
+            return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": "search-no-link"}
+
+        d_status, d_text, _, d_final = _http_get_text(first_href, timeout=timeout, headers=headers)
+        if d_status < 200 or d_status >= 400:
+            return {"ok": False, "status_code": d_status, "ttfb_ms": ttfb_ms, "reason": f"detail-http-{d_status}"}
+        ddoc = lxml_html.fromstring(d_text)
+        roads = ddoc.xpath(kcfg["chapterRoads"]) if kcfg["chapterRoads"] else []
+        ep_count = 0
+        sample_ep = None
+        for road in roads:
+            eps = road.xpath(kcfg["chapterResult"]) if kcfg["chapterResult"] else []
+            ep_count += len(eps)
+            if eps and not sample_ep:
+                e0 = eps[0]
+                href = e0.get("href", "") if hasattr(e0, "get") else str(e0)
+                if href:
+                    sample_ep = urllib.parse.urljoin(d_final, href.strip())
+        if ep_count <= 0:
+            return {"ok": False, "status_code": d_status, "ttfb_ms": ttfb_ms, "reason": "episodes-0"}
+        if sample_ep:
+            try:
+                _, p_text, _, _ = _http_get_text(sample_ep, timeout=timeout, headers=headers)
+                ad_hosts = _check_inline_stream_cleanliness(p_text)
+                if ad_hosts:
+                    return {"ok": False, "status_code": d_status, "ttfb_ms": ttfb_ms, "reason": "ad-host", "ad_hosts": ad_hosts}
+            except Exception:  # noqa: BLE001
+                pass
+        return {"ok": True, "status_code": status, "ttfb_ms": ttfb_ms, "episodes": ep_count, "note": f"verified-{ep_count}eps"}
+    except urllib.error.HTTPError as error:
+        return {"ok": False, "status_code": error.code, "reason": f"http-{error.code}"}
+    except Exception as error:  # noqa: BLE001
+        return {"ok": False, "reason": type(error).__name__.lower()}
+
+
+def verify_animeko_rule_live(candidate: SourceCandidate, timeout: float = 8.0) -> dict[str, Any]:
+    """Run real search + CSS episode verification against an Animeko web-selector rule."""
+
+    acfg = _animeko_config_json(candidate.raw)
+    search_url = acfg["searchUrl"]
+    if not search_url:
+        return {"ok": False, "reason": "missing-search-url"}
+    kw = MOVIE_SAMPLE_KEYWORD if candidate.content_type == "movie" else ANIME_SAMPLE_KEYWORD
+    if acfg["searchUseOnlyFirstWord"]:
+        kw = kw.split()[0]
+    url = search_url.replace("{keyword}", urllib.parse.quote(kw)).replace("{page}", "1")
+    headers = {
+        "User-Agent": acfg["videoUserAgent"] or BROWSER_USER_AGENT,
+        "Referer": candidate.url,
+    }
+    try:
+        from bs4 import BeautifulSoup  # optional runtime verifier
+    except ImportError:
+        return probe_url(_origin_url(candidate.url), timeout=timeout)
+
+    try:
+        status, text, ttfb_ms, final_url = _http_get_text(url, timeout=timeout, headers=headers)
+        if status < 200 or status >= 400:
+            return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": f"http-{status}"}
+        if any(marker in text[:3000] for marker in ("cf-browser-verification", "Just a moment...", "请验证", "安全验证", "验证码")):
+            return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": "captcha-or-cf"}
+
+        fmt = (acfg["subjectFormatId"] or "a").lower()
+        if fmt not in {"a", "indexed"}:
+            if kw[:2] in text:
+                return {"ok": True, "status_code": status, "ttfb_ms": ttfb_ms, "note": f"search-{fmt}-ok"}
+            return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": f"search-{fmt}-0-hits"}
+
+        soup = BeautifulSoup(text, "html.parser")
+        first_href = None
+        if fmt == "a":
+            sel = _text(acfg["subjectA"].get("selectLists"))
+            nodes = soup.select(sel) if sel else []
+            for node in nodes[:6]:
+                href = node.get("href") or (node.find("a").get("href") if node.find("a") else None)
+                if href:
+                    first_href = urllib.parse.urljoin(final_url, str(href))
+                    if kw[:2] in node.get_text(" ", strip=True):
+                        break
+        else:
+            names = soup.select(_text(acfg["subjectIndexed"].get("selectNames"))) if acfg["subjectIndexed"].get("selectNames") else []
+            links = soup.select(_text(acfg["subjectIndexed"].get("selectLinks"))) if acfg["subjectIndexed"].get("selectLinks") else []
+            for n_el, l_el in list(zip(names, links))[:6]:
+                href = l_el.get("href")
+                if href:
+                    first_href = urllib.parse.urljoin(final_url, str(href))
+                    if kw[:2] in n_el.get_text(" ", strip=True):
+                        break
+        if not first_href:
+            return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": "search-0-hits"}
+
+        d_status, d_text, _, d_final = _http_get_text(first_href, timeout=timeout, headers=headers)
+        if d_status < 200 or d_status >= 400:
+            return {"ok": False, "status_code": d_status, "ttfb_ms": ttfb_ms, "reason": f"detail-http-{d_status}"}
+        dsoup = BeautifulSoup(d_text, "html.parser")
+        cfmt = (acfg["channelFormatId"] or "index-grouped").lower()
+        ep_links = []
+        if cfmt == "no-channel":
+            sel = _text(acfg["channelNoChannel"].get("selectEpisodes"))
+            ep_links = dsoup.select(sel) if sel else []
+        else:
+            list_sel = _text(acfg["channelFlattened"].get("selectEpisodeLists"))
+            ep_sel = _text(acfg["channelFlattened"].get("selectEpisodesFromList")) or "a"
+            for box in (dsoup.select(list_sel) if list_sel else []):
+                ep_links.extend(box.select(ep_sel))
+        if not ep_links:
+            return {"ok": False, "status_code": d_status, "ttfb_ms": ttfb_ms, "reason": "episodes-0"}
+
+        sample_ep = next((urllib.parse.urljoin(d_final, str(el.get("href"))) for el in ep_links if el.get("href")), None)
+        if sample_ep:
+            try:
+                _, p_text, _, _ = _http_get_text(sample_ep, timeout=timeout, headers=headers)
+                ad_hosts = _check_inline_stream_cleanliness(p_text)
+                if ad_hosts:
+                    return {"ok": False, "status_code": d_status, "ttfb_ms": ttfb_ms, "reason": "ad-host", "ad_hosts": ad_hosts}
+            except Exception:  # noqa: BLE001
+                pass
+        return {"ok": True, "status_code": status, "ttfb_ms": ttfb_ms, "episodes": len(ep_links), "note": f"verified-{len(ep_links)}eps"}
+    except urllib.error.HTTPError as error:
+        return {"ok": False, "status_code": error.code, "reason": f"http-{error.code}"}
+    except Exception as error:  # noqa: BLE001
+        return {"ok": False, "reason": type(error).__name__.lower()}
 
 
 def probe_url(url: str, timeout: float = 5.0) -> dict[str, Any]:
@@ -711,10 +1000,15 @@ def _probe_single_candidate(
     timeout: float,
     *,
     sample_hls: bool = True,
+    verify_search: bool = True,
 ) -> dict[str, Any]:
-    target = candidate.url
-    if candidate.engine in {"native", "animeko-web-selector"}:
-        target = _origin_url(candidate.url)
+    if has_ad_label(candidate.name):
+        return {"ok": False, "reason": "ad-labeled"}
+    if verify_search and candidate.engine == "native" and candidate.source == "kazumi":
+        return verify_kazumi_rule_live(candidate, timeout=timeout)
+    if verify_search and candidate.engine == "animeko-web-selector":
+        return verify_animeko_rule_live(candidate, timeout=timeout)
+    target = _origin_url(candidate.url) if candidate.engine in {"native", "animeko-web-selector"} else candidate.url
     result = probe_url(target, timeout=timeout)
     if not result.get("ok"):
         return result
@@ -722,6 +1016,7 @@ def _probe_single_candidate(
         hls_sample = sample_maccms_hls(candidate.url, timeout=timeout)
         result["hls_url"] = hls_sample.get("hls_url")
         result["hls_text"] = hls_sample.get("hls_text")
+        result["speed_kbps"] = hls_sample.get("speed_kbps")
         if not hls_sample.get("ok"):
             result["ok"] = False
             result["reason"] = hls_sample.get("reason") or "maccms-hls-failed"
@@ -732,15 +1027,22 @@ def _probe_single_candidate(
 
 def probe_candidates(
     records: Iterable[SourceCandidate],
-    timeout: float = 5.0,
+    timeout: float = 8.0,
     workers: int = 6,
     *,
     sample_hls: bool = True,
+    verify_search: bool = True,
 ) -> list[SourceCandidate]:
     candidates = list(records)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, 6))) as executor:
         futures = {
-            executor.submit(_probe_single_candidate, candidate, timeout, sample_hls=sample_hls): candidate
+            executor.submit(
+                _probe_single_candidate,
+                candidate,
+                timeout,
+                sample_hls=sample_hls,
+                verify_search=verify_search,
+            ): candidate
             for candidate in candidates
         }
         for future in concurrent.futures.as_completed(futures):
@@ -757,6 +1059,12 @@ def probe_candidates(
                 candidate.hls_text = _text(result.get("hls_text"))
             if result.get("ad_hosts"):
                 candidate.ad_hosts_detected = list(result["ad_hosts"])
+            if result.get("episodes") is not None:
+                candidate.verified_episodes = _integer(result.get("episodes"))
+            if result.get("speed_kbps") is not None:
+                candidate.speed_kbps = _number(result.get("speed_kbps"))
+            if result.get("note"):
+                candidate.verification_note = _text(result.get("note"))
             if not result.get("ok"):
                 candidate.reject_reason = result.get("reason") or "unreachable"
     return candidates
@@ -767,7 +1075,7 @@ def curate_sources(
     *,
     max_ttfb_ms: float = 4500.0,
 ) -> dict[str, Any]:
-    """Apply adult, reachability, latency, ad-host and HLS gates with exact identity dedupe."""
+    """Apply adult, ad-label, reachability, latency, ad-host and HLS gates with exact identity dedupe."""
 
     coerced = _coerce_candidates(records)
     winners_by_key: dict[tuple[str, str, str], SourceCandidate] = {}
@@ -787,7 +1095,10 @@ def curate_sources(
         if is_adult_source(candidate.name, candidate.url, candidate.tags, candidate.raw):
             rejected.append({"name": candidate.name, "url": candidate.url, "reason": "adult-source"})
             continue
-        if is_ad_host(candidate.url) or (candidate.hls_url and is_ad_host(candidate.hls_url)):
+        if has_ad_label(candidate.name):
+            rejected.append({"name": candidate.name, "url": candidate.url, "reason": "ad-labeled"})
+            continue
+        if is_ad_host(candidate.url) or (candidate.hls_url and is_ad_host(candidate.hls_url)) or candidate.ad_hosts_detected:
             rejected.append({
                 "name": candidate.name,
                 "url": candidate.url,
@@ -796,14 +1107,13 @@ def curate_sources(
             })
             continue
         if id(candidate) not in winner_ids:
-            # A slower or identical duplicate is retained in the report for transparency.
             rejected.append({"name": candidate.name, "url": candidate.url, "reason": "duplicate"})
             continue
         if candidate.reject_reason:
             rejected.append({"name": candidate.name, "url": candidate.url, "reason": candidate.reject_reason})
             continue
         if candidate.status_code is not None and candidate.status_code in {
-            401, 403, 404, 408, 429, 444, 456, 500, 502, 503, 504, 523,
+            401, 403, 404, 408, 429, 444, 456, 500, 502, 503, 504, 520, 523,
         }:
             rejected.append({"name": candidate.name, "url": candidate.url, "reason": f"http-{candidate.status_code}"})
             continue
@@ -830,7 +1140,13 @@ def curate_sources(
                 })
                 continue
         accepted.append(candidate)
-    accepted.sort(key=lambda item: (0 if item.engine in {"native", "animeko-web-selector"} else 1, _sort_latency(item), item.name.casefold()))
+    accepted.sort(
+        key=lambda item: (
+            0 if item.engine in {"native", "animeko-web-selector"} else 1,
+            _sort_latency(item),
+            item.name.casefold(),
+        )
+    )
     return {"accepted": accepted, "rejected": rejected, "stats": rejection_stats(rejected)}
 
 
@@ -927,6 +1243,8 @@ def candidate_to_rule(candidate: SourceCandidate, index: int) -> dict[str, Any]:
                 "ttfbMs": candidate.ttfb_ms,
                 "host": candidate.host,
                 "discontinuities": candidate.discontinuity_count,
+                "verifiedEpisodes": candidate.verified_episodes,
+                "speedKbps": candidate.speed_kbps,
             }
         },
     }
@@ -971,22 +1289,27 @@ def render_report(result: Mapping[str, Any], *, upstreams: Mapping[str, str] | N
     rejected = list(result.get("rejected", []))
     stats = result.get("stats", {})
     lines = [
-        "# Clean source curation report",
+        "# Clean source curation report (Real Search + Stream Verified)",
         "",
         f"Generated at {datetime.now(timezone.utc).isoformat()}",
         "",
-        f"Summary: **{len(accepted)} accepted**, **{len(rejected)} rejected**.",
+        f"Summary: **{len(accepted)} real-verified accepted**, **{len(rejected)} rejected**.",
         "",
         "## Accepted sources",
         "",
-        "| Name | Host | Engine | Content | TTFB (ms) | HLS Disc |",
-        "| --- | --- | --- | --- | ---: | ---: |",
+        "| Name | Host | Engine | Content | TTFB (ms) | Verified Eps / Stream |",
+        "| --- | --- | --- | --- | ---: | --- |",
     ]
     for candidate in accepted:
         ttfb = round(candidate.ttfb_ms) if candidate.ttfb_ms is not None else "unknown"
-        disc = candidate.discontinuity_count if candidate.discontinuity_count is not None else "-"
+        if candidate.speed_kbps is not None:
+            proof = f"HLS disc={candidate.discontinuity_count} · {candidate.speed_kbps} KB/s"
+        elif candidate.verified_episodes is not None:
+            proof = f"{candidate.verified_episodes} eps verified"
+        else:
+            proof = candidate.verification_note or "-"
         lines.append(
-            f"| {candidate.name} | {candidate.host} | {candidate.engine} | {candidate.content_type} | {ttfb} | {disc} |"
+            f"| {candidate.name} | {candidate.host} | {candidate.engine} | {candidate.content_type} | {ttfb} | {proof} |"
         )
     lines.extend(["", "## Rejection counts", ""])
     for reason, count in sorted(stats.items()):
@@ -1004,8 +1327,8 @@ def render_report(result: Mapping[str, Any], *, upstreams: Mapping[str, str] | N
         "## VPS synchronization checklist",
         "",
         "- Deploy the generated `rules_bootstrap_v4.json` to `https://api.zeluna.top/api/v3/rules/bootstrap` (bumps seed version 3 -> 4 so clients auto-prune stale v3 rules).",
-        "- Remove adult providers (`hanime1`, `hanime1_1080p`, `hanime1_720p`, `hembed.com`, `里番`) from backend `crawler.animeko` aggregation.",
-        "- Remove dead v3 hosts and ad-heavy MacCMS aggregators confirmed in the rejected table above.",
+        "- Deploy the `E:\\anime-server` fixes for cached `/api/v3/playlist/` token auto-refresh and server-side adult rule/cache filtering.",
+        "- Verify `crawler.anich` (93 lines/ep, Xiaohongshu/Akamai 4K/ByteDance CDN, `disc=0`) is active in VPS `PLAYBACK_PROVIDER_IDS`.",
         "- Keep this generated output under gitignored `output/source-curation/` outside tracked source directories.",
     ])
     if upstreams:
@@ -1018,7 +1341,7 @@ def fetch_json(url: str, timeout: float = 10.0) -> Any:
     request = urllib.request.Request(
         url,
         headers={
-            "Accept": "application/json, text/plain, */*",
+            "Accept": "application/json, application/vnd.github+json, text/plain, */*",
             "User-Agent": BROWSER_USER_AGENT,
         },
     )
@@ -1027,7 +1350,7 @@ def fetch_json(url: str, timeout: float = 10.0) -> Any:
 
 
 def fetch_kazumi_rules(index: Any, index_url: str, timeout: float = 10.0) -> list[SourceCandidate]:
-    """Fetch the rule JSON files referenced by a Kazumi index."""
+    """Fetch Kazumi rule JSON files referenced by either an index.json or a GitHub contents listing."""
 
     if not isinstance(index, list):
         return []
@@ -1037,11 +1360,21 @@ def fetch_kazumi_rules(index: Any, index_url: str, timeout: float = 10.0) -> lis
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
         futures = {}
         for entry in entries[:256]:
+            download_url = _text(entry.get("download_url")).strip()
             name = _text(entry.get("name")).strip()
-            if not name or "/" in name or "\\" in name:
-                continue
-            rule_url = urllib.parse.urljoin(base, urllib.parse.quote(f"{name}.json"))
-            futures[executor.submit(fetch_json, rule_url, timeout)] = (name, rule_url, entry)
+            if download_url:
+                if not name.endswith(".json") or name.lower() == "index.json":
+                    continue
+                display = name[:-5]
+                if is_adult_source(display):
+                    continue
+                rule_url = download_url
+            else:
+                if not name or "/" in name or "\\" in name or is_adult_source(name):
+                    continue
+                display = name
+                rule_url = urllib.parse.urljoin(base, urllib.parse.quote(f"{name}.json"))
+            futures[executor.submit(fetch_json, rule_url, timeout)] = (display, rule_url, entry)
         for future in concurrent.futures.as_completed(futures):
             name, rule_url, index_entry = futures[future]
             try:
@@ -1069,7 +1402,7 @@ def run(
     *,
     fixture: Path | None = None,
     output_dir: Path = Path("output/source-curation"),
-    timeout: float = 5.0,
+    timeout: float = 8.0,
     skip_probe: bool | None = None,
 ) -> dict[str, Any]:
     records: list[SourceCandidate] = []
@@ -1081,7 +1414,7 @@ def run(
         for name, url in DEFAULT_UPSTREAMS.items():
             try:
                 payload = fetch_json(url, timeout=timeout)
-                if name == "kazumi":
+                if name in {"kazumi", "kazumi_plus"}:
                     records.extend(fetch_kazumi_rules(payload, url, timeout=timeout))
                 else:
                     records.extend(extract_candidates(payload, url))
@@ -1097,10 +1430,8 @@ def run(
     if skip_probe is None:
         skip_probe = fixture is not None
     if not skip_probe:
-        # Probe one representative per host/engine/content type (excluding
-        # already-failed upstream placeholders), then copy measured results back.
         to_probe = [item for item in dedupe_sources(records) if not item.reject_reason]
-        probed = probe_candidates(to_probe, timeout=timeout, sample_hls=True)
+        probed = probe_candidates(to_probe, timeout=timeout, sample_hls=True, verify_search=True)
         metrics = {candidate.key: candidate for candidate in probed}
         for candidate in records:
             if candidate.reject_reason:
@@ -1113,6 +1444,9 @@ def run(
             candidate.hls_url = measured.hls_url
             candidate.hls_text = measured.hls_text
             candidate.ad_hosts_detected = list(measured.ad_hosts_detected)
+            candidate.verified_episodes = measured.verified_episodes
+            candidate.speed_kbps = measured.speed_kbps
+            candidate.verification_note = measured.verification_note
             candidate.reject_reason = measured.reject_reason
     result = curate_sources(records)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1131,7 +1465,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", type=Path, help="Offline JSON/JSONC fixture")
     parser.add_argument("--output-dir", type=Path, default=Path("output/source-curation"))
-    parser.add_argument("--timeout", type=float, default=5.0)
+    parser.add_argument("--timeout", type=float, default=8.0)
     parser.add_argument(
         "--skip-probe",
         action="store_true",

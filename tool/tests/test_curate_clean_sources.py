@@ -217,6 +217,24 @@ class CurateCleanSourcesTests(unittest.TestCase):
         self.assertEqual(result["accepted"], [])
         self.assertEqual(result["stats"].get("ad-host"), 1)
 
+    def test_ad_labeled_and_inline_ad_stream_detection(self) -> None:
+        self.assertTrue(curator.has_ad_label("中国动漫网(可能有广告)"))
+        self.assertFalse(curator.has_ad_label("森之屋动漫"))
+        ad_hosts = curator._check_inline_stream_cleanliness(
+            'var player_aaaa={"url":"https:\\/\\/play.modujx10.com\\/2026\\/index.m3u8"}'
+        )
+        self.assertEqual(ad_hosts, ["play.modujx10.com"])
+        candidate = curator.SourceCandidate(
+            "中国动漫网(可能有广告)",
+            "https://zgacgn.example",
+            engine="animeko-web-selector",
+            ttfb_ms=200,
+            status_code=200,
+        )
+        result = curator.curate_sources([candidate])
+        self.assertEqual(result["accepted"], [])
+        self.assertEqual(result["stats"].get("ad-labeled"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
