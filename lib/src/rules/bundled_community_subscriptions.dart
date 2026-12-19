@@ -95,7 +95,7 @@ List<RulePlugin> visibleUserRules(
 }
 
 /// Current minimum revision expected from the remote rule bootstrap endpoint.
-const currentCommunitySubscriptionSeedVersion = 3;
+const currentCommunitySubscriptionSeedVersion = 5;
 
 class BundledCommunitySubscriptionSeed {
   const BundledCommunitySubscriptionSeed({

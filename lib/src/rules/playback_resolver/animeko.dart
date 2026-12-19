@@ -375,24 +375,35 @@ List<_SearchHit> _animekoJsonSearchHits(
     config.subjectJsonPathIndexed.selectLinks,
   );
   final length = names.length < links.length ? names.length : links.length;
+  final linkTemplate = config.subjectJsonPathIndexed.linkTemplate.trim();
   return [
     for (var i = 0; i < length; i++)
       _SearchHit(
         title: _cleanText(names[i]),
-        url: _absoluteUrl(links[i], baseUrl),
+        url: _absoluteUrl(
+          linkTemplate.isEmpty
+              ? links[i]
+              : linkTemplate.replaceAll('{value}', links[i]),
+          baseUrl,
+        ),
       ),
   ].where((item) => item.title.isNotEmpty && item.url.isNotEmpty).toList();
 }
 
-/// Minimal JSONPath reader that supports the dotted `$.a.b[*].field` shape used
-/// by Animeko `json-path-indexed` sources. It intentionally avoids a full
-/// JSONPath engine: only child access and the `[*]` wildcard are handled.
+/// Minimal JSONPath reader that supports dotted `$.a.b[*].field` and
+/// bracketed `$.a.b[*]['field']` shapes used by Animeko `json-path-indexed`
+/// sources. It intentionally avoids a full JSONPath engine: only child access
+/// and the `[*]` wildcard are handled.
 List<String> _jsonPathValues(Object? root, String path) {
   final trimmed = path.trim();
   if (trimmed.isEmpty) return const [];
   var expression = trimmed;
   if (expression.startsWith(r'$')) expression = expression.substring(1);
   expression = expression.replaceAll('[*]', '.[*]');
+  expression = expression.replaceAllMapped(
+    RegExp(r'''\[\s*['"]([^'"]+)['"]\s*\]'''),
+    (match) => '.${match.group(1)}',
+  );
   final segments = expression
       .split('.')
       .map((segment) => segment.trim())
@@ -724,6 +735,8 @@ String? _extractByRegex(
     pattern = pattern.substring(0, pattern.length - playerBranch.length);
     if (pattern.isEmpty) return null;
   }
+  pattern = pattern.replaceFirst(RegExp(r'^\(\?[imsxU]+\)'), '');
+  if (pattern.isEmpty) return null;
   RegExp regex;
   try {
     regex = RegExp(pattern, caseSensitive: false, dotAll: true);

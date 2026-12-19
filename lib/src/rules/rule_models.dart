@@ -745,16 +745,19 @@ class AnimekoSubjectJsonPathIndexedConfig {
   const AnimekoSubjectJsonPathIndexedConfig({
     this.selectNames = '',
     this.selectLinks = '',
+    this.linkTemplate = '',
     this.preferShorterName = false,
   });
 
   final String selectNames;
   final String selectLinks;
+  final String linkTemplate;
   final bool preferShorterName;
 
   Map<String, dynamic> toJson() => {
     'selectNames': selectNames,
     'selectLinks': selectLinks,
+    if (linkTemplate.isNotEmpty) 'linkTemplate': linkTemplate,
     'preferShorterName': preferShorterName,
   };
 
@@ -764,6 +767,7 @@ class AnimekoSubjectJsonPathIndexedConfig {
     return AnimekoSubjectJsonPathIndexedConfig(
       selectNames: json['selectNames']?.toString() ?? '',
       selectLinks: json['selectLinks']?.toString() ?? '',
+      linkTemplate: json['linkTemplate']?.toString() ?? '',
       preferShorterName: _boolFromJson(json['preferShorterName']),
     );
   }

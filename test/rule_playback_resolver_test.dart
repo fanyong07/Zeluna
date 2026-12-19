@@ -3309,6 +3309,157 @@ segment-1.ts
       expect(lines.single.url, 'https://cdn.example.com/anime/02.m3u8');
     },
   );
+
+  test(
+    'Animeko json-path-indexed applies linkTemplate, bracket keys, inline flag, and encrypt=2 percent-encoded base64',
+    () async {
+      // Base64 of percent-encoded "https://cdn.example.com/anime/01.mp4"
+      // (%68%74%74%70%73%3A%2F%2Fcdn.example.com%2Fanime%2F01.mp4)
+      final percentEncoded =
+          '%68%74%74%70%73%3A%2F%2Fcdn.example.com%2Fanime%2F01.mp4';
+      final b64Payload = base64Encode(utf8.encode(percentEncoded));
+      final rule = RulePlugin(
+        id: 'custom:animeko:template',
+        name: 'AnimekoTemplateTest',
+        version: '2',
+        source: RuleSourceKind.custom,
+        contentType: RuleContentType.anime,
+        engine: 'animeko-web-selector',
+        updatedAt: _date,
+        qualityScore: 90,
+        tags: const ['Animeko'],
+        baseUrl: 'https://example.com',
+        searchUrl: 'https://api.example.com/search?wd={keyword}',
+        searchable: true,
+        quickSearch: true,
+        filterable: false,
+        permissionManifest: const RulePermissionManifest.official(
+          id: 'custom:animeko:template',
+          name: 'AnimekoTemplateTest',
+          version: '2',
+          engine: 'animeko-web-selector',
+          contentTypes: ['anime'],
+          pageDomains: ['example.com', 'api.example.com'],
+          mediaDomains: ['cdn.example.com'],
+          customReferer: true,
+        ),
+        animeko: const AnimekoWebSelectorConfig(
+          searchUrl: 'https://api.example.com/search?wd={keyword}',
+          rawBaseUrl: 'https://example.com',
+          subjectFormatId: 'json-path-indexed',
+          channelFormatId: 'index-grouped',
+          subjectJsonPathIndexed: AnimekoSubjectJsonPathIndexedConfig(
+            selectNames: r"$.list[*]['name']",
+            selectLinks: r"$.list[*]['id']",
+            linkTemplate: '/GV{value}/',
+          ),
+          channelFlattened: AnimekoChannelFlattenedConfig(
+            selectEpisodeLists: '.playlist',
+            selectEpisodesFromList: 'a',
+            matchEpisodeSortFromName: r'第\s*(?<ep>\d+)',
+          ),
+          matchVideoUrl: r'(?i)(?<v>https?://[^\s]+\.(?:mp4|m3u8))',
+        ),
+      );
+      final client = MockClient((request) async {
+        if (request.url.path == '/anime/01.mp4') {
+          return http.Response.bytes(
+            _mp4ProbeSample(),
+            206,
+            headers: {
+              'content-type': 'video/mp4',
+              'content-range': 'bytes 0-23/104857600',
+            },
+          );
+        }
+        switch (request.url.path) {
+          case '/search':
+            return _json('{"list":[{"id":26879,"name":"测试番剧"}]}');
+          case '/GV26879/':
+            return _html(
+              '<div class="playlist"><a href="/playGV26879-1-1/">第1集</a></div>',
+            );
+          case '/playGV26879-1-1/':
+            return _html(
+              '<script>var player_aaaa={"flag":"play","encrypt":2,"url":"$b64Payload"};</script>',
+            );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final resolver = RulePlaybackResolver(client: client);
+      final lines = await resolver.resolveRule(
+        rule: rule,
+        subject: _animeSubject,
+        episode: _episode,
+      );
+
+      expect(lines, hasLength(1));
+      expect(lines.single.available, isTrue);
+      expect(lines.single.url, 'https://cdn.example.com/anime/01.mp4');
+    },
+  );
+
+  test(
+    'opaque player token and same-origin HTML url do not short-circuit WebView sniffing',
+    () async {
+      final sniffer = _FakeAnimekoWebViewSniffer(
+        observedUrl: 'https://cdn.example.com/sniffed/01.m3u8',
+      );
+      final rule = _animekoRule.copyWith(
+        requiresWebView: true,
+        permissionManifest: const RulePermissionManifest.official(
+          id: 'custom:animeko:test',
+          name: 'AnimekoTest',
+          version: '2',
+          engine: 'animeko-web-selector',
+          contentTypes: ['anime'],
+          pageDomains: ['example.com'],
+          mediaDomains: ['cdn.example.com'],
+          javascript: true,
+          webViewSniffing: true,
+          customReferer: true,
+        ),
+      );
+      final client = MockClient((request) async {
+        if (request.url.path == '/sniffed/01.m3u8') return _playableHls();
+        if (request.url.path == '/sniffed/segment-1.ts') {
+          return _playableSegment();
+        }
+        switch (request.url.path) {
+          case '/search':
+            return _html(
+              '<div class="result"><a href="/detail/1.html">测试番剧</a></div>',
+            );
+          case '/detail/1.html':
+            return _html(
+              '<div class="playlist"><a href="/play/1/1">第1集</a></div>',
+            );
+          case '/play/1/1':
+            return _html('''
+              <script type="application/ld+json">{"url":"https://example.com/play/1/1"}</script>
+              <script>var player_aaaa={"encrypt":0,"url":"Tuzimi-1754759450"};</script>
+            ''');
+        }
+        return http.Response('not found', 404);
+      });
+
+      final resolver = RulePlaybackResolver(
+        client: client,
+        animekoWebViewSniffer: sniffer,
+      );
+      final lines = await resolver.resolveRule(
+        rule: rule,
+        subject: _animeSubject,
+        episode: _episode,
+      );
+
+      expect(sniffer.calls, 1);
+      expect(lines, hasLength(1));
+      expect(lines.single.available, isTrue);
+      expect(lines.single.url, 'https://cdn.example.com/sniffed/01.m3u8');
+    },
+  );
 }
 
 class _FakeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {

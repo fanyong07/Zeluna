@@ -814,6 +814,20 @@ String? _extractCurrentChapterMedia(String body, String baseUrl) {
 }
 
 String? _extractPlayableUrl(String html, String baseUrl) {
+  final baseHost = Uri.tryParse(baseUrl)?.host.toLowerCase() ?? '';
+
+  bool acceptsCandidate(String raw, String normalized) {
+    if (!_looksPlayable(normalized)) return false;
+    if (_isExplicitPlayableUrl(normalized)) return true;
+    final candidateHost = Uri.tryParse(normalized)?.host.toLowerCase() ?? '';
+    // On the page's own origin, extensionless URLs (e.g. /play/123/1/1 or
+    // canonical JSON-LD links) are web pages rather than direct media streams.
+    if (baseHost.isNotEmpty && candidateHost == baseHost) {
+      return false;
+    }
+    return true;
+  }
+
   for (final match in RegExp(
     r'var\s+player_\w+\s*=\s*(\{.*?\})\s*(?:;|</script)',
     dotAll: true,
@@ -821,9 +835,9 @@ String? _extractPlayableUrl(String html, String baseUrl) {
     final object = match.group(1);
     if (object == null) continue;
     final url = _playerJsonUrl(object);
-    if (url != null && url.isNotEmpty) {
+    if (url != null && url.isNotEmpty && _isUrlLikeMediaCandidate(url)) {
       final normalized = _normalizePlayableUrl(url, baseUrl);
-      if (_looksPlayable(normalized)) return normalized;
+      if (acceptsCandidate(url, normalized)) return normalized;
     }
   }
 
@@ -832,8 +846,10 @@ String? _extractPlayableUrl(String html, String baseUrl) {
     dotAll: true,
   ).allMatches(html)) {
     final url = _decodePlayerUrl(match.group(1) ?? '');
-    final normalized = _normalizePlayableUrl(url, baseUrl);
-    if (_looksPlayable(normalized)) return normalized;
+    if (_isUrlLikeMediaCandidate(url)) {
+      final normalized = _normalizePlayableUrl(url, baseUrl);
+      if (acceptsCandidate(url, normalized)) return normalized;
+    }
   }
 
   final directMatch = RegExp(
@@ -845,6 +861,17 @@ String? _extractPlayableUrl(String html, String baseUrl) {
     _decodePlayerUrl(directMatch.group(0) ?? ''),
     baseUrl,
   );
+}
+
+bool _isUrlLikeMediaCandidate(String raw) {
+  final lower = raw.trim().toLowerCase();
+  if (lower.isEmpty) return false;
+  if (lower.startsWith('http://') ||
+      lower.startsWith('https://') ||
+      lower.startsWith('//')) {
+    return true;
+  }
+  return lower.startsWith('/') && _isExplicitPlayableUrl(lower);
 }
 
 String? _playerJsonUrl(String source) {
@@ -876,9 +903,17 @@ String _decodePlayerUrl(Object? raw, [Object? encrypt]) {
       return text;
     }
   }
-  if (encryptValue == '1' ||
-      text.startsWith('http%3A') ||
-      text.startsWith('https%3A')) {
+  final lower = text.toLowerCase();
+  final needsPercentDecode =
+      encryptValue == '1' ||
+      lower.startsWith('http%3a') ||
+      lower.startsWith('https%3a') ||
+      lower.startsWith('%68%74%74%70') ||
+      (encryptValue == '2' &&
+          !lower.startsWith('http://') &&
+          !lower.startsWith('https://') &&
+          text.contains('%'));
+  if (needsPercentDecode) {
     try {
       text = Uri.decodeFull(text);
     } catch (_) {
