@@ -1764,40 +1764,37 @@ void main() {
       expect(fixture.engine.opens.single.uri, Media(_primary.url!).uri);
     },
   );
-  testWidgets(
-    'switching to a shorter line clamps pending resume seek safely',
-    (tester) async {
-      final account = _PauseAccount(
-        online: true,
-        autoSwitch: false,
-        quick: [_primary, _backup],
-      );
-      final fixture = await _mount(
-        tester,
-        viewport: const Size(1280, 720),
-        account: account,
-      );
-      fixture.engine.progress(const Duration(seconds: 120));
-      await tester.pump();
-      // Manually select backup from desktop sidebar lines tab.
-      await tester.tap(find.textContaining('线路 ('));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Backup fixture'));
-      await tester.pump();
-      await tester.pump();
-      expect(fixture.engine.opens.last.uri, Media(_backup.url!).uri);
-      // Report a shorter duration than the previous 120s position; seek target
-      // must clamp safely inside the new duration instead of seeking past EOF.
-      fixture.engine.setDuration(const Duration(seconds: 60));
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(
-        fixture.engine.seeks.every(
-          (seek) => seek <= const Duration(seconds: 57),
-        ),
-        isTrue,
-      );
-    },
-  );
+  testWidgets('switching to a shorter line clamps pending resume seek safely', (
+    tester,
+  ) async {
+    final account = _PauseAccount(
+      online: true,
+      autoSwitch: false,
+      quick: [_primary, _backup],
+    );
+    final fixture = await _mount(
+      tester,
+      viewport: const Size(1280, 720),
+      account: account,
+    );
+    fixture.engine.progress(const Duration(seconds: 120));
+    await tester.pump();
+    // Manually select backup from desktop sidebar lines tab.
+    await tester.tap(find.textContaining('线路 ('));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Backup fixture'));
+    await tester.pump();
+    await tester.pump();
+    expect(fixture.engine.opens.last.uri, Media(_backup.url!).uri);
+    // Report a shorter duration than the previous 120s position; seek target
+    // must clamp safely inside the new duration instead of seeking past EOF.
+    fixture.engine.setDuration(const Duration(seconds: 60));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(
+      fixture.engine.seeks.every((seek) => seek <= const Duration(seconds: 57)),
+      isTrue,
+    );
+  });
 }
 
 const _primary = PlaybackLine(

@@ -825,7 +825,9 @@ String? _extractPlayableUrl(String html, String baseUrl) {
         path.endsWith('.php') ||
         path.endsWith('.jsp') ||
         path.endsWith('.aspx') ||
-        RegExp(r'^/(?:play|vodplay|detail|voddetail|bangumi|subject|anime)/').hasMatch(path);
+        RegExp(
+          r'^/(?:play|vodplay|detail|voddetail|bangumi|subject|anime)/',
+        ).hasMatch(path);
   }
 
   bool acceptsCandidate(
@@ -843,7 +845,10 @@ String? _extractPlayableUrl(String html, String baseUrl) {
       // allow extensionless same-origin stream endpoints that are not HTML page
       // routes so downstream Content-Type/magic-byte probing can verify them.
       if (!fromPlayerConfig) return false;
-      final cleanCandidate = normalized.trim().replaceFirst(RegExp(r'#.*$'), '');
+      final cleanCandidate = normalized.trim().replaceFirst(
+        RegExp(r'#.*$'),
+        '',
+      );
       if (cleanCandidate == normalizedBase) return false;
       if (candidateUri == null || looksLikeWebPagePath(candidateUri)) {
         return false;

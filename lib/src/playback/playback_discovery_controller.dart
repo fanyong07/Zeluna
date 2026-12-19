@@ -221,8 +221,7 @@ List<PlaybackLine> rankPlaybackLinesForStartup(Iterable<PlaybackLine> lines) {
 
 int _startupAvailabilityGroup(PlaybackLine line) {
   if (!line.available) {
-    return (RouteAdRisk.values.length + 1) +
-        (line.requiresClientProbe ? 0 : 1);
+    return (RouteAdRisk.values.length + 1) + (line.requiresClientProbe ? 0 : 1);
   }
   final ranker = LocalRouteRanker.instance;
   final penalty = ranker.autoplayPenalty(line);

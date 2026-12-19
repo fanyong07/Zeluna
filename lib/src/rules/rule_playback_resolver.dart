@@ -819,7 +819,8 @@ PlaybackLine _copyPlaybackLineWithProbe(
     publicHttpOnly: line.publicHttpOnly,
     serverVerified: !terminalFailure && line.serverVerified,
     requiresClientProbe: retryableProbeFailure,
-    clientVerified: !terminalFailure && (probe.available || line.clientVerified),
+    clientVerified:
+        !terminalFailure && (probe.available || line.clientVerified),
     captionAdRisk: probe.captionAdRisk || line.captionAdRisk,
     vodSeconds: probe.vodSeconds ?? line.vodSeconds,
     startupProfile:

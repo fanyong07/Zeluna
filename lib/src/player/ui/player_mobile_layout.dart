@@ -278,7 +278,9 @@ class PortraitPlaybackLineList extends StatelessWidget {
             failed: failedLineIds.contains(line.id),
             onTap: selectable ? () => onSelected(line) : null,
             onReportAd:
-                line.available && line.id == selectedLineId && onReportAd != null
+                line.available &&
+                    line.id == selectedLineId &&
+                    onReportAd != null
                 ? () => onReportAd!(line)
                 : null,
           );

@@ -1072,10 +1072,7 @@ Future<bool> debugCheckWebViewSniffSubresource({
 }
 
 final class _TestSniffNetworkPolicy extends _SniffNetworkPolicy {
-  _TestSniffNetworkPolicy(
-    super.request, {
-    this.publicHostLookup,
-  });
+  _TestSniffNetworkPolicy(super.request, {this.publicHostLookup});
 
   final Future<bool> Function(String host)? publicHostLookup;
 

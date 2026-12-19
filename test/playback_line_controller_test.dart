@@ -570,7 +570,11 @@ void main() {
       );
       expect(
         controller.nextPlayableLine(
-          currentLine: _line('other', 'other', url: 'https://other.example/ep1.mp4'),
+          currentLine: _line(
+            'other',
+            'other',
+            url: 'https://other.example/ep1.mp4',
+          ),
           lines: [overseas, domestic],
         ),
         same(domestic),
