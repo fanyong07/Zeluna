@@ -402,11 +402,6 @@ class PlaybackSourcePanel extends StatefulWidget {
     required this.onPickLocal,
     required this.onOpenNetwork,
     required this.onSearch,
-    this.loadingSelected = false,
-    this.testingSpeed = false,
-    this.pinnedOpen = false,
-    this.onTogglePinned,
-    this.onSpeedTest,
     this.onCopyDiagnostics,
     this.onReportAd,
   });
@@ -422,11 +417,6 @@ class PlaybackSourcePanel extends StatefulWidget {
   final Future<void> Function(String url, Map<String, String> headers)
   onOpenNetwork;
   final Future<void> Function() onSearch;
-  final bool loadingSelected;
-  final bool testingSpeed;
-  final bool pinnedOpen;
-  final VoidCallback? onTogglePinned;
-  final VoidCallback? onSpeedTest;
   final Future<void> Function()? onCopyDiagnostics;
   final ValueChanged<PlaybackLine>? onReportAd;
 
@@ -463,56 +453,16 @@ class _LinePanelState extends State<PlaybackSourcePanel> {
             }),
           ),
         ),
-        if (widget.onSpeedTest != null ||
-            widget.onTogglePinned != null ||
-            widget.onCopyDiagnostics != null)
+        if (widget.onCopyDiagnostics != null)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10),
-            child: Row(
-              children: [
-                if (widget.onSpeedTest != null &&
-                    _mode == _PlaybackSourceMode.lines)
-                  TextButton.icon(
-                    key: const ValueKey('linePanelSpeedTestButton'),
-                    onPressed: widget.testingSpeed ? null : widget.onSpeedTest,
-                    icon: widget.testingSpeed
-                        ? const SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.speed_rounded, size: 16),
-                    label: Text(widget.testingSpeed ? '测速中…' : '本机测速'),
-                  ),
-                if (widget.onTogglePinned != null &&
-                    _mode == _PlaybackSourceMode.lines)
-                  Tooltip(
-                    message: widget.pinnedOpen
-                        ? '已固定：切线后保持展开方便连试'
-                        : '固定面板：切线后不自动收起',
-                    child: IconButton(
-                      key: const ValueKey('linePanelPinButton'),
-                      onPressed: widget.onTogglePinned,
-                      visualDensity: VisualDensity.compact,
-                      icon: Icon(
-                        widget.pinnedOpen
-                            ? Icons.push_pin_rounded
-                            : Icons.push_pin_outlined,
-                        size: 17,
-                        color: widget.pinnedOpen
-                            ? Theme.of(context).colorScheme.primary
-                            : AppColors.theaterMuted,
-                      ),
-                    ),
-                  ),
-                const Spacer(),
-                if (widget.onCopyDiagnostics != null)
-                  TextButton.icon(
-                    onPressed: widget.onCopyDiagnostics,
-                    icon: const Icon(Icons.copy_rounded, size: 16),
-                    label: const Text('复制播放诊断'),
-                  ),
-              ],
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                onPressed: widget.onCopyDiagnostics,
+                icon: const Icon(Icons.copy_rounded, size: 16),
+                label: const Text('复制播放诊断'),
+              ),
             ),
           ),
         Expanded(child: _modeBody(context)),
@@ -525,7 +475,6 @@ class _LinePanelState extends State<PlaybackSourcePanel> {
       _PlaybackSourceMode.lines => _LinePanelBody(
         lines: widget.lines,
         selected: widget.selected,
-        loadingSelected: widget.loadingSelected,
         failedLineIds: widget.failedLineIds,
         scanning: widget.scanning,
         completedRules: widget.completedRules,
@@ -750,7 +699,6 @@ class _LinePanelBody extends StatefulWidget {
   const _LinePanelBody({
     required this.lines,
     required this.selected,
-    this.loadingSelected = false,
     required this.failedLineIds,
     required this.scanning,
     required this.completedRules,
@@ -761,7 +709,6 @@ class _LinePanelBody extends StatefulWidget {
 
   final List<PlaybackLine> lines;
   final PlaybackLine? selected;
-  final bool loadingSelected;
   final Set<String> failedLineIds;
   final bool scanning;
   final int completedRules;
@@ -797,7 +744,6 @@ class _LinePanelBodyState extends State<_LinePanelBody> {
             index: index,
             line: item,
             selected: widget.selected?.id == item.id,
-            loading: widget.loadingSelected && widget.selected?.id == item.id,
             runtimeFailed: widget.failedLineIds.contains(item.id),
             onReportAd: item.available && widget.onReportAd != null
                 ? () => widget.onReportAd!(item)
@@ -1595,7 +1541,6 @@ class _LineTile extends StatelessWidget {
     required this.index,
     required this.line,
     required this.selected,
-    this.loading = false,
     required this.runtimeFailed,
     required this.onTap,
     this.onReportAd,
@@ -1604,7 +1549,6 @@ class _LineTile extends StatelessWidget {
   final int index;
   final PlaybackLine line;
   final bool selected;
-  final bool loading;
   final bool runtimeFailed;
   final VoidCallback? onTap;
   final VoidCallback? onReportAd;
@@ -1615,7 +1559,6 @@ class _LineTile extends StatelessWidget {
       line: line,
       index: index,
       selected: selected,
-      loading: loading,
       runtimeFailed: runtimeFailed,
       onTap: onTap,
       onReportAd: onReportAd,

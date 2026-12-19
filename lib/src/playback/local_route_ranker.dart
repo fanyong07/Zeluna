@@ -185,6 +185,23 @@ final class LocalRouteRanker {
     );
   }
 
+  /// Network-locality priority tier shared by startup ranking, autoplay
+  /// selection, failover, and display ordering:
+  /// - 0: local files and private media libraries (when not ad-flagged)
+  /// - 1: domestic China-direct major CDNs (no ad risk, not bulk resource)
+  /// - 2: overseas high-speed object stores (no ad risk, not bulk resource)
+  /// - 3: all other routes (or any route with ad risk)
+  int networkPriorityTierOf(PlaybackLine line) {
+    if (hasAdRisk(line)) return 3;
+    if (line is MediaLibraryPlaybackLine) return 0;
+    final rawUrl = (line.url ?? '').trim().toLowerCase();
+    if (rawUrl.startsWith('file://')) return 0;
+    if (isResourceCollectionLine(line)) return 3;
+    if (isDomesticDirectCdnLine(line)) return 1;
+    if (isHighSpeedObjectStoreLine(line)) return 2;
+    return 3;
+  }
+
   static const _resourceCollectionProviderTokens = <String>[
     'maccms',
     'tvbox',

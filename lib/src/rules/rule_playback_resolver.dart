@@ -778,9 +778,20 @@ PlaybackLine _copyPlaybackLineWithProbe(
     );
   }
   final detectedFormat = probe.format?.trim() ?? '';
+  final errorCategory = probe.errorCategory.trim().toLowerCase();
   final shortClip =
-      probe.errorCategory == 'short_clip' ||
-      probe.errorCategory == 'incomplete_episode';
+      errorCategory == 'short_clip' || errorCategory == 'incomplete_episode';
+  final terminalFailure =
+      !probe.available &&
+      (shortClip ||
+          errorCategory == 'http_404' ||
+          errorCategory == 'http_410' ||
+          errorCategory == 'policy');
+  final retryableProbeFailure =
+      !probe.available &&
+      !terminalFailure &&
+      line.clientResolver == null &&
+      (line.url?.trim().isNotEmpty ?? false);
   return PlaybackLine(
     id: line.id,
     episodeId: line.episodeId,
@@ -790,8 +801,8 @@ PlaybackLine _copyPlaybackLineWithProbe(
     title: line.title,
     quality: line.quality,
     format: detectedFormat.isEmpty ? line.format : detectedFormat,
-    url: shortClip ? null : line.url,
-    clientResolver: shortClip ? null : line.clientResolver,
+    url: terminalFailure ? null : line.url,
+    clientResolver: terminalFailure ? null : line.clientResolver,
     headers: line.headers,
     latency: probe.latency ?? line.latency,
     sizeLabel: line.sizeLabel,
@@ -806,9 +817,9 @@ PlaybackLine _copyPlaybackLineWithProbe(
     isLive: probe.available ? probe.isLive || line.isLive : line.isLive,
     adaptive: probe.available ? probe.adaptive || line.adaptive : line.adaptive,
     publicHttpOnly: line.publicHttpOnly,
-    serverVerified: !shortClip && line.serverVerified,
-    requiresClientProbe: false,
-    clientVerified: !shortClip && (probe.available || line.clientVerified),
+    serverVerified: !terminalFailure && line.serverVerified,
+    requiresClientProbe: retryableProbeFailure,
+    clientVerified: !terminalFailure && (probe.available || line.clientVerified),
     captionAdRisk: probe.captionAdRisk || line.captionAdRisk,
     vodSeconds: probe.vodSeconds ?? line.vodSeconds,
     startupProfile:
@@ -828,7 +839,7 @@ PlaybackLine _copyPlaybackLineWithProbe(
     queryLocation: line.queryLocation,
     sourceAddress: line.sourceAddress,
     diagnosticStatus:
-        shortClip || (line.clientResolver != null && !probe.available)
+        terminalFailure || (line.clientResolver != null && !probe.available)
         ? PlaybackDiscoveryStatus.routeUnavailable
         : const {'local', 'hybrid'}.contains(line.queryLocation) &&
               line.diagnosticStatus ==

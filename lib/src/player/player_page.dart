@@ -191,13 +191,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   Duration? _pendingInitialResumePosition;
   bool _episodePanel = false;
   bool _linePanel = false;
-  bool _pinLinePanel = false;
   bool _danmakuPanel = false;
   bool _settingsPanel = false;
   bool _subtitlePanel = false;
-  PlaybackLine? _lastWorkingLine;
-  bool _lineSpeedTesting = false;
-  RulePlaybackCancellationToken? _speedTestToken;
   SupplementalSubtitleController? _supplementalSubtitles;
   int _subtitleStoreEpoch = 0;
   String? _subtitleStorageError;
@@ -940,7 +936,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _metadataProbeToken?.cancel();
     _reserveProbeToken?.cancel();
     _openProbeToken?.cancel();
-    _speedTestToken?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _subtitleStoreEpoch++;
     _supplementalSubtitles?.dispose();
@@ -1070,11 +1065,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                           failedLineIds: _failedLineIds,
                           loadingLines:
                               _lineLookupInProgress || _lineScanInProgress,
-                          loadingSelectedLine: _loadingLine,
-                          testingSpeed: _lineSpeedTesting,
-                          onSpeedTest: widget.request.offlineOnly
-                              ? null
-                              : _runLocalLineSpeedTest,
                           onEpisodePanel: _toggleEpisodePanel,
                           onEpisodeSelected: _selectEpisode,
                           onLinePanel: _toggleLinePanel,
@@ -1175,13 +1165,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                               onEpisodePanel: _toggleEpisodePanel,
                               onEpisodeSelected: _selectEpisode,
                               onLinePanel: _toggleLinePanel,
-                              onNextLine: _hasOtherManualLine
-                                  ? _switchToNextManualLine
-                                  : null,
-                              onPreviousWorkingLine:
-                                  _canSwitchToPreviousWorkingLine
-                                  ? _switchToPreviousWorkingLine
-                                  : null,
                               onDanmakuPanel: _toggleDanmakuPanel,
                               onDanmakuEnabledChanged: _setDanmakuEnabled,
                               danmakuInput: _danmakuController.input,
@@ -1286,13 +1269,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           scanning: _lineScanInProgress,
           completedRules: _lineScanCompletedRules,
           totalRules: _lineScanTotalRules,
-          loadingSelected: _loadingLine,
-          testingSpeed: _lineSpeedTesting,
-          pinnedOpen: _pinLinePanel,
-          onTogglePinned: () => setState(() => _pinLinePanel = !_pinLinePanel),
-          onSpeedTest: widget.request.offlineOnly
-              ? null
-              : _runLocalLineSpeedTest,
           onSelected: _selectLine,
           onPickLocal: _pickLocalPlaybackFile,
           onOpenNetwork: _openNetworkPlayback,
@@ -1597,9 +1573,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     });
     final current = _openedLine ?? _line;
     if (current != null) {
-      if (current.episodeId == _episode.id && _isPlayableLine(current)) {
-        _lastWorkingLine = current;
-      }
       _recordFirstFrame(current);
     }
     _scheduleSingleBackupLookup();
@@ -1716,6 +1689,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           setState(() => _duration = value);
           _syncSkipDuration();
           if (value > Duration.zero) {
+            _nativeVideo.resumeSeek.clampToDuration(value);
             _nativeVideo.resumeSeek.nudge(mediaReady: true);
           }
         }),
@@ -3901,7 +3875,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _requestManualPlayback();
     _lineController.clearFailures();
     _handledFailureOpenSerial = null;
-    if (_isPlayableLine(_line)) {
+    if (_isPlayableLine(_line) ||
+        (_line != null && _canSelectPlaybackLine(_line!))) {
       await _openLine(
         _line!,
         force: true,
@@ -4042,10 +4017,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _lineController.clearFailures();
     _handledFailureOpenSerial = null;
     _recoveryController.clearPendingAutoSwitch();
-    _speedTestToken?.cancel();
-    _speedTestToken = null;
-    _lineSpeedTesting = false;
-    _lastWorkingLine = null;
     _pendingInitialResumePosition = null;
     _resetLinePlaybackState(Duration.zero);
     _nativeVideo.resumeSeek.cancel();
@@ -4200,7 +4171,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _preferredProviderId = line.providerId;
     setState(() {
       _line = line;
-      if (!_pinLinePanel) _linePanel = false;
+      _linePanel = false;
       _playerMessage = null;
       _playbackFailed = false;
     });
@@ -4215,174 +4186,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     final mm = minutes.toString().padLeft(2, '0');
     final ss = seconds.toString().padLeft(2, '0');
     return hours > 0 ? '$hours:$mm:$ss' : '$mm:$ss';
-  }
-
-  List<PlaybackLine> _manualSelectableLines() {
-    return allPlaybackLinesForDisplay(
-      _lines,
-    ).where(_canSelectPlaybackLine).toList(growable: false);
-  }
-
-  bool get _hasOtherManualLine {
-    final currentId = _line?.id;
-    return _manualSelectableLines().any((line) => line.id != currentId);
-  }
-
-  bool get _canSwitchToPreviousWorkingLine {
-    final previous = _lastWorkingLine;
-    return previous != null &&
-        previous.episodeId == _episode.id &&
-        previous.id != _line?.id &&
-        _isPlayableLine(previous);
-  }
-
-  void _switchToPreviousWorkingLine() {
-    final previous = _lastWorkingLine;
-    if (!_canSwitchToPreviousWorkingLine || previous == null) return;
-    _showPlayerToast('已切回上一条可用线路：${playbackLineProviderLabel(previous)}');
-    _selectLine(previous);
-  }
-
-  void _switchToNextManualLine() {
-    final candidates = _manualSelectableLines();
-    if (candidates.isEmpty) return;
-    final currentId = _line?.id;
-    final currentIdx = currentId == null
-        ? -1
-        : candidates.indexWhere((line) => line.id == currentId);
-    PlaybackLine? target;
-    int targetIdx = -1;
-    // Prefer the next unfailed selectable route after the current one, wrapping around.
-    for (var offset = 1; offset <= candidates.length; offset++) {
-      final idx = (currentIdx + offset) % candidates.length;
-      final candidate = candidates[idx];
-      if (candidate.id == currentId) continue;
-      if (!_failedLineIds.contains(candidate.id)) {
-        target = candidate;
-        targetIdx = idx;
-        break;
-      }
-    }
-    if (target == null) {
-      for (var offset = 1; offset <= candidates.length; offset++) {
-        final idx = (currentIdx + offset) % candidates.length;
-        final candidate = candidates[idx];
-        if (candidate.id != currentId) {
-          target = candidate;
-          targetIdx = idx;
-          break;
-        }
-      }
-    }
-    if (target == null) return;
-    final latency = target.latency;
-    final latencyText = latency != null && latency > Duration.zero
-        ? ' (${latency.inMilliseconds}ms)'
-        : '';
-    _showPlayerToast(
-      '切换至第 ${targetIdx + 1}/${candidates.length} 条 · ${playbackLineProviderLabel(target)}$latencyText',
-    );
-    _selectLine(target);
-  }
-
-  Future<void> _runLocalLineSpeedTest() async {
-    if (!mounted || _leaving || _lineSpeedTesting) return;
-    final episodeId = _episode.id;
-    final targets = allPlaybackLinesForDisplay(_lines)
-        .where((line) {
-          if (line.episodeId != episodeId) return false;
-          final raw = line.url?.trim() ?? '';
-          if (raw.isEmpty) return false;
-          final uri = Uri.tryParse(raw);
-          return uri != null &&
-              (uri.scheme == 'http' || uri.scheme == 'https') &&
-              uri.host.isNotEmpty &&
-              (line.available || line.requiresClientProbe);
-        })
-        .take(18)
-        .toList(growable: false);
-    if (targets.isEmpty) {
-      _showPlayerToast('当前没有可测速的在线线路');
-      return;
-    }
-    _speedTestToken?.cancel();
-    final token = RulePlaybackCancellationToken();
-    _speedTestToken = token;
-    final notifier = ref.read(animeControllerProvider.notifier);
-    final accountVersion = notifier.accountContextVersion;
-    setState(() => _lineSpeedTesting = true);
-
-    var cursor = 0;
-    var okCount = 0;
-    int? fastestMs;
-    const concurrency = 5;
-
-    Future<void> worker() async {
-      while (!token.isCancelled && mounted && !_leaving) {
-        final index = cursor++;
-        if (index >= targets.length) return;
-        final line = targets[index];
-        try {
-          final verified = await notifier
-              .verifyPlaybackLine(
-                line,
-                enrichMetadata: false,
-                forceRefresh: true,
-                cancellationToken: token,
-              )
-              .timeout(const Duration(seconds: 4));
-          if (token.isCancelled ||
-              !mounted ||
-              _leaving ||
-              _episode.id != episodeId ||
-              notifier.accountContextVersion != accountVersion) {
-            return;
-          }
-          if (verified.available && verified.latency != null) {
-            okCount++;
-            final ms = verified.latency!.inMilliseconds;
-            if (ms > 0 && (fastestMs == null || ms < fastestMs!)) {
-              fastestMs = ms;
-            }
-            LocalRouteRanker.instance.recordHostLatency(
-              verified.url,
-              verified.latency!,
-            );
-          }
-          setState(() {
-            _lines = upsertPlaybackLine(_lines, verified);
-          });
-        } catch (_) {
-          // Ignore timeout/probe errors on individual routes during speed test.
-        }
-      }
-    }
-
-    try {
-      await Future.wait(
-        List.generate(math.min(concurrency, targets.length), (_) => worker()),
-      );
-      if (token.isCancelled ||
-          !mounted ||
-          _leaving ||
-          _episode.id != episodeId ||
-          notifier.accountContextVersion != accountVersion) {
-        return;
-      }
-      setState(() {
-        _lines = rankPlaybackLinesForStartup(_lines);
-      });
-      _showPlayerToast(
-        fastestMs != null
-            ? '本机测速完成：$okCount/${targets.length} 条可用，最快 ${fastestMs}ms'
-            : '本机测速完成：$okCount/${targets.length} 条可用',
-      );
-    } finally {
-      if (identical(_speedTestToken, token)) _speedTestToken = null;
-      if (mounted && _lineSpeedTesting) {
-        setState(() => _lineSpeedTesting = false);
-      }
-    }
   }
 
   void _reportAdAndSwitchLine(PlaybackLine line) {
@@ -5043,12 +4846,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       return;
     }
     _webVideo.cancelStartupWatchdog();
-    final current = _openedLine ?? _line;
-    if (current != null &&
-        current.episodeId == _episode.id &&
-        _isPlayableLine(current)) {
-      _lastWorkingLine = current;
-    }
     setState(() {
       _loadingLine = false;
       _playbackFailed = false;

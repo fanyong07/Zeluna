@@ -1,6 +1,8 @@
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/playback/local_route_ranker.dart';
+import 'package:anime/src/playback/playback_discovery_controller.dart';
 import 'package:anime/src/player/lines/playback_line_controller.dart';
+import 'package:anime/src/player/playback_line_display.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -565,6 +567,105 @@ void main() {
       expect(
         controller.preferredPlayableLine([overseas, domestic]),
         same(domestic),
+      );
+      expect(
+        controller.nextPlayableLine(
+          currentLine: _line('other', 'other', url: 'https://other.example/ep1.mp4'),
+          lines: [overseas, domestic],
+        ),
+        same(domestic),
+      );
+    },
+  );
+
+  test(
+    'startup, display, preferred, and failover rankings consistently put clean domestic CDNs ahead of overseas clean routes while keeping unavailable and ad-risk routes behind',
+    () {
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+      final overseasClean = _line(
+        'overseas-clean',
+        'girigiri',
+        sourceName: 'giriGiriLove',
+        url: 'https://overseas.example/ep1.m3u8',
+        latencyMs: 120,
+        serverVerified: true,
+        clientVerified: false,
+      );
+      final domesticDirect = _line(
+        'domestic-direct',
+        '源B-1',
+        sourceName: '源B-1',
+        url: 'https://v3.aliyuncs.com/ep1.mp4',
+        latencyMs: 2800,
+        serverVerified: true,
+        clientVerified: false,
+      );
+      final domesticProbeOnly = _line(
+        'domestic-probe',
+        '源B-2',
+        sourceName: '源B-2',
+        url: 'https://hey-video-qn.xhscdn.com/ep1.mp4',
+        available: false,
+        serverVerified: false,
+        clientVerified: false,
+      );
+      final overseasProbeOnly = _line(
+        'overseas-probe',
+        'girigiri',
+        sourceName: 'giriGiriLove',
+        url: 'https://overseas-2.example/ep1.m3u8',
+        available: false,
+        serverVerified: false,
+        clientVerified: false,
+      );
+      final domesticAd = PlaybackLine(
+        id: 'domestic-ad',
+        episodeId: 1,
+        providerId: '源B-3',
+        providerName: '源B-3',
+        title: '第1集',
+        quality: '1080P',
+        format: 'MP4',
+        url: 'https://v4.aliyuncs.com/ad-ep1.mp4',
+        available: true,
+        serverVerified: true,
+        captionAdRisk: true,
+      );
+
+      final rankedStartup = rankPlaybackLinesForStartup([
+        overseasProbeOnly,
+        domesticProbeOnly,
+        domesticAd,
+        overseasClean,
+        domesticDirect,
+      ]);
+      expect(rankedStartup.map((l) => l.id).toList(), [
+        'domestic-direct',
+        'overseas-clean',
+        'domestic-ad',
+        'domestic-probe',
+        'overseas-probe',
+      ]);
+
+      final rankedDisplay = sortPlaybackLinesForDisplay([
+        domesticAd,
+        overseasClean,
+        domesticDirect,
+      ]);
+      expect(rankedDisplay.map((l) => l.id).toList(), [
+        'domestic-direct',
+        'overseas-clean',
+        'domestic-ad',
+      ]);
+
+      expect(
+        controller.preferredPlayableLine([
+          domesticAd,
+          overseasClean,
+          domesticDirect,
+        ]),
+        same(domesticDirect),
       );
     },
   );

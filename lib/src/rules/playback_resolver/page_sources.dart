@@ -814,16 +814,41 @@ String? _extractCurrentChapterMedia(String body, String baseUrl) {
 }
 
 String? _extractPlayableUrl(String html, String baseUrl) {
-  final baseHost = Uri.tryParse(baseUrl)?.host.toLowerCase() ?? '';
+  final baseUri = Uri.tryParse(baseUrl);
+  final baseHost = baseUri?.host.toLowerCase() ?? '';
+  final normalizedBase = baseUrl.trim().replaceFirst(RegExp(r'#.*$'), '');
 
-  bool acceptsCandidate(String raw, String normalized) {
+  bool looksLikeWebPagePath(Uri uri) {
+    final path = uri.path.toLowerCase();
+    return path.endsWith('.html') ||
+        path.endsWith('.htm') ||
+        path.endsWith('.php') ||
+        path.endsWith('.jsp') ||
+        path.endsWith('.aspx') ||
+        RegExp(r'^/(?:play|vodplay|detail|voddetail|bangumi|subject|anime)/').hasMatch(path);
+  }
+
+  bool acceptsCandidate(
+    String raw,
+    String normalized, {
+    required bool fromPlayerConfig,
+  }) {
     if (!_looksPlayable(normalized)) return false;
     if (_isExplicitPlayableUrl(normalized)) return true;
-    final candidateHost = Uri.tryParse(normalized)?.host.toLowerCase() ?? '';
-    // On the page's own origin, extensionless URLs (e.g. /play/123/1/1 or
-    // canonical JSON-LD links) are web pages rather than direct media streams.
+    final candidateUri = Uri.tryParse(normalized);
+    final candidateHost = candidateUri?.host.toLowerCase() ?? '';
     if (baseHost.isNotEmpty && candidateHost == baseHost) {
-      return false;
+      // Generic JSON "url" fields (e.g. canonical JSON-LD links) on the page's
+      // own origin are web pages, not media. Inside explicit player_* configs,
+      // allow extensionless same-origin stream endpoints that are not HTML page
+      // routes so downstream Content-Type/magic-byte probing can verify them.
+      if (!fromPlayerConfig) return false;
+      final cleanCandidate = normalized.trim().replaceFirst(RegExp(r'#.*$'), '');
+      if (cleanCandidate == normalizedBase) return false;
+      if (candidateUri == null || looksLikeWebPagePath(candidateUri)) {
+        return false;
+      }
+      return true;
     }
     return true;
   }
@@ -837,7 +862,9 @@ String? _extractPlayableUrl(String html, String baseUrl) {
     final url = _playerJsonUrl(object);
     if (url != null && url.isNotEmpty && _isUrlLikeMediaCandidate(url)) {
       final normalized = _normalizePlayableUrl(url, baseUrl);
-      if (acceptsCandidate(url, normalized)) return normalized;
+      if (acceptsCandidate(url, normalized, fromPlayerConfig: true)) {
+        return normalized;
+      }
     }
   }
 
@@ -848,7 +875,9 @@ String? _extractPlayableUrl(String html, String baseUrl) {
     final url = _decodePlayerUrl(match.group(1) ?? '');
     if (_isUrlLikeMediaCandidate(url)) {
       final normalized = _normalizePlayableUrl(url, baseUrl);
-      if (acceptsCandidate(url, normalized)) return normalized;
+      if (acceptsCandidate(url, normalized, fromPlayerConfig: false)) {
+        return normalized;
+      }
     }
   }
 

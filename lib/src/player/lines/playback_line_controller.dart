@@ -4,7 +4,6 @@ import '../../core/identity/stable_identity.dart';
 import '../../domain/anime_models.dart';
 import '../../playback/local_route_ranker.dart';
 import '../../playback/playback_request_identity.dart';
-import '../../sources/media_library_adapter.dart';
 import '../playback_line_display.dart';
 
 /// Owns mutable line-selection state and all asynchronous lookup handles.
@@ -186,9 +185,10 @@ final class PlaybackLineController {
   int _preferredLineScore(PlaybackLine line) {
     final ranker = LocalRouteRanker.instance;
     final autoplayPenalty = ranker.autoplayPenalty(line);
-    // Tier 0 direct/library routes must win over generic MacCMS fallbacks
-    // whenever both are otherwise playable. Keep the multiplier above
-    // verification and latency terms while preserving ad-risk precedence.
+    // Keep ad-risk / reserve precedence at the top, followed by domestic
+    // direct CDN locality (aligned with rankPlaybackLinesForStartup and server
+    // priority), cleanliness, immediate startability, verification, and latency.
+    final networkTier = ranker.networkPriorityTierOf(line);
     final cleanliness = ranker.cleanlinessTierOf(line).index;
     final verification = line.clientVerified
         ? 0
@@ -198,22 +198,13 @@ final class PlaybackLineController {
     final immediate = playbackLineCanStartImmediately(line) ? 0 : 1;
     final reserve = ranker.needsStartupReserve(line) ? 1 : 0;
     final latency = (line.latency?.inMilliseconds ?? 30000).clamp(0, 30000);
-    final priorityBonus = line is MediaLibraryPlaybackLine
-        ? -10000
-        : (autoplayPenalty == 0 &&
-              LocalRouteRanker.isDomesticDirectCdnLine(line))
-        ? -6000
-        : (autoplayPenalty == 0 &&
-              LocalRouteRanker.isHighSpeedObjectStoreLine(line))
-        ? -1500
-        : 0;
-    return autoplayPenalty * 1000000 +
-        cleanliness * 100000 +
-        verification * 5000 +
-        immediate * 10000 +
-        reserve * 5000 +
-        latency +
-        priorityBonus;
+    return autoplayPenalty * 100000000 +
+        networkTier * 10000000 +
+        cleanliness * 1000000 +
+        immediate * 100000 +
+        verification * 40000 +
+        reserve * 40000 +
+        latency;
   }
 
   // A limited backup must not shorten the waiting window of a healthy open.
@@ -271,13 +262,14 @@ final class PlaybackLineController {
       final risk = ranker.adRisk(line);
       if (excludeAds && risk != RouteAdRisk.unknown) continue;
       final ready = playbackLineCanStartImmediately(line);
-      // Prefer fresh backups, then rechecks. A site promotion stays last even
-      // when an ordinary backup needs to be re-verified.
+      // Prefer fresh backups, then rechecks. Keep domestic direct CDNs ahead
+      // of overseas routes within the same risk/readiness/edit tier.
       final rank =
-          risk.index * 32 +
-          (ready ? 0 : 16) +
-          _editRank(seconds, line) * 4 +
-          (ranker.needsStartupReserve(line) ? 2 : 0) +
+          risk.index * 256 +
+          (ready ? 0 : 128) +
+          _editRank(seconds, line) * 32 +
+          (ranker.needsStartupReserve(line) ? 16 : 0) +
+          ranker.networkPriorityTierOf(line) * 2 +
           (line.clientVerified ? 0 : 1);
       if (rank == 0) return line;
       if (bestRank == null || rank < bestRank) {

@@ -148,7 +148,10 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
             url != null && session.isFollowedIframeUrl(url);
         final allowed = isMainFrame && !isFollowedIframe
             ? await session.network.allows(url, RuleUrlPurpose.page)
-            : await session.network.allowsSubresource(url);
+            : await session.network.allowsSubresource(
+                url,
+                allowInlineData: false,
+              );
         if (!allowed) {
           return NavigationActionPolicy.CANCEL;
         }
@@ -810,7 +813,7 @@ class _NativeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
           final isMainFrame = action.isForMainFrame;
           final allowed = isMainFrame
               ? await network.allows(url, RuleUrlPurpose.page)
-              : await network.allowsSubresource(url);
+              : await network.allowsSubresource(url, allowInlineData: false);
           if (!active() || !allowed || !active()) {
             return NavigationActionPolicy.CANCEL;
           }
@@ -935,9 +938,23 @@ String _headerValue(Map<String, String> headers, String name) {
 class _SniffNetworkPolicy {
   _SniffNetworkPolicy(this.request) : _policy = RuleUrlPolicy(request.manifest);
 
+  static const _dnsCheckTtl = Duration(seconds: 2);
+  static const _safeInlineDataPrefixes = <String>[
+    'data:image/',
+    'data:font/',
+    'data:audio/',
+    'data:video/',
+    'data:text/css',
+    'data:application/octet-stream',
+    'data:application/vnd.apple.mpegurl',
+    'data:application/x-mpegurl',
+  ];
+
   final AnimekoWebViewSniffRequest request;
   final RuleUrlPolicy _policy;
-  final Map<String, Future<bool>> _publicHostChecks = {};
+  final Map<String, ({Future<bool> check, DateTime expiresAt})>
+  _publicHostChecks = {};
+  final Set<String> _allowedOrigins = {};
 
   bool allowsDeclared(String? value, RuleUrlPurpose purpose) {
     final uri = Uri.tryParse(value?.trim() ?? '');
@@ -948,29 +965,77 @@ class _SniffNetworkPolicy {
     final uri = Uri.tryParse(value?.trim() ?? '');
     if (uri == null || !_policy.allows(uri, purpose)) return false;
     if (uri.toString() == 'about:blank') return true;
-    final host = uri.host.toLowerCase();
-    return _publicHostChecks.putIfAbsent(host, () => _hostIsPublic(host));
+    final host = _normalizedHost(uri);
+    final allowed = await _checkPublicHost(host);
+    if (allowed) _rememberOrigin(uri);
+    return allowed;
   }
 
   /// Allows subframes and subresources (player iframes, JS player libraries,
   /// decrypt XHR/fetch endpoints, media requests) inside the incognito,
   /// third-party-cookie-disabled headless sniffer while strictly enforcing
-  /// scheme, credential, and DNS-verified public-host (SSRF) protection.
-  Future<bool> allowsSubresource(String? value) async {
+  /// scheme, credential, origin-bound blob/data rules, and short-TTL
+  /// DNS-verified public-host (SSRF) protection.
+  Future<bool> allowsSubresource(
+    String? value, {
+    bool allowInlineData = true,
+  }) async {
     final text = value?.trim() ?? '';
     if (text.isEmpty) return false;
     if (text == 'about:blank') return true;
     final uri = Uri.tryParse(text);
     if (uri == null || uri.userInfo.isNotEmpty) return false;
     final scheme = uri.scheme.toLowerCase();
-    if (scheme == 'blob' || scheme == 'data') return true;
+    if (scheme == 'data') {
+      if (!allowInlineData) return false;
+      final lowered = text.toLowerCase();
+      return _safeInlineDataPrefixes.any(lowered.startsWith);
+    }
+    if (scheme == 'blob') {
+      final inner = Uri.tryParse(text.substring(5));
+      if (inner == null || inner.userInfo.isNotEmpty) return false;
+      final innerScheme = inner.scheme.toLowerCase();
+      if (innerScheme != 'https' &&
+          !(innerScheme == 'http' && request.manifest.cleartextHttp)) {
+        return false;
+      }
+      final innerHost = _normalizedHost(inner);
+      if (innerHost.isEmpty || isForbiddenRuleHost(innerHost)) return false;
+      final innerOrigin = _originKey(inner);
+      if (!_allowedOrigins.contains(innerOrigin)) return false;
+      return _checkPublicHost(innerHost);
+    }
     if (scheme != 'https' &&
         !(scheme == 'http' && request.manifest.cleartextHttp)) {
       return false;
     }
-    final host = uri.host.toLowerCase().trim().replaceFirst(RegExp(r'\.$'), '');
+    final host = _normalizedHost(uri);
     if (host.isEmpty || isForbiddenRuleHost(host)) return false;
-    return _publicHostChecks.putIfAbsent(host, () => _hostIsPublic(host));
+    final allowed = await _checkPublicHost(host);
+    if (allowed) _rememberOrigin(uri);
+    return allowed;
+  }
+
+  static String _normalizedHost(Uri uri) =>
+      uri.host.toLowerCase().trim().replaceFirst(RegExp(r'\.$'), '');
+
+  static String _originKey(Uri uri) =>
+      '${uri.scheme.toLowerCase()}://${_normalizedHost(uri)}:${uri.port}';
+
+  void _rememberOrigin(Uri uri) {
+    final host = _normalizedHost(uri);
+    if (host.isNotEmpty) _allowedOrigins.add(_originKey(uri));
+  }
+
+  Future<bool> _checkPublicHost(String host) {
+    final now = DateTime.now();
+    final cached = _publicHostChecks[host];
+    if (cached != null && now.isBefore(cached.expiresAt)) {
+      return cached.check;
+    }
+    final check = _hostIsPublic(host);
+    _publicHostChecks[host] = (check: check, expiresAt: now.add(_dnsCheckTtl));
+    return check;
   }
 
   Future<bool> _hostIsPublic(String host) async {
@@ -984,6 +1049,41 @@ class _SniffNetworkPolicy {
     } catch (_) {
       return false;
     }
+  }
+}
+
+@visibleForTesting
+Future<bool> debugCheckWebViewSniffSubresource({
+  required AnimekoWebViewSniffRequest request,
+  required String? url,
+  bool allowInlineData = true,
+  Iterable<String> allowedOrigins = const [],
+  Future<bool> Function(String host)? publicHostLookup,
+}) {
+  final policy = _TestSniffNetworkPolicy(
+    request,
+    publicHostLookup: publicHostLookup,
+  );
+  for (final origin in allowedOrigins) {
+    final uri = Uri.tryParse(origin);
+    if (uri != null) policy._rememberOrigin(uri);
+  }
+  return policy.allowsSubresource(url, allowInlineData: allowInlineData);
+}
+
+final class _TestSniffNetworkPolicy extends _SniffNetworkPolicy {
+  _TestSniffNetworkPolicy(
+    super.request, {
+    this.publicHostLookup,
+  });
+
+  final Future<bool> Function(String host)? publicHostLookup;
+
+  @override
+  Future<bool> _hostIsPublic(String host) {
+    final override = publicHostLookup;
+    if (override != null) return override(host);
+    return super._hostIsPublic(host);
   }
 }
 

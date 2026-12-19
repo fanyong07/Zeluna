@@ -321,8 +321,6 @@ class _PlayerCanvas extends StatelessWidget {
     required this.onEpisodePanel,
     required this.onEpisodeSelected,
     required this.onLinePanel,
-    this.onNextLine,
-    this.onPreviousWorkingLine,
     required this.onDanmakuPanel,
     this.onDanmakuEnabledChanged,
     required this.danmakuInput,
@@ -409,8 +407,6 @@ class _PlayerCanvas extends StatelessWidget {
   final VoidCallback onEpisodePanel;
   final ValueChanged<AnimeEpisode> onEpisodeSelected;
   final VoidCallback onLinePanel;
-  final VoidCallback? onNextLine;
-  final VoidCallback? onPreviousWorkingLine;
   final VoidCallback onDanmakuPanel;
   final ValueChanged<bool>? onDanmakuEnabledChanged;
   final TextEditingController danmakuInput;
@@ -721,7 +717,6 @@ class _PlayerCanvas extends StatelessWidget {
                                           onSendDanmaku: onSendDanmaku,
                                           onEpisodePanel: onEpisodePanel,
                                           onLinePanel: onLinePanel,
-                                          onNextLine: onNextLine,
                                         ),
                                       ],
                                     ),
@@ -734,100 +729,6 @@ class _PlayerCanvas extends StatelessWidget {
                           fit: StackFit.expand,
                           children: [
                             video,
-                            if (!inPipMode &&
-                                playbackFailed &&
-                                !loadingLine &&
-                                !lineLookupInProgress)
-                              Positioned(
-                                left: horizontalInset,
-                                right: horizontalInset,
-                                bottom:
-                                    safePadding.bottom +
-                                    math.min(118.0, constraints.maxHeight * .24),
-                                child: Center(
-                                  child: Wrap(
-                                    spacing: 8,
-                                    runSpacing: 8,
-                                    alignment: WrapAlignment.center,
-                                    children: [
-                                      OutlinedButton.icon(
-                                        key: const ValueKey(
-                                          'playerSurfaceRetryButton',
-                                        ),
-                                        onPressed: onReload,
-                                        style: OutlinedButton.styleFrom(
-                                          foregroundColor: AppColors.theaterInk,
-                                          backgroundColor:
-                                              AppOverlays.theaterBar(0.84),
-                                          side: const BorderSide(
-                                            color:
-                                                AppColors.theaterBorderBright,
-                                          ),
-                                          visualDensity: VisualDensity.compact,
-                                        ),
-                                        icon: const Icon(
-                                          Icons.refresh_rounded,
-                                          size: 16,
-                                        ),
-                                        label: const Text('重试'),
-                                      ),
-                                      if (onPreviousWorkingLine != null)
-                                        FilledButton.tonalIcon(
-                                          key: const ValueKey(
-                                            'playerSurfacePreviousLineButton',
-                                          ),
-                                          onPressed: onPreviousWorkingLine,
-                                          style: FilledButton.styleFrom(
-                                            visualDensity:
-                                                VisualDensity.compact,
-                                          ),
-                                          icon: const Icon(
-                                            Icons.undo_rounded,
-                                            size: 16,
-                                          ),
-                                          label: const Text('切回上一条'),
-                                        ),
-                                      if (onNextLine != null)
-                                        FilledButton.icon(
-                                          key: const ValueKey(
-                                            'playerSurfaceNextLineButton',
-                                          ),
-                                          onPressed: onNextLine,
-                                          style: FilledButton.styleFrom(
-                                            visualDensity:
-                                                VisualDensity.compact,
-                                          ),
-                                          icon: const Icon(
-                                            Icons.swap_horiz_rounded,
-                                            size: 16,
-                                          ),
-                                          label: const Text('下一条线'),
-                                        ),
-                                      OutlinedButton.icon(
-                                        key: const ValueKey(
-                                          'playerSurfaceOpenLinesButton',
-                                        ),
-                                        onPressed: onLinePanel,
-                                        style: OutlinedButton.styleFrom(
-                                          foregroundColor: AppColors.theaterInk,
-                                          backgroundColor:
-                                              AppOverlays.theaterBar(0.84),
-                                          side: const BorderSide(
-                                            color:
-                                                AppColors.theaterBorderBright,
-                                          ),
-                                          visualDensity: VisualDensity.compact,
-                                        ),
-                                        icon: const Icon(
-                                          Icons.tune_rounded,
-                                          size: 16,
-                                        ),
-                                        label: const Text('选择线路'),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
                             Positioned(
                               right: horizontalInset,
                               bottom:

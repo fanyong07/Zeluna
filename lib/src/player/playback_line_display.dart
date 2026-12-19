@@ -831,6 +831,7 @@ List<PlaybackLine> sortPlaybackLinesForDisplay(Iterable<PlaybackLine> lines) {
             line: line,
             rank: _availabilityRank(line),
             risk: line.available ? ranker.adRisk(line).index : 0,
+            networkTier: ranker.networkPriorityTierOf(line),
             tier: line.available ? ranker.cleanlinessTierOf(line).index : 0,
           ),
       ]..sort((left, right) {
@@ -838,6 +839,8 @@ List<PlaybackLine> sortPlaybackLinesForDisplay(Iterable<PlaybackLine> lines) {
         if (availability != 0) return availability;
         final risk = left.risk.compareTo(right.risk);
         if (risk != 0) return risk;
+        final networkTier = left.networkTier.compareTo(right.networkTier);
+        if (networkTier != 0) return networkTier;
         final cleanliness = left.tier.compareTo(right.tier);
         if (cleanliness != 0) return cleanliness;
         final leftLatency = left.line.latency?.inMicroseconds;

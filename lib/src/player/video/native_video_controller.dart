@@ -184,6 +184,23 @@ final class NativeResumeSeekController {
     }
   }
 
+  void clampToDuration(Duration duration) {
+    final target = _target;
+    if (_disposed ||
+        target == null ||
+        duration <= Duration.zero ||
+        _openSerial != _readOpenSerial()) {
+      return;
+    }
+    const safetyMargin = Duration(seconds: 3);
+    if (target < duration - safetyMargin) return;
+    if (duration <= safetyMargin) {
+      cancel();
+      return;
+    }
+    _target = duration - safetyMargin;
+  }
+
   void nudge({bool mediaReady = false}) {
     if (_disposed || _seekTimedOut || _openSerial != _readOpenSerial()) return;
     if (_waitingForNativeStart || _correctingOvershoot) return;

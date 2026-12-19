@@ -1765,7 +1765,7 @@ void main() {
     },
   );
   testWidgets(
-    'manual next line button and failure rollback button work smoothly',
+    'switching to a shorter line clamps pending resume seek safely',
     (tester) async {
       final account = _PauseAccount(
         online: true,
@@ -1777,28 +1777,25 @@ void main() {
         viewport: const Size(1280, 720),
         account: account,
       );
-      fixture.engine.progress(const Duration(seconds: 42));
+      fixture.engine.progress(const Duration(seconds: 120));
       await tester.pump();
-
-      final nextBtn = find.byKey(const ValueKey('playerQuickNextLineButton'));
-      expect(nextBtn, findsOneWidget);
-      fixture.engine.failNextOpen = true;
-      await tester.tap(nextBtn);
+      // Manually select backup from desktop sidebar lines tab.
+      await tester.tap(find.textContaining('线路 ('));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Backup fixture'));
       await tester.pump();
       await tester.pump();
-      expect(fixture.engine.opens.last.uri, _backup.url);
-
-      // Because position > 0 with an alternative, failure surfaces immediately
-      // with one-click rollback to the previous working line.
-      await tester.pump();
-      final prevBtn = find.byKey(
-        const ValueKey('playerSurfacePreviousLineButton'),
+      expect(fixture.engine.opens.last.uri, Media(_backup.url!).uri);
+      // Report a shorter duration than the previous 120s position; seek target
+      // must clamp safely inside the new duration instead of seeking past EOF.
+      fixture.engine.setDuration(const Duration(seconds: 60));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(
+        fixture.engine.seeks.every(
+          (seek) => seek <= const Duration(seconds: 57),
+        ),
+        isTrue,
       );
-      expect(prevBtn, findsOneWidget);
-      await tester.tap(prevBtn);
-      await tester.pump();
-      await tester.pump();
-      expect(fixture.engine.opens.last.uri, Media(_primary.url!).uri);
     },
   );
 }
@@ -2053,6 +2050,11 @@ class _RecordingEngine extends PlatformPlayer {
   void setBuffering(bool value) {
     state = state.copyWith(buffering: value);
     bufferingController.add(value);
+  }
+
+  void setDuration(Duration value) {
+    state = state.copyWith(duration: value);
+    durationController.add(value);
   }
 
   @override

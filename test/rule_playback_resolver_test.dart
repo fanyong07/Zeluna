@@ -3542,6 +3542,105 @@ segment-1.ts
       );
     },
   );
+
+  test(
+    'verifyPlaybackLine preserves retryable requiresClientProbe on transient 403/timeout but clears terminal 404',
+    () async {
+      final candidate = const PlaybackLine(
+        id: 'probe-retry-line',
+        episodeId: 1,
+        providerId: 'provider-a',
+        providerName: 'Provider A',
+        title: '第1集',
+        quality: '1080P',
+        format: 'HLS',
+        url: 'https://cdn.example.com/ep1.m3u8',
+        available: false,
+        requiresClientProbe: true,
+      );
+
+      final transientResolver = RulePlaybackResolver(
+        client: MockClient((_) async => http.Response('rate limited', 403)),
+      );
+      final retryable = await transientResolver.verifyPlaybackLine(
+        line: candidate,
+        enrichMetadata: false,
+        forceRefresh: true,
+      );
+      expect(retryable.available, isFalse);
+      expect(retryable.requiresClientProbe, isTrue);
+      expect(retryable.url, candidate.url);
+      expect(retryable.sourceErrorCategory, 'http_403');
+
+      final notFoundResolver = RulePlaybackResolver(
+        client: MockClient((_) async => http.Response('not found', 404)),
+      );
+      final terminal = await notFoundResolver.verifyPlaybackLine(
+        line: candidate,
+        enrichMetadata: false,
+        forceRefresh: true,
+      );
+      expect(terminal.available, isFalse);
+      expect(terminal.requiresClientProbe, isFalse);
+      expect(terminal.url, isNull);
+      expect(terminal.sourceErrorCategory, 'http_404');
+    },
+  );
+
+  test(
+    'same-origin extensionless stream URL inside var player_aaaa is accepted and probed',
+    () async {
+      final rule = _animekoRule.copyWith(
+        permissionManifest: const RulePermissionManifest.official(
+          id: 'custom:animeko:test',
+          name: 'AnimekoTest',
+          version: '2',
+          engine: 'animeko-web-selector',
+          contentTypes: ['anime'],
+          pageDomains: ['example.com'],
+          mediaDomains: ['example.com'],
+          customReferer: true,
+        ),
+      );
+      final client = MockClient((request) async {
+        if (request.url.path == '/stream/ep01') {
+          return http.Response.bytes(
+            _mp4ProbeSample(),
+            206,
+            headers: {
+              'content-type': 'video/mp4',
+              'content-range': 'bytes 0-23/104857600',
+            },
+          );
+        }
+        switch (request.url.path) {
+          case '/search':
+            return _html(
+              '<div class="result"><a href="/detail/1.html">测试番剧</a></div>',
+            );
+          case '/detail/1.html':
+            return _html(
+              '<div class="playlist"><a href="/play/1/1">第1集</a></div>',
+            );
+          case '/play/1/1':
+            return _html(
+              '<script>var player_aaaa={"encrypt":0,"url":"https://example.com/stream/ep01"};</script>',
+            );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final resolver = RulePlaybackResolver(client: client);
+      final lines = await resolver.resolveRule(
+        rule: rule,
+        subject: _animeSubject,
+        episode: _episode,
+      );
+      expect(lines, hasLength(1));
+      expect(lines.single.available, isTrue);
+      expect(lines.single.url, 'https://example.com/stream/ep01');
+    },
+  );
 }
 
 class _FakeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {

@@ -189,7 +189,9 @@ List<PlaybackLine> rankPlaybackLinesForStartup(Iterable<PlaybackLine> lines) {
           (
             line: line,
             index: index,
-            rank: _startupAvailabilityRank(line),
+            availabilityGroup: _startupAvailabilityGroup(line),
+            networkTier: ranker.networkPriorityTierOf(line),
+            verification: _startupVerificationRank(line),
             tier: ranker.cleanlinessTierOf(line).index,
             profile: _startupProfileRank(line),
             latency:
@@ -198,8 +200,14 @@ List<PlaybackLine> rankPlaybackLinesForStartup(Iterable<PlaybackLine> lines) {
                 const Duration(days: 1),
           ),
       ]..sort((left, right) {
-        final availability = left.rank.compareTo(right.rank);
+        final availability = left.availabilityGroup.compareTo(
+          right.availabilityGroup,
+        );
         if (availability != 0) return availability;
+        final networkTier = left.networkTier.compareTo(right.networkTier);
+        if (networkTier != 0) return networkTier;
+        final verification = left.verification.compareTo(right.verification);
+        if (verification != 0) return verification;
         final cleanliness = left.tier.compareTo(right.tier);
         if (cleanliness != 0) return cleanliness;
         final profile = left.profile.compareTo(right.profile);
@@ -211,19 +219,20 @@ List<PlaybackLine> rankPlaybackLinesForStartup(Iterable<PlaybackLine> lines) {
   return List<PlaybackLine>.unmodifiable(sorted.map((entry) => entry.line));
 }
 
-int _startupAvailabilityRank(PlaybackLine line) {
-  // Three verification levels per group, with one extra group for recently
-  // interrupted media. Keep unresolved candidates below every usable backup.
-  const levels = 3;
+int _startupAvailabilityGroup(PlaybackLine line) {
   if (!line.available) {
-    return (RouteAdRisk.values.length + 1) * levels +
+    return (RouteAdRisk.values.length + 1) +
         (line.requiresClientProbe ? 0 : 1);
   }
   final ranker = LocalRouteRanker.instance;
-  final verification = line.clientVerified ? 0 : (line.serverVerified ? 1 : 2);
   final penalty = ranker.autoplayPenalty(line);
   if (penalty == 0 && line is MediaLibraryPlaybackLine) return -1;
-  return penalty * levels + verification;
+  return penalty;
+}
+
+int _startupVerificationRank(PlaybackLine line) {
+  if (!line.available) return 0;
+  return line.clientVerified ? 0 : (line.serverVerified ? 1 : 2);
 }
 
 int _startupProfileRank(PlaybackLine line) {
@@ -615,14 +624,19 @@ final class PlaybackDiscoveryController {
     final first = pool.firstOrNull;
     if (first == null || !LocalRouteRanker.canRace(first)) return ranked;
     final tier = ranker.cleanlinessTierOf(first);
-    final availability = _startupAvailabilityRank(first);
+    final availabilityGroup = _startupAvailabilityGroup(first);
+    final verification = _startupVerificationRank(first);
+    final networkTier = ranker.networkPriorityTierOf(first);
     final profile = _startupProfileRank(first);
     // Only compare peers. A quicker response must not outrank a cleaner line,
-    // an already checked route, or a container that starts more efficiently.
+    // a higher-priority domestic CDN, an already checked route, or a container
+    // that starts more efficiently.
     final peers = pool.where(
       (line) =>
           LocalRouteRanker.canRace(line) &&
-          _startupAvailabilityRank(line) == availability &&
+          _startupAvailabilityGroup(line) == availabilityGroup &&
+          ranker.networkPriorityTierOf(line) == networkTier &&
+          _startupVerificationRank(line) == verification &&
           ranker.cleanlinessTierOf(line) == tier &&
           _startupProfileRank(line) == profile,
     );
