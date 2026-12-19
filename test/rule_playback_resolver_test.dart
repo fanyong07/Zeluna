@@ -3460,6 +3460,88 @@ segment-1.ts
       expect(lines.single.url, 'https://cdn.example.com/sniffed/01.m3u8');
     },
   );
+
+  test(
+    'xgcartoon-api resolves search, chapter id, pframe vid, and verified HLS playlist',
+    () async {
+      final rule = RulePlugin(
+        id: 'managed:xgcartoon-test',
+        name: 'XgCartoonTest',
+        version: '1.0',
+        source: RuleSourceKind.custom,
+        contentType: RuleContentType.anime,
+        engine: 'xgcartoon-api',
+        updatedAt: _date,
+        qualityScore: 95,
+        tags: const ['clean'],
+        baseUrl: 'https://catalog.example.com',
+        searchUrl: 'https://catalog.example.com/search?q={keyword}',
+        searchable: true,
+        quickSearch: true,
+        filterable: false,
+        rawConfig: const {
+          'videoBaseUrl': 'https://video.example.com',
+          'playerHost': 'pframe.example.com',
+          'mediaBaseUrl': 'https://cdn.example.com',
+        },
+        permissionManifest: const RulePermissionManifest.official(
+          id: 'managed:xgcartoon-test',
+          name: 'XgCartoonTest',
+          version: '1.0',
+          engine: 'xgcartoon-api',
+          contentTypes: ['anime'],
+          pageDomains: ['catalog.example.com', 'video.example.com'],
+          mediaDomains: ['cdn.example.com'],
+          customReferer: true,
+          customOrigin: true,
+        ),
+      );
+      final client = MockClient((request) async {
+        if (request.url.path == '/vid-abc-123/playlist.m3u8') {
+          return _playableHls();
+        }
+        if (request.url.path == '/vid-abc-123/segment-1.ts') {
+          return _playableSegment();
+        }
+        switch (request.url.path) {
+          case '/search':
+            return _html('''
+              <div class="topic-list-box">
+                <a href="/detail/test-anime">
+                  <div class="topic-list-item__info"><div class="h3">测试番剧</div></div>
+                </a>
+              </div>
+            ''');
+          case '/detail/test-anime':
+            return _html('''
+              <div class="detail-right__volumes">
+                <a class="goto-chapter" href="/user/page_direct?cartoon_id=test&chapter_id=ep01id">第01话 开篇</a>
+              </div>
+            ''');
+          case '/user/amp/content_pframe_url':
+            expect(request.url.queryParameters['chapter_id'], 'ep01id');
+            return _json(
+              '{"result":true,"data":"https://pframe.example.com/pframe/player.htm?vid=vid-abc-123"}',
+            );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final resolver = RulePlaybackResolver(client: client);
+      final lines = await resolver.resolveRule(
+        rule: rule,
+        subject: _animeSubject,
+        episode: _episode,
+      );
+
+      expect(lines, hasLength(1));
+      expect(lines.single.available, isTrue);
+      expect(
+        lines.single.url,
+        'https://cdn.example.com/vid-abc-123/playlist.m3u8',
+      );
+    },
+  );
 }
 
 class _FakeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {

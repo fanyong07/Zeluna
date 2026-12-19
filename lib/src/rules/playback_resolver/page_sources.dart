@@ -257,7 +257,7 @@ extension _PageSourceResolution on RulePlaybackResolver {
           if (raw != null && _looksPlayable(raw)) {
             return _normalizePlayableUrl(raw, base);
           }
-          return _looksPlayable(value)
+          return _isExplicitPlayableUrl(value)
               ? _normalizePlayableUrl(value, base)
               : null;
         },

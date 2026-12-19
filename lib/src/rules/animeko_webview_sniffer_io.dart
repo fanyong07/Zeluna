@@ -143,7 +143,13 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
         final session = _activeSession;
         if (session == null) return NavigationActionPolicy.CANCEL;
         final url = action.request.url?.toString();
-        if (!await session.network.allows(url, RuleUrlPurpose.page)) {
+        final isMainFrame = action.isForMainFrame;
+        final isFollowedIframe =
+            url != null && session.isFollowedIframeUrl(url);
+        final allowed = isMainFrame && !isFollowedIframe
+            ? await session.network.allows(url, RuleUrlPurpose.page)
+            : await session.network.allowsSubresource(url);
+        if (!allowed) {
           return NavigationActionPolicy.CANCEL;
         }
         session.inspect(url);
@@ -152,7 +158,7 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
       shouldInterceptRequest: (_, resource) async {
         final session = _activeSession;
         if (session == null ||
-            !await session.network.allowsResource(resource.url.toString())) {
+            !await session.network.allowsSubresource(resource.url.toString())) {
           return _blockedWebResourceResponse();
         }
         session.inspect(resource.url.toString());
@@ -161,7 +167,7 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
       shouldInterceptAjaxRequest: (_, ajax) async {
         final session = _activeSession;
         if (session == null ||
-            !await session.network.allowsResource(ajax.url?.toString())) {
+            !await session.network.allowsSubresource(ajax.url?.toString())) {
           ajax.action = AjaxRequestAction.ABORT;
           return ajax;
         }
@@ -183,7 +189,7 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
       shouldInterceptFetchRequest: (_, fetch) async {
         final session = _activeSession;
         if (session == null ||
-            !await session.network.allowsResource(fetch.url?.toString())) {
+            !await session.network.allowsSubresource(fetch.url?.toString())) {
           fetch.action = FetchRequestAction.ABORT;
           return fetch;
         }
@@ -201,21 +207,11 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
         }
         final session = _activeSession;
         if (session == null) return;
-        session.inspect(url?.toString());
-        try {
-          final resources = await controller.evaluateJavascript(
-            source: '''
-              JSON.stringify([
-                ...Array.from(document.querySelectorAll('video,source,iframe'))
-                  .flatMap((node) => [node.src, node.currentSrc, node.getAttribute('src')]),
-                ...performance.getEntriesByType('resource').map((entry) => entry.name)
-              ].filter(Boolean));
-            ''',
-          );
-          if (identical(session, _activeSession)) {
-            session.inspectDynamic(resources, baseUrl: url?.toString());
-          }
-        } catch (_) {}
+        final currentUrl = url?.toString();
+        session.inspect(currentUrl);
+        if (identical(session, _activeSession)) {
+          session.onPageLoaded(currentUrl);
+        }
       },
     );
     _webView = webView;
@@ -278,7 +274,109 @@ class _WindowsSniffSession {
   final result = Completer<AnimekoWebViewSniffResult?>();
   Timer? timeoutTimer;
   Timer? nestedSettleTimer;
+  Timer? pollTimer;
+  Timer? iframeFollowTimer;
   String? nestedUrl;
+  String? followedIframeUrl;
+  final Set<String> _inspectedDomUrls = <String>{};
+  bool _iframeFollowScheduled = false;
+
+  bool isFollowedIframeUrl(String url) {
+    final target = followedIframeUrl;
+    if (target == null) return false;
+    if (url == target) return true;
+    final a = Uri.tryParse(url);
+    final b = Uri.tryParse(target);
+    return a != null &&
+        b != null &&
+        a.scheme == b.scheme &&
+        a.host.toLowerCase() == b.host.toLowerCase() &&
+        a.port == b.port;
+  }
+
+  void onPageLoaded(String? currentUrl) {
+    if (result.isCompleted || request.cancellationToken?.isCancelled == true) {
+      return;
+    }
+    unawaited(_pollDomResources(currentUrl));
+    pollTimer?.cancel();
+    var ticks = 0;
+    pollTimer = Timer.periodic(const Duration(milliseconds: 600), (timer) {
+      ticks++;
+      if (result.isCompleted ||
+          request.cancellationToken?.isCancelled == true ||
+          ticks > 10) {
+        timer.cancel();
+        return;
+      }
+      unawaited(_pollDomResources(currentUrl));
+    });
+  }
+
+  Future<void> _pollDomResources(String? currentUrl) async {
+    if (result.isCompleted || request.cancellationToken?.isCancelled == true) {
+      return;
+    }
+    try {
+      final raw = await controller.evaluateJavascript(
+        source: _domResourceCollectorJs,
+      );
+      if (result.isCompleted ||
+          request.cancellationToken?.isCancelled == true) {
+        return;
+      }
+      if (raw is! String || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      final urls = decoded['urls'];
+      if (urls is List) {
+        for (final entry in urls) {
+          if (result.isCompleted) return;
+          final text = entry?.toString().trim() ?? '';
+          if (text.isNotEmpty && _inspectedDomUrls.add(text)) {
+            await inspect(text, baseUrl: currentUrl);
+          }
+        }
+      }
+      if (result.isCompleted || _iframeFollowScheduled) return;
+      final iframes = decoded['iframes'];
+      if (iframes is List && iframes.isNotEmpty) {
+        final candidate = _pickCrossOriginPlayerIframe(
+          iframes.map((e) => e?.toString() ?? ''),
+          request.pageUrl,
+        );
+        if (candidate != null) {
+          _iframeFollowScheduled = true;
+          iframeFollowTimer = Timer(
+            const Duration(milliseconds: 800),
+            () => unawaited(_followPlayerIframe(candidate)),
+          );
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _followPlayerIframe(String iframeUrl) async {
+    if (result.isCompleted || request.cancellationToken?.isCancelled == true) {
+      return;
+    }
+    if (!await network.allowsSubresource(iframeUrl)) return;
+    if (result.isCompleted || request.cancellationToken?.isCancelled == true) {
+      return;
+    }
+    followedIframeUrl = iframeUrl;
+    final headers = <String, String>{'Referer': request.pageUrl.toString()};
+    final ua = _headerValue(
+      filterRuleRequestHeaders(request.headers, request.manifest),
+      'user-agent',
+    );
+    if (ua.isNotEmpty) headers['User-Agent'] = ua;
+    try {
+      await controller.loadUrl(
+        urlRequest: URLRequest(url: WebUri(iframeUrl), headers: headers),
+      );
+    } catch (_) {}
+  }
 
   void startTimeout() {
     timeoutTimer = Timer(
@@ -385,7 +483,88 @@ class _WindowsSniffSession {
   void cancel() {
     timeoutTimer?.cancel();
     nestedSettleTimer?.cancel();
+    pollTimer?.cancel();
+    iframeFollowTimer?.cancel();
   }
+}
+
+const _domResourceCollectorJs = r'''
+(() => {
+  const urls = [];
+  const iframes = [];
+  const collect = (doc, win) => {
+    try {
+      for (const node of doc.querySelectorAll('video,source')) {
+        if (node.src) urls.push(node.src);
+        if (node.currentSrc) urls.push(node.currentSrc);
+        const attr = node.getAttribute('src');
+        if (attr) urls.push(attr);
+      }
+      for (const frame of doc.querySelectorAll('iframe')) {
+        const src = frame.src || frame.getAttribute('src');
+        if (src) {
+          urls.push(src);
+          iframes.push(src);
+        }
+        try {
+          if (frame.contentDocument && frame.contentWindow) {
+            collect(frame.contentDocument, frame.contentWindow);
+          }
+        } catch (_) {}
+      }
+      if (win && win.performance && win.performance.getEntriesByType) {
+        for (const entry of win.performance.getEntriesByType('resource')) {
+          if (entry && entry.name) urls.push(entry.name);
+        }
+      }
+    } catch (_) {}
+  };
+  collect(document, window);
+  return JSON.stringify({urls, iframes});
+})();
+''';
+
+String? _pickCrossOriginPlayerIframe(Iterable<String> rawUrls, Uri pageUrl) {
+  String? fallback;
+  final pageHost = pageUrl.host.toLowerCase();
+  for (final raw in rawUrls) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed == 'about:blank') continue;
+    final uri = Uri.tryParse(trimmed) ?? pageUrl.resolve(trimmed);
+    if (uri.scheme != 'https' && uri.scheme != 'http') continue;
+    final host = uri.host.toLowerCase();
+    if (host.isEmpty || host == pageHost) continue;
+    final lower = uri.toString().toLowerCase();
+    if (const [
+      'google',
+      'doubleclick',
+      'baidu.com',
+      'recaptcha',
+      'hcaptcha',
+      'turnstile',
+      'verify',
+      'qrcode',
+      'cnzz',
+      '51.la',
+    ].any(lower.contains)) {
+      continue;
+    }
+    if (const [
+      'url=',
+      'player',
+      'play',
+      'jx',
+      'parse',
+      'embed',
+      'vid=',
+      'vod',
+      'm3u8',
+    ].any(lower.contains)) {
+      return uri.toString();
+    }
+    fallback ??= uri.toString();
+  }
+  return fallback;
 }
 
 /// Exercises the real Android plugin channels on desktop unit-test hosts.
@@ -628,9 +807,11 @@ class _NativeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
         onUpdateVisitedHistory: (_, url, _) => inspect(url?.toString()),
         shouldOverrideUrlLoading: (_, action) async {
           final url = action.request.url?.toString();
-          if (!active() ||
-              !await network.allows(url, RuleUrlPurpose.page) ||
-              !active()) {
+          final isMainFrame = action.isForMainFrame;
+          final allowed = isMainFrame
+              ? await network.allows(url, RuleUrlPurpose.page)
+              : await network.allowsSubresource(url);
+          if (!active() || !allowed || !active()) {
             return NavigationActionPolicy.CANCEL;
           }
           inspect(url);
@@ -638,7 +819,7 @@ class _NativeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
         },
         shouldInterceptRequest: (_, resource) async {
           if (!active() ||
-              !await network.allowsResource(resource.url.toString()) ||
+              !await network.allowsSubresource(resource.url.toString()) ||
               !active()) {
             return _blockedWebResourceResponse();
           }
@@ -647,7 +828,7 @@ class _NativeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
         },
         shouldInterceptAjaxRequest: (_, ajax) async {
           if (!active() ||
-              !await network.allowsResource(ajax.url?.toString()) ||
+              !await network.allowsSubresource(ajax.url?.toString()) ||
               !active()) {
             ajax.action = AjaxRequestAction.ABORT;
             return ajax;
@@ -666,7 +847,7 @@ class _NativeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
         },
         shouldInterceptFetchRequest: (_, fetch) async {
           if (!active() ||
-              !await network.allowsResource(fetch.url?.toString()) ||
+              !await network.allowsSubresource(fetch.url?.toString()) ||
               !active()) {
             fetch.action = FetchRequestAction.ABORT;
             return fetch;
@@ -679,16 +860,20 @@ class _NativeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
           if (!active()) return;
           inspect(url?.toString());
           try {
-            final resources = await controller.evaluateJavascript(
-              source: '''
-              JSON.stringify([
-                ...Array.from(document.querySelectorAll('video,source,iframe'))
-                  .flatMap((node) => [node.src, node.currentSrc, node.getAttribute('src')]),
-                ...performance.getEntriesByType('resource').map((entry) => entry.name)
-              ].filter(Boolean));
-            ''',
+            final raw = await controller.evaluateJavascript(
+              source: _domResourceCollectorJs,
             );
-            inspectDynamic(resources, baseUrl: url?.toString());
+            if (!active() || raw is! String || raw.isEmpty) return;
+            final decoded = jsonDecode(raw);
+            if (decoded is Map && decoded['urls'] is List) {
+              for (final entry in decoded['urls'] as List) {
+                if (!active()) return;
+                final text = entry?.toString().trim() ?? '';
+                if (text.isNotEmpty) {
+                  await inspect(text, baseUrl: url?.toString());
+                }
+              }
+            }
           } catch (_) {}
         },
       );
@@ -767,15 +952,25 @@ class _SniffNetworkPolicy {
     return _publicHostChecks.putIfAbsent(host, () => _hostIsPublic(host));
   }
 
-  Future<bool> allowsResource(String? value) async {
+  /// Allows subframes and subresources (player iframes, JS player libraries,
+  /// decrypt XHR/fetch endpoints, media requests) inside the incognito,
+  /// third-party-cookie-disabled headless sniffer while strictly enforcing
+  /// scheme, credential, and DNS-verified public-host (SSRF) protection.
+  Future<bool> allowsSubresource(String? value) async {
     final text = value?.trim() ?? '';
     if (text.isEmpty) return false;
-    final media = await request.matchVideo(text, request.pageUrl.toString());
-    if (request.cancellationToken?.isCancelled == true) return false;
-    final purpose = media?.trim().isNotEmpty == true
-        ? RuleUrlPurpose.media
-        : RuleUrlPurpose.page;
-    return allows(text, purpose);
+    if (text == 'about:blank') return true;
+    final uri = Uri.tryParse(text);
+    if (uri == null || uri.userInfo.isNotEmpty) return false;
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme == 'blob' || scheme == 'data') return true;
+    if (scheme != 'https' &&
+        !(scheme == 'http' && request.manifest.cleartextHttp)) {
+      return false;
+    }
+    final host = uri.host.toLowerCase().trim().replaceFirst(RegExp(r'\.$'), '');
+    if (host.isEmpty || isForbiddenRuleHost(host)) return false;
+    return _publicHostChecks.putIfAbsent(host, () => _hostIsPublic(host));
   }
 
   Future<bool> _hostIsPublic(String host) async {

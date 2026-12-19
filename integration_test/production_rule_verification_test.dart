@@ -112,6 +112,7 @@ Future<void> examine(
             'animeko-web-selector',
             'sorani-api',
             'aikanbot-api',
+            'xgcartoon-api',
           }.contains(r.engine.toLowerCase())) {
         report({
           'group': group,

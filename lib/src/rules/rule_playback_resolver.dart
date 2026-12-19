@@ -516,6 +516,13 @@ class RulePlaybackResolver {
             episode,
             verifyPlayable: verifyPlayable,
           ),
+          'xgcartoon-api' => await _resolveXgCartoonApi(
+            client,
+            rule,
+            subject,
+            episode,
+            verifyPlayable: verifyPlayable,
+          ),
           _ => [_unavailableLine(rule, subject, episode, '这类来源暂时不支持。')],
         };
       } catch (error) {

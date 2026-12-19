@@ -1479,7 +1479,7 @@ String _ruleEngineLabel(String engine) {
     'tvbox-spider' => 'TVBox 扩展',
     'android-csp' || 'csp' => 'CSP 规则',
     'native' => '内置规则',
-    'aikanbot-api' || 'sorani-api' => '站点接口',
+    'aikanbot-api' || 'sorani-api' || 'xgcartoon-api' => '站点接口',
     'repository-link' => '合集地址',
     _ => '其他规则',
   };

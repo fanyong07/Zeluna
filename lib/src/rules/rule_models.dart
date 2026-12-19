@@ -265,6 +265,7 @@ class RulePlugin {
       'animeko-web-selector' ||
       'aikanbot-api' ||
       'sorani-api' ||
+      'xgcartoon-api' ||
       'tvbox-json-api' ||
       'tvbox-xml-api' => true,
       _ => false,
@@ -282,6 +283,10 @@ class RulePlugin {
       'animeko-web-selector' => _hasCompleteAnimekoConfig(this),
       'aikanbot-api' => _hasHttpEndpoint(baseUrl),
       'sorani-api' => _hasHttpEndpoint(baseUrl),
+      'xgcartoon-api' =>
+        _hasHttpEndpoint(baseUrl) &&
+            _hasHttpEndpoint(rawConfig['videoBaseUrl']?.toString() ?? '') &&
+            _hasHttpEndpoint(rawConfig['mediaBaseUrl']?.toString() ?? ''),
       'tvbox-json-api' || 'tvbox-xml-api' => _hasHttpEndpoint(baseUrl),
       _ => false,
     };

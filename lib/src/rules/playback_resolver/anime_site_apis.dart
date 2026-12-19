@@ -329,6 +329,228 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
       'Accept': 'application/json, text/plain, */*',
     };
   }
+
+  /// Resolves declarative public HTML/JSON catalog endpoints that map a
+  /// chapter ID to an HLS playlist without WebView execution or credentials.
+  Future<List<PlaybackLine>> _resolveXgCartoonApi(
+    http.Client client,
+    RulePlugin rule,
+    AnimeSubject subject,
+    AnimeEpisode episode, {
+    required bool verifyPlayable,
+  }) async {
+    final baseRoot = rule.baseUrl.trim().replaceFirst(RegExp(r'/+$'), '');
+    final videoBase = (rule.rawConfig['videoBaseUrl']?.toString() ?? '')
+        .trim()
+        .replaceFirst(RegExp(r'/+$'), '');
+    final mediaBase = (rule.rawConfig['mediaBaseUrl']?.toString() ?? '')
+        .trim()
+        .replaceFirst(RegExp(r'/+$'), '');
+    final expectedPlayerHost = (rule.rawConfig['playerHost']?.toString() ?? '')
+        .trim()
+        .toLowerCase();
+    if (baseRoot.isEmpty || videoBase.isEmpty || mediaBase.isEmpty) {
+      return [_unavailableLine(rule, subject, episode, '站点接口配置不完整。')];
+    }
+
+    final detailUrl = await _findXgCartoonDetailUrl(
+      client,
+      rule,
+      baseRoot,
+      subject,
+    );
+    if (detailUrl == null) {
+      return [_unavailableLine(rule, subject, episode, '没有匹配到当前条目。')];
+    }
+
+    final detailHtml = await _get(
+      client,
+      detailUrl,
+      _headers(rule: rule, referer: '$baseRoot/'),
+    );
+    final root = _documentRoot(detailHtml);
+    final chapterAnchors = root.querySelectorAll(
+      '.detail-right__volumes a.goto-chapter[href]',
+    );
+    final anchors = chapterAnchors.isNotEmpty
+        ? chapterAnchors
+        : root.querySelectorAll('a.goto-chapter[href]');
+    final chapters = <({String label, String chapterId})>[];
+    final seenChapterIds = <String>{};
+    for (final anchor in anchors) {
+      final href = anchor.attributes['href']?.trim() ?? '';
+      if (href.isEmpty) continue;
+      final chapterUri = Uri.tryParse(href);
+      final chapterId = chapterUri?.queryParameters['chapter_id']?.trim() ?? '';
+      if (chapterId.isEmpty ||
+          !RegExp(r'^[a-zA-Z0-9-]+$').hasMatch(chapterId) ||
+          !seenChapterIds.add(chapterId)) {
+        continue;
+      }
+      final label = _cleanText(
+        anchor.text.trim().isNotEmpty
+            ? anchor.text
+            : (anchor.attributes['title'] ?? ''),
+      );
+      chapters.add((label: label, chapterId: chapterId));
+    }
+    if (chapters.isEmpty) {
+      return [_unavailableLine(rule, subject, episode, '详情页未找到分集列表。')];
+    }
+
+    final matched = matchingEpisodes(
+      chapters,
+      episode,
+      (item) => item.label,
+      movie: subjectContentTypeOf(subject) == SubjectContentType.movie,
+    );
+    if (matched.isEmpty) {
+      return [_unavailableLine(rule, subject, episode, '没有找到当前集。')];
+    }
+
+    final videoOriginUri = Uri.tryParse(videoBase);
+    final videoOrigin =
+        videoOriginUri != null &&
+            videoOriginUri.hasScheme &&
+            videoOriginUri.host.isNotEmpty
+        ? '${videoOriginUri.scheme}://${videoOriginUri.authority}'
+        : videoBase;
+
+    final lines = await _collectPlaybackCandidates(
+      [
+        for (var index = 0; index < matched.length && index < 3; index++)
+          () async {
+            final chapter = matched[index];
+            final pframeEndpoint =
+                Uri.parse('$videoBase/user/amp/content_pframe_url').replace(
+                  queryParameters: {
+                    'chapter_id': chapter.chapterId,
+                    'level': 'middle',
+                    'expires': '3600',
+                  },
+                );
+            final rawBody = await _get(client, pframeEndpoint, {
+              ..._headers(rule: rule, referer: '$videoBase/'),
+              'Accept': 'application/json, text/plain, */*',
+            });
+            final decoded = jsonDecode(rawBody);
+            if (decoded is! Map || decoded['result'] != true) return null;
+            final data = decoded['data'];
+            String? rawPframe;
+            if (data is String) {
+              rawPframe = data.trim();
+            } else if (data is Map) {
+              for (final key in const [
+                'url',
+                'player_url',
+                'pframe_url',
+                'video_url',
+              ]) {
+                final value = data[key]?.toString().trim() ?? '';
+                if (value.isNotEmpty) {
+                  rawPframe = value;
+                  break;
+                }
+              }
+            }
+            if (rawPframe == null || rawPframe.isEmpty) return null;
+            final pframeUri = Uri.tryParse(rawPframe);
+            if (pframeUri == null ||
+                pframeUri.scheme.toLowerCase() != 'https') {
+              return null;
+            }
+            if (expectedPlayerHost.isNotEmpty &&
+                pframeUri.host.toLowerCase() != expectedPlayerHost) {
+              return null;
+            }
+            final vid = pframeUri.queryParameters['vid']?.trim() ?? '';
+            if (vid.isEmpty || !RegExp(r'^[a-zA-Z0-9-]+$').hasMatch(vid)) {
+              return null;
+            }
+            final mediaUrl = '$mediaBase/$vid/playlist.m3u8';
+            final mediaHeaders = <String, String>{
+              ..._headers(rule: rule, referer: '$videoOrigin/'),
+              if (rule.effectiveManifest.customOrigin) 'Origin': videoOrigin,
+            };
+            final probe = await _playableCandidateStatus(
+              client,
+              mediaUrl,
+              mediaHeaders,
+              verifyPlayable: verifyPlayable,
+            );
+            final title = chapter.label.isEmpty
+                ? episode.displayTitle
+                : '${episode.displayTitle} · ${chapter.label}';
+            return probe.available
+                ? _availableLine(
+                    rule,
+                    episode,
+                    url: mediaUrl,
+                    title: title,
+                    probe: probe,
+                    referer: '$videoOrigin/',
+                    headers: mediaHeaders,
+                    routeKey: chapter.chapterId,
+                  )
+                : _deadLine(
+                    rule,
+                    episode,
+                    url: mediaUrl,
+                    title: title,
+                    latency: probe.latency,
+                    message: probe.message,
+                    headers: mediaHeaders,
+                    routeKey: chapter.chapterId,
+                  );
+          },
+      ],
+      verifyPlayable: verifyPlayable,
+      candidateTimeout: timeout,
+    );
+    return lines.isEmpty
+        ? [_unavailableLine(rule, subject, episode, '播放线路验证失败。')]
+        : lines;
+  }
+
+  Future<Uri?> _findXgCartoonDetailUrl(
+    http.Client client,
+    RulePlugin rule,
+    String baseRoot,
+    AnimeSubject subject,
+  ) async {
+    for (final keyword in _searchKeywords(subject)) {
+      final searchUrl = Uri.parse(
+        '$baseRoot/search',
+      ).replace(queryParameters: {'q': keyword});
+      final root = _documentRoot(
+        await _get(
+          client,
+          searchUrl,
+          _headers(rule: rule, referer: '$baseRoot/'),
+        ),
+      );
+      final hits = <_SearchHit>[];
+      for (final box in root.querySelectorAll('.topic-list-box')) {
+        final link = box.querySelector('a[href*="/detail/"]');
+        if (link == null) continue;
+        final href = link.attributes['href']?.trim() ?? '';
+        if (href.isEmpty) continue;
+        final titleNode = box.querySelector('.topic-list-item__info .h3');
+        final title = _cleanText(
+          titleNode != null && titleNode.text.trim().isNotEmpty
+              ? titleNode.text
+              : link.text,
+        );
+        final resolvedUrl = _absoluteUrl(href, '$baseRoot/');
+        if (title.isNotEmpty && resolvedUrl.isNotEmpty) {
+          hits.add(_SearchHit(title: title, url: resolvedUrl));
+        }
+      }
+      final best = _rankBestHit(hits, subject, 0);
+      if (best != null) return Uri.tryParse(best.value.url);
+    }
+    return null;
+  }
 }
 
 String _aikanbotToken(String videoId, String encryptedToken) {
