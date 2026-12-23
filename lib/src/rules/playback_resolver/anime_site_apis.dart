@@ -454,7 +454,12 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
               }
             }
             if (rawPframe == null || rawPframe.isEmpty) return null;
-            final pframeUri = Uri.tryParse(rawPframe);
+            final normalizedPframe = rawPframe.replaceAll('&amp;', '&').trim();
+            final pframeUri = Uri.tryParse(
+              normalizedPframe.startsWith('//')
+                  ? 'https:$normalizedPframe'
+                  : normalizedPframe,
+            );
             if (pframeUri == null ||
                 pframeUri.scheme.toLowerCase() != 'https') {
               return null;
@@ -501,6 +506,8 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
                     message: probe.message,
                     headers: mediaHeaders,
                     routeKey: chapter.chapterId,
+                    errorCategory: probe.errorCategory,
+                    requiresClientProbe: true,
                   );
           },
       ],

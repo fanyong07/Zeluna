@@ -390,37 +390,35 @@ List<_SearchHit> _animekoJsonSearchHits(
   ].where((item) => item.title.isNotEmpty && item.url.isNotEmpty).toList();
 }
 
-/// Minimal JSONPath reader that supports dotted `$.a.b[*].field` and
-/// bracketed `$.a.b[*]['field']` shapes used by Animeko `json-path-indexed`
-/// sources. It intentionally avoids a full JSONPath engine: only child access
-/// and the `[*]` wildcard are handled.
+/// Minimal JSONPath reader that supports dotted `$.a.b[*].field`,
+/// bracketed `$.a.b[*]['field']` (including dotted keys), and numeric index
+/// `$.a[0].field` shapes used by Animeko `json-path-indexed` sources.
 List<String> _jsonPathValues(Object? root, String path) {
   final trimmed = path.trim();
   if (trimmed.isEmpty) return const [];
-  var expression = trimmed;
-  if (expression.startsWith(r'$')) expression = expression.substring(1);
-  expression = expression.replaceAll('[*]', '.[*]');
-  expression = expression.replaceAllMapped(
-    RegExp(r'''\[\s*['"]([^'"]+)['"]\s*\]'''),
-    (match) => '.${match.group(1)}',
-  );
-  final segments = expression
-      .split('.')
-      .map((segment) => segment.trim())
-      .where((segment) => segment.isNotEmpty)
-      .toList();
+  final tokens = _tokenizeJsonPath(trimmed);
+  if (tokens.isEmpty) return const [];
 
   var current = <Object?>[root];
-  for (final segment in segments) {
+  for (final token in tokens) {
     final next = <Object?>[];
-    if (segment == '[*]') {
+    if (token.wildcard) {
       for (final node in current) {
         if (node is List) next.addAll(node);
       }
-    } else {
-      final key = segment.replaceAll(RegExp(r'''^['"]|['"]$'''), '');
+    } else if (token.index != null) {
+      final idx = token.index!;
       for (final node in current) {
-        if (node is Map) next.add(node[key]);
+        if (node is List && idx >= 0 && idx < node.length) {
+          next.add(node[idx]);
+        }
+      }
+    } else if (token.key != null) {
+      final key = token.key!;
+      for (final node in current) {
+        if (node is Map && node.containsKey(key)) {
+          next.add(node[key]);
+        }
       }
     }
     current = next;
@@ -432,6 +430,57 @@ List<String> _jsonPathValues(Object? root, String path) {
       .map((value) => value.toString().trim())
       .where((value) => value.isNotEmpty)
       .toList();
+}
+
+List<({bool wildcard, int? index, String? key})> _tokenizeJsonPath(
+  String path,
+) {
+  final tokens = <({bool wildcard, int? index, String? key})>[];
+  var cursor = 0;
+  if (path.startsWith(r'$')) cursor = 1;
+  while (cursor < path.length) {
+    final char = path[cursor];
+    if (char == '.' || char == ' ' || char == '\t') {
+      cursor++;
+      continue;
+    }
+    if (char == '[') {
+      final close = path.indexOf(']', cursor + 1);
+      if (close < 0) return const [];
+      final inner = path.substring(cursor + 1, close).trim();
+      cursor = close + 1;
+      if (inner == '*') {
+        tokens.add((wildcard: true, index: null, key: null));
+      } else if ((inner.startsWith("'") && inner.endsWith("'")) ||
+          (inner.startsWith('"') && inner.endsWith('"'))) {
+        if (inner.length >= 2) {
+          tokens.add((
+            wildcard: false,
+            index: null,
+            key: inner.substring(1, inner.length - 1),
+          ));
+        }
+      } else {
+        final idx = int.tryParse(inner);
+        if (idx != null) {
+          tokens.add((wildcard: false, index: idx, key: null));
+        } else if (inner.isNotEmpty) {
+          tokens.add((wildcard: false, index: null, key: inner));
+        }
+      }
+      continue;
+    }
+    var end = cursor;
+    while (end < path.length && path[end] != '.' && path[end] != '[') {
+      end++;
+    }
+    final key = path.substring(cursor, end).trim();
+    if (key.isNotEmpty) {
+      tokens.add((wildcard: false, index: null, key: key));
+    }
+    cursor = end;
+  }
+  return tokens;
 }
 
 List<_SearchHit> _animekoSearchHits(
@@ -735,7 +784,7 @@ String? _extractByRegex(
     pattern = pattern.substring(0, pattern.length - playerBranch.length);
     if (pattern.isEmpty) return null;
   }
-  pattern = pattern.replaceFirst(RegExp(r'^\(\?[imsxU]+\)'), '');
+  pattern = pattern.replaceFirst(RegExp(r'^\(\?[a-zA-Z-]+\)'), '');
   if (pattern.isEmpty) return null;
   RegExp regex;
   try {

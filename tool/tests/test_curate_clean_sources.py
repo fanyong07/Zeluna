@@ -29,6 +29,7 @@ class CurateCleanSourcesTests(unittest.TestCase):
             "v.cdnlz18.example",
             "v.lzcdn26.example",
             "svip.ryplay13.example",
+            "svip.yzzy-play22.online",
         ):
             self.assertTrue(curator.is_ad_host(host), host)
         for host in (
@@ -118,8 +119,9 @@ class CurateCleanSourcesTests(unittest.TestCase):
     def test_bootstrap_schema_and_fixture_output(self) -> None:
         records = [curator.SourceCandidate("fast", "https://fast.test", ttfb_ms=25, status_code=200)]
         bootstrap = curator.build_bootstrap(records, generated_at="2026-12-19T00:00:00Z")
-        self.assertEqual(bootstrap["version"], 4)
+        self.assertEqual(bootstrap["version"], 6)
         self.assertIsInstance(bootstrap["subscriptions"], list)
+        self.assertEqual(bootstrap["subscriptions"][0]["sourceUrl"], "zeluna://managed/curated-anime-v6")
         rule = bootstrap["subscriptions"][0]["rules"][0]
         self.assertTrue(rule["managedInternal"])
         self.assertEqual(rule["priority"], 25)
@@ -234,6 +236,137 @@ class CurateCleanSourcesTests(unittest.TestCase):
         result = curator.curate_sources([candidate])
         self.assertEqual(result["accepted"], [])
         self.assertEqual(result["stats"].get("ad-labeled"), 1)
+
+    def test_kazumi_search_api_rejects_empty_data_error_json_and_accepts_unicode_escaped_hit(self) -> None:
+        original = curator._http_get_text
+        candidate = curator.SourceCandidate(
+            "api-rule",
+            "https://api.example",
+            engine="native",
+            source="kazumi",
+            raw={
+                "searchMode": "api",
+                "searchApiConfig": {"request": {"url": "https://api.example/search?q=@keyword"}},
+            },
+        )
+        try:
+            curator._http_get_text = lambda *args, **kwargs: (
+                200,
+                '{"code":404,"message":"not found or empty result","data":[]}',
+                50.0,
+                "https://api.example/search",
+            )
+            empty_result = curator.verify_kazumi_rule_live(candidate)
+            self.assertFalse(empty_result["ok"])
+            self.assertEqual(empty_result["reason"], "search-api-empty")
+
+            curator._http_get_text = lambda *args, **kwargs: (
+                200,
+                json.dumps({"code": 200, "data": [{"title": "葬送的芙莉莲", "id": 1}]}),
+                45.0,
+                "https://api.example/search",
+            )
+            hit_result = curator.verify_kazumi_rule_live(candidate)
+            self.assertTrue(hit_result["ok"])
+        finally:
+            curator._http_get_text = original
+
+    def test_video_ad_fallback_keeps_movie_and_series_mirrors_without_polluting_anime(self) -> None:
+        records = [
+            curator.SourceCandidate(
+                "clean-anime",
+                "https://clean-anime.example",
+                engine="animeko-web-selector",
+                content_type="anime",
+                ttfb_ms=150,
+                status_code=200,
+            ),
+            curator.SourceCandidate(
+                "dirty-anime",
+                "https://dirty-anime.example",
+                engine="tvbox-json-api",
+                content_type="anime",
+                ttfb_ms=50,
+                status_code=200,
+                hls_url="https://play.modujx14.example/ep1/index.m3u8",
+            ),
+            curator.SourceCandidate(
+                "labeled-anime(可能有广告)",
+                "https://labeled-anime.example",
+                engine="animeko-web-selector",
+                content_type="anime",
+                ttfb_ms=80,
+                status_code=200,
+            ),
+            curator.SourceCandidate(
+                "clean-movie",
+                "https://clean-movie.example/api.php/provide/vod",
+                engine="tvbox-json-api",
+                content_type="movie",
+                ttfb_ms=300,
+                status_code=200,
+                hls_url="https://cdn.clean-video.example/m.m3u8",
+            ),
+            curator.SourceCandidate(
+                "魔都电影",
+                "https://modu-movie.example/api.php/provide/vod",
+                engine="tvbox-json-api",
+                content_type="movie",
+                ttfb_ms=90,
+                status_code=200,
+                hls_url="https://play.modujx16.example/m/index.m3u8",
+            ),
+            curator.SourceCandidate(
+                "量子剧集",
+                "https://lz-series.example/api.php/provide/vod",
+                engine="tvbox-json-api",
+                content_type="series",
+                ttfb_ms=110,
+                status_code=200,
+                hls_url="https://v.cdnlz21.example/s/index.m3u8",
+            ),
+            curator.SourceCandidate(
+                "adult-movie",
+                "https://adult-movie.example/api",
+                engine="tvbox-json-api",
+                content_type="movie",
+                ttfb_ms=50,
+                status_code=200,
+                raw={"name": "成人伦理电影"},
+            ),
+            curator.SourceCandidate(
+                "dead-movie",
+                "https://dead-movie.example/api",
+                engine="tvbox-json-api",
+                content_type="movie",
+                status_code=502,
+                hls_url="https://play.modujx16.example/dead/index.m3u8",
+            ),
+        ]
+        result = curator.curate_sources(records, allow_video_ad_fallback=True)
+        self.assertEqual([c.name for c in result["accepted_anime"]], ["clean-anime"])
+        # Clean movie sorts strictly before ad-fallback movie/series mirrors.
+        self.assertEqual(
+            [c.name for c in result["accepted_video"]],
+            ["clean-movie", "魔都电影", "量子剧集"],
+        )
+        self.assertFalse(result["accepted_video"][0].ad_fallback)
+        self.assertTrue(result["accepted_video"][1].ad_fallback)
+        self.assertTrue(result["accepted_video"][2].ad_fallback)
+
+        bootstrap = curator.build_bootstrap(result["accepted"], generated_at="2026-12-24T00:00:00Z")
+        self.assertEqual(bootstrap["version"], 6)
+        self.assertEqual(len(bootstrap["subscriptions"]), 2)
+        anime_sub, video_sub = bootstrap["subscriptions"]
+        self.assertEqual(anime_sub["sourceUrl"], "zeluna://managed/curated-anime-v6")
+        self.assertEqual(video_sub["sourceUrl"], "zeluna://managed/curated-video-v6")
+        self.assertEqual([r["name"] for r in anime_sub["rules"]], ["clean-anime"])
+        self.assertTrue(all(r["contentType"] == "anime" for r in anime_sub["rules"]))
+        self.assertTrue(all("ad-risk" not in r["tags"] for r in anime_sub["rules"]))
+        self.assertEqual([r["name"] for r in video_sub["rules"]], ["clean-movie", "魔都电影", "量子剧集"])
+        self.assertTrue(all(r["contentType"] in {"movie", "series"} for r in video_sub["rules"]))
+        self.assertIn("video-fallback", video_sub["rules"][1]["tags"])
+        self.assertIn("ad-risk", video_sub["rules"][1]["tags"])
 
 
 if __name__ == "__main__":

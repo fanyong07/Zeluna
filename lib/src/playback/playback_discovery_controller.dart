@@ -738,10 +738,20 @@ final class PlaybackDiscoveryController {
     final pending =
         <String, Future<({String kind, List<PlaybackLine> lines})>>{};
 
+    final allowBurnedInFallback = LocalRouteRanker.allowsBurnedInFallbackFor(
+      subject,
+    );
     void allowAlternative(List<PlaybackLine> lines) {
       if (expandAll ||
           pending.isEmpty ||
-          !hasPlayableLine(lines.where((line) => !ranker.manualOnly(line)))) {
+          !hasPlayableLine(
+            lines.where(
+              (line) => !ranker.manualOnly(
+                line,
+                allowBurnedInFallback: allowBurnedInFallback,
+              ),
+            ),
+          )) {
         return;
       }
       pending.putIfAbsent(
@@ -816,6 +826,7 @@ final class PlaybackDiscoveryController {
           scope,
           backendLines,
           cancellationToken: lookupWorkToken,
+          allowBurnedInFallback: allowBurnedInFallback,
         ).onError((_, _) => const <PlaybackLine>[]),
       );
     }
@@ -1116,6 +1127,9 @@ final class PlaybackDiscoveryController {
           // The two-line limit applies only to verified warmup results.
           // A remembered provider must not hide later usable candidates.
           cancellationToken: workToken,
+          allowBurnedInFallback: LocalRouteRanker.allowsBurnedInFallbackFor(
+            subject,
+          ),
         ).onError((_, _) => const <PlaybackLine>[]),
       );
     }
@@ -1258,7 +1272,16 @@ final class PlaybackDiscoveryController {
           if (pending.keys.every((key) => key == 'ad-grace')) {
             return finish(lines);
           }
-          if (lines.every(LocalRouteRanker.instance.manualOnly)) continue;
+          if (lines.every(
+            (line) => LocalRouteRanker.instance.manualOnly(
+              line,
+              allowBurnedInFallback: LocalRouteRanker.allowsBurnedInFallbackFor(
+                subject,
+              ),
+            ),
+          )) {
+            continue;
+          }
           pending.putIfAbsent(
             'ad-grace',
             () => tagged(
@@ -2375,6 +2398,7 @@ final class PlaybackDiscoveryController {
     _PlaybackDiscoveryScope scope,
     List<PlaybackLine> lines, {
     required RulePlaybackCancellationToken cancellationToken,
+    bool allowBurnedInFallback = false,
   }) async {
     final threshold = _now().add(const Duration(seconds: 15));
     final eligible = lines.where(
@@ -2422,7 +2446,12 @@ final class PlaybackDiscoveryController {
           backup = backup == null
               ? line
               : ranker.fallbacksLast([backup, line]).first;
-          if (ranker.manualOnly(line)) continue;
+          if (ranker.manualOnly(
+            line,
+            allowBurnedInFallback: allowBurnedInFallback,
+          )) {
+            continue;
+          }
           backupDeadline ??= Timer(
             LocalRouteRanker.alternativeWait,
             group.cancel,

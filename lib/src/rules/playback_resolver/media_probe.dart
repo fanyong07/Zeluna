@@ -234,6 +234,7 @@ extension _MediaProbe on RulePlaybackResolver {
           return _PlayableProbeResult(
             false,
             validation.message,
+            errorCategory: 'invalid_media',
             latency: totalLatency(),
           );
         }
@@ -261,6 +262,7 @@ extension _MediaProbe on RulePlaybackResolver {
             return _PlayableProbeResult(
               false,
               '媒体清单格式无效，无法确认真实播放分片。',
+              errorCategory: 'manifest_invalid',
               latency: totalLatency(),
             );
           }
@@ -294,6 +296,7 @@ extension _MediaProbe on RulePlaybackResolver {
             return _PlayableProbeResult(
               false,
               hlsFailure,
+              errorCategory: 'hls_segment_failed',
               latency: totalLatency(),
             );
           }
@@ -326,6 +329,7 @@ extension _MediaProbe on RulePlaybackResolver {
             return _PlayableProbeResult(
               false,
               dashFailure,
+              errorCategory: 'dash_segment_failed',
               latency: totalLatency(),
             );
           }

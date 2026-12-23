@@ -3641,6 +3641,265 @@ segment-1.ts
       expect(lines.single.url, 'https://example.com/stream/ep01');
     },
   );
+
+  test(
+    'verifyPlaybackLine clears stale clientVerified when force-refresh probe fails transiently',
+    () async {
+      final previouslyVerified = const PlaybackLine(
+        id: 'stale-client-verified',
+        episodeId: 1,
+        providerId: 'provider-a',
+        providerName: 'Provider A',
+        title: '第1集',
+        quality: '1080P',
+        format: 'HLS',
+        url: 'https://cdn.example.com/ep1.m3u8',
+        available: true,
+        clientVerified: true,
+        queryLocation: 'hybrid',
+        diagnosticStatus: PlaybackDiscoveryStatus.matched,
+      );
+
+      final resolver = RulePlaybackResolver(
+        client: MockClient((_) async => http.Response('rate limited', 403)),
+      );
+      final failed = await resolver.verifyPlaybackLine(
+        line: previouslyVerified,
+        enrichMetadata: false,
+        forceRefresh: true,
+      );
+      expect(failed.available, isFalse);
+      expect(failed.clientVerified, isFalse);
+      expect(failed.requiresClientProbe, isTrue);
+      expect(
+        failed.diagnosticStatus,
+        PlaybackDiscoveryStatus.clientProbeRequired,
+      );
+      expect(failed.url, previouslyVerified.url);
+    },
+  );
+
+  test(
+    'JSON-LD poster URLs and schema roots do not hijack playable URL extraction, and unpadded encrypt=2 with %uXXXX decodes cleanly',
+    () async {
+      // Unpadded base64 of JS-escaped URL with %uXXXX Chinese character.
+      final escaped =
+          'https%3A%2F%2Fcdn.example.com%2F%u7B2C1%u96C6%2Findex.m3u8';
+      final unpaddedB64 = base64Encode(
+        utf8.encode(escaped),
+      ).replaceAll('=', '');
+      final rule = _animekoRule.copyWith(
+        permissionManifest: const RulePermissionManifest.official(
+          id: 'custom:animeko:test',
+          name: 'AnimekoTest',
+          version: '2',
+          engine: 'animeko-web-selector',
+          contentTypes: ['anime'],
+          pageDomains: ['example.com'],
+          mediaDomains: ['cdn.example.com'],
+          customReferer: true,
+        ),
+      );
+      final client = MockClient((request) async {
+        if (request.url.path.endsWith('/index.m3u8')) return _playableHls();
+        if (request.url.path.endsWith('/segment-1.ts')) {
+          return _playableSegment();
+        }
+        switch (request.url.path) {
+          case '/search':
+            return _html(
+              '<div class="result"><a href="/detail/1.html">测试番剧</a></div>',
+            );
+          case '/detail/1.html':
+            return _html(
+              '<div class="playlist"><a href="/play/1/1">第1集</a></div>',
+            );
+          case '/play/1/1':
+            return _html('''
+              <script type="application/ld+json">
+                {"@context":"https://schema.org","url":"https://img.cdn.example/cover.jpg"}
+              </script>
+              <script>var player_aaaa={"encrypt":2,"url":"$unpaddedB64"};</script>
+            ''');
+        }
+        return http.Response('not found', 404);
+      });
+
+      final lines = await RulePlaybackResolver(
+        client: client,
+      ).resolveRule(rule: rule, subject: _animeSubject, episode: _episode);
+      expect(lines, hasLength(1));
+      expect(lines.single.available, isTrue);
+      expect(
+        lines.single.url,
+        'https://cdn.example.com/${Uri.encodeComponent("第1集")}/index.m3u8',
+      );
+
+      // Without var player_*, a JSON-LD image URL or schema root must not
+      // hijack extraction before a later direct .m3u8 URL.
+      final jsonLdClient = MockClient((request) async {
+        if (request.url.path == '/real/index.m3u8') return _playableHls();
+        if (request.url.path == '/real/segment-1.ts') return _playableSegment();
+        switch (request.url.path) {
+          case '/search':
+            return _html(
+              '<div class="result"><a href="/detail/2.html">测试番剧</a></div>',
+            );
+          case '/detail/2.html':
+            return _html(
+              '<div class="playlist"><a href="/play/2/1">第1集</a></div>',
+            );
+          case '/play/2/1':
+            return _html('''
+              <script type="application/ld+json">
+                {"url":"https://schema.org","image":{"url":"https://img.cdn.example/cover.jpg"}}
+              </script>
+              <script>window.stream = "https://cdn.example.com/real/index.m3u8";</script>
+            ''');
+        }
+        return http.Response('not found', 404);
+      });
+      final jsonLdLines = await RulePlaybackResolver(
+        client: jsonLdClient,
+      ).resolveRule(rule: rule, subject: _animeSubject, episode: _episode);
+      expect(jsonLdLines, hasLength(1));
+      expect(jsonLdLines.single.available, isTrue);
+      expect(jsonLdLines.single.url, 'https://cdn.example.com/real/index.m3u8');
+    },
+  );
+
+  test(
+    'xgcartoon-api derives videoBaseUrl domain in effectiveManifest and normalizes protocol-relative pframe URLs',
+    () async {
+      final rule = RulePlugin(
+        id: 'custom:xgcartoon:auto-manifest',
+        name: 'XgCartoonAuto',
+        version: '1.0',
+        source: RuleSourceKind.custom,
+        contentType: RuleContentType.anime,
+        engine: 'xgcartoon-api',
+        updatedAt: _date,
+        qualityScore: 90,
+        tags: const ['anime'],
+        baseUrl: 'https://www.xgcartoon.example',
+        searchUrl: 'https://www.xgcartoon.example/search?q={keyword}',
+        searchable: true,
+        quickSearch: true,
+        filterable: false,
+        rawConfig: const {
+          'videoBaseUrl': 'https://video.xgcartoon.example',
+          'mediaBaseUrl': 'https://cdn.example.com',
+          'playerHost': 'pframe.example.com',
+        },
+      );
+      expect(
+        rule.effectiveManifest.pageDomains,
+        contains('video.xgcartoon.example'),
+      );
+
+      final client = MockClient((request) async {
+        if (request.url.path == '/vid-proto/playlist.m3u8') {
+          return _playableHls();
+        }
+        if (request.url.path == '/vid-proto/segment-1.ts') {
+          return _playableSegment();
+        }
+        switch (request.url.path) {
+          case '/search':
+            return _html('''
+              <div class="topic-list-box">
+                <a href="/detail/test-anime">
+                  <div class="topic-list-item__info"><div class="h3">测试番剧</div></div>
+                </a>
+              </div>
+            ''');
+          case '/detail/test-anime':
+            return _html('''
+              <div class="detail-right__volumes">
+                <a class="goto-chapter" href="/user/page_direct?chapter_id=ep01">第01话</a>
+              </div>
+            ''');
+          case '/user/amp/content_pframe_url':
+            return _json(
+              '{"result":true,"data":"//pframe.example.com/player?foo=1&amp;vid=vid-proto"}',
+            );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final lines = await RulePlaybackResolver(
+        client: client,
+      ).resolveRule(rule: rule, subject: _animeSubject, episode: _episode);
+      expect(lines, hasLength(1));
+      expect(lines.single.available, isTrue);
+      expect(
+        lines.single.url,
+        'https://cdn.example.com/vid-proto/playlist.m3u8',
+      );
+    },
+  );
+
+  test(
+    'Animeko JSONPath supports bracketed dotted keys and numeric array indices',
+    () async {
+      final rule = _animekoJsonRule.copyWith(
+        animeko: AnimekoWebSelectorConfig(
+          searchUrl: 'https://example.com/api/search?q={keyword}',
+          rawBaseUrl: 'https://example.com/',
+          subjectFormatId: 'json-path-indexed',
+          channelFormatId: 'index-grouped',
+          defaultResolution: '1080P',
+          subjectJsonPathIndexed: const AnimekoSubjectJsonPathIndexedConfig(
+            selectNames: r"$['vod.groups'][0]['vod.items'][*]['vod.title']",
+            selectLinks: r"$['vod.groups'][0]['vod.items'][*]['vod.slug']",
+            linkTemplate: '/detail/{value}.html',
+          ),
+          channelFlattened: const AnimekoChannelFlattenedConfig(
+            selectEpisodeLists: '.playlist',
+            selectEpisodesFromList: 'a',
+            matchEpisodeSortFromName: r'第\s*(?<ep>\d+)',
+          ),
+          matchVideoUrl: r'url:\s*"(?<v>https?:\/\/.+\.(m3u8|mp4))"',
+        ),
+        permissionManifest: const RulePermissionManifest.official(
+          id: 'custom:animeko:json',
+          name: 'AnimekoJsonTest',
+          version: '2',
+          engine: 'animeko-web-selector',
+          contentTypes: ['anime'],
+          pageDomains: ['example.com'],
+          mediaDomains: ['cdn.example.com'],
+          customReferer: true,
+        ),
+      );
+      final client = MockClient((request) async {
+        if (request.url.path == '/ep1.m3u8') return _playableHls();
+        if (request.url.path == '/segment-1.ts') return _playableSegment();
+        switch (request.url.path) {
+          case '/api/search':
+            return _json(
+              '{"vod.groups":[{"vod.items":[{"vod.title":"测试番剧","vod.slug":"s1"}]}]}',
+            );
+          case '/detail/s1.html':
+            return _html(
+              '<div class="playlist"><a href="/play/s1/1">第1集</a></div>',
+            );
+          case '/play/s1/1':
+            return _html(
+              '<script>var cfg={url: "https://cdn.example.com/ep1.m3u8"};</script>',
+            );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final lines = await RulePlaybackResolver(
+        client: client,
+      ).resolveRule(rule: rule, subject: _animeSubject, episode: _episode);
+      expect(lines, hasLength(1));
+      expect(lines.single.available, isTrue);
+      expect(lines.single.url, 'https://cdn.example.com/ep1.m3u8');
+    },
+  );
 }
 
 class _FakeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {

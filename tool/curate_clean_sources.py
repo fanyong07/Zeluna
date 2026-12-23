@@ -1,10 +1,10 @@
-"""Curate clean, reachable, search-and-playback-verified rules into bootstrap v4.
+"""Curate reachable, search-and-playback-verified rules into two-group bootstrap v6.
 
-The module deliberately keeps discovery and policy separate.  The pure
-functions are used by the offline test suite and by operators with a fixture,
-while live fetching + real search/stream verification is opt-in from the
-command line.  Generated files belong under ``output/source-curation`` (which
-is ignored by the repository).
+Anime sources strictly require clean verification (no adult, no ad labels, no
+known gambling/burned-in ad hosts, and <=2 HLS discontinuities) and live in an
+isolated anime subscription. Movie and TV series sources prioritize clean
+sources first, and may optionally retain verified fallback mirrors strictly
+inside the separate video subscription without ever polluting anime.
 """
 
 from __future__ import annotations
@@ -94,7 +94,7 @@ AD_HOST_PATTERNS = (
         r"(?:^|\.)(?:gsuus|guoluche|maowushi|xluuss|subokk|hhuus|kuktxu|jisuzyv|maoyanplay)(?:\.|$)",
         re.I,
     ),
-    re.compile(r"(?:^|\.)yzzy\d*-play(?:\.|$)", re.I),
+    re.compile(r"(?:^|\.)yzzy\d*-play\d*(?:\.|$)", re.I),
     re.compile(r"(?:^|\.)hdzyk-cdn(?:\.|$)", re.I),
     re.compile(r"(?:^|\.)play-cdn\d+(?:\.|$)", re.I),
     re.compile(r"(?:^|\.)ryplay\d+(?:\.|$)", re.I),
@@ -125,6 +125,7 @@ class SourceCandidate:
     verified_episodes: int | None = None
     speed_kbps: float | None = None
     verification_note: str = ""
+    ad_fallback: bool = False
 
     @property
     def host(self) -> str:
@@ -644,8 +645,19 @@ def _first_media_segment_url(m3u8_url: str, body: str) -> str | None:
     return None
 
 
-def sample_maccms_hls(api_url: str, timeout: float = 8.0) -> dict[str, Any]:
-    """Query MacCMS JSON API with real titles, verify variant m3u8 + real first video segment."""
+def sample_maccms_hls(
+    api_url: str,
+    timeout: float = 8.0,
+    *,
+    allow_ad_fallback: bool = False,
+) -> dict[str, Any]:
+    """Query MacCMS JSON API with real titles, verify variant m3u8 + real first video segment.
+
+    When ``allow_ad_fallback`` is true (strictly movie/series fallback only),
+    ad-host and HLS discontinuity signals are recorded without aborting the
+    real manifest/segment playability check, so only genuinely playable
+    fallback mirrors survive curation.
+    """
 
     sep = "&" if "?" in api_url else "?"
     queries = [f"{api_url}{sep}ac=detail&wd={urllib.parse.quote(q)}" for q in MACCMS_SAMPLE_QUERIES]
@@ -674,34 +686,41 @@ def sample_maccms_hls(api_url: str, timeout: float = 8.0) -> dict[str, Any]:
     if not sample_m3u8:
         return {"ok": False, "reason": "maccms-no-playable-hls"}
 
+    detected_ad_hosts: set[str] = set()
     if is_ad_host(sample_m3u8):
-        return {
-            "ok": False,
-            "reason": "ad-host",
-            "hls_url": sample_m3u8,
-            "ad_hosts": [canonical_host(sample_m3u8)],
-        }
+        detected_ad_hosts.add(canonical_host(sample_m3u8))
+        if not allow_ad_fallback:
+            return {
+                "ok": False,
+                "reason": "ad-host",
+                "hls_url": sample_m3u8,
+                "ad_hosts": sorted(detected_ad_hosts),
+            }
 
     try:
         status, text, _, final_url = _http_get_text(sample_m3u8, timeout=timeout, max_bytes=512 * 1024)
         if status < 200 or status >= 400 or "#EXTM3U" not in text:
             return {"ok": False, "reason": "maccms-invalid-hls", "hls_url": sample_m3u8}
         if is_ad_host(final_url):
-            return {
-                "ok": False,
-                "reason": "ad-host",
-                "hls_url": final_url,
-                "ad_hosts": [canonical_host(final_url)],
-            }
-        variant_url = _resolve_variant_m3u8(final_url, text)
-        if variant_url:
-            if is_ad_host(variant_url):
+            detected_ad_hosts.add(canonical_host(final_url))
+            if not allow_ad_fallback:
                 return {
                     "ok": False,
                     "reason": "ad-host",
-                    "hls_url": variant_url,
-                    "ad_hosts": [canonical_host(variant_url)],
+                    "hls_url": final_url,
+                    "ad_hosts": sorted(detected_ad_hosts),
                 }
+        variant_url = _resolve_variant_m3u8(final_url, text)
+        if variant_url:
+            if is_ad_host(variant_url):
+                detected_ad_hosts.add(canonical_host(variant_url))
+                if not allow_ad_fallback:
+                    return {
+                        "ok": False,
+                        "reason": "ad-host",
+                        "hls_url": variant_url,
+                        "ad_hosts": sorted(detected_ad_hosts),
+                    }
             v_status, v_text, _, v_final = _http_get_text(variant_url, timeout=timeout, max_bytes=512 * 1024)
             if 200 <= v_status < 400 and "#EXTM3U" in v_text:
                 text = v_text
@@ -709,14 +728,16 @@ def sample_maccms_hls(api_url: str, timeout: float = 8.0) -> dict[str, Any]:
 
         inspected = inspect_hls(text, playlist_url=final_url)
         if inspected["ad_hosts"]:
-            return {
-                "ok": False,
-                "reason": "ad-host",
-                "hls_url": final_url,
-                "hls_text": text,
-                "ad_hosts": inspected["ad_hosts"],
-            }
-        if inspected["discontinuities"] > 2:
+            detected_ad_hosts.update(inspected["ad_hosts"])
+            if not allow_ad_fallback:
+                return {
+                    "ok": False,
+                    "reason": "ad-host",
+                    "hls_url": final_url,
+                    "hls_text": text,
+                    "ad_hosts": sorted(detected_ad_hosts),
+                }
+        if inspected["discontinuities"] > 2 and not allow_ad_fallback:
             return {
                 "ok": False,
                 "reason": "hls-discontinuity",
@@ -735,12 +756,15 @@ def sample_maccms_hls(api_url: str, timeout: float = 8.0) -> dict[str, Any]:
         if seg_bytes[:64].lstrip().lower().startswith((b"<html", b"<!doctype", b"{")):
             return {"ok": False, "reason": "seg-html-error", "hls_url": final_url}
         speed_kbps = round((len(seg_bytes) / 1024.0) / seg_dt, 1)
-        return {
+        result_payload: dict[str, Any] = {
             "ok": True,
             "hls_url": final_url,
             "hls_text": text,
             "speed_kbps": speed_kbps,
         }
+        if detected_ad_hosts:
+            result_payload["ad_hosts"] = sorted(detected_ad_hosts)
+        return result_payload
     except Exception as error:  # noqa: BLE001
         return {
             "ok": False,
@@ -787,7 +811,18 @@ def verify_kazumi_rule_live(candidate: SourceCandidate, timeout: float = 8.0) ->
             status, text, ttfb_ms, _ = _http_get_text(req_url, timeout=timeout, headers=req_headers, method=method, data=data)
             if status < 200 or status >= 400:
                 return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": f"http-{status}"}
-            if len(text.strip()) < 40 or ("芙莉莲" not in text and "frieren" not in text.lower() and "data" not in text[:250].lower()):
+            searchable_text = text
+            try:
+                decoded = json.loads(text)
+                searchable_text = json.dumps(decoded, ensure_ascii=False)
+            except Exception:  # noqa: BLE001
+                pass
+            lowered = searchable_text.lower()
+            if len(text.strip()) < 40 or (
+                "芙莉莲" not in searchable_text
+                and "芙莉蓮" not in searchable_text
+                and "frieren" not in lowered
+            ):
                 return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": "search-api-empty"}
             return {"ok": True, "status_code": status, "ttfb_ms": ttfb_ms, "note": "search-api-ok"}
         except urllib.error.HTTPError as error:
@@ -1001,8 +1036,13 @@ def _probe_single_candidate(
     *,
     sample_hls: bool = True,
     verify_search: bool = True,
+    allow_video_ad_fallback: bool = False,
 ) -> dict[str, Any]:
-    if has_ad_label(candidate.name):
+    can_use_video_fallback = (
+        allow_video_ad_fallback
+        and candidate.content_type.strip().lower() in {"movie", "series"}
+    )
+    if has_ad_label(candidate.name) and not can_use_video_fallback:
         return {"ok": False, "reason": "ad-labeled"}
     if verify_search and candidate.engine == "native" and candidate.source == "kazumi":
         return verify_kazumi_rule_live(candidate, timeout=timeout)
@@ -1013,15 +1053,19 @@ def _probe_single_candidate(
     if not result.get("ok"):
         return result
     if sample_hls and candidate.engine == "tvbox-json-api":
-        hls_sample = sample_maccms_hls(candidate.url, timeout=timeout)
+        hls_sample = sample_maccms_hls(
+            candidate.url,
+            timeout=timeout,
+            allow_ad_fallback=can_use_video_fallback,
+        )
         result["hls_url"] = hls_sample.get("hls_url")
         result["hls_text"] = hls_sample.get("hls_text")
         result["speed_kbps"] = hls_sample.get("speed_kbps")
+        if hls_sample.get("ad_hosts"):
+            result["ad_hosts"] = hls_sample["ad_hosts"]
         if not hls_sample.get("ok"):
             result["ok"] = False
             result["reason"] = hls_sample.get("reason") or "maccms-hls-failed"
-            if hls_sample.get("ad_hosts"):
-                result["ad_hosts"] = hls_sample["ad_hosts"]
     return result
 
 
@@ -1032,6 +1076,7 @@ def probe_candidates(
     *,
     sample_hls: bool = True,
     verify_search: bool = True,
+    allow_video_ad_fallback: bool = False,
 ) -> list[SourceCandidate]:
     candidates = list(records)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, 6))) as executor:
@@ -1042,6 +1087,7 @@ def probe_candidates(
                 timeout,
                 sample_hls=sample_hls,
                 verify_search=verify_search,
+                allow_video_ad_fallback=allow_video_ad_fallback,
             ): candidate
             for candidate in candidates
         }
@@ -1074,8 +1120,15 @@ def curate_sources(
     records: Iterable[SourceCandidate | Mapping[str, Any]],
     *,
     max_ttfb_ms: float = 4500.0,
+    allow_video_ad_fallback: bool = False,
 ) -> dict[str, Any]:
-    """Apply adult, ad-label, reachability, latency, ad-host and HLS gates with exact identity dedupe."""
+    """Apply adult, ad-label, reachability, latency, ad-host and HLS gates with exact identity dedupe.
+
+    When ``allow_video_ad_fallback`` is true, verified ``movie`` and ``series``
+    sources that only fail ad-label, ad-host, or HLS discontinuity checks are
+    retained strictly as video fallback entries (``ad_fallback=True``).
+    ``anime`` sources NEVER accept ad fallback under any circumstance.
+    """
 
     coerced = _coerce_candidates(records)
     winners_by_key: dict[tuple[str, str, str], SourceCandidate] = {}
@@ -1092,19 +1145,12 @@ def curate_sources(
     accepted: list[SourceCandidate] = []
     rejected: list[dict[str, Any]] = []
     for candidate in coerced:
+        content_type = candidate.content_type.strip().lower()
+        can_use_video_fallback = allow_video_ad_fallback and content_type in {"movie", "series"}
+        candidate.ad_fallback = False
+
         if is_adult_source(candidate.name, candidate.url, candidate.tags, candidate.raw):
             rejected.append({"name": candidate.name, "url": candidate.url, "reason": "adult-source"})
-            continue
-        if has_ad_label(candidate.name):
-            rejected.append({"name": candidate.name, "url": candidate.url, "reason": "ad-labeled"})
-            continue
-        if is_ad_host(candidate.url) or (candidate.hls_url and is_ad_host(candidate.hls_url)) or candidate.ad_hosts_detected:
-            rejected.append({
-                "name": candidate.name,
-                "url": candidate.url,
-                "reason": "ad-host",
-                "ad_hosts": candidate.ad_hosts_detected or [canonical_host(candidate.hls_url or candidate.url)],
-            })
             continue
         if id(candidate) not in winner_ids:
             rejected.append({"name": candidate.name, "url": candidate.url, "reason": "duplicate"})
@@ -1120,34 +1166,68 @@ def curate_sources(
         if candidate.ttfb_ms is not None and candidate.ttfb_ms > max_ttfb_ms:
             rejected.append({"name": candidate.name, "url": candidate.url, "reason": "slow-ttfb"})
             continue
-        if candidate.hls_text is not None:
-            hls = inspect_hls(candidate.hls_text, playlist_url=candidate.hls_url)
-            candidate.discontinuity_count = hls["discontinuities"]
-            if hls["ad_hosts"]:
+        if has_ad_label(candidate.name):
+            if not can_use_video_fallback:
+                rejected.append({"name": candidate.name, "url": candidate.url, "reason": "ad-labeled"})
+                continue
+            candidate.ad_fallback = True
+        if is_ad_host(candidate.url) or (candidate.hls_url and is_ad_host(candidate.hls_url)) or candidate.ad_hosts_detected:
+            if not can_use_video_fallback:
                 rejected.append({
                     "name": candidate.name,
                     "url": candidate.url,
                     "reason": "ad-host",
-                    "ad_hosts": hls["ad_hosts"],
+                    "ad_hosts": candidate.ad_hosts_detected or [canonical_host(candidate.hls_url or candidate.url)],
                 })
                 continue
+            candidate.ad_fallback = True
+        if candidate.hls_text is not None:
+            hls = inspect_hls(candidate.hls_text, playlist_url=candidate.hls_url)
+            candidate.discontinuity_count = hls["discontinuities"]
+            if hls["ad_hosts"]:
+                if not can_use_video_fallback:
+                    rejected.append({
+                        "name": candidate.name,
+                        "url": candidate.url,
+                        "reason": "ad-host",
+                        "ad_hosts": hls["ad_hosts"],
+                    })
+                    continue
+                candidate.ad_fallback = True
             if hls["discontinuities"] > 2:
-                rejected.append({
-                    "name": candidate.name,
-                    "url": candidate.url,
-                    "reason": "hls-discontinuity",
-                    "count": hls["discontinuities"],
-                })
-                continue
+                if not can_use_video_fallback:
+                    rejected.append({
+                        "name": candidate.name,
+                        "url": candidate.url,
+                        "reason": "hls-discontinuity",
+                        "count": hls["discontinuities"],
+                    })
+                    continue
+                candidate.ad_fallback = True
         accepted.append(candidate)
     accepted.sort(
         key=lambda item: (
+            1 if item.ad_fallback else 0,
             0 if item.engine in {"native", "animeko-web-selector"} else 1,
             _sort_latency(item),
             item.name.casefold(),
         )
     )
-    return {"accepted": accepted, "rejected": rejected, "stats": rejection_stats(rejected)}
+    accepted_anime = [
+        item for item in accepted
+        if item.content_type.strip().lower() == "anime" and not item.ad_fallback
+    ]
+    accepted_video = [
+        item for item in accepted
+        if item.content_type.strip().lower() in {"movie", "series"}
+    ]
+    return {
+        "accepted": accepted,
+        "accepted_anime": accepted_anime,
+        "accepted_video": accepted_video,
+        "rejected": rejected,
+        "stats": rejection_stats(rejected),
+    }
 
 
 def rejection_stats(rejected: Iterable[Mapping[str, Any]]) -> dict[str, int]:
@@ -1216,18 +1296,26 @@ def _animeko_config_json(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def candidate_to_rule(candidate: SourceCandidate, index: int) -> dict[str, Any]:
+    content_type = (candidate.content_type or "anime").strip().lower()
+    if candidate.ad_fallback and content_type not in {"movie", "series"}:
+        raise ValueError("ad_fallback rules are strictly restricted to movie/series")
     latency = candidate.ttfb_ms if candidate.ttfb_ms is not None else 1000.0
     priority = max(1, min(9999, int(round(latency))))
+    tags = (
+        sorted(set([*candidate.tags, "curated", "video-fallback", "ad-risk"]))
+        if candidate.ad_fallback
+        else sorted(set([*candidate.tags, "curated", "clean"]))
+    )
     rule: dict[str, Any] = {
         "id": _candidate_id(candidate),
         "name": candidate.name,
-        "version": _text(candidate.raw.get("version")) or "4.0",
+        "version": _text(candidate.raw.get("version")) or "6.0",
         "source": candidate.source or "tvbox",
-        "contentType": candidate.content_type or "anime",
+        "contentType": content_type,
         "engine": candidate.engine or "tvbox-json-api",
         "updatedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "qualityScore": max(1, min(100, 100 - min(90, int(latency / 100)))),
-        "tags": sorted(set([*candidate.tags, "curated", "clean"])),
+        "tags": tags,
         "baseUrl": candidate.url,
         "searchUrl": candidate.search_url or candidate.url,
         "searchable": True,
@@ -1235,9 +1323,13 @@ def candidate_to_rule(candidate: SourceCandidate, index: int) -> dict[str, Any]:
         "filterable": False,
         "installedByDefault": True,
         "managedInternal": True,
-        "groupId": "clean-curated",
+        "groupId": "video-fallback" if candidate.ad_fallback else "clean-curated",
         "priority": priority,
-        "note": f"Curated clean source, measured TTFB {round(latency)}ms",
+        "note": (
+            f"Verified video fallback source (may carry ads), measured TTFB {round(latency)}ms"
+            if candidate.ad_fallback
+            else f"Curated clean source, measured TTFB {round(latency)}ms"
+        ),
         "rawConfig": {
             "curation": {
                 "ttfbMs": candidate.ttfb_ms,
@@ -1245,6 +1337,7 @@ def candidate_to_rule(candidate: SourceCandidate, index: int) -> dict[str, Any]:
                 "discontinuities": candidate.discontinuity_count,
                 "verifiedEpisodes": candidate.verified_episodes,
                 "speedKbps": candidate.speed_kbps,
+                "adFallback": candidate.ad_fallback,
             }
         },
     }
@@ -1263,24 +1356,53 @@ def candidate_to_rule(candidate: SourceCandidate, index: int) -> dict[str, Any]:
     return rule
 
 
-def build_bootstrap(accepted: Iterable[SourceCandidate], *, generated_at: str | None = None) -> dict[str, Any]:
-    rules = [candidate_to_rule(candidate, index) for index, candidate in enumerate(accepted)]
+def build_bootstrap(
+    accepted: Iterable[SourceCandidate],
+    *,
+    generated_at: str | None = None,
+    version: int = 6,
+) -> dict[str, Any]:
+    items = list(accepted)
+    anime_candidates = [
+        item for item in items
+        if (item.content_type or "anime").strip().lower() == "anime" and not item.ad_fallback
+    ]
+    video_candidates = [
+        item for item in items
+        if (item.content_type or "").strip().lower() in {"movie", "series"}
+    ]
+    subscriptions: list[dict[str, Any]] = []
+    if anime_candidates:
+        subscriptions.append(
+            {
+                "name": "Zeluna 精选实测番剧规则",
+                "sourceUrl": f"zeluna://managed/curated-anime-v{version}",
+                "managedInternal": True,
+                "rules": [
+                    candidate_to_rule(candidate, index)
+                    for index, candidate in enumerate(anime_candidates)
+                ],
+            }
+        )
+    if video_candidates:
+        subscriptions.append(
+            {
+                "name": "Zeluna 影视与剧集规则",
+                "sourceUrl": f"zeluna://managed/curated-video-v{version}",
+                "managedInternal": True,
+                "rules": [
+                    candidate_to_rule(candidate, index)
+                    for index, candidate in enumerate(video_candidates)
+                ],
+            }
+        )
     now = generated_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     return {
         "schema": "zeluna-client-rules-v1",
-        "version": 4,
+        "version": version,
         "generatedAt": now,
         "includeOptionalBuiltInRules": False,
-        "subscriptions": [
-            {
-                "name": "Zeluna clean curated sources",
-                "sourceUrl": "zeluna://managed/source-curation/v4",
-                "managedInternal": True,
-                "rules": rules,
-            }
-        ]
-        if rules
-        else [],
+        "subscriptions": subscriptions,
     }
 
 
@@ -1326,7 +1448,7 @@ def render_report(result: Mapping[str, Any], *, upstreams: Mapping[str, str] | N
         "",
         "## VPS synchronization checklist",
         "",
-        "- Deploy the generated `rules_bootstrap_v4.json` to `https://api.zeluna.top/api/v3/rules/bootstrap` (bumps seed version 3 -> 4 so clients auto-prune stale v3 rules).",
+        "- Deploy the generated `rules_bootstrap_v6.json` to `https://api.zeluna.top/api/v3/rules/bootstrap` (aligned with client seed version 6 and split into isolated anime vs movie/series subscriptions).",
         "- Deploy the `E:\\anime-server` fixes for cached `/api/v3/playlist/` token auto-refresh and server-side adult rule/cache filtering.",
         "- Verify `crawler.anich` (93 lines/ep, Xiaohongshu/Akamai 4K/ByteDance CDN, `disc=0`) is active in VPS `PLAYBACK_PROVIDER_IDS`.",
         "- Keep this generated output under gitignored `output/source-curation/` outside tracked source directories.",
@@ -1404,6 +1526,7 @@ def run(
     output_dir: Path = Path("output/source-curation"),
     timeout: float = 8.0,
     skip_probe: bool | None = None,
+    allow_video_ad_fallback: bool = True,
 ) -> dict[str, Any]:
     records: list[SourceCandidate] = []
     upstreams: Mapping[str, str] = {}
@@ -1431,7 +1554,13 @@ def run(
         skip_probe = fixture is not None
     if not skip_probe:
         to_probe = [item for item in dedupe_sources(records) if not item.reject_reason]
-        probed = probe_candidates(to_probe, timeout=timeout, sample_hls=True, verify_search=True)
+        probed = probe_candidates(
+            to_probe,
+            timeout=timeout,
+            sample_hls=True,
+            verify_search=True,
+            allow_video_ad_fallback=allow_video_ad_fallback,
+        )
         metrics = {candidate.key: candidate for candidate in probed}
         for candidate in records:
             if candidate.reject_reason:
@@ -1448,9 +1577,12 @@ def run(
             candidate.speed_kbps = measured.speed_kbps
             candidate.verification_note = measured.verification_note
             candidate.reject_reason = measured.reject_reason
-    result = curate_sources(records)
+    result = curate_sources(
+        records,
+        allow_video_ad_fallback=allow_video_ad_fallback,
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "rules_bootstrap_v4.json").write_text(
+    (output_dir / "rules_bootstrap_v6.json").write_text(
         json.dumps(build_bootstrap(result["accepted"]), ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
@@ -1471,12 +1603,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Use fixture latency/status values without network probes",
     )
+    parser.add_argument(
+        "--strict-video",
+        action="store_true",
+        help="Reject ad-risk movie/series fallback mirrors too (anime is always strict)",
+    )
     args = parser.parse_args(argv)
     result = run(
         fixture=args.fixture,
         output_dir=args.output_dir,
         timeout=args.timeout,
         skip_probe=True if args.skip_probe or args.fixture is not None else None,
+        allow_video_ad_fallback=not args.strict_video,
     )
     print(f"accepted={len(result['accepted'])} rejected={len(result['rejected'])}")
     return 0

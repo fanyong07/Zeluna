@@ -818,13 +818,11 @@ String? _extractPlayableUrl(String html, String baseUrl) {
   final baseHost = baseUri?.host.toLowerCase() ?? '';
   final normalizedBase = baseUrl.trim().replaceFirst(RegExp(r'#.*$'), '');
 
-  bool looksLikeWebPagePath(Uri uri) {
+  bool looksLikeNonMediaPath(Uri uri) {
     final path = uri.path.toLowerCase();
-    return path.endsWith('.html') ||
-        path.endsWith('.htm') ||
-        path.endsWith('.php') ||
-        path.endsWith('.jsp') ||
-        path.endsWith('.aspx') ||
+    return RegExp(
+          r'\.(?:html?|php|jsp|aspx?|css|m?js|json|xml|txt|jpe?g|png|gif|webp|svg|ico|bmp|avif|woff2?|ttf|eot|pdf|zip|rar|7z|apk)$',
+        ).hasMatch(path) ||
         RegExp(
           r'^/(?:play|vodplay|detail|voddetail|bangumi|subject|anime)/',
         ).hasMatch(path);
@@ -838,22 +836,26 @@ String? _extractPlayableUrl(String html, String baseUrl) {
     if (!_looksPlayable(normalized)) return false;
     if (_isExplicitPlayableUrl(normalized)) return true;
     final candidateUri = Uri.tryParse(normalized);
-    final candidateHost = candidateUri?.host.toLowerCase() ?? '';
+    if (candidateUri == null) return false;
+    if (looksLikeNonMediaPath(candidateUri)) return false;
+    final candidateHost = candidateUri.host.toLowerCase();
+    if (!fromPlayerConfig) {
+      // Generic JSON "url" fields (e.g. canonical JSON-LD links, schema roots,
+      // cover images) on the page's own origin or bare domain roots are web
+      // metadata rather than media streams.
+      if (baseHost.isNotEmpty && candidateHost == baseHost) return false;
+      final path = candidateUri.path.trim();
+      if ((path.isEmpty || path == '/') && candidateUri.query.isEmpty) {
+        return false;
+      }
+      return true;
+    }
     if (baseHost.isNotEmpty && candidateHost == baseHost) {
-      // Generic JSON "url" fields (e.g. canonical JSON-LD links) on the page's
-      // own origin are web pages, not media. Inside explicit player_* configs,
-      // allow extensionless same-origin stream endpoints that are not HTML page
-      // routes so downstream Content-Type/magic-byte probing can verify them.
-      if (!fromPlayerConfig) return false;
       final cleanCandidate = normalized.trim().replaceFirst(
         RegExp(r'#.*$'),
         '',
       );
       if (cleanCandidate == normalizedBase) return false;
-      if (candidateUri == null || looksLikeWebPagePath(candidateUri)) {
-        return false;
-      }
-      return true;
     }
     return true;
   }
@@ -865,7 +867,9 @@ String? _extractPlayableUrl(String html, String baseUrl) {
     final object = match.group(1);
     if (object == null) continue;
     final url = _playerJsonUrl(object);
-    if (url != null && url.isNotEmpty && _isUrlLikeMediaCandidate(url)) {
+    if (url != null &&
+        url.isNotEmpty &&
+        _isUrlLikeMediaCandidate(url, allowRootRelative: true)) {
       final normalized = _normalizePlayableUrl(url, baseUrl);
       if (acceptsCandidate(url, normalized, fromPlayerConfig: true)) {
         return normalized;
@@ -897,7 +901,7 @@ String? _extractPlayableUrl(String html, String baseUrl) {
   );
 }
 
-bool _isUrlLikeMediaCandidate(String raw) {
+bool _isUrlLikeMediaCandidate(String raw, {bool allowRootRelative = false}) {
   final lower = raw.trim().toLowerCase();
   if (lower.isEmpty) return false;
   if (lower.startsWith('http://') ||
@@ -905,7 +909,8 @@ bool _isUrlLikeMediaCandidate(String raw) {
       lower.startsWith('//')) {
     return true;
   }
-  return lower.startsWith('/') && _isExplicitPlayableUrl(lower);
+  if (!lower.startsWith('/')) return false;
+  return allowRootRelative || _isExplicitPlayableUrl(lower);
 }
 
 String? _playerJsonUrl(String source) {
@@ -931,8 +936,12 @@ String _decodePlayerUrl(Object? raw, [Object? encrypt]) {
 
   final encryptValue = encrypt?.toString();
   if (encryptValue == '2') {
+    final compact = text.replaceAll(RegExp(r'\s+'), '');
     try {
-      text = utf8.decode(base64Decode(text));
+      final normalized = base64.normalize(
+        compact.replaceAll('-', '+').replaceAll('_', '/'),
+      );
+      text = utf8.decode(base64Decode(normalized));
     } catch (_) {
       return text;
     }
@@ -948,11 +957,22 @@ String _decodePlayerUrl(Object? raw, [Object? encrypt]) {
           !lower.startsWith('https://') &&
           text.contains('%'));
   if (needsPercentDecode) {
-    try {
-      text = Uri.decodeFull(text);
-    } catch (_) {
-      return text;
-    }
+    // MacCMS encrypt=1/2 uses JS escape(), which emits %uXXXX for non-ASCII
+    // characters and mixes %XX percent escapes. Decode %uXXXX first, then
+    // decode contiguous %XX runs so raw non-ASCII characters never trip
+    // Dart's ASCII-only Uri.decodeFull validator.
+    final unescaped = text.replaceAllMapped(
+      RegExp(r'%u([0-9a-fA-F]{4})'),
+      (match) => String.fromCharCode(int.parse(match.group(1)!, radix: 16)),
+    );
+    text = unescaped.replaceAllMapped(RegExp(r'(?:%[0-9a-fA-F]{2})+'), (match) {
+      final token = match.group(0)!;
+      try {
+        return Uri.decodeComponent(token);
+      } catch (_) {
+        return token;
+      }
+    });
   }
   return text;
 }
@@ -1000,7 +1020,7 @@ String _absoluteUrl(String value, String baseUrl) {
         uri.host.toLowerCase() == base.host.toLowerCase()) {
       return uri.replace(scheme: 'https').toString();
     }
-    return text;
+    return text.codeUnits.any((unit) => unit > 0x7f) ? uri.toString() : text;
   }
   if (base == null) return text;
   return base.resolve(text).toString();

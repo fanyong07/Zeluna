@@ -25,6 +25,33 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
   InAppWebViewController? _controller;
   _WindowsSniffSession? _activeSession;
   Completer<void>? _blankPageLoaded;
+  int _inFlightCallbacks = 0;
+  Completer<void>? _callbacksDrained;
+
+  Future<T> _trackCallback<T>(Future<T> Function() action) async {
+    _inFlightCallbacks++;
+    try {
+      return await action();
+    } finally {
+      _inFlightCallbacks--;
+      if (_inFlightCallbacks == 0) {
+        final drained = _callbacksDrained;
+        _callbacksDrained = null;
+        if (drained != null && !drained.isCompleted) drained.complete();
+      }
+    }
+  }
+
+  Future<bool> _waitCallbacksDrained(Duration timeout) async {
+    if (_inFlightCallbacks <= 0) return true;
+    final completer = _callbacksDrained ??= Completer<void>();
+    try {
+      await completer.future.timeout(timeout);
+      return _inFlightCallbacks <= 0;
+    } catch (_) {
+      return _inFlightCallbacks <= 0;
+    }
+  }
 
   @override
   bool get supported => Platform.isWindows;
@@ -139,7 +166,7 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
       ),
       onUpdateVisitedHistory: (_, url, _) =>
           _activeSession?.inspect(url?.toString()),
-      shouldOverrideUrlLoading: (_, action) async {
+      shouldOverrideUrlLoading: (_, action) => _trackCallback(() async {
         final session = _activeSession;
         if (session == null) return NavigationActionPolicy.CANCEL;
         final url = action.request.url?.toString();
@@ -152,33 +179,35 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
                 url,
                 allowInlineData: false,
               );
-        if (!allowed) {
+        if (!allowed || !identical(_activeSession, session)) {
           return NavigationActionPolicy.CANCEL;
         }
         session.inspect(url);
         return NavigationActionPolicy.ALLOW;
-      },
-      shouldInterceptRequest: (_, resource) async {
+      }),
+      shouldInterceptRequest: (_, resource) => _trackCallback(() async {
         final session = _activeSession;
         if (session == null ||
-            !await session.network.allowsSubresource(resource.url.toString())) {
+            !await session.network.allowsSubresource(resource.url.toString()) ||
+            !identical(_activeSession, session)) {
           return _blockedWebResourceResponse();
         }
         session.inspect(resource.url.toString());
         return null;
-      },
-      shouldInterceptAjaxRequest: (_, ajax) async {
+      }),
+      shouldInterceptAjaxRequest: (_, ajax) => _trackCallback(() async {
         final session = _activeSession;
         if (session == null ||
-            !await session.network.allowsSubresource(ajax.url?.toString())) {
+            !await session.network.allowsSubresource(ajax.url?.toString()) ||
+            !identical(_activeSession, session)) {
           ajax.action = AjaxRequestAction.ABORT;
           return ajax;
         }
         session.inspect(ajax.url?.toString());
         ajax.action = AjaxRequestAction.PROCEED;
         return ajax;
-      },
-      onAjaxReadyStateChange: (_, ajax) async {
+      }),
+      onAjaxReadyStateChange: (_, ajax) => _trackCallback(() async {
         final session = _activeSession;
         if (session != null) {
           final responseUrl =
@@ -188,18 +217,19 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
           session.inspectDynamic(ajax.response, baseUrl: responseUrl);
         }
         return AjaxRequestAction.PROCEED;
-      },
-      shouldInterceptFetchRequest: (_, fetch) async {
+      }),
+      shouldInterceptFetchRequest: (_, fetch) => _trackCallback(() async {
         final session = _activeSession;
         if (session == null ||
-            !await session.network.allowsSubresource(fetch.url?.toString())) {
+            !await session.network.allowsSubresource(fetch.url?.toString()) ||
+            !identical(_activeSession, session)) {
           fetch.action = FetchRequestAction.ABORT;
           return fetch;
         }
         session.inspect(fetch.url?.toString());
         fetch.action = FetchRequestAction.PROCEED;
         return fetch;
-      },
+      }),
       onLoadStop: (controller, url) async {
         if (url?.toString() == 'about:blank') {
           final blankPageLoaded = _blankPageLoaded;
@@ -251,7 +281,11 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
     }
     if (!blankLoaded) return;
 
+    // Drain any in-flight shouldInterceptRequest / shouldOverrideUrlLoading
+    // DNS checks before releasing the native WebView2 object.
+    if (!await _waitCallbacksDrained(const Duration(seconds: 4))) return;
     await Future<void>.delayed(const Duration(milliseconds: 500));
+    if (_inFlightCallbacks > 0) return;
     final webView = _webView;
     if (webView == null || !identical(_controller, controller)) return;
     try {
@@ -284,18 +318,8 @@ class _WindowsSniffSession {
   final Set<String> _inspectedDomUrls = <String>{};
   bool _iframeFollowScheduled = false;
 
-  bool isFollowedIframeUrl(String url) {
-    final target = followedIframeUrl;
-    if (target == null) return false;
-    if (url == target) return true;
-    final a = Uri.tryParse(url);
-    final b = Uri.tryParse(target);
-    return a != null &&
-        b != null &&
-        a.scheme == b.scheme &&
-        a.host.toLowerCase() == b.host.toLowerCase() &&
-        a.port == b.port;
-  }
+  bool isFollowedIframeUrl(String url) =>
+      _isSameFollowedIframeOrigin(url, followedIframeUrl);
 
   void onPageLoaded(String? currentUrl) {
     if (result.isCompleted || request.cancellationToken?.isCancelled == true) {
@@ -363,7 +387,9 @@ class _WindowsSniffSession {
     if (result.isCompleted || request.cancellationToken?.isCancelled == true) {
       return;
     }
-    if (!await network.allowsSubresource(iframeUrl)) return;
+    if (!await network.allowsSubresource(iframeUrl, allowInlineData: false)) {
+      return;
+    }
     if (result.isCompleted || request.cancellationToken?.isCancelled == true) {
       return;
     }
@@ -527,14 +553,39 @@ const _domResourceCollectorJs = r'''
 })();
 ''';
 
+bool _isSameFollowedIframeOrigin(String url, String? followedIframeUrl) {
+  final target = followedIframeUrl;
+  if (target == null) return false;
+  if (url == target) return true;
+  final a = Uri.tryParse(url);
+  final b = Uri.tryParse(target);
+  return a != null &&
+      b != null &&
+      a.scheme.toLowerCase() == b.scheme.toLowerCase() &&
+      a.host.toLowerCase() == b.host.toLowerCase() &&
+      a.port == b.port;
+}
+
+@visibleForTesting
+String? debugPickCrossOriginPlayerIframe(
+  Iterable<String> rawUrls,
+  Uri pageUrl,
+) => _pickCrossOriginPlayerIframe(rawUrls, pageUrl);
+
 String? _pickCrossOriginPlayerIframe(Iterable<String> rawUrls, Uri pageUrl) {
   String? fallback;
   final pageHost = pageUrl.host.toLowerCase();
   for (final raw in rawUrls) {
     final trimmed = raw.trim();
     if (trimmed.isEmpty || trimmed == 'about:blank') continue;
-    final uri = Uri.tryParse(trimmed) ?? pageUrl.resolve(trimmed);
-    if (uri.scheme != 'https' && uri.scheme != 'http') continue;
+    Uri uri;
+    try {
+      uri = pageUrl.resolve(trimmed);
+    } on FormatException {
+      continue;
+    }
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'https' && scheme != 'http') continue;
     final host = uri.host.toLowerCase();
     if (host.isEmpty || host == pageHost) continue;
     final lower = uri.toString().toLowerCase();
@@ -549,6 +600,14 @@ String? _pickCrossOriginPlayerIframe(Iterable<String> rawUrls, Uri pageUrl) {
       'qrcode',
       'cnzz',
       '51.la',
+      'analytics',
+      'umeng',
+      'adservice',
+      'ads.',
+      '/ads/',
+      'cloudflareinsights',
+      'disqus',
+      'comment',
     ].any(lower.contains)) {
       continue;
     }
@@ -631,7 +690,12 @@ class _NativeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
     HeadlessInAppWebView? webView;
     Future<void> setup = Future<void>.value();
     Timer? nestedSettleTimer;
+    Timer? pollTimer;
+    Timer? iframeFollowTimer;
     String? nestedUrl;
+    String? followedIframeUrl;
+    final inspectedDomUrls = <String>{};
+    var iframeFollowScheduled = false;
     var closing = false;
     var rendererGone = false;
     bool active() =>
@@ -811,7 +875,10 @@ class _NativeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
         shouldOverrideUrlLoading: (_, action) async {
           final url = action.request.url?.toString();
           final isMainFrame = action.isForMainFrame;
-          final allowed = isMainFrame
+          final isFollowedIframe =
+              url != null &&
+              _isSameFollowedIframeOrigin(url, followedIframeUrl);
+          final allowed = isMainFrame && !isFollowedIframe
               ? await network.allows(url, RuleUrlPurpose.page)
               : await network.allowsSubresource(url, allowInlineData: false);
           if (!active() || !allowed || !active()) {
@@ -861,23 +928,86 @@ class _NativeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
         },
         onLoadStop: (controller, url) async {
           if (!active()) return;
-          inspect(url?.toString());
-          try {
-            final raw = await controller.evaluateJavascript(
-              source: _domResourceCollectorJs,
+          final currentUrl = url?.toString();
+          inspect(currentUrl);
+          Future<void> followPlayerIframe(String iframeUrl) async {
+            if (!active()) return;
+            if (!await network.allowsSubresource(
+              iframeUrl,
+              allowInlineData: false,
+            )) {
+              return;
+            }
+            if (!active()) return;
+            followedIframeUrl = iframeUrl;
+            final headers = <String, String>{
+              'Referer': request.pageUrl.toString(),
+            };
+            final ua = _headerValue(
+              filterRuleRequestHeaders(request.headers, request.manifest),
+              'user-agent',
             );
-            if (!active() || raw is! String || raw.isEmpty) return;
-            final decoded = jsonDecode(raw);
-            if (decoded is Map && decoded['urls'] is List) {
-              for (final entry in decoded['urls'] as List) {
-                if (!active()) return;
-                final text = entry?.toString().trim() ?? '';
-                if (text.isNotEmpty) {
-                  await inspect(text, baseUrl: url?.toString());
+            if (ua.isNotEmpty) headers['User-Agent'] = ua;
+            try {
+              await controller.loadUrl(
+                urlRequest: URLRequest(
+                  url: WebUri(iframeUrl),
+                  headers: headers,
+                ),
+              );
+            } catch (_) {}
+          }
+
+          Future<void> pollDom() async {
+            if (!active()) return;
+            try {
+              final raw = await controller.evaluateJavascript(
+                source: _domResourceCollectorJs,
+              );
+              if (!active() || raw is! String || raw.isEmpty) return;
+              final decoded = jsonDecode(raw);
+              if (decoded is! Map) return;
+              final urls = decoded['urls'];
+              if (urls is List) {
+                for (final entry in urls) {
+                  if (!active()) return;
+                  final text = entry?.toString().trim() ?? '';
+                  if (text.isNotEmpty && inspectedDomUrls.add(text)) {
+                    await inspect(text, baseUrl: currentUrl);
+                  }
                 }
               }
+              if (!active() || iframeFollowScheduled) return;
+              final iframes = decoded['iframes'];
+              if (iframes is List && iframes.isNotEmpty) {
+                final candidate = _pickCrossOriginPlayerIframe(
+                  iframes.map((e) => e?.toString() ?? ''),
+                  request.pageUrl,
+                );
+                if (candidate != null) {
+                  iframeFollowScheduled = true;
+                  iframeFollowTimer = Timer(
+                    const Duration(milliseconds: 800),
+                    () => unawaited(followPlayerIframe(candidate)),
+                  );
+                }
+              }
+            } catch (_) {}
+          }
+
+          unawaited(pollDom());
+          pollTimer?.cancel();
+          var ticks = 0;
+          pollTimer = Timer.periodic(const Duration(milliseconds: 600), (
+            timer,
+          ) {
+            ticks++;
+            if (!active() || ticks > 10) {
+              timer.cancel();
+              return;
             }
-          } catch (_) {}
+            unawaited(pollDom());
+          });
         },
       );
       try {
@@ -895,6 +1025,8 @@ class _NativeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
       closing = true;
       unlink();
       nestedSettleTimer?.cancel();
+      pollTimer?.cancel();
+      iframeFollowTimer?.cancel();
       // run must settle before dispose: Android's plugin ignores dispose while
       // its native creation acknowledgement is still pending. Dispose even if
       // setup is waiting on a callback; then drain setup before releasing the
@@ -940,7 +1072,17 @@ class _SniffNetworkPolicy {
 
   static const _dnsCheckTtl = Duration(seconds: 2);
   static const _safeInlineDataPrefixes = <String>[
-    'data:image/',
+    // Explicit raster image formats only; never allow data:image/svg+xml
+    // which can execute active script content.
+    'data:image/png',
+    'data:image/jpeg',
+    'data:image/jpg',
+    'data:image/gif',
+    'data:image/webp',
+    'data:image/x-icon',
+    'data:image/vnd.microsoft.icon',
+    'data:image/avif',
+    'data:image/bmp',
     'data:font/',
     'data:audio/',
     'data:video/',

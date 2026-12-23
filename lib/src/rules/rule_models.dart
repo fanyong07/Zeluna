@@ -152,6 +152,8 @@ class RulePlugin {
     final fallbackDomains = ruleDomainsFromUrls([
       baseUrl,
       searchUrl,
+      if (engine.toLowerCase() == 'xgcartoon-api')
+        rawConfig['videoBaseUrl']?.toString() ?? '',
       for (final api in [kazumi?.searchApiConfig, kazumi?.chapterApiConfig])
         if (api?['request'] is Map)
           (api!['request'] as Map)['url']?.toString() ?? '',

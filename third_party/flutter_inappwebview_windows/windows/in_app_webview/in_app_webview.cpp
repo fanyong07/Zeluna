@@ -248,9 +248,13 @@ namespace flutter_inappwebview_plugin
       }
     ).Get()));
 
+    auto alive = alive_;
     failedLog(webView->CallDevToolsProtocolMethod(L"Page.getFrameTree", L"{}", Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-      [this](HRESULT errorCode, LPCWSTR returnObjectAsJson)
+      [this, alive](HRESULT errorCode, LPCWSTR returnObjectAsJson)
       {
+        if (!alive->load()) {
+          return S_OK;
+        }
         if (succeededOrLog(errorCode)) {
           auto treeJson = nlohmann::json::parse(wide_to_utf8(returnObjectAsJson));
           pageFrameId_ = treeJson["frameTree"]["frame"]["id"].get<std::string>();
@@ -278,12 +282,16 @@ namespace flutter_inappwebview_plugin
     wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver> fetchRequestPausedEventReceiver;
 
     if (succeededOrLog(webView->GetDevToolsProtocolEventReceiver(L"Fetch.requestPaused", &fetchRequestPausedEventReceiver))) {
+      auto alive = alive_;
       failedAndLog(fetchRequestPausedEventReceiver->add_DevToolsProtocolEventReceived(
         Callback<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
-          [this](
+          [this, alive](
             ICoreWebView2* sender,
             ICoreWebView2DevToolsProtocolEventReceivedEventArgs* args) -> HRESULT
           {
+            if (!alive->load()) {
+              return S_OK;
+            }
             wil::unique_cotaskmem_string json;
             if (succeededOrLog(args->get_ParameterObjectAsJson(&json))) {
               auto requestPausedData = nlohmann::json::parse(wide_to_utf8(json.get()));
@@ -301,13 +309,19 @@ namespace flutter_inappwebview_plugin
               }
               auto isForMainFrame = pageFrameId_.empty() || string_equals(pageFrameId_, frameId);
 
-              auto allowRequest = [this, requestId, url, isForMainFrame]()
+              auto allowRequest = [this, alive, requestId, url, isForMainFrame]()
                 {
+                  if (!alive->load() || !webView) {
+                    return;
+                  }
                   failedAndLog(webView->CallDevToolsProtocolMethod(L"Fetch.continueRequest",
                     utf8_to_wide("{\"requestId\":\"" + requestId + "\"}").c_str(),
                     Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-                      [this](HRESULT errorCode, LPCWSTR returnObjectAsJson)
+                      [alive](HRESULT errorCode, LPCWSTR returnObjectAsJson)
                       {
+                        if (!alive->load()) {
+                          return S_OK;
+                        }
                         failedLog(errorCode);
                         return S_OK;
                       }
@@ -321,13 +335,19 @@ namespace flutter_inappwebview_plugin
                   }
                 };
 
-              auto cancelRequest = [this, requestId]()
+              auto cancelRequest = [this, alive, requestId]()
                 {
+                  if (!alive->load() || !webView) {
+                    return;
+                  }
                   failedAndLog(webView->CallDevToolsProtocolMethod(L"Fetch.failRequest",
                     utf8_to_wide("{\"requestId\":\"" + requestId + "\", \"errorReason\": \"Aborted\"}").c_str(),
                     Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-                      [this](HRESULT errorCode, LPCWSTR returnObjectAsJson)
+                      [alive](HRESULT errorCode, LPCWSTR returnObjectAsJson)
                       {
+                        if (!alive->load()) {
+                          return S_OK;
+                        }
                         failedLog(errorCode);
                         return S_OK;
                       }
@@ -630,8 +650,12 @@ namespace flutter_inappwebview_plugin
               std::string handlerArgs = body.at("args").is_string() ? body.at("args").get<std::string>() : "";
 
               auto callback = std::make_unique<WebViewChannelDelegate::CallJsHandlerCallback>();
-              callback->defaultBehaviour = [this, callHandlerID](const std::optional<const flutter::EncodableValue*> response)
+              auto alive = alive_;
+              callback->defaultBehaviour = [this, alive, callHandlerID](const std::optional<const flutter::EncodableValue*> response)
                 {
+                  if (!alive->load()) {
+                    return;
+                  }
                   std::string json = "null";
                   if (response.has_value() && !response.value()->IsNull()) {
                     json = std::get<std::string>(*(response.value()));
@@ -642,8 +666,11 @@ namespace flutter_inappwebview_plugin
                       delete window." + JAVASCRIPT_BRIDGE_NAME + "[" + std::to_string(callHandlerID) + "]; \
                     }", ContentWorld::page(), nullptr);
                 };
-              callback->error = [this, callHandlerID](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
+              callback->error = [this, alive, callHandlerID](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
                 {
+                  if (!alive->load()) {
+                    return;
+                  }
                   auto errorMessage = error_code + ", " + error_message;
                   debugLog(errorMessage);
 
@@ -740,21 +767,33 @@ namespace flutter_inappwebview_plugin
               std::move(windowFeatures));
 
             auto callback = std::make_unique<WebViewChannelDelegate::CreateWindowCallback>();
-            auto defaultBehaviour = [this, windowId, urlRequest, deferral, args](const std::optional<const bool> handledByClient)
+            auto alive = alive_;
+            wil::com_ptr<ICoreWebView2NewWindowRequestedEventArgs> eventArgs = args;
+            auto defaultBehaviour = [this, alive, windowId, urlRequest, deferral, eventArgs](const std::optional<const bool> handledByClient)
               {
+                if (!alive->load()) {
+                  failedLog(eventArgs->put_Handled(TRUE));
+                  failedLog(deferral->Complete());
+                  return;
+                }
                 if (plugin && plugin->inAppWebViewManager && map_contains(plugin->inAppWebViewManager->windowWebViews, windowId)) {
                   plugin->inAppWebViewManager->windowWebViews.erase(windowId);
                 }
                 loadUrl(urlRequest);
-                failedLog(args->put_Handled(TRUE));
+                failedLog(eventArgs->put_Handled(TRUE));
                 failedLog(deferral->Complete());
               };
-            callback->nonNullSuccess = [this, deferral, args](const bool handledByClient)
+            callback->nonNullSuccess = [alive, deferral, eventArgs](const bool handledByClient)
               {
+                if (!alive->load()) {
+                  failedLog(eventArgs->put_Handled(TRUE));
+                  failedLog(deferral->Complete());
+                  return false;
+                }
                 return !handledByClient;
               };
             callback->defaultBehaviour = defaultBehaviour;
-            callback->error = [this, defaultBehaviour](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
+            callback->error = [alive, defaultBehaviour](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
               {
                 debugLog(error_code + ", " + error_message);
                 defaultBehaviour(std::nullopt);
@@ -787,24 +826,31 @@ namespace flutter_inappwebview_plugin
           failedAndLog(args->get_PermissionKind(&resource));
 
           auto callback = std::make_unique<WebViewChannelDelegate::PermissionRequestCallback>();
-          auto defaultBehaviour = [this, deferral, args](const std::optional<const std::shared_ptr<PermissionResponse>> permissionResponse)
+          auto alive = alive_;
+          wil::com_ptr<ICoreWebView2PermissionRequestedEventArgs> eventArgs = args;
+          auto defaultBehaviour = [alive, deferral, eventArgs](const std::optional<const std::shared_ptr<PermissionResponse>> permissionResponse)
             {
-              failedLog(args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY));
+              failedLog(eventArgs->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY));
               failedLog(deferral->Complete());
             };
-          callback->nonNullSuccess = [this, deferral, args](const std::shared_ptr<PermissionResponse> permissionResponse)
+          callback->nonNullSuccess = [alive, deferral, eventArgs](const std::shared_ptr<PermissionResponse> permissionResponse)
             {
+              if (!alive->load()) {
+                failedLog(eventArgs->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY));
+                failedLog(deferral->Complete());
+                return false;
+              }
               auto action = permissionResponse->action;
               if (action.has_value()) {
                 switch (action.value()) {
                 case PermissionResponseActionType::grant:
-                  failedLog(args->put_State(COREWEBVIEW2_PERMISSION_STATE_ALLOW));
+                  failedLog(eventArgs->put_State(COREWEBVIEW2_PERMISSION_STATE_ALLOW));
                   break;
                 case PermissionResponseActionType::prompt:
-                  failedLog(args->put_State(COREWEBVIEW2_PERMISSION_STATE_DEFAULT));
+                  failedLog(eventArgs->put_State(COREWEBVIEW2_PERMISSION_STATE_DEFAULT));
                   break;
                 default:
-                  failedLog(args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY));
+                  failedLog(eventArgs->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY));
                   break;
                 }
                 failedLog(deferral->Complete());
@@ -813,7 +859,7 @@ namespace flutter_inappwebview_plugin
               return true;
             };
           callback->defaultBehaviour = defaultBehaviour;
-          callback->error = [this, defaultBehaviour](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
+          callback->error = [alive, defaultBehaviour](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
             {
               debugLog(error_code + ", " + error_message);
               defaultBehaviour(std::nullopt);
@@ -825,14 +871,19 @@ namespace flutter_inappwebview_plugin
     ).Get(), nullptr));
 
     failedLog(webView->AddWebResourceRequestedFilter(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL));
+    auto webResourceAlive = alive_;
     failedLog(webView->add_WebResourceRequested(
       Callback<ICoreWebView2WebResourceRequestedEventHandler>(
-        [this](
+        [this, alive = webResourceAlive](
           ICoreWebView2* sender, ICoreWebView2WebResourceRequestedEventArgs* args)
         {
+          if (!alive->load()) {
+            return S_OK;
+          }
           wil::com_ptr<ICoreWebView2Deferral> deferral;
           wil::com_ptr<ICoreWebView2WebResourceRequest> webResourceRequest;
-          if (channelDelegate && succeededOrLog(args->get_Request(&webResourceRequest)) && succeededOrLog(args->GetDeferral(&deferral))) {
+          wil::com_ptr<ICoreWebView2WebResourceRequestedEventArgs> eventArgs(args);
+          if (channelDelegate && succeededOrLog(eventArgs->get_Request(&webResourceRequest)) && succeededOrLog(eventArgs->GetDeferral(&deferral))) {
             auto request = std::make_shared<WebResourceRequest>(webResourceRequest);
 
             // The add_WebResourceRequested event is by default raised for file, http, and https URI schemes.
@@ -841,23 +892,35 @@ namespace flutter_inappwebview_plugin
             auto url = request->url.has_value() ? request->url.value() : "";
             auto isCustomScheme = !url.empty() && !starts_with(url, std::string{ "file://" }) && !starts_with(url, std::string{ "http://" }) && !starts_with(url, std::string{ "https://" });
 
-            auto onLoadResourceWithCustomSchemeCallback = [this, deferral, request, args]()
+            auto onLoadResourceWithCustomSchemeCallback = [this, alive, deferral, request, eventArgs]()
               {
+                if (!alive->load()) {
+                  return;
+                }
                 if (channelDelegate) {
                   auto callback = std::make_unique<WebViewChannelDelegate::LoadResourceWithCustomSchemeCallback>();
-                  auto defaultBehaviour = [this, deferral, args](const std::optional<std::shared_ptr<CustomSchemeResponse>> response)
+                  auto defaultBehaviour = [alive, deferral](const std::optional<std::shared_ptr<CustomSchemeResponse>> response)
                     {
+                      if (!alive->load()) {
+                        return;
+                      }
                       failedLog(deferral->Complete());
                     };
-                  callback->nonNullSuccess = [this, deferral, args](const std::shared_ptr<CustomSchemeResponse> response)
+                  callback->nonNullSuccess = [this, alive, deferral, eventArgs](const std::shared_ptr<CustomSchemeResponse> response)
                     {
-                      args->put_Response(response->toWebView2Response(webViewEnv));
+                      if (!alive->load() || !webViewEnv) {
+                        return false;
+                      }
+                      eventArgs->put_Response(response->toWebView2Response(webViewEnv));
                       failedLog(deferral->Complete());
                       return false;
                     };
                   callback->defaultBehaviour = defaultBehaviour;
-                  callback->error = [this, defaultBehaviour](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
+                  callback->error = [alive, defaultBehaviour](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
                     {
+                      if (!alive->load()) {
+                        return;
+                      }
                       debugLog(error_code + ", " + error_message);
                       defaultBehaviour(std::nullopt);
                     };
@@ -870,18 +933,27 @@ namespace flutter_inappwebview_plugin
 
             if (settings->useShouldInterceptRequest) {
               auto callback = std::make_unique<WebViewChannelDelegate::ShouldInterceptRequestCallback>();
-              auto defaultBehaviour = [this, deferral, args](const std::optional<std::shared_ptr<WebResourceResponse>> response)
+              auto defaultBehaviour = [alive, deferral](const std::optional<std::shared_ptr<WebResourceResponse>> response)
                 {
+                  if (!alive->load()) {
+                    return;
+                  }
                   failedLog(deferral->Complete());
                 };
-              callback->nonNullSuccess = [this, deferral, args](const std::shared_ptr<WebResourceResponse> response)
+              callback->nonNullSuccess = [this, alive, deferral, eventArgs](const std::shared_ptr<WebResourceResponse> response)
                 {
-                  args->put_Response(response->toWebView2Response(webViewEnv));
+                  if (!alive->load() || !webViewEnv) {
+                    return false;
+                  }
+                  eventArgs->put_Response(response->toWebView2Response(webViewEnv));
                   failedLog(deferral->Complete());
                   return false;
                 };
-              callback->nullSuccess = [this, deferral, args, isCustomScheme, onLoadResourceWithCustomSchemeCallback]()
+              callback->nullSuccess = [alive, deferral, isCustomScheme, onLoadResourceWithCustomSchemeCallback]()
                 {
+                  if (!alive->load()) {
+                    return false;
+                  }
                   if (isCustomScheme) {
                     onLoadResourceWithCustomSchemeCallback();
                   }
@@ -891,8 +963,11 @@ namespace flutter_inappwebview_plugin
                   return false;
                 };
               callback->defaultBehaviour = defaultBehaviour;
-              callback->error = [this, defaultBehaviour](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
+              callback->error = [alive, defaultBehaviour](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
                 {
+                  if (!alive->load()) {
+                    return;
+                  }
                   debugLog(error_code + ", " + error_message);
                   defaultBehaviour(std::nullopt);
                 };
@@ -1866,6 +1941,9 @@ namespace flutter_inappwebview_plugin
   InAppWebView::~InAppWebView()
   {
     debugLog("dealloc InAppWebView");
+    if (alive_) {
+      alive_->store(false);
+    }
     userContentController = nullptr;
     if (webView) {
       failedLog(webView->Stop());

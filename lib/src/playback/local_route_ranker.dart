@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:http/http.dart' as http;
@@ -7,6 +8,7 @@ import '../core/identity/stable_identity.dart';
 import '../core/network/media_request_headers.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
+import '../domain/subject_content_type.dart';
 import '../sources/media_library_adapter.dart';
 
 /// Cleanliness tier for automatic route selection.
@@ -129,12 +131,24 @@ final class LocalRouteRanker {
     'lemon8cdn',
     'muscdn',
     'aliyuncs',
+    'alicdn',
     'yximgs',
     'ctyun',
     'jxdunrui',
     'myqcloud',
+    'qcloudcdn',
     'bcebos',
     'shihuocdn',
+    'volccdn',
+    'volces',
+    'douyinvod',
+    'pstatp',
+    'myhuaweicloud',
+    'qiniucdn',
+    'hdslb',
+    'bilivideo',
+    'toutiao50',
+    'telecomjs',
   ];
 
   static const _domesticDirectCdnHosts = <String>[
@@ -143,16 +157,29 @@ final class LocalRouteRanker {
     'byteimg.com',
     'bytednsdoc.com',
     'toutiaoimg.com',
+    'toutiao50.com',
+    'volccdn.com',
+    'volces.com',
+    'douyinvod.com',
+    'pstatp.com',
     'aliyuncs.com',
+    'alicdn.com',
     'yximgs.com',
     'kwimgs.com',
     'inkwai.com',
     'ctyun.cn',
+    'telecomjs.com',
     'jxdunrui.top',
     'myqcloud.com',
+    'qcloudcdn.com',
+    'myhuaweicloud.com',
+    'qiniucdn.com',
     'bcebos.com',
     'scsusercontent.cn',
     'shihuocdn.cn',
+    'hdslb.com',
+    'bilivideo.com',
+    'bilivideo.cn',
   ];
 
   static const _highSpeedObjectStoreHosts = <String>[
@@ -538,12 +565,8 @@ final class LocalRouteRanker {
 
   // A repeated site banner and a separately inserted spot were also observed.
   // Keep them below regular routes, even if the spot can often be removed.
-  static const _promotionHosts = {
-    'dbokutv',
-    'ryplay9',
-    'ffzy-play6',
-    'ffzy-online5',
-  };
+  // Note: ffzy-* delivery hosts are classified under _burnedInAdHostPatterns.
+  static const _promotionHosts = {'dbokutv', 'ryplay9'};
 
   static final _burnedInAdHostPatterns = <RegExp>[
     RegExp(r'^modujx\d+$'),
@@ -554,7 +577,7 @@ final class LocalRouteRanker {
     RegExp(
       r'^(?:bfvvs|bfikuncdn|gsuus|guoluche|maowushi|xluuss|subokk|hhuus|kuktxu|jisuzyv|maoyanplay)$',
     ),
-    RegExp(r'^yzzy\d*-play$'),
+    RegExp(r'^yzzy\d*-play\d*$'),
     RegExp(r'^hdzyk-cdn$'),
     RegExp(r'^play-cdn\d+$'),
   ];
@@ -573,6 +596,37 @@ final class LocalRouteRanker {
     final labels = uri.host.toLowerCase().split('.');
     final index = labels.length - (labels.last.isEmpty ? 3 : 2);
     return index < 0 ? null : labels[index];
+  }
+
+  static Uri? _playlistUpstreamUri(Uri uri) {
+    final path = uri.path;
+    final lowerPath = path.toLowerCase();
+    const prefix = '/api/v3/playlist/';
+    if (!lowerPath.startsWith(prefix)) return null;
+    var token = path.substring(prefix.length);
+    final slash = token.indexOf('/');
+    if (slash >= 0) token = token.substring(0, slash);
+    final dot = token.indexOf('.');
+    if (dot >= 0) token = token.substring(0, dot);
+    if (token.length < 8 || token.length > 2048 || !token.startsWith('eyJ')) {
+      return null;
+    }
+    try {
+      final normalized = base64Url.normalize(token);
+      final decoded = jsonDecode(utf8.decode(base64Url.decode(normalized)));
+      if (decoded is! Map) return null;
+      final raw = (decoded['u'] ?? decoded['url'])?.toString().trim() ?? '';
+      if (raw.isEmpty) return null;
+      final upstream = Uri.tryParse(raw);
+      if (upstream == null ||
+          upstream.host.isEmpty ||
+          (upstream.scheme != 'http' && upstream.scheme != 'https')) {
+        return null;
+      }
+      return upstream;
+    } catch (_) {
+      return null;
+    }
   }
 
   static bool knownCaptionHost(Uri? uri) {
@@ -624,26 +678,44 @@ final class LocalRouteRanker {
         _burnedInPlaylistFeeds.contains(line.providerId.trim().toLowerCase())) {
       return RouteAdRisk.burnedIn;
     }
-    if (knownCaptionHost(uri)) return RouteAdRisk.burnedIn;
-    final deliveryLabel = _deliveryLabel(uri);
-    if (deliveryLabel != null &&
-        (_promotionHosts.contains(deliveryLabel) ||
-            _promotionHostPatterns.any(
-              (pattern) => pattern.hasMatch(deliveryLabel),
-            ))) {
-      return RouteAdRisk.promotion;
+    final upstream = _playlistUpstreamUri(uri);
+    if (knownCaptionHost(uri) || knownCaptionHost(upstream)) {
+      return RouteAdRisk.burnedIn;
+    }
+    for (final candidate in <Uri>[uri, ?upstream]) {
+      final deliveryLabel = _deliveryLabel(candidate);
+      if (deliveryLabel != null &&
+          (_promotionHosts.contains(deliveryLabel) ||
+              _promotionHostPatterns.any(
+                (pattern) => pattern.hasMatch(deliveryLabel),
+              ))) {
+        return RouteAdRisk.promotion;
+      }
     }
     return RouteAdRisk.unknown;
   }
 
   bool hasAdRisk(PlaybackLine line) => adRisk(line) != RouteAdRisk.unknown;
 
-  /// Keep these rows visible for an explicit selection. Even a lone, very
-  /// fast mirror must not silently reintroduce a rejected video on recovery.
-  bool manualOnly(PlaybackLine line) => switch (adRisk(line)) {
-    RouteAdRisk.burnedIn || RouteAdRisk.reported => true,
-    RouteAdRisk.unknown || RouteAdRisk.promotion => false,
-  };
+  /// Anime strictly keeps burned-in gambling/caption mirrors manual-only so
+  /// clean anime playback is never polluted. Live-action TV series and movies
+  /// depend heavily on MacCMS mirrors when clean CDNs are unavailable, so they
+  /// allow burned-in mirrors as a last-resort automatic fallback (still ranked
+  /// strictly behind clean and lower-risk routes).
+  static bool allowsBurnedInFallbackFor(AnimeSubject subject) {
+    return subjectContentTypeOf(subject) != SubjectContentType.anime;
+  }
+
+  /// Keep these rows visible for an explicit selection. User-reported lines
+  /// always stay manual-only; known burned-in mirrors stay manual-only for
+  /// anime and only open automatically as a fallback for TV series and movies
+  /// when [allowBurnedInFallback] is true.
+  bool manualOnly(PlaybackLine line, {bool allowBurnedInFallback = false}) =>
+      switch (adRisk(line)) {
+        RouteAdRisk.reported => true,
+        RouteAdRisk.burnedIn => !allowBurnedInFallback,
+        RouteAdRisk.unknown || RouteAdRisk.promotion => false,
+      };
 
   bool needsStartupReserve(PlaybackLine line) {
     if (line.isLive || line is MediaLibraryPlaybackLine) return false;

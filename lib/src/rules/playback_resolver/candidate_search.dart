@@ -118,7 +118,13 @@ Future<List<PlaybackLine>> _collectPlaybackCandidates(
               RulePlaybackResolver.quickRuleTimeout -
               const Duration(milliseconds: 100) -
               elapsed;
-          final allowance = LocalRouteRanker.instance.manualOnly(line)
+          final allowBurnedInFallback =
+              _activeRulePlaybackResolveContext?.allowBurnedInFallback ?? false;
+          final allowance =
+              LocalRouteRanker.instance.manualOnly(
+                line,
+                allowBurnedInFallback: allowBurnedInFallback,
+              )
               ? LocalRouteRanker.alternativeWait
               : preferredCandidateGrace;
           final grace = remaining < allowance ? remaining : allowance;
@@ -150,9 +156,15 @@ Future<List<PlaybackLine>> _collectPlaybackCandidates(
           // in-flight peers have finished, try one more bounded batch under
           // the original deadline. Never extend it or drop the manual row.
           if (active == 0) {
+            final allowBurnedInFallback =
+                _activeRulePlaybackResolveContext?.allowBurnedInFallback ??
+                false;
             if (!triedExtraBatch &&
                 nextIndex < requests.length &&
-                LocalRouteRanker.instance.manualOnly(fallback)) {
+                LocalRouteRanker.instance.manualOnly(
+                  fallback,
+                  allowBurnedInFallback: allowBurnedInFallback,
+                )) {
               triedExtraBatch = true;
               dispatch();
             } else {

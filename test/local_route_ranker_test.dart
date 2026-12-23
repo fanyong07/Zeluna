@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:anime/src/domain/anime_models.dart';
@@ -673,6 +674,119 @@ void main() {
         ranker.cleanlinessTierOf(resource),
         RouteCleanlinessTier.cleanable,
       );
+    },
+  );
+
+  test(
+    'detects burned-in ad and promotion hosts wrapped inside /api/v3/playlist tokens',
+    () {
+      final ranker = LocalRouteRanker();
+      String signedPlaylistUrl(String upstream) {
+        final payload = base64Url
+            .encode(utf8.encode(jsonEncode({'u': upstream, 'e': 1798080082.8})))
+            .replaceAll('=', '');
+        return 'https://api.zeluna.top/api/v3/playlist/$payload.taXkeYbihf5VRgWeWj_Sw79t4C7Vz3EIeZg0HdyAMfw';
+      }
+
+      final wrappedModu = _line(
+        id: 'wrapped-modu',
+        providerId: 'yinghua2',
+        providerName: 'yinghua2',
+        url: signedPlaylistUrl('https://play.modujx10.com/2026/index.m3u8'),
+      );
+      final wrappedYzzy = _line(
+        id: 'wrapped-yzzy',
+        providerId: '1080zyk优质资源库',
+        providerName: '1080zyk优质资源库',
+        url: signedPlaylistUrl(
+          'https://svip.yzzy-play22.online/2026/index.m3u8',
+        ),
+      );
+      final wrappedRy = _line(
+        id: 'wrapped-ry',
+        providerId: 'crawler:ry',
+        providerName: '如意',
+        url: signedPlaylistUrl('https://cdn4.ryplay4.com/2026/index.m3u8'),
+      );
+      final wrappedClean = _line(
+        id: 'wrapped-clean',
+        providerId: 'yinghua2',
+        providerName: 'yinghua2',
+        url: signedPlaylistUrl('https://p6-imcloud.byteimg.com/ep1/index.m3u8'),
+      );
+
+      expect(ranker.adRisk(wrappedModu), RouteAdRisk.burnedIn);
+      expect(ranker.manualOnly(wrappedModu), isTrue);
+      expect(
+        ranker.cleanlinessTierOf(wrappedModu),
+        RouteCleanlinessTier.adHeavy,
+      );
+      expect(ranker.adRisk(wrappedYzzy), RouteAdRisk.burnedIn);
+      expect(ranker.manualOnly(wrappedYzzy), isTrue);
+      expect(ranker.adRisk(wrappedRy), RouteAdRisk.promotion);
+      expect(ranker.adRisk(wrappedClean), RouteAdRisk.unknown);
+      expect(ranker.manualOnly(wrappedClean), isFalse);
+    },
+  );
+
+  test(
+    'allows burned-in fallback only for live-action TV series and movies, never anime',
+    () {
+      final ranker = LocalRouteRanker();
+      AnimeSubject subject({
+        required int id,
+        required String source,
+        String platform = 'TV',
+        List<AnimeTag> tags = const [],
+      }) => AnimeSubject(
+        id: id,
+        title: 'Title $id',
+        originalTitle: 'Title $id',
+        summary: '',
+        coverUrl: null,
+        bannerUrl: null,
+        date: '2024-01-01',
+        platform: platform,
+        language: 'zh',
+        region: '中国',
+        status: '',
+        categories: const [],
+        tags: tags,
+        totalEpisodes: 12,
+        ratingScore: 8.0,
+        ratingTotal: 100,
+        source: source,
+      );
+
+      final bangumiAnime = subject(id: 400602, source: 'bangumi');
+      final tmdbAnimatedTv = subject(
+        id: 241535,
+        source: 'tmdb:tv',
+        tags: const [AnimeTag(name: '动画', count: 1)],
+      );
+      final liveActionTv = subject(id: 95842, source: 'tmdb:tv');
+      final movie = subject(id: 693134, source: 'tmdb:movie', platform: '电影');
+
+      expect(LocalRouteRanker.allowsBurnedInFallbackFor(bangumiAnime), isFalse);
+      expect(
+        LocalRouteRanker.allowsBurnedInFallbackFor(tmdbAnimatedTv),
+        isFalse,
+      );
+      expect(LocalRouteRanker.allowsBurnedInFallbackFor(liveActionTv), isTrue);
+      expect(LocalRouteRanker.allowsBurnedInFallbackFor(movie), isTrue);
+
+      final burnedIn = _line(
+        id: 'modu',
+        providerId: '魔都',
+        url: 'https://play.modujx16.com/2026/index.m3u8',
+      );
+      expect(ranker.manualOnly(burnedIn), isTrue);
+      expect(ranker.manualOnly(burnedIn, allowBurnedInFallback: false), isTrue);
+      expect(ranker.manualOnly(burnedIn, allowBurnedInFallback: true), isFalse);
+
+      // Explicit viewer ad reports always stay manual-only even for TV/movies.
+      ranker.markLineAsAd(burnedIn);
+      expect(ranker.manualOnly(burnedIn, allowBurnedInFallback: true), isTrue);
     },
   );
 }

@@ -34,6 +34,13 @@ Functional changes are limited to:
   scheduling the deferred erase.
 - `in_app_webview_manager.cpp`: retain the compositor reference needed during
   DLL shutdown.
+- `in_app_webview.{h,cpp}`: guard asynchronous DevTools (`Page.getFrameTree`,
+  `Fetch.requestPaused` / `shouldOverrideUrlLoading`), `WebMessageReceived`
+  (`onCallJsHandler`), `NewWindowRequested`, `PermissionRequested`, and
+  `WebResourceRequested` (`shouldInterceptRequest`) callbacks with a shared
+  `alive_` flag and ref-counted `eventArgs`, preventing `0xc0000005`
+  use-after-free crashes when late Dart method-channel replies arrive after
+  headless disposal.
 - `windows/CMakeLists.txt`: define the Microsoft STL compatibility macro for
   the upstream WinRT experimental-coroutine dependency so the fork continues
   to build with MSVC 14.51 and newer toolchains.

@@ -673,6 +673,163 @@ void main() {
       );
     },
   );
+
+  test(
+    'preferredPlayableLine never overflows immediate priority and honors on-device EMA latency',
+    () {
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+
+      // Even an unverified high-latency immediate line (immediate=0) must
+      // outrank a stale line that requires a blocking probe (immediate=1).
+      final immediateUnverified = _line(
+        'immediate-unverified',
+        'source-a',
+        url: 'https://v1.xhscdn.com/ep1.m3u8',
+        latencyMs: 29000,
+        serverVerified: true,
+        clientVerified: false,
+        cacheState: 'fresh',
+      );
+      final staleClientLine = _line(
+        'stale-line',
+        'source-b',
+        url: 'https://v2.xhscdn.com/ep1.m3u8',
+        latencyMs: 50,
+        serverVerified: true,
+        clientVerified: false,
+        cacheState: 'stale',
+      );
+      expect(
+        controller.preferredPlayableLine([
+          staleClientLine,
+          immediateUnverified,
+        ]),
+        same(immediateUnverified),
+      );
+
+      // When both lines share tier and verification, on-device EMA latency
+      // overrides stale server-side probe latency in both selection and display.
+      final slowLocal = _line(
+        'slow-local',
+        'source-c',
+        url: 'https://slow.xhscdn.com/ep1.m3u8',
+        latencyMs: 80,
+        clientVerified: true,
+      );
+      final fastLocal = _line(
+        'fast-local',
+        'source-d',
+        url: 'https://fast.aliyuncs.com/ep1.m3u8',
+        latencyMs: 3200,
+        clientVerified: true,
+      );
+      LocalRouteRanker.instance.recordHostLatency(
+        slowLocal.url,
+        const Duration(milliseconds: 2400),
+      );
+      LocalRouteRanker.instance.recordHostLatency(
+        fastLocal.url,
+        const Duration(milliseconds: 90),
+      );
+      expect(
+        controller.preferredPlayableLine([slowLocal, fastLocal]),
+        same(fastLocal),
+      );
+      expect(
+        sortPlaybackLinesForDisplay([slowLocal, fastLocal]).first,
+        same(fastLocal),
+      );
+    },
+  );
+
+  test(
+    'video fallback allows burned-in mirrors only when enabled, keeping clean routes first and anime strictly clean',
+    () {
+      final burnedSlow = _line(
+        'modu-slow',
+        '魔都',
+        url: 'https://play.modujx16.com/ep1/index.m3u8',
+        latencyMs: 450,
+      );
+      final burnedFast = _line(
+        'ikun-fast',
+        'iKun',
+        url: 'https://bfikuncdn.com/ep1/index.m3u8',
+        latencyMs: 120,
+      );
+      final clean = _line(
+        'clean-video',
+        'ppnix',
+        url: 'https://www.ppnix.com/ep1/1080p.m3u8',
+        latencyMs: 900,
+      );
+
+      // Default (anime): burned-in mirrors are never auto-selected or failed over to.
+      final animeController = PlaybackLineController();
+      expect(
+        animeController.preferredPlayableLine([burnedFast, burnedSlow]),
+        isNull,
+      );
+      expect(
+        animeController.nextPlayableLine(
+          currentLine: clean,
+          lines: [clean, burnedFast, burnedSlow],
+        ),
+        isNull,
+      );
+
+      // TV/movie fallback enabled: clean route still wins when available.
+      final videoController = PlaybackLineController(
+        allowBurnedInFallback: true,
+      );
+      expect(
+        videoController.preferredPlayableLine([burnedFast, clean, burnedSlow]),
+        same(clean),
+      );
+      // When only burned-in mirrors exist, fastest mirror auto-starts.
+      expect(
+        videoController.preferredPlayableLine([burnedSlow, burnedFast]),
+        same(burnedFast),
+      );
+      // When clean route fails, failover reaches burned-in backups (still
+      // preferring client-verified backups over unverified peers).
+      expect(
+        videoController.nextPlayableLine(
+          currentLine: clean,
+          lines: [clean, burnedSlow, burnedFast],
+        ),
+        same(burnedSlow),
+      );
+      final burnedVerified = _line(
+        'ikun-verified',
+        'iKun',
+        url: 'https://bfikuncdn.com/ep1/verified.m3u8',
+        latencyMs: 120,
+        clientVerified: true,
+      );
+      expect(
+        videoController.nextPlayableLine(
+          currentLine: clean,
+          lines: [clean, burnedSlow, burnedVerified],
+        ),
+        same(burnedVerified),
+      );
+      // User-reported lines still stay blocked from autoplay and failover.
+      videoController.reportAd(burnedFast);
+      expect(
+        videoController.preferredPlayableLine([burnedFast, burnedSlow]),
+        same(burnedSlow),
+      );
+      expect(
+        videoController.nextPlayableLine(
+          currentLine: burnedFast,
+          lines: [burnedFast, burnedSlow],
+        ),
+        same(burnedSlow),
+      );
+    },
+  );
 }
 
 PlaybackLine _line(

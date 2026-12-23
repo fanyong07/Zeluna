@@ -1787,9 +1787,12 @@ void main() {
     await tester.pump();
     expect(fixture.engine.opens.last.uri, Media(_backup.url!).uri);
     // Report a shorter duration than the previous 120s position; seek target
-    // must clamp safely inside the new duration instead of seeking past EOF.
+    // must clamp safely inside the new duration and actively seek instead of
+    // leaving mpv stuck on an out-of-range --start offset.
     fixture.engine.setDuration(const Duration(seconds: 60));
     await tester.pump(const Duration(milliseconds: 300));
+    expect(fixture.engine.seeks, isNotEmpty);
+    expect(fixture.engine.seeks, contains(const Duration(seconds: 57)));
     expect(
       fixture.engine.seeks.every((seek) => seek <= const Duration(seconds: 57)),
       isTrue,

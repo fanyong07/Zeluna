@@ -421,7 +421,13 @@ class RulePlaybackResolver {
     RulePlaybackCancellationToken? cancellationToken,
   }) async {
     if (cancellationToken?.isCancelled ?? false) return const [];
-    final resolveContext = RulePageRequestScope(cancellationToken, rule: rule);
+    final resolveContext = RulePageRequestScope(
+      cancellationToken,
+      rule: rule,
+      allowBurnedInFallback: LocalRouteRanker.allowsBurnedInFallbackFor(
+        subject,
+      ),
+    );
     return runZoned(() async {
       if (rule.requiresManualVerification || rule.unsupportedReason != null) {
         if (rule.engine.toLowerCase() == 'android-csp') return const [];
@@ -673,9 +679,18 @@ class RulePlaybackResolver {
     required String message,
     required Map<String, String> headers,
     String? routeKey,
+    String errorCategory = '',
+    bool requiresClientProbe = false,
   }) {
     final normalizedUrl = _normalizePlayableUrl(url, headers['Referer'] ?? '');
     final episodeKey = episode.identityKey();
+    final normalizedCategory = errorCategory.trim().toLowerCase();
+    final terminal =
+        normalizedCategory == 'short_clip' ||
+        normalizedCategory == 'incomplete_episode' ||
+        normalizedCategory == 'http_404' ||
+        normalizedCategory == 'http_410' ||
+        normalizedCategory == 'policy';
     return PlaybackLine(
       // Keep the same logical id as the optimistic quick result so a failed
       // verified probe replaces it instead of leaving a stale playable row.
@@ -691,9 +706,11 @@ class RulePlaybackResolver {
       title: title,
       quality: rule.tags.contains('4K') ? '4K/HD' : 'HD',
       format: _formatForUrl(normalizedUrl, rule.engine),
-      url: normalizedUrl,
+      url: terminal ? null : normalizedUrl,
       headers: headers,
       latency: latency,
+      requiresClientProbe: !terminal && requiresClientProbe,
+      sourceErrorCategory: errorCategory,
       queryLocation: 'local',
       queried: true,
       available: false,
@@ -786,7 +803,9 @@ PlaybackLine _copyPlaybackLineWithProbe(
       (shortClip ||
           errorCategory == 'http_404' ||
           errorCategory == 'http_410' ||
-          errorCategory == 'policy');
+          errorCategory == 'policy' ||
+          errorCategory == 'invalid_media' ||
+          errorCategory == 'manifest_invalid');
   final retryableProbeFailure =
       !probe.available &&
       !terminalFailure &&
@@ -819,8 +838,7 @@ PlaybackLine _copyPlaybackLineWithProbe(
     publicHttpOnly: line.publicHttpOnly,
     serverVerified: !terminalFailure && line.serverVerified,
     requiresClientProbe: retryableProbeFailure,
-    clientVerified:
-        !terminalFailure && (probe.available || line.clientVerified),
+    clientVerified: probe.available,
     captionAdRisk: probe.captionAdRisk || line.captionAdRisk,
     vodSeconds: probe.vodSeconds ?? line.vodSeconds,
     startupProfile:
@@ -842,12 +860,12 @@ PlaybackLine _copyPlaybackLineWithProbe(
     diagnosticStatus:
         terminalFailure || (line.clientResolver != null && !probe.available)
         ? PlaybackDiscoveryStatus.routeUnavailable
+        : retryableProbeFailure
+        ? PlaybackDiscoveryStatus.clientProbeRequired
         : const {'local', 'hybrid'}.contains(line.queryLocation) &&
               line.diagnosticStatus ==
                   PlaybackDiscoveryStatus.clientProbeRequired
-        ? (probe.available
-              ? PlaybackDiscoveryStatus.matched
-              : PlaybackDiscoveryStatus.routeUnavailable)
+        ? PlaybackDiscoveryStatus.matched
         : line.diagnosticStatus,
     queried: line.queried,
     aliasesAttempted: line.aliasesAttempted,

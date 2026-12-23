@@ -199,6 +199,16 @@ final class NativeResumeSeekController {
       return;
     }
     _target = duration - safetyMargin;
+    // If mpv was opened with --start past EOF, the demuxer cannot land on the
+    // requested offset on its own. Release the native-start wait so the
+    // caller's nudge(mediaReady: true) actively seeks to the clamped position.
+    if (_waitingForNativeStart) {
+      _waitingForNativeStart = false;
+      _segmentedStart = false;
+      _correctingOvershoot = false;
+      _nativeStartGrace?.cancel();
+      _nativeStartGrace = null;
+    }
   }
 
   void nudge({bool mediaReady = false}) {

@@ -18,6 +18,7 @@ Future<List<PlaybackLine>> selectFirstReadyPlaybackRoute(
   required RulePlaybackCancellationToken parent,
   Duration budget = const Duration(seconds: 12),
   int concurrency = 3,
+  bool allowBurnedInFallback = false,
 }) async {
   final checked = candidates
       .where((l) => !playbackLineNeedsPreDisplayVerification(l))
@@ -52,7 +53,14 @@ Future<List<PlaybackLine>> selectFirstReadyPlaybackRoute(
     // slower ordinary peer here can strand the viewer on the warning,
     // even though there is still time left in the original lookup budget.
     if (best != null &&
-        checked.any((line) => ready(line) && !ranker.manualOnly(line))) {
+        checked.any(
+          (line) =>
+              ready(line) &&
+              !ranker.manualOnly(
+                line,
+                allowBurnedInFallback: allowBurnedInFallback,
+              ),
+        )) {
       backupDeadline ??= Timer(LocalRouteRanker.alternativeWait, token.cancel);
     }
     while (!token.isCancelled &&

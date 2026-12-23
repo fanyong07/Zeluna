@@ -131,6 +131,26 @@ void main() {
         ),
         isFalse,
       );
+      expect(
+        await debugCheckWebViewSniffSubresource(
+          request: request,
+          url: 'data:image/svg+xml,<svg onload=alert(1)>',
+          allowInlineData: true,
+          publicHostLookup: publicLookup,
+        ),
+        isFalse,
+      );
+
+      // Protocol-relative cross-origin player iframes resolve properly while
+      // same-origin frames and ad/analytics iframes are skipped.
+      expect(
+        debugPickCrossOriginPlayerIframe(const [
+          '/same-origin/player.html',
+          'https://umeng.example/analytics.html',
+          '//jx.player.example/embed?url=ep1',
+        ], Uri.parse('https://page.example/play/1')),
+        'https://jx.player.example/embed?url=ep1',
+      );
 
       // Blob URIs must bind to an already-allowed public origin.
       expect(

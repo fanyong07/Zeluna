@@ -71,6 +71,7 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
             action: SnackBarAction(
               label: '禁用失效源',
               onPressed: () async {
+                if (!mounted) return;
                 await ref
                     .read(animeControllerProvider.notifier)
                     .disableFailedRulePlugins(failed);

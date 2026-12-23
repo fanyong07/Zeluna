@@ -1012,7 +1012,14 @@ class RulePlaybackSourceRepository
         if (ready.any((line) => !ranker.avoidForAutoplay(line))) break;
         // Manual-only hits cannot start playback. Let the remaining rules
         // finish within the original quick budget instead of cutting it short.
-        if (ready.any((line) => !ranker.manualOnly(line))) {
+        if (ready.any(
+          (line) => !ranker.manualOnly(
+            line,
+            allowBurnedInFallback: LocalRouteRanker.allowsBurnedInFallbackFor(
+              subject,
+            ),
+          ),
+        )) {
           final limit =
               budgetStopwatch.elapsed + LocalRouteRanker.alternativeWait;
           if (limit < budget) budget = limit;

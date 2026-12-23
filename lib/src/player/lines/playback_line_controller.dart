@@ -8,6 +8,13 @@ import '../playback_line_display.dart';
 
 /// Owns mutable line-selection state and all asynchronous lookup handles.
 final class PlaybackLineController {
+  PlaybackLineController({this.allowBurnedInFallback = false});
+
+  /// When true (TV series and movies only), burned-in MacCMS mirrors may be
+  /// used as a last-resort automatic fallback if no cleaner route can play.
+  /// Anime always keeps this false so gambling mirrors never pollute anime.
+  final bool allowBurnedInFallback;
+
   final Set<String> failedLineIds = <String>{};
   final Map<String, int> failureCounts = <String, int>{};
   // Refreshes can remove a provider and offer the same request under a new id.
@@ -151,7 +158,10 @@ final class PlaybackLineController {
     for (final line in ranker.fallbacksLast(lines)) {
       if (failedLineIds.contains(line.id) ||
           _wasReported(line) ||
-          ranker.manualOnly(line)) {
+          ranker.manualOnly(
+            line,
+            allowBurnedInFallback: allowBurnedInFallback,
+          )) {
         continue;
       }
       candidates.add(line);
@@ -175,36 +185,73 @@ final class PlaybackLineController {
     // then the fastest measured response instead of source order.
     var best = candidates.first;
     for (final candidate in candidates.skip(1)) {
-      if (_preferredLineScore(candidate) < _preferredLineScore(best)) {
+      if (_comparePreferredLines(candidate, best) < 0) {
         best = candidate;
       }
     }
     return best;
   }
 
-  int _preferredLineScore(PlaybackLine line) {
+  /// Lexicographical comparison with no multiplier overflow:
+  /// 1. ad-risk / startup-reserve autoplay penalty
+  /// 2. network-locality priority tier (local/private > domestic CDN > overseas CDN > other)
+  /// 3. cleanliness tier
+  /// 4. immediate startability
+  /// 5. verification level (client > server > unverified)
+  /// 6. startup reserve tie-break (when two ad-flagged routes share a penalty)
+  /// 7. on-device EMA latency, falling back to probe latency
+  int _comparePreferredLines(PlaybackLine left, PlaybackLine right) {
     final ranker = LocalRouteRanker.instance;
-    final autoplayPenalty = ranker.autoplayPenalty(line);
-    // Keep ad-risk / reserve precedence at the top, followed by domestic
-    // direct CDN locality (aligned with rankPlaybackLinesForStartup and server
-    // priority), cleanliness, immediate startability, verification, and latency.
-    final networkTier = ranker.networkPriorityTierOf(line);
-    final cleanliness = ranker.cleanlinessTierOf(line).index;
-    final verification = line.clientVerified
+    int compareInt(int a, int b) => a.compareTo(b);
+
+    final penalty = compareInt(
+      ranker.autoplayPenalty(left),
+      ranker.autoplayPenalty(right),
+    );
+    if (penalty != 0) return penalty;
+
+    final networkTier = compareInt(
+      ranker.networkPriorityTierOf(left),
+      ranker.networkPriorityTierOf(right),
+    );
+    if (networkTier != 0) return networkTier;
+
+    final cleanliness = compareInt(
+      ranker.cleanlinessTierOf(left).index,
+      ranker.cleanlinessTierOf(right).index,
+    );
+    if (cleanliness != 0) return cleanliness;
+
+    final immediate = compareInt(
+      playbackLineCanStartImmediately(left) ? 0 : 1,
+      playbackLineCanStartImmediately(right) ? 0 : 1,
+    );
+    if (immediate != 0) return immediate;
+
+    int verificationRank(PlaybackLine line) => line.clientVerified
         ? 0
         : line.serverVerified
         ? 1
         : 2;
-    final immediate = playbackLineCanStartImmediately(line) ? 0 : 1;
-    final reserve = ranker.needsStartupReserve(line) ? 1 : 0;
-    final latency = (line.latency?.inMilliseconds ?? 30000).clamp(0, 30000);
-    return autoplayPenalty * 100000000 +
-        networkTier * 10000000 +
-        cleanliness * 1000000 +
-        immediate * 100000 +
-        verification * 40000 +
-        reserve * 40000 +
-        latency;
+    final verification = compareInt(
+      verificationRank(left),
+      verificationRank(right),
+    );
+    if (verification != 0) return verification;
+
+    final reserve = compareInt(
+      ranker.needsStartupReserve(left) ? 1 : 0,
+      ranker.needsStartupReserve(right) ? 1 : 0,
+    );
+    if (reserve != 0) return reserve;
+
+    final leftLatency =
+        (ranker.predictedLatency(left.url) ?? left.latency)?.inMilliseconds ??
+        30000;
+    final rightLatency =
+        (ranker.predictedLatency(right.url) ?? right.latency)?.inMilliseconds ??
+        30000;
+    return leftLatency.clamp(0, 30000).compareTo(rightLatency.clamp(0, 30000));
   }
 
   // A limited backup must not shorten the waiting window of a healthy open.
@@ -256,28 +303,80 @@ final class PlaybackLineController {
     // this network should not wait behind stale server-only candidates.
     final ranker = LocalRouteRanker.instance;
     PlaybackLine? best;
-    int? bestRank;
+    ({
+      int risk,
+      int notReady,
+      int editRank,
+      int reserve,
+      int networkTier,
+      int unverified,
+    })?
+    bestKey;
     for (final line in candidates) {
-      if (_wasReported(line) || ranker.manualOnly(line)) continue;
+      if (_wasReported(line) ||
+          ranker.manualOnly(
+            line,
+            allowBurnedInFallback: allowBurnedInFallback,
+          )) {
+        continue;
+      }
       final risk = ranker.adRisk(line);
       if (excludeAds && risk != RouteAdRisk.unknown) continue;
-      final ready = playbackLineCanStartImmediately(line);
-      // Prefer fresh backups, then rechecks. Keep domestic direct CDNs ahead
-      // of overseas routes within the same risk/readiness/edit tier.
-      final rank =
-          risk.index * 256 +
-          (ready ? 0 : 128) +
-          _editRank(seconds, line) * 32 +
-          (ranker.needsStartupReserve(line) ? 16 : 0) +
-          ranker.networkPriorityTierOf(line) * 2 +
-          (line.clientVerified ? 0 : 1);
-      if (rank == 0) return line;
-      if (bestRank == null || rank < bestRank) {
-        bestRank = rank;
+      final key = (
+        risk: risk.index,
+        notReady: playbackLineCanStartImmediately(line) ? 0 : 1,
+        editRank: _editRank(seconds, line),
+        reserve: ranker.needsStartupReserve(line) ? 1 : 0,
+        networkTier: ranker.networkPriorityTierOf(line),
+        unverified: line.clientVerified ? 0 : 1,
+      );
+      if (bestKey == null || _compareFailoverKey(key, bestKey) < 0) {
+        bestKey = key;
         best = line;
+        if (key.risk == 0 &&
+            key.notReady == 0 &&
+            key.editRank == 0 &&
+            key.reserve == 0 &&
+            key.networkTier == 0 &&
+            key.unverified == 0) {
+          return line;
+        }
       }
     }
     return best;
+  }
+
+  static int _compareFailoverKey(
+    ({
+      int risk,
+      int notReady,
+      int editRank,
+      int reserve,
+      int networkTier,
+      int unverified,
+    })
+    left,
+    ({
+      int risk,
+      int notReady,
+      int editRank,
+      int reserve,
+      int networkTier,
+      int unverified,
+    })
+    right,
+  ) {
+    final risk = left.risk.compareTo(right.risk);
+    if (risk != 0) return risk;
+    final notReady = left.notReady.compareTo(right.notReady);
+    if (notReady != 0) return notReady;
+    final editRank = left.editRank.compareTo(right.editRank);
+    if (editRank != 0) return editRank;
+    final reserve = left.reserve.compareTo(right.reserve);
+    if (reserve != 0) return reserve;
+    final networkTier = left.networkTier.compareTo(right.networkTier);
+    if (networkTier != 0) return networkTier;
+    return left.unverified.compareTo(right.unverified);
   }
 
   List<PlaybackLine> preserveLoadedLineIfProbeDisagrees({
