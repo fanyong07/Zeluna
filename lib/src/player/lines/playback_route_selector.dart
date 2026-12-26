@@ -18,7 +18,6 @@ Future<List<PlaybackLine>> selectFirstReadyPlaybackRoute(
   required RulePlaybackCancellationToken parent,
   Duration budget = const Duration(seconds: 12),
   int concurrency = 3,
-  bool allowBurnedInFallback = false,
 }) async {
   final checked = candidates
       .where((l) => !playbackLineNeedsPreDisplayVerification(l))
@@ -49,18 +48,10 @@ Future<List<PlaybackLine>> selectFirstReadyPlaybackRoute(
   final pending = <int, Future<({int index, PlaybackLine? line})>>{};
   var next = 0;
   void fill() {
-    // A captioned mirror is visible for manual use only. Cancelling a
-    // slower ordinary peer here can strand the viewer on the warning,
-    // even though there is still time left in the original lookup budget.
+    // Even for movies, eligibility as a last resort must not shorten the
+    // verification budget of a lower-risk request already in flight.
     if (best != null &&
-        checked.any(
-          (line) =>
-              ready(line) &&
-              !ranker.manualOnly(
-                line,
-                allowBurnedInFallback: allowBurnedInFallback,
-              ),
-        )) {
+        checked.any((line) => ready(line) && !ranker.isLastResort(line))) {
       backupDeadline ??= Timer(LocalRouteRanker.alternativeWait, token.cancel);
     }
     while (!token.isCancelled &&

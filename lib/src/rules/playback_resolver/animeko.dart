@@ -374,62 +374,62 @@ List<_SearchHit> _animekoJsonSearchHits(
     decoded,
     config.subjectJsonPathIndexed.selectLinks,
   );
-  final length = names.length < links.length ? names.length : links.length;
   final linkTemplate = config.subjectJsonPathIndexed.linkTemplate.trim();
   return [
-    for (var i = 0; i < length; i++)
-      _SearchHit(
-        title: _cleanText(names[i]),
-        url: _absoluteUrl(
-          linkTemplate.isEmpty
-              ? links[i]
-              : linkTemplate.replaceAll('{value}', links[i]),
-          baseUrl,
+    for (final entry in names.entries)
+      if (links[entry.key] case final link?)
+        _SearchHit(
+          title: _cleanText(entry.value),
+          url: _absoluteUrl(
+            linkTemplate.isEmpty
+                ? link
+                : linkTemplate.replaceAll('{value}', link),
+            baseUrl,
+          ),
         ),
-      ),
   ].where((item) => item.title.isNotEmpty && item.url.isNotEmpty).toList();
 }
 
 /// Minimal JSONPath reader that supports dotted `$.a.b[*].field`,
 /// bracketed `$.a.b[*]['field']` (including dotted keys), and numeric index
 /// `$.a[0].field` shapes used by Animeko `json-path-indexed` sources.
-List<String> _jsonPathValues(Object? root, String path) {
+/// Keys preserve every wildcard index, including outer groups. A missing
+/// field must never shift later titles onto another result's link.
+Map<String, String> _jsonPathValues(Object? root, String path) {
   final trimmed = path.trim();
-  if (trimmed.isEmpty) return const [];
+  if (trimmed.isEmpty) return const {};
   final tokens = _tokenizeJsonPath(trimmed);
-  if (tokens.isEmpty) return const [];
+  if (tokens.isEmpty) return const {};
 
-  var current = <Object?>[root];
+  var current = <String, Object?>{'': root};
   for (final token in tokens) {
-    final next = <Object?>[];
-    if (token.wildcard) {
-      for (final node in current) {
-        if (node is List) next.addAll(node);
-      }
-    } else if (token.index != null) {
-      final idx = token.index!;
-      for (final node in current) {
-        if (node is List && idx >= 0 && idx < node.length) {
-          next.add(node[idx]);
+    final next = <String, Object?>{};
+    for (final entry in current.entries) {
+      final node = entry.value;
+      final row = entry.key;
+      if (token.wildcard && node is List) {
+        for (final (index, item) in node.indexed) {
+          next['$row/$index'] = item;
         }
-      }
-    } else if (token.key != null) {
-      final key = token.key!;
-      for (final node in current) {
-        if (node is Map && node.containsKey(key)) {
-          next.add(node[key]);
-        }
+      } else if (token.index != null && node is List) {
+        final index = token.index!;
+        if (index >= 0 && index < node.length) next[row] = node[index];
+      } else if (token.key != null && node is Map) {
+        next[row] = node[token.key];
       }
     }
     current = next;
-    if (current.isEmpty) return const [];
+    if (current.isEmpty) return const {};
   }
 
-  return current
-      .where((value) => value != null)
-      .map((value) => value.toString().trim())
-      .where((value) => value.isNotEmpty)
-      .toList();
+  final result = <String, String>{};
+  for (final entry in current.entries) {
+    final value = entry.value;
+    if (value is! String && value is! num) continue;
+    final text = value.toString().trim();
+    if (text.isNotEmpty) result[entry.key] = text;
+  }
+  return result;
 }
 
 List<({bool wildcard, int? index, String? key})> _tokenizeJsonPath(

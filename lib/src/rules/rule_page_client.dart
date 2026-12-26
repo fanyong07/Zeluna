@@ -15,15 +15,10 @@ const _maxRuleRedirects = 5;
 /// Explicit lookup scope: cancellation and approved domains travel together.
 /// Distinct scopes never share in-flight requests, even for identical URLs.
 class RulePageRequestScope {
-  RulePageRequestScope(
-    this.cancellationToken, {
-    this.rule,
-    this.allowBurnedInFallback = false,
-  });
+  RulePageRequestScope(this.cancellationToken, {this.rule});
 
   final RulePlaybackCancellationToken? cancellationToken;
   final RulePlugin? rule;
-  final bool allowBurnedInFallback;
   final lookupTimer = Stopwatch()..start();
   final Set<String> _verifiedRedirectDomains = <String>{};
 

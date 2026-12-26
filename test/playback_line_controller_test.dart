@@ -91,6 +91,26 @@ void main() {
     expect(onlyAds.every((line) => line.available), isTrue);
   });
 
+  testWidgets(
+    'expanded discovery does not reopen stale URLs before checks finish',
+    (tester) async {
+      final controller = PlaybackLineController(allowBurnedInFallback: true);
+      addTearDown(controller.dispose);
+      final stale = _line('old', 'server', cacheState: 'stale');
+      final checked = _line('new', 'rule', clientVerified: true);
+      var opened = 0;
+      expect(controller.deferRiskyStartup(stale, () => opened++), isTrue);
+      await tester.pump(const Duration(milliseconds: 1000));
+      expect(controller.deferRiskyStartup(checked, () => opened++), isFalse);
+      await tester.pump(LocalRouteRanker.alternativeWait);
+      expect(opened, 0);
+      // An otherwise viable last route remains available when a scan closes.
+      expect(controller.deferRiskyStartup(stale, () => opened++), isTrue);
+      controller.finishRiskyStartup();
+      expect(opened, 1);
+    },
+  );
+
   testWidgets('expanded discovery gives safer videos one shared window', (
     tester,
   ) async {

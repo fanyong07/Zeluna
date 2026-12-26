@@ -11,6 +11,40 @@ import 'package:anime/src/rules/rule_plugin_repository.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets(
+    'movie backup keeps the original verification budget for a normal peer',
+    (tester) async {
+      final movie = AnimeSubject.fromJson({
+        ..._subject.toJson(),
+        'platform': '电影',
+        'source': 'tmdb:movie:7',
+      });
+      expect(LocalRouteRanker.allowsBurnedInFallbackFor(movie), isTrue);
+      final backup = _line(
+        'fallback',
+        host: 'play.modujx16.test',
+        clientVerified: true,
+      );
+      final peer = Completer<PlaybackLine>();
+      final repository = _repository(
+        loadQuickLines: (_, _, _) async => [backup, _line('ordinary')],
+        verifyLine: (_, _) => peer.future,
+      );
+      addTearDown(repository.dispose);
+      final lookup = repository.lookupQuick(
+        subject: movie,
+        episode: _episode,
+        progressive: true,
+      );
+      await tester.pump();
+      await tester.pump(LocalRouteRanker.alternativeWait);
+      final verified = _line('ordinary', clientVerified: true);
+      peer.complete(verified);
+      await tester.pump();
+      expect((await lookup)?.playableLines, [verified, backup]);
+    },
+  );
+
   test('a site promotion can beat a ready recurring-caption mirror', () async {
     final flagged = _line(
       'caption',

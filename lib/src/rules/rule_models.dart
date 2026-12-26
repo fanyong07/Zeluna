@@ -130,6 +130,16 @@ class RulePlugin {
 
   String get contentLabel => contentType.label;
 
+  /// Managed rules can arrive via a subscription that rewrites the group
+  /// ID or strips extension data. Keep either explicit curation signal.
+  bool get adFallback {
+    final curation = rawConfig['curation'];
+    return (curation is Map && curation['adFallback'] == true) ||
+        tags.contains('video-fallback') ||
+        tags.contains('ad-risk') ||
+        groupId == 'video-fallback';
+  }
+
   /// The primary category is a display label, not the complete capability set.
   /// Only explicitly declared categories extend legacy single-category rules.
   List<RuleContentType> get supportedContentTypes {

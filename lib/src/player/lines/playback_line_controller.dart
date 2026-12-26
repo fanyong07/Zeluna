@@ -62,8 +62,12 @@ final class PlaybackLineController {
   // Only for cold expanded discovery. Publish the inventory immediately,
   // but give peers the same bounded chance as in the quick lookup. A later
   // snapshot can improve the candidate without extending the deadline.
+  // A stale server snapshot can echo a URL the quick probe just rejected.
+  // Let the parallel device checks run before trying that URL again.
   bool deferRiskyStartup(PlaybackLine line, void Function() onReady) {
-    if (_disposed || !LocalRouteRanker.instance.hasAdRisk(line)) {
+    if (_disposed ||
+        (playbackLineCanStartImmediately(line) &&
+            !LocalRouteRanker.instance.hasAdRisk(line))) {
       cancelRiskyStartup();
       return false;
     }

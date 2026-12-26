@@ -713,59 +713,14 @@ class RulePlaybackSourceRepository
         ];
         final inventory = <String, PlaybackLine>{};
 
-        final discovery = await _runProgressivePhase(
+        final timedOut = await _scanProgressively(
           controller: controller,
           sessionToken: sessionToken,
           rules: orderedRules,
           subject: subject,
           episode: episode,
           inventory: inventory,
-          verifyPlayable: false,
-          concurrency: _expandedLookupConcurrency,
-          timeSlice: _progressiveDiscoveryTimeSlice,
-          ruleTimeout: _progressiveDiscoveryRuleTimeout,
-          phase: PlaybackLineLookupPhase.discovery,
         );
-        if (sessionToken.isCancelled ||
-            controller.isClosed ||
-            !discovery.isComplete) {
-          return;
-        }
-
-        // Small inventories still revisit unavailable providers so every route
-        // can reveal remaining roads. Large multi-subscription inventories only
-        // verify providers that actually produced a candidate URL or playable
-        // route in discovery, avoiding a second wave of dead/WebView lookups.
-        final verificationRules =
-            orderedRules.length <= _maxVerificationUnmatchedRevisitRules
-            ? orderedRules
-            : orderedRules
-                  .where(
-                    (rule) => discovery.candidateProviderIds.contains(rule.id),
-                  )
-                  .toList(growable: false);
-        var timedOut = discovery.timedOut;
-        if (verificationRules.isNotEmpty) {
-          final verification = await _runProgressivePhase(
-            controller: controller,
-            sessionToken: sessionToken,
-            rules: verificationRules,
-            subject: subject,
-            episode: episode,
-            inventory: inventory,
-            verifyPlayable: true,
-            concurrency: _progressiveVerificationConcurrency,
-            timeSlice: _progressiveVerificationTimeSlice,
-            ruleTimeout: _progressiveVerificationRuleTimeout,
-            phase: PlaybackLineLookupPhase.verification,
-          );
-          if (sessionToken.isCancelled ||
-              controller.isClosed ||
-              !verification.isComplete) {
-            return;
-          }
-          timedOut |= verification.timedOut;
-        }
         if (sessionToken.isCancelled || controller.isClosed) return;
         controller.add(
           PlaybackLineLookupUpdate(
@@ -800,118 +755,138 @@ class RulePlaybackSourceRepository
     return controller.stream;
   }
 
-  Future<_ProgressivePhaseResult> _runProgressivePhase({
+  // Share the existing six slots. A candidate can be verified as soon as
+  // its own discovery finishes, even if other sources are still searching.
+  Future<bool> _scanProgressively({
     required StreamController<PlaybackLineLookupUpdate> controller,
     required RulePlaybackCancellationToken sessionToken,
     required List<RulePlugin> rules,
     required AnimeSubject subject,
     required AnimeEpisode episode,
     required Map<String, PlaybackLine> inventory,
-    required bool verifyPlayable,
-    required int concurrency,
-    required Duration timeSlice,
-    required Duration ruleTimeout,
-    required PlaybackLineLookupPhase phase,
   }) async {
-    if (rules.isEmpty || sessionToken.isCancelled) {
-      return const _ProgressivePhaseResult();
-    }
-    final phaseToken = RulePlaybackCancellationToken();
-    final unlinkPhase = sessionToken.register(phaseToken.cancel);
     final pending = <int, Future<_RuleResolution>>{};
-    final sliceStopwatch = Stopwatch()..start();
-    final availableProviderIds = <String>{};
-    final candidateProviderIds = <String>{};
-    var nextRuleIndex = 0;
-    var completedRules = 0;
+    final verifying = <int>{};
+    final candidates = Queue<int>();
+    final revisits = Queue<int>();
+    final revisitUnmatched =
+        rules.length <= _maxVerificationUnmatchedRevisitRules;
+    final slice = Stopwatch()..start();
+    var nextRule = 0;
+    var discovered = 0;
+    var verified = 0;
     var timedOut = false;
 
-    void fillLookupSlots() {
-      while (!phaseToken.isCancelled &&
-          pending.length < concurrency &&
-          nextRuleIndex < rules.length) {
-        final index = nextRuleIndex++;
+    void fillSlots() {
+      while (!sessionToken.isCancelled &&
+          pending.length < _expandedLookupConcurrency) {
+        // Retain discovery capacity for slower providers. Do not spend slots
+        // on a second pass over misses while new candidates can still arrive.
+        final searching = nextRule < rules.length;
+        final limit = searching ? 2 : _progressiveVerificationConcurrency;
+        final canVerify = verifying.length < limit;
+        final int index;
+        if (canVerify && candidates.isNotEmpty) {
+          index = candidates.removeFirst();
+          verifying.add(index);
+        } else if (searching) {
+          index = nextRule++;
+        } else if (canVerify &&
+            discovered == rules.length &&
+            revisits.isNotEmpty) {
+          index = revisits.removeFirst();
+          verifying.add(index);
+        } else {
+          break;
+        }
+        final verify = verifying.contains(index);
         pending[index] = _resolveRuleForProgressiveLookup(
           index,
           rules[index],
           subject,
           episode,
-          verifyPlayable: verifyPlayable,
-          timeout: ruleTimeout,
-          cancellationToken: phaseToken,
+          verifyPlayable: verify,
+          timeout: verify
+              ? _progressiveVerificationRuleTimeout
+              : _progressiveDiscoveryRuleTimeout,
+          cancellationToken: sessionToken,
         );
       }
     }
 
-    try {
-      fillLookupSlots();
-      while (pending.isNotEmpty && !phaseToken.isCancelled) {
-        final remaining = timeSlice - sliceStopwatch.elapsed;
-        if (remaining <= Duration.zero) {
-          sliceStopwatch.reset();
-          await Future<void>.delayed(Duration.zero);
-          continue;
-        }
-        final resolution = await _nextProgressiveResolution(
-          pending.values,
-          timeout: remaining,
-          cancellationToken: phaseToken,
-        );
-        if (resolution == null) {
-          if (phaseToken.isCancelled) break;
-          sliceStopwatch.reset();
-          await Future<void>.delayed(Duration.zero);
-          continue;
-        }
-        pending.remove(resolution.index);
-        completedRules++;
-        timedOut |= resolution.timedOut;
-        final rule = rules[resolution.index];
-        if (!resolution.timedOut) {
-          inventory.removeWhere((_, line) => line.providerId == rule.id);
-        }
-        if (resolution.lines.isNotEmpty) {
-          for (final line in resolution.lines) {
-            inventory[line.id] = line;
-          }
-        }
-        if (resolution.lines.any((line) => line.available)) {
-          availableProviderIds.add(rule.id);
-        }
-        if (resolution.lines.any(
+    fillSlots();
+    while (pending.isNotEmpty && !sessionToken.isCancelled) {
+      final timeSlice = discovered < rules.length
+          ? _progressiveDiscoveryTimeSlice
+          : _progressiveVerificationTimeSlice;
+      final remaining = timeSlice - slice.elapsed;
+      final resolution = remaining <= Duration.zero
+          ? null
+          : await _nextProgressiveResolution(
+              pending.values,
+              timeout: remaining,
+              cancellationToken: sessionToken,
+            );
+      if (sessionToken.isCancelled || controller.isClosed) break;
+      if (resolution == null) {
+        slice.reset();
+        await Future<void>.delayed(Duration.zero);
+        continue;
+      }
+      final index = resolution.index;
+      pending.remove(index);
+      final isVerification = verifying.remove(index);
+      final rule = rules[index];
+      timedOut |= resolution.timedOut;
+      if (!resolution.timedOut) {
+        inventory.removeWhere((_, line) => line.providerId == rule.id);
+      }
+      for (final line in resolution.lines) {
+        inventory[line.id] = line;
+      }
+      if (isVerification) {
+        verified++;
+      } else {
+        discovered++;
+        final hasCandidate = resolution.lines.any(
           (line) =>
               line.available ||
               (line.url?.trim().isNotEmpty ?? false) ||
               line.requiresClientProbe,
-        )) {
-          candidateProviderIds.add(rule.id);
+        );
+        if (hasCandidate) {
+          candidates.add(index);
+        } else if (revisitUnmatched) {
+          revisits.add(index);
         }
-        if (!sessionToken.isCancelled && !controller.isClosed) {
-          controller.add(
-            PlaybackLineLookupUpdate(
-              lines: List<PlaybackLine>.unmodifiable(inventory.values),
-              completedRules: completedRules,
-              totalRules: rules.length,
-              phase: phase,
-              timedOut: resolution.timedOut,
-              resolvedProviderId: rule.id,
-            ),
-          );
-        }
-        fillLookupSlots();
       }
-      return _ProgressivePhaseResult(
-        completedRules: completedRules,
-        totalRules: rules.length,
-        timedOut: timedOut,
-        availableProviderIds: Set<String>.unmodifiable(availableProviderIds),
-        candidateProviderIds: Set<String>.unmodifiable(candidateProviderIds),
+      final verifyingOnly = isVerification && discovered == rules.length;
+      controller.add(
+        PlaybackLineLookupUpdate(
+          lines: List<PlaybackLine>.unmodifiable(inventory.values),
+          completedRules: verifyingOnly ? verified : discovered,
+          totalRules: verifyingOnly
+              ? verified +
+                    verifying.length +
+                    candidates.length +
+                    revisits.length
+              : rules.length,
+          phase: isVerification
+              ? PlaybackLineLookupPhase.verification
+              : PlaybackLineLookupPhase.discovery,
+          timedOut: resolution.timedOut,
+          resolvedProviderId: rule.id,
+        ),
       );
-    } finally {
-      sliceStopwatch.stop();
-      phaseToken.cancel();
-      unlinkPhase();
+      // Allow a listener that switches episodes on this snapshot to cancel
+      // before starting more network work.
+      if (!isVerification && candidates.isNotEmpty) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      fillSlots();
     }
+    slice.stop();
+    return timedOut;
   }
 
   Future<_RuleResolution> _resolveRuleForProgressiveLookup(
@@ -1010,16 +985,8 @@ class RulePlaybackSourceRepository
           verifyPlayable ? _isVerifiedPlayableLine : (line) => line.available,
         );
         if (ready.any((line) => !ranker.avoidForAutoplay(line))) break;
-        // Manual-only hits cannot start playback. Let the remaining rules
-        // finish within the original quick budget instead of cutting it short.
-        if (ready.any(
-          (line) => !ranker.manualOnly(
-            line,
-            allowBurnedInFallback: LocalRouteRanker.allowsBurnedInFallbackFor(
-              subject,
-            ),
-          ),
-        )) {
+        // A last-resort mirror must not cut the original search budget short.
+        if (ready.any((line) => !ranker.isLastResort(line))) {
           final limit =
               budgetStopwatch.elapsed + LocalRouteRanker.alternativeWait;
           if (limit < budget) budget = limit;
@@ -1529,6 +1496,8 @@ class RulePlaybackSourceRepository
     return {
       for (final rule in rules)
         rule: ranker.preferredProvider(rule.id) == null
+            ? 3
+            : rule.adFallback
             ? 2
             : rule.managedInternal &&
                   LocalRouteRanker.deprioritizeManagedFeed(rule.name)
@@ -1856,6 +1825,7 @@ List<PlaybackLine> _withFallbackLatency(
                 clientVerified: line.clientVerified,
                 startupProfile: line.startupProfile,
                 captionAdRisk: line.captionAdRisk,
+                adFallback: line.adFallback,
                 vodSeconds: line.vodSeconds,
                 cacheState: line.cacheState,
                 sourceErrorCategory: line.sourceErrorCategory,
@@ -1900,24 +1870,6 @@ PlaybackLine _timedOutPlaybackLine({
     available: false,
     message: verifyPlayable ? '线路验证超时，已暂时标记为不可用。' : '线路检索超时，请稍后重试。',
   );
-}
-
-class _ProgressivePhaseResult {
-  const _ProgressivePhaseResult({
-    this.completedRules = 0,
-    this.totalRules = 0,
-    this.timedOut = false,
-    this.availableProviderIds = const <String>{},
-    this.candidateProviderIds = const <String>{},
-  });
-
-  final int completedRules;
-  final int totalRules;
-  final bool timedOut;
-  final Set<String> availableProviderIds;
-  final Set<String> candidateProviderIds;
-
-  bool get isComplete => completedRules == totalRules;
 }
 
 class _RuleResolution {

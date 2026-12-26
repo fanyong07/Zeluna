@@ -729,6 +729,69 @@ void main() {
     },
   );
 
+  test('expanded direct CDN hosts rank ahead of overseas only by domain', () {
+    final ranker = LocalRouteRanker();
+    PlaybackLine route(String host) =>
+        _line(id: host, providerId: 'direct', url: 'https://$host/video.mp4');
+    final overseas = ranker.networkPriorityTierOf(route('edge.akamaized.net'));
+    for (final host in [
+      'toutiao50.com',
+      'volccdn.com',
+      'volces.com',
+      'douyinvod.com',
+      'pstatp.com',
+      'alicdn.com',
+      'telecomjs.com',
+      'qcloudcdn.com',
+      'myhuaweicloud.com',
+      'qiniucdn.com',
+      'hdslb.com',
+      'bilivideo.com',
+      'bilivideo.cn',
+    ]) {
+      expect(
+        ranker.networkPriorityTierOf(route('edge.$host')),
+        lessThan(overseas),
+        reason: host,
+      );
+      expect(
+        LocalRouteRanker.isDomesticDirectCdnLine(route('not-$host')),
+        isFalse,
+      );
+    }
+  });
+
+  test('wrapped playlists retain risk through the server token limit', () {
+    final ranker = LocalRouteRanker();
+    PlaybackLine wrapped(String host, int bytes) {
+      final prefix = 'https://$host/episode.m3u8?q=';
+      String encode(String url) => jsonEncode({'u': url, 'e': 2000000000.123});
+      final body = encode(prefix + 'a' * (bytes - encode(prefix).length));
+      final payload = base64Url.encode(utf8.encode(body)).replaceAll('=', '');
+      return _line(
+        id: 'wrapped-$bytes',
+        url: 'https://gateway.test/api/v3/playlist/$payload.${'z' * 43}',
+        serverVerified: true,
+      );
+    }
+
+    // Unpadded base64url sizes 2047, 2048, 2050 and 4052. The final
+    // signature and separator add 44 characters to the server limit.
+    for (final bytes in [1535, 1536, 1537, 3039]) {
+      final risk = wrapped('play.modujx12.test', bytes);
+      expect(ranker.adRisk(risk), RouteAdRisk.burnedIn, reason: '$bytes');
+      expect(ranker.manualOnly(risk), isTrue);
+      expect(ranker.manualOnly(wrapped('cdn.example.com', bytes)), isFalse);
+    }
+    expect(ranker.manualOnly(wrapped('cdn.example.com', 3040)), isTrue);
+    final malformed = _line(
+      id: 'malformed',
+      url: 'https://gateway.test/api/v3/playlist/eyJinvalid.${'z' * 43}',
+    );
+    expect(ranker.manualOnly(malformed), isTrue);
+    expect(ranker.isAdDemoted(malformed), isFalse);
+  });
+
   test(
     'allows burned-in fallback only for live-action TV series and movies, never anime',
     () {

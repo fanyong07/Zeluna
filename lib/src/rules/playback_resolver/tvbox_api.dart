@@ -420,6 +420,7 @@ List<Map<String, dynamic>> _tvBoxXmlItems(String source) {
           'vod_id': _xmlChildText(video, const ['id', 'vod_id']),
           'vod_name': _xmlChildText(video, const ['name', 'vod_name', 'title']),
           'vod_year': _xmlChildText(video, const ['year', 'vod_year']),
+          'vod_area': _xmlChildText(video, const ['area', 'vod_area']),
           'type_name': _xmlChildText(video, const ['type', 'type_name']),
           'vod_play_from': playSources.join(r'$$$'),
           'vod_play_url': playGroups.join(r'$$$'),
@@ -509,6 +510,7 @@ _TvBoxHit? _splitSeriesHit(
     }
     final category = (item['type_name'] ?? item['type'] ?? '').toString();
     if (_tvBoxCategory(category) != SubjectContentType.series ||
+        _seriesOriginConflict(subject, item, category) ||
         RegExp(r'解说|解說|预告|預告|花絮|短剧|短劇').hasMatch(category)) {
       continue;
     }
@@ -597,6 +599,30 @@ _RankedResult<Map<String, dynamic>>? _rankBestTvBoxItem(
       : _RankedResult(value: best, score: bestScore, preference: preference);
 }
 
+// The same localized title can have both a mainland and a Western TV
+// adaptation. A single, specific catalogue category is stronger evidence
+// than an inconsistent premiere year or a list of co-production countries.
+String? _seriesOriginGroup(String value) => switch (value
+    .trim()
+    .toUpperCase()) {
+  'CN' || '中国大陆' || '大陆' || '内地' || '国产剧' || '内地剧' || '大陆剧' || '陆剧' => '国产剧',
+  'US' || 'GB' || '英国' || '美国' || '欧美剧' || '英剧' || '美剧' => '欧美剧',
+  _ => null,
+};
+
+bool _seriesOriginConflict(
+  AnimeSubject subject,
+  Map<String, dynamic> item,
+  String category,
+) {
+  final expected = _seriesOriginGroup(subject.region);
+  if (expected == null) return false;
+  final candidate =
+      _seriesOriginGroup(category) ??
+      _seriesOriginGroup(item['vod_area']?.toString() ?? '');
+  return candidate != null && candidate != expected;
+}
+
 // Reject explicit conflicts, but keep legacy metadata-poor feeds usable.
 int _tvBoxMatchScore(
   Map<String, dynamic> item,
@@ -647,6 +673,20 @@ int _tvBoxMatchScore(
   // A multi-season catalogue gives the premiere date of the entire show.
   // A separately published, explicitly matched later season has its own year.
   final laterSeason = namedSeason == null && (candidateSeason ?? 1) > 1;
+  if (targetType == SubjectContentType.series) {
+    if (_seriesOriginConflict(subject, item, category)) return 0;
+    // A feed may use the original's year for both adaptations. Respect
+    // an explicit year appended to the requested name, not a numeric title.
+    if (!laterSeason && score < 100 && expectedYear != null) {
+      final key = _normalizeTitle(title);
+      final suffix = _titleYearSuffix.firstMatch(key);
+      if (suffix != null &&
+          int.tryParse(suffix[1]!) != expectedYear &&
+          _matchScore(key.substring(0, suffix.start), subject) == 100) {
+        return 0;
+      }
+    }
+  }
   if (!laterSeason &&
       expectedYear != null &&
       candidateYear != null &&
@@ -656,8 +696,18 @@ int _tvBoxMatchScore(
   final yearBonus = expectedYear != null && candidateYear != null
       ? (expectedYear == candidateYear ? 10 : 4)
       : 0;
+  // Season 1 is implicit for most TV catalogues. An added "first season"
+  // suffix alone must not outrank an exact title with the right year.
+  final implicitFirst =
+      targetType == SubjectContentType.series &&
+      namedSeason == null &&
+      candidateSeason == 1;
   final seasonBonus =
-      candidateSeason != null && candidateSeason == requestedSeason ? 32 : 0;
+      !implicitFirst &&
+          candidateSeason != null &&
+          candidateSeason == requestedSeason
+      ? 32
+      : 0;
   return score +
       (candidateType == targetType ? 8 : 0) +
       yearBonus +

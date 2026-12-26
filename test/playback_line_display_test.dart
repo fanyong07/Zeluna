@@ -842,6 +842,7 @@ void main() {
           id: 'different-metadata-id',
           episodeId: 99,
           providerId: 'different-provider',
+          adFallback: true,
           providerName: '不用于展示的探测名',
           title: '不覆盖标题',
           quality: '1080P',
@@ -869,6 +870,7 @@ void main() {
         expect(merged.id, current.id);
         expect(merged.episodeId, current.episodeId);
         expect(merged.providerId, current.providerId);
+        expect(merged.adFallback, isFalse);
         expect(merged.providerName, current.providerName);
         expect(merged.sourceName, current.sourceName);
         expect(merged.sourceInventoryId, current.sourceInventoryId);

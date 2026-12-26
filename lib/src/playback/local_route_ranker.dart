@@ -22,7 +22,7 @@ enum RouteCleanlinessTier { clean, cleanable, adHeavy }
 
 /// Lower risk first. A removable interstitial or site promotion should never
 /// push a player onto a mirror carrying recurring gambling captions.
-enum RouteAdRisk { unknown, promotion, burnedIn, reported }
+enum RouteAdRisk { unknown, promotion, fallbackOnly, burnedIn, reported }
 
 /// Tracks on-device CDN host speed (EMA) and user-reported ad sources, and
 /// races top candidates directly from the user's real network.
@@ -151,6 +151,7 @@ final class LocalRouteRanker {
     'telecomjs',
   ];
 
+  // Keep the same suffixes as the backend's playback._CHINA_DIRECT_CDN_HOSTS.
   static const _domesticDirectCdnHosts = <String>[
     'xiaohongshu.com',
     'xhscdn.com',
@@ -598,21 +599,30 @@ final class LocalRouteRanker {
     return index < 0 ? null : labels[index];
   }
 
-  static Uri? _playlistUpstreamUri(Uri uri) {
+  // Mirrors server/playlist_tokens.py. The limit includes the separator
+  // and signature. Decoding here is only a ranking hint, never authorization.
+  static const _maxPlaylistTokenLength = 4096;
+
+  static String? _playlistToken(Uri uri) {
     final path = uri.path;
-    final lowerPath = path.toLowerCase();
     const prefix = '/api/v3/playlist/';
-    if (!lowerPath.startsWith(prefix)) return null;
+    if (!path.toLowerCase().startsWith(prefix)) return null;
     var token = path.substring(prefix.length);
     final slash = token.indexOf('/');
     if (slash >= 0) token = token.substring(0, slash);
+    // Some providers also use this path for opaque, unsigned aliases.
+    if (!token.startsWith('eyJ') && !token.contains('.')) return null;
+    return token;
+  }
+
+  static Uri? _playlistUpstreamUri(String token) {
+    if (token.length > _maxPlaylistTokenLength) return null;
     final dot = token.indexOf('.');
-    if (dot >= 0) token = token.substring(0, dot);
-    if (token.length < 8 || token.length > 2048 || !token.startsWith('eyJ')) {
+    if (dot <= 0 || dot == token.length - 1 || dot != token.lastIndexOf('.')) {
       return null;
     }
     try {
-      final normalized = base64Url.normalize(token);
+      final normalized = base64Url.normalize(token.substring(0, dot));
       final decoded = jsonDecode(utf8.decode(base64Url.decode(normalized)));
       if (decoded is! Map) return null;
       final raw = (decoded['u'] ?? decoded['url'])?.toString().trim() ?? '';
@@ -669,7 +679,9 @@ final class LocalRouteRanker {
     if (line is MediaLibraryPlaybackLine) return RouteAdRisk.unknown;
     if (line.captionAdRisk) return RouteAdRisk.burnedIn;
     final uri = Uri.tryParse(line.url?.trim() ?? '');
-    if (uri == null || uri.host.isEmpty) return RouteAdRisk.unknown;
+    if (uri == null || uri.host.isEmpty) {
+      return line.adFallback ? RouteAdRisk.fallbackOnly : RouteAdRisk.unknown;
+    }
     if (_captionedRequests.isNotEmpty &&
         _active(_captionedRequests, stableDigest(uri.toString()))) {
       return RouteAdRisk.burnedIn;
@@ -678,9 +690,13 @@ final class LocalRouteRanker {
         _burnedInPlaylistFeeds.contains(line.providerId.trim().toLowerCase())) {
       return RouteAdRisk.burnedIn;
     }
-    final upstream = _playlistUpstreamUri(uri);
+    final token = _playlistToken(uri);
+    final upstream = token == null ? null : _playlistUpstreamUri(token);
     if (knownCaptionHost(uri) || knownCaptionHost(upstream)) {
       return RouteAdRisk.burnedIn;
+    }
+    if (line.adFallback || (token != null && upstream == null)) {
+      return RouteAdRisk.fallbackOnly;
     }
     for (final candidate in <Uri>[uri, ?upstream]) {
       final deliveryLabel = _deliveryLabel(candidate);
@@ -696,6 +712,15 @@ final class LocalRouteRanker {
   }
 
   bool hasAdRisk(PlaybackLine line) => adRisk(line) != RouteAdRisk.unknown;
+
+  /// Keep looking for a regular sibling even when a film or series may
+  /// eventually autoplay this mirror. The player decides final eligibility.
+  bool isLastResort(PlaybackLine line) => switch (adRisk(line)) {
+    RouteAdRisk.fallbackOnly ||
+    RouteAdRisk.burnedIn ||
+    RouteAdRisk.reported => true,
+    RouteAdRisk.unknown || RouteAdRisk.promotion => false,
+  };
 
   /// Anime strictly keeps burned-in gambling/caption mirrors manual-only so
   /// clean anime playback is never polluted. Live-action TV series and movies
@@ -713,6 +738,7 @@ final class LocalRouteRanker {
   bool manualOnly(PlaybackLine line, {bool allowBurnedInFallback = false}) =>
       switch (adRisk(line)) {
         RouteAdRisk.reported => true,
+        RouteAdRisk.fallbackOnly ||
         RouteAdRisk.burnedIn => !allowBurnedInFallback,
         RouteAdRisk.unknown || RouteAdRisk.promotion => false,
       };

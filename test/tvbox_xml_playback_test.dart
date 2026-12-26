@@ -51,6 +51,44 @@ void main() {
     },
   );
 
+  test('XML area separates same-title series before media probes', () async {
+    final probes = <String>[];
+    final client = MockClient((request) async {
+      if (request.url.host == 'cdn.example.com') {
+        if (!request.url.path.endsWith('.m3u8')) return _playableSegment();
+        probes.add(request.url.path);
+        return _playableHls();
+      }
+      return http.Response(
+        r'''<rss><list>
+          <video><name>远星</name><type>电视剧</type><area>美国</area>
+            <dl><dd>第2集$https://cdn.example.com/other.m3u8</dd></dl></video>
+          <video><name>远星</name><type>电视剧</type><area>中国大陆</area>
+            <dl><dd>第2集$https://cdn.example.com/correct.m3u8</dd></dl></video>
+        </list></rss>''',
+        200,
+        headers: {'content-type': 'text/xml; charset=utf-8'},
+      );
+    });
+    final resolver = RulePlaybackResolver(client: client);
+    addTearDown(resolver.clearCaches);
+    await resolver.resolveRule(
+      rule: _xmlApiRule.copyWith(contentType: RuleContentType.series),
+      subject: AnimeSubject.fromJson({
+        ..._subject.toJson(),
+        'source': 'tmdb:tv:7',
+        'title': '远星',
+        'originalTitle': '远星',
+        'region': 'CN',
+        'platform': '电视剧',
+        'categories': [],
+        'tags': [],
+      }),
+      episode: _episode,
+    );
+    expect(probes.toSet(), {'/correct.m3u8'});
+  });
+
   test('TVBox detail lookup falls back from detail to videolist', () async {
     var failedDetailRequests = 0;
     var successfulDetailRequests = 0;

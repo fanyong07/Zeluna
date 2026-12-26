@@ -3310,6 +3310,53 @@ segment-1.ts
     },
   );
 
+  for (final incomplete in [
+    {'slug': 'wrong'},
+    {'name': '  ', 'slug': 'wrong'},
+    {'name': '另一部'},
+    {'name': '另一部', 'slug': null},
+  ]) {
+    test('Animeko keeps search rows aligned after $incomplete', () async {
+      final client = MockClient((request) async {
+        final path = request.url.path;
+        if (path == '/api/videos/search') {
+          return _json(
+            jsonEncode({
+              'data': {
+                'videos': [
+                  {'name': '其他条目', 'slug': 'other'},
+                  incomplete,
+                  {'name': _animeSubject.title, 'slug': 'right'},
+                  {'name': '另一个条目', 'slug': 'following'},
+                ],
+              },
+            }),
+          );
+        }
+        final slug = request.url.pathSegments.last;
+        if (path.startsWith('/video/')) {
+          return _html(
+            '<div class="playlist"><a href="/play/$slug">第1集</a></div>',
+          );
+        }
+        if (path.startsWith('/play/')) {
+          return _html(
+            '<script>var cfg={url: "https://cdn.example.com/$slug.m3u8"};</script>',
+          );
+        }
+        return path.endsWith('.m3u8') ? _playableHls() : _playableSegment();
+      });
+      final resolver = RulePlaybackResolver(client: client);
+      addTearDown(resolver.clearCaches);
+      final lines = await resolver.resolveRule(
+        rule: _animekoJsonRule,
+        subject: _animeSubject,
+        episode: _episode,
+      );
+      expect(lines.single.url, 'https://cdn.example.com/right.m3u8');
+    });
+  }
+
   test(
     'Animeko json-path-indexed applies linkTemplate, bracket keys, inline flag, and encrypt=2 percent-encoded base64',
     () async {
@@ -3768,9 +3815,9 @@ segment-1.ts
     },
   );
 
-  test(
-    'xgcartoon-api derives videoBaseUrl domain in effectiveManifest and normalizes protocol-relative pframe URLs',
-    () async {
+  group(
+    'xgcartoon-api with derived video domain and protocol-relative frame',
+    () {
       final rule = RulePlugin(
         id: 'custom:xgcartoon:auto-manifest',
         name: 'XgCartoonAuto',
@@ -3792,50 +3839,77 @@ segment-1.ts
           'playerHost': 'pframe.example.com',
         },
       );
-      expect(
-        rule.effectiveManifest.pageDomains,
-        contains('video.xgcartoon.example'),
-      );
-
-      final client = MockClient((request) async {
-        if (request.url.path == '/vid-proto/playlist.m3u8') {
-          return _playableHls();
-        }
-        if (request.url.path == '/vid-proto/segment-1.ts') {
-          return _playableSegment();
-        }
-        switch (request.url.path) {
-          case '/search':
-            return _html('''
+      Future<PlaybackLine> resolve(http.Response Function() playlist) async {
+        final client = MockClient((request) async {
+          if (request.url.path == '/vid-proto/playlist.m3u8') {
+            return playlist();
+          }
+          if (request.url.path == '/vid-proto/segment-1.ts') {
+            return _playableSegment();
+          }
+          switch (request.url.path) {
+            case '/search':
+              return _html('''
               <div class="topic-list-box">
                 <a href="/detail/test-anime">
                   <div class="topic-list-item__info"><div class="h3">测试番剧</div></div>
                 </a>
               </div>
             ''');
-          case '/detail/test-anime':
-            return _html('''
+            case '/detail/test-anime':
+              return _html('''
               <div class="detail-right__volumes">
                 <a class="goto-chapter" href="/user/page_direct?chapter_id=ep01">第01话</a>
               </div>
             ''');
-          case '/user/amp/content_pframe_url':
-            return _json(
-              '{"result":true,"data":"//pframe.example.com/player?foo=1&amp;vid=vid-proto"}',
-            );
-        }
-        return http.Response('not found', 404);
+            case '/user/amp/content_pframe_url':
+              return _json(
+                '{"result":true,"data":"//pframe.example.com/player?foo=1&amp;vid=vid-proto"}',
+              );
+          }
+          return http.Response('not found', 404);
+        });
+
+        final resolver = RulePlaybackResolver(client: client);
+        addTearDown(resolver.clearCaches);
+        final lines = await resolver.resolveRule(
+          rule: rule,
+          subject: _animeSubject,
+          episode: _episode,
+        );
+        return lines.single;
+      }
+
+      test('resolves a valid HLS playlist', () async {
+        expect(
+          rule.effectiveManifest.pageDomains,
+          contains('video.xgcartoon.example'),
+        );
+        final line = await resolve(_playableHls);
+        expect(line.available, isTrue);
+        expect(line.url, 'https://cdn.example.com/vid-proto/playlist.m3u8');
       });
 
-      final lines = await RulePlaybackResolver(
-        client: client,
-      ).resolveRule(rule: rule, subject: _animeSubject, episode: _episode);
-      expect(lines, hasLength(1));
-      expect(lines.single.available, isTrue);
-      expect(
-        lines.single.url,
-        'https://cdn.example.com/vid-proto/playlist.m3u8',
-      );
+      for (final (code, category, retry) in [
+        (200, 'invalid_media', false),
+        (403, 'http_403', true),
+        (404, 'http_404', false),
+        (410, 'http_410', false),
+      ]) {
+        test('first probe handles $category without an extra open', () async {
+          final line = await resolve(
+            () => http.Response(
+              '<html><body>Error</body></html>',
+              code,
+              headers: {'content-type': 'text/html'},
+            ),
+          );
+          expect(line.available, isFalse);
+          expect(line.sourceErrorCategory, category);
+          expect(line.requiresClientProbe, retry);
+          expect(line.url, retry ? isNotNull : isNull);
+        });
+      }
     },
   );
 

@@ -1,4 +1,4 @@
-"""Curate reachable, search-and-playback-verified rules into two-group bootstrap v6.
+"""Curate public episode indexes and sampled streams into two-group bootstrap v6.
 
 Anime sources strictly require clean verification (no adult, no ad labels, no
 known gambling/burned-in ad hosts, and <=2 HLS discontinuities) and live in an
@@ -784,6 +784,127 @@ def _check_inline_stream_cleanliness(play_html: str) -> list[str]:
     return sorted(ad_hosts)
 
 
+_JSON_STEP = re.compile(
+    r"""\.([A-Za-z_][A-Za-z_0-9-]*)|\[(?:([0-9]+|\*)|'([^']+)'|"([^"]+)")\]"""
+)
+
+
+def _json_nodes(root: Any, path: str) -> dict[tuple[int, ...], Any]:
+    """Bounded child/index lookup with the original row identity at each wildcard."""
+    if not isinstance(path, str) or not path.startswith("$") or len(path) > 256:
+        return {}
+    nodes = {(): root}
+    pos = 1
+    for _ in range(16):
+        if pos == len(path):
+            break
+        match = _JSON_STEP.match(path, pos)
+        if not match:
+            return {}
+        pos = match.end()
+        field, index, single, double = match.groups()
+        key = field or single or double
+        children = {}
+        for row, node in nodes.items():
+            if key is not None and isinstance(node, dict) and key in node:
+                children[row] = node[key]
+            elif isinstance(node, list) and index == "*":
+                for i, child in enumerate(node[:1000 - len(children)]):
+                    children[(*row, i)] = child
+            elif isinstance(node, list) and index is not None and int(index) < len(node):
+                children[row] = node[int(index)]
+            if len(children) >= 1000:
+                break
+        nodes = children
+    return nodes if pos == len(path) else {}
+
+
+def _scalar(value: Any) -> str:
+    return str(value).strip() if type(value) in (str, int, float) else ""
+
+
+def _json_scalar(root: Any, path: str) -> str:
+    return _scalar(next(iter(_json_nodes(root, path).values()), None))
+
+
+def _matches_sample(title: str, keyword: str) -> bool:
+    variants = ("芙莉莲", "芙莉蓮", "frieren") if keyword == ANIME_SAMPLE_KEYWORD else (keyword,)
+    return any(part.casefold() in title.casefold() for part in variants)
+
+
+def _search_payload(text: str) -> Any:
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(data, dict) and (
+        data.get("success") is False or data.get("error") or
+        (_integer(data.get("code")) or 0) >= 400
+    ):
+        return None
+    return data
+
+
+def _kazumi_api_url(config: Mapping[str, Any], placeholder: str, value: str) -> str:
+    """Match the client's public GET templates, including a separate query map."""
+    request = config.get("request")
+    if (not isinstance(request, Mapping) or request.get("body") is not None
+            or request.get("headers") or _text(request.get("method") or "GET").upper() != "GET"):
+        return ""
+    url = _text(request.get("url")).replace(placeholder, urllib.parse.quote(value, safe=""))
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in {"https", "http"} or not parsed.hostname or parsed.username is not None:
+        return ""
+    if isinstance(request.get("query"), Mapping):
+        query = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+        query.update({k: _text(v).replace(placeholder, value) for k, v in request["query"].items()})
+        url = parsed._replace(query=urllib.parse.urlencode(query)).geturl()
+    return url
+
+
+def _episode_url(base: str, href: str) -> str:
+    if not href.strip() or href.strip().startswith("#"):
+        return ""
+    url = urllib.parse.urljoin(base, href.strip())
+    target = urllib.parse.urlsplit(url)
+    if target.scheme not in {"http", "https"} or not target.hostname or target.username is not None:
+        return ""
+    return url
+
+
+def _kazumi_api_episodes(data: Any, api: Mapping[str, Any], base: str, source: str) -> list[str]:
+    links = []
+    if api.get("format") == "delimited":
+        road_sep = api.get("roadSeparator", "$$$")
+        ep_sep = api.get("episodeSeparator", "#")
+        field_sep = api.get("fieldSeparator", "$")
+        if not all((road_sep, ep_sep, field_sep)):
+            return []
+        roads = _json_scalar(data, api.get("roadEpisodesPath", ""))
+        for road in roads.split(road_sep)[:100]:
+            for episode in road.split(ep_sep)[:2000]:
+                title, _, url = episode.partition(field_sep)
+                if title.strip() and (link := _episode_url(base, url)):
+                    links.append(link)
+    elif api.get("format") == "nested":
+        page = api.get("episodePage")
+        roads = _json_nodes(data, api.get("roadsPath", ""))
+        for road in list(roads.values())[:100]:
+            for item in _json_nodes(road, api.get("episodesPath", "")).values():
+                title = _json_scalar(item, api.get("episodeNamePath", ""))
+                value = _json_scalar(item, api.get("episodeUrlPath", ""))
+                if not title or not value:
+                    continue
+                href = value
+                if isinstance(page, Mapping):
+                    href = _text(page.get("url")).replace(
+                        "@source", urllib.parse.quote(source, safe=""),
+                    ).replace("@episodeUrl", urllib.parse.quote(value, safe=""))
+                if link := _episode_url(base, href):
+                    links.append(link)
+    return links
+
+
 def verify_kazumi_rule_live(candidate: SourceCandidate, timeout: float = 8.0) -> dict[str, Any]:
     """Run real search + XPath/API episode verification against a Kazumi native rule."""
 
@@ -795,36 +916,52 @@ def verify_kazumi_rule_live(candidate: SourceCandidate, timeout: float = 8.0) ->
     }
     kw = ANIME_SAMPLE_KEYWORD
 
-    if kcfg["searchMode"].lower() == "api" and isinstance(kcfg["searchApiConfig"].get("request"), Mapping):
-        req_cfg = kcfg["searchApiConfig"]["request"]
-        req_url = _text(req_cfg.get("url")).replace("@keyword", urllib.parse.quote(kw))
-        method = (_text(req_cfg.get("method")) or "GET").upper()
-        req_headers = {**headers, **{str(k): str(v) for k, v in (req_cfg.get("headers") or {}).items()}}
-        body = req_cfg.get("body")
-        data = None
-        if method == "POST":
-            if isinstance(body, (dict, list)):
-                data = json.dumps(body).replace("@keyword", kw).encode("utf-8")
-            else:
-                data = _text(body).replace("@keyword", kw).encode("utf-8")
+    if kcfg["searchMode"].lower() == "api":
+        api = kcfg["searchApiConfig"]
+        req_url = _kazumi_api_url(api, "@keyword", kw)
+        if not req_url:
+            return {"ok": False, "reason": "unsupported-search-api"}
         try:
-            status, text, ttfb_ms, _ = _http_get_text(req_url, timeout=timeout, headers=req_headers, method=method, data=data)
+            status, text, ttfb_ms, _ = _http_get_text(req_url, timeout=timeout, headers=headers)
             if status < 200 or status >= 400:
                 return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": f"http-{status}"}
-            searchable_text = text
-            try:
-                decoded = json.loads(text)
-                searchable_text = json.dumps(decoded, ensure_ascii=False)
-            except Exception:  # noqa: BLE001
-                pass
-            lowered = searchable_text.lower()
-            if len(text.strip()) < 40 or (
-                "芙莉莲" not in searchable_text
-                and "芙莉蓮" not in searchable_text
-                and "frieren" not in lowered
-            ):
-                return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": "search-api-empty"}
-            return {"ok": True, "status_code": status, "ttfb_ms": ttfb_ms, "note": "search-api-ok"}
+            metrics = {"status_code": status, "ttfb_ms": ttfb_ms}
+            rows = _json_nodes(_search_payload(text), api.get("listPath", "$.data[*]"))
+            source = ""
+            for item in rows.values():
+                title = _json_scalar(item, api.get("namePath", "$.title"))
+                link = _json_scalar(item, api.get("sourcePath", "$.id"))
+                if link and _matches_sample(title, kw):
+                    source = link
+                    break
+            if not source:
+                return {"ok": False, **metrics, "reason": "search-api-empty"}
+            if not all(api.get(key) for key in ("listPath", "namePath", "sourcePath")):
+                # A legacy preview can diagnose a search hit, never certify playback.
+                return {"ok": True, **metrics, "note": "search-only"}
+            if kcfg["chapterMode"].lower() == "api":
+                chapter = kcfg["chapterApiConfig"]
+                detail = _kazumi_api_url(chapter, "@source", source)
+                if not detail:
+                    return {"ok": False, **metrics, "reason": "unsupported-chapter-api"}
+                d_status, body, _, _ = _http_get_text(detail, timeout=timeout, headers=headers)
+                if not 200 <= d_status < 300:
+                    return {"ok": False, **metrics, "reason": f"detail-http-{d_status}"}
+                episodes = _kazumi_api_episodes(_search_payload(body), chapter, candidate.url, source)
+                if not episodes:
+                    return {"ok": False, **metrics, "reason": "episodes-0"}
+                ad_hosts = sorted({canonical_host(link) for link in episodes if is_ad_host(link)})
+                if ad_hosts:
+                    return {"ok": False, **metrics, "reason": "ad-host", "ad_hosts": ad_hosts}
+                return {"ok": True, **metrics, "episodes": len(episodes), "note": "episode-index"}
+            if not kcfg["chapterRoads"] or not kcfg["chapterResult"]:
+                return {"ok": False, **metrics, "reason": "missing-chapter-selectors"}
+            template = _text(api.get("sourceTemplate"))
+            href = template.replace("@source", urllib.parse.quote(source, safe="")) if template else source
+            detail = _same_origin_page(candidate.url, href)
+            if not detail:
+                return {"ok": False, **metrics, "reason": "search-no-link"}
+            return _verify_kazumi_detail(detail, kcfg, headers, timeout, status, ttfb_ms)
         except urllib.error.HTTPError as error:
             return {"ok": False, "status_code": error.code, "reason": f"http-{error.code}"}
         except Exception as error:  # noqa: BLE001
@@ -845,7 +982,7 @@ def verify_kazumi_rule_live(candidate: SourceCandidate, timeout: float = 8.0) ->
     try:
         from lxml import html as lxml_html  # optional runtime verifier
     except ImportError:
-        return probe_url(_origin_url(candidate.url), timeout=timeout)
+        return {"ok": False, "reason": "missing-html-verifier"}
 
     try:
         status, text, ttfb_ms, final_url = _http_get_text(target_url, timeout=timeout, headers=headers, method=method, data=data)
@@ -865,40 +1002,67 @@ def verify_kazumi_rule_live(candidate: SourceCandidate, timeout: float = 8.0) ->
             n0 = l_nodes[0]
             href = n0.get("href", "") if hasattr(n0, "get") else str(n0)
             if href:
-                first_href = urllib.parse.urljoin(final_url, href.strip())
                 t_nodes = item.xpath(kcfg["searchName"]) if kcfg["searchName"] else []
                 title = "".join(n.text_content() if hasattr(n, "text_content") else str(n) for n in t_nodes)
-                if "芙莉莲" in title:
+                if _matches_sample(title, kw):
+                    first_href = urllib.parse.urljoin(final_url, href.strip())
                     break
         if not first_href:
             return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": "search-no-link"}
+
+        return _verify_kazumi_detail(first_href, kcfg, headers, timeout, status, ttfb_ms)
+    except urllib.error.HTTPError as error:
+        return {"ok": False, "status_code": error.code, "reason": f"http-{error.code}"}
+    except Exception as error:  # noqa: BLE001
+        return {"ok": False, "reason": type(error).__name__.lower()}
+
+
+def _same_origin_page(base: str, href: str) -> str:
+    url = _episode_url(base, href)
+    if not url:
+        return ""
+    target = urllib.parse.urlsplit(url)
+    origin = urllib.parse.urlsplit(base)
+    if (target.netloc.lower() != origin.netloc.lower()
+            or (origin.scheme == "https" and target.scheme != "https")):
+        return ""
+    return url
+
+
+def _verify_episode_pages(
+    episodes: list[str], headers: Mapping[str, str], timeout: float, status: int, ttfb_ms: float,
+) -> dict[str, Any]:
+    if not episodes:
+        return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": "episodes-0"}
+    p_status, p_text, _, _ = _http_get_text(episodes[0], timeout=timeout, headers=headers)
+    if not 200 <= p_status < 300 or not p_text.strip():
+        return {"ok": False, "status_code": p_status, "reason": "episode-unavailable"}
+    ad_hosts = _check_inline_stream_cleanliness(p_text)
+    if ad_hosts:
+        return {"ok": False, "status_code": p_status, "ttfb_ms": ttfb_ms, "reason": "ad-host", "ad_hosts": ad_hosts}
+    return {"ok": True, "status_code": status, "ttfb_ms": ttfb_ms, "episodes": len(episodes), "note": "episode-index"}
+
+
+def _verify_kazumi_detail(
+    first_href: str, kcfg: Mapping[str, Any], headers: Mapping[str, str],
+    timeout: float, status: int, ttfb_ms: float,
+) -> dict[str, Any]:
+    try:
+        from lxml import html as lxml_html
 
         d_status, d_text, _, d_final = _http_get_text(first_href, timeout=timeout, headers=headers)
         if d_status < 200 or d_status >= 400:
             return {"ok": False, "status_code": d_status, "ttfb_ms": ttfb_ms, "reason": f"detail-http-{d_status}"}
         ddoc = lxml_html.fromstring(d_text)
         roads = ddoc.xpath(kcfg["chapterRoads"]) if kcfg["chapterRoads"] else []
-        ep_count = 0
-        sample_ep = None
+        episodes = []
         for road in roads:
             eps = road.xpath(kcfg["chapterResult"]) if kcfg["chapterResult"] else []
-            ep_count += len(eps)
-            if eps and not sample_ep:
-                e0 = eps[0]
-                href = e0.get("href", "") if hasattr(e0, "get") else str(e0)
-                if href:
-                    sample_ep = urllib.parse.urljoin(d_final, href.strip())
-        if ep_count <= 0:
-            return {"ok": False, "status_code": d_status, "ttfb_ms": ttfb_ms, "reason": "episodes-0"}
-        if sample_ep:
-            try:
-                _, p_text, _, _ = _http_get_text(sample_ep, timeout=timeout, headers=headers)
-                ad_hosts = _check_inline_stream_cleanliness(p_text)
-                if ad_hosts:
-                    return {"ok": False, "status_code": d_status, "ttfb_ms": ttfb_ms, "reason": "ad-host", "ad_hosts": ad_hosts}
-            except Exception:  # noqa: BLE001
-                pass
-        return {"ok": True, "status_code": status, "ttfb_ms": ttfb_ms, "episodes": ep_count, "note": f"verified-{ep_count}eps"}
+            for item in eps:
+                href = item.get("href", "") if hasattr(item, "get") else str(item)
+                if (episode := _same_origin_page(d_final, href)):
+                    episodes.append(episode)
+        return _verify_episode_pages(episodes, headers, timeout, status, ttfb_ms)
     except urllib.error.HTTPError as error:
         return {"ok": False, "status_code": error.code, "reason": f"http-{error.code}"}
     except Exception as error:  # noqa: BLE001
@@ -921,11 +1085,6 @@ def verify_animeko_rule_live(candidate: SourceCandidate, timeout: float = 8.0) -
         "Referer": candidate.url,
     }
     try:
-        from bs4 import BeautifulSoup  # optional runtime verifier
-    except ImportError:
-        return probe_url(_origin_url(candidate.url), timeout=timeout)
-
-    try:
         status, text, ttfb_ms, final_url = _http_get_text(url, timeout=timeout, headers=headers)
         if status < 200 or status >= 400:
             return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": f"http-{status}"}
@@ -933,31 +1092,49 @@ def verify_animeko_rule_live(candidate: SourceCandidate, timeout: float = 8.0) -
             return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": "captcha-or-cf"}
 
         fmt = (acfg["subjectFormatId"] or "a").lower()
-        if fmt not in {"a", "indexed"}:
-            if kw[:2] in text:
-                return {"ok": True, "status_code": status, "ttfb_ms": ttfb_ms, "note": f"search-{fmt}-ok"}
-            return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": f"search-{fmt}-0-hits"}
-
-        soup = BeautifulSoup(text, "html.parser")
         first_href = None
+        if fmt == "json-path-indexed":
+            cfg = acfg["subjectJsonPathIndexed"]
+            root = _search_payload(text)
+            names = _json_nodes(root, cfg.get("selectNames", ""))
+            links = _json_nodes(root, cfg.get("selectLinks", ""))
+            template = _text(cfg.get("linkTemplate"))
+            base = acfg["rawBaseUrl"] or candidate.url
+            for row, name in names.items():
+                value = _scalar(links.get(row))
+                if value and _matches_sample(_scalar(name), kw):
+                    href = template.replace("{value}", value) if template else value
+                    first_href = _same_origin_page(base, href)
+                    if first_href:
+                        break
+            if not first_href:
+                return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": "search-json-path-indexed-0-hits"}
+        elif fmt not in {"a", "indexed"}:
+            return {"ok": False, "reason": "unsupported-search-format"}
+
+        try:
+            from bs4 import BeautifulSoup
+        except ImportError:
+            return {"ok": False, "reason": "missing-html-verifier"}
+        if fmt in {"a", "indexed"}:
+            soup = BeautifulSoup(text, "html.parser")
         if fmt == "a":
             sel = _text(acfg["subjectA"].get("selectLists"))
             nodes = soup.select(sel) if sel else []
             for node in nodes[:6]:
                 href = node.get("href") or (node.find("a").get("href") if node.find("a") else None)
-                if href:
+                title = node.get("title") or node.get("alt") or node.get_text(" ", strip=True)
+                if href and _matches_sample(str(title), kw):
                     first_href = urllib.parse.urljoin(final_url, str(href))
-                    if kw[:2] in node.get_text(" ", strip=True):
-                        break
-        else:
+                    break
+        elif fmt == "indexed":
             names = soup.select(_text(acfg["subjectIndexed"].get("selectNames"))) if acfg["subjectIndexed"].get("selectNames") else []
             links = soup.select(_text(acfg["subjectIndexed"].get("selectLinks"))) if acfg["subjectIndexed"].get("selectLinks") else []
             for n_el, l_el in list(zip(names, links))[:6]:
                 href = l_el.get("href")
-                if href:
+                if href and _matches_sample(n_el.get_text(" ", strip=True), kw):
                     first_href = urllib.parse.urljoin(final_url, str(href))
-                    if kw[:2] in n_el.get_text(" ", strip=True):
-                        break
+                    break
         if not first_href:
             return {"ok": False, "status_code": status, "ttfb_ms": ttfb_ms, "reason": "search-0-hits"}
 
@@ -972,22 +1149,15 @@ def verify_animeko_rule_live(candidate: SourceCandidate, timeout: float = 8.0) -
             ep_links = dsoup.select(sel) if sel else []
         else:
             list_sel = _text(acfg["channelFlattened"].get("selectEpisodeLists"))
-            ep_sel = _text(acfg["channelFlattened"].get("selectEpisodesFromList")) or "a"
+            ep_sel = _text(acfg["channelFlattened"].get("selectEpisodeLinksFromList")
+                           or acfg["channelFlattened"].get("selectEpisodesFromList")) or "a"
             for box in (dsoup.select(list_sel) if list_sel else []):
                 ep_links.extend(box.select(ep_sel))
-        if not ep_links:
-            return {"ok": False, "status_code": d_status, "ttfb_ms": ttfb_ms, "reason": "episodes-0"}
-
-        sample_ep = next((urllib.parse.urljoin(d_final, str(el.get("href"))) for el in ep_links if el.get("href")), None)
-        if sample_ep:
-            try:
-                _, p_text, _, _ = _http_get_text(sample_ep, timeout=timeout, headers=headers)
-                ad_hosts = _check_inline_stream_cleanliness(p_text)
-                if ad_hosts:
-                    return {"ok": False, "status_code": d_status, "ttfb_ms": ttfb_ms, "reason": "ad-host", "ad_hosts": ad_hosts}
-            except Exception:  # noqa: BLE001
-                pass
-        return {"ok": True, "status_code": status, "ttfb_ms": ttfb_ms, "episodes": len(ep_links), "note": f"verified-{len(ep_links)}eps"}
+        episodes = [
+            url for el in ep_links
+            if (url := _same_origin_page(d_final, _text(el.get("href"))))
+        ]
+        return _verify_episode_pages(episodes, headers, timeout, status, ttfb_ms)
     except urllib.error.HTTPError as error:
         return {"ok": False, "status_code": error.code, "reason": f"http-{error.code}"}
     except Exception as error:  # noqa: BLE001
@@ -1044,10 +1214,15 @@ def _probe_single_candidate(
     )
     if has_ad_label(candidate.name) and not can_use_video_fallback:
         return {"ok": False, "reason": "ad-labeled"}
-    if verify_search and candidate.engine == "native" and candidate.source == "kazumi":
-        return verify_kazumi_rule_live(candidate, timeout=timeout)
-    if verify_search and candidate.engine == "animeko-web-selector":
-        return verify_animeko_rule_live(candidate, timeout=timeout)
+    if verify_search and (
+        (candidate.engine == "native" and candidate.source == "kazumi")
+        or candidate.engine == "animeko-web-selector"
+    ):
+        verify = verify_kazumi_rule_live if candidate.engine == "native" else verify_animeko_rule_live
+        result = verify(candidate, timeout=timeout)
+        if result.get("ok") and not result.get("episodes"):
+            return {**result, "ok": False, "reason": "episodes-unverified"}
+        return result
     target = _origin_url(candidate.url) if candidate.engine in {"native", "animeko-web-selector"} else candidate.url
     result = probe_url(target, timeout=timeout)
     if not result.get("ok"):
@@ -1131,16 +1306,7 @@ def curate_sources(
     """
 
     coerced = _coerce_candidates(records)
-    winners_by_key: dict[tuple[str, str, str], SourceCandidate] = {}
-    for candidate in coerced:
-        if is_adult_source(candidate.name, candidate.url, candidate.tags, candidate.raw):
-            continue
-        if not candidate.host:
-            continue
-        existing = winners_by_key.get(candidate.key)
-        if existing is None or _sort_latency(candidate) < _sort_latency(existing):
-            winners_by_key[candidate.key] = candidate
-    winner_ids = {id(item) for item in winners_by_key.values()}
+    winner_ids = {id(item) for item in dedupe_sources(c for c in coerced if not c.reject_reason)}
 
     accepted: list[SourceCandidate] = []
     rejected: list[dict[str, Any]] = []
@@ -1152,11 +1318,11 @@ def curate_sources(
         if is_adult_source(candidate.name, candidate.url, candidate.tags, candidate.raw):
             rejected.append({"name": candidate.name, "url": candidate.url, "reason": "adult-source"})
             continue
-        if id(candidate) not in winner_ids:
-            rejected.append({"name": candidate.name, "url": candidate.url, "reason": "duplicate"})
-            continue
         if candidate.reject_reason:
             rejected.append({"name": candidate.name, "url": candidate.url, "reason": candidate.reject_reason})
+            continue
+        if id(candidate) not in winner_ids:
+            rejected.append({"name": candidate.name, "url": candidate.url, "reason": "duplicate"})
             continue
         if candidate.status_code is not None and candidate.status_code in {
             401, 403, 404, 408, 429, 444, 456, 500, 502, 503, 504, 520, 523,
@@ -1301,11 +1467,17 @@ def candidate_to_rule(candidate: SourceCandidate, index: int) -> dict[str, Any]:
         raise ValueError("ad_fallback rules are strictly restricted to movie/series")
     latency = candidate.ttfb_ms if candidate.ttfb_ms is not None else 1000.0
     priority = max(1, min(9999, int(round(latency))))
-    tags = (
-        sorted(set([*candidate.tags, "curated", "video-fallback", "ad-risk"]))
-        if candidate.ad_fallback
-        else sorted(set([*candidate.tags, "curated", "clean"]))
-    )
+    tags = set(candidate.tags) - {"clean"}
+    tags.add("curated")
+    if candidate.ad_fallback:
+        tags.update(("video-fallback", "ad-risk"))
+        note = "Video fallback source (may carry ads)"
+    elif candidate.engine in {"native", "animeko-web-selector"}:
+        tags.add("episode-index" if candidate.verified_episodes else "unverified")
+        note = "Episode index only, media unverified" if candidate.verified_episodes else "Unverified rule"
+    else:
+        tags.add("clean")
+        note = "Curated source"
     rule: dict[str, Any] = {
         "id": _candidate_id(candidate),
         "name": candidate.name,
@@ -1315,7 +1487,7 @@ def candidate_to_rule(candidate: SourceCandidate, index: int) -> dict[str, Any]:
         "engine": candidate.engine or "tvbox-json-api",
         "updatedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "qualityScore": max(1, min(100, 100 - min(90, int(latency / 100)))),
-        "tags": tags,
+        "tags": sorted(tags),
         "baseUrl": candidate.url,
         "searchUrl": candidate.search_url or candidate.url,
         "searchable": True,
@@ -1325,11 +1497,7 @@ def candidate_to_rule(candidate: SourceCandidate, index: int) -> dict[str, Any]:
         "managedInternal": True,
         "groupId": "video-fallback" if candidate.ad_fallback else "clean-curated",
         "priority": priority,
-        "note": (
-            f"Verified video fallback source (may carry ads), measured TTFB {round(latency)}ms"
-            if candidate.ad_fallback
-            else f"Curated clean source, measured TTFB {round(latency)}ms"
-        ),
+        "note": f"{note}, measured TTFB {round(latency)}ms" if candidate.ttfb_ms is not None else note,
         "rawConfig": {
             "curation": {
                 "ttfbMs": candidate.ttfb_ms,
@@ -1415,7 +1583,7 @@ def render_report(result: Mapping[str, Any], *, upstreams: Mapping[str, str] | N
         "",
         f"Generated at {datetime.now(timezone.utc).isoformat()}",
         "",
-        f"Summary: **{len(accepted)} real-verified accepted**, **{len(rejected)} rejected**.",
+        f"**{len(accepted)} accepted**, **{len(rejected)} rejected**.",
         "",
         "## Accepted sources",
         "",
@@ -1427,7 +1595,7 @@ def render_report(result: Mapping[str, Any], *, upstreams: Mapping[str, str] | N
         if candidate.speed_kbps is not None:
             proof = f"HLS disc={candidate.discontinuity_count} · {candidate.speed_kbps} KB/s"
         elif candidate.verified_episodes is not None:
-            proof = f"{candidate.verified_episodes} eps verified"
+            proof = f"{candidate.verified_episodes} episode links, media unverified"
         else:
             proof = candidate.verification_note or "-"
         lines.append(
@@ -1553,7 +1721,7 @@ def run(
     if skip_probe is None:
         skip_probe = fixture is not None
     if not skip_probe:
-        to_probe = [item for item in dedupe_sources(records) if not item.reject_reason]
+        to_probe = dedupe_sources(item for item in records if not item.reject_reason)
         probed = probe_candidates(
             to_probe,
             timeout=timeout,
@@ -1561,22 +1729,12 @@ def run(
             verify_search=True,
             allow_video_ad_fallback=allow_video_ad_fallback,
         )
-        metrics = {candidate.key: candidate for candidate in probed}
+        # Probes update the selected objects in place. A shared site is not
+        # evidence for a different endpoint or parser on that site.
+        probed_ids = {id(item) for item in probed}
         for candidate in records:
-            if candidate.reject_reason:
-                continue
-            measured = metrics.get(candidate.key)
-            if measured is None:
-                continue
-            candidate.status_code = measured.status_code
-            candidate.ttfb_ms = measured.ttfb_ms
-            candidate.hls_url = measured.hls_url
-            candidate.hls_text = measured.hls_text
-            candidate.ad_hosts_detected = list(measured.ad_hosts_detected)
-            candidate.verified_episodes = measured.verified_episodes
-            candidate.speed_kbps = measured.speed_kbps
-            candidate.verification_note = measured.verification_note
-            candidate.reject_reason = measured.reject_reason
+            if not candidate.reject_reason and id(candidate) not in probed_ids:
+                candidate.reject_reason = "duplicate"
     result = curate_sources(
         records,
         allow_video_ad_fallback=allow_video_ad_fallback,

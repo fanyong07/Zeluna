@@ -72,7 +72,7 @@ Future<List<PlaybackLine>> _collectPlaybackCandidates(
   // The startup lookup only needs one usable route. Waiting for every road in
   // the same rule made one slow play page hold back faster siblings and often
   // pushed the whole rule beyond the outer quick-lookup budget. Start at most
-  // three roads at once and stop once an automatic choice is available.
+  // three roads at once and stop once a preferred choice is available.
   const concurrency = 3;
   const preferredCandidateGrace = Duration(milliseconds: 1100);
   final completer = Completer<List<PlaybackLine>>();
@@ -80,18 +80,36 @@ Future<List<PlaybackLine>> _collectPlaybackCandidates(
   PlaybackLine? fallbackAvailable;
   int? fallbackRank;
   Timer? preferenceTimer;
-  var triedExtraBatch = false;
+  Timer? extraBatchTimer;
+  int? extraBatchEnd;
   var nextIndex = 0;
   var active = 0;
   var completed = 0;
 
-  void completeWith(PlaybackLine line) {
+  void finish(PlaybackLine? line) {
     if (completer.isCompleted) return;
     preferenceTimer?.cancel();
-    completer.complete(<PlaybackLine>[line]);
+    extraBatchTimer?.cancel();
+    completer.complete(<PlaybackLine>[?line]);
   }
 
+  final token = _activeRulePlaybackResolveContext?.cancellationToken;
+  bool hasNext() =>
+      nextIndex < requests.length &&
+      (extraBatchEnd == null || nextIndex < extraBatchEnd!);
+
   late void Function() dispatch;
+
+  void tryExtraBatch() {
+    final fallback = fallbackAvailable;
+    if (completer.isCompleted ||
+        fallback == null ||
+        !LocalRouteRanker.instance.isLastResort(fallback)) {
+      return;
+    }
+    extraBatchEnd ??= nextIndex + concurrency;
+    dispatch();
+  }
 
   Future<void> run(Future<PlaybackLine?> Function() start) async {
     try {
@@ -105,7 +123,7 @@ Future<List<PlaybackLine>> _collectPlaybackCandidates(
             LocalRouteRanker.instance.autoplayPenalty(line) * 2 +
             (preferred ? 0 : 1);
         if (rank == 0) {
-          completeWith(line);
+          finish(line);
         } else {
           if (fallbackRank == null || rank < fallbackRank!) {
             fallbackRank = rank;
@@ -118,22 +136,15 @@ Future<List<PlaybackLine>> _collectPlaybackCandidates(
               RulePlaybackResolver.quickRuleTimeout -
               const Duration(milliseconds: 100) -
               elapsed;
-          final allowBurnedInFallback =
-              _activeRulePlaybackResolveContext?.allowBurnedInFallback ?? false;
-          final allowance =
-              LocalRouteRanker.instance.manualOnly(
-                line,
-                allowBurnedInFallback: allowBurnedInFallback,
-              )
+          final allowance = LocalRouteRanker.instance.isLastResort(line)
               ? LocalRouteRanker.alternativeWait
               : preferredCandidateGrace;
           final grace = remaining < allowance ? remaining : allowance;
           if (grace <= Duration.zero) {
-            completeWith(fallbackAvailable!);
+            finish(fallbackAvailable);
           } else {
             preferenceTimer ??= Timer(grace, () {
-              final fallback = fallbackAvailable;
-              if (fallback != null) completeWith(fallback);
+              finish(fallbackAvailable);
             });
           }
         }
@@ -147,37 +158,24 @@ Future<List<PlaybackLine>> _collectPlaybackCandidates(
       completed++;
       if (!completer.isCompleted) {
         final fallback = fallbackAvailable;
-        if (_activeRulePlaybackResolveContext?.cancellationToken?.isCancelled ==
-            true) {
-          preferenceTimer?.cancel();
-          completer.complete(const []);
-        } else if (fallback != null) {
-          // A manual-only mirror is not a usable autoplay fallback. If all
-          // in-flight peers have finished, try one more bounded batch under
-          // the original deadline. Never extend it or drop the manual row.
-          if (active == 0) {
-            final allowBurnedInFallback =
-                _activeRulePlaybackResolveContext?.allowBurnedInFallback ??
-                false;
-            if (!triedExtraBatch &&
-                nextIndex < requests.length &&
-                LocalRouteRanker.instance.manualOnly(
-                  fallback,
-                  allowBurnedInFallback: allowBurnedInFallback,
-                )) {
-              triedExtraBatch = true;
-              dispatch();
+        if (fallback != null) {
+          // Don't let a stalled peer consume the entire fallback window.
+          // Give fast siblings a head start, then use free slots for at most
+          // one extra batch under the original deadline and concurrency cap.
+          if (hasNext() && LocalRouteRanker.instance.isLastResort(fallback)) {
+            if (active == 0 || extraBatchEnd != null) {
+              tryExtraBatch();
             } else {
-              completeWith(fallback);
+              extraBatchTimer ??= Timer(
+                const Duration(milliseconds: 300),
+                tryExtraBatch,
+              );
             }
+          } else if (active == 0) {
+            finish(fallback);
           }
         } else if (completed == requests.length) {
-          final unavailable = firstUnavailable;
-          completer.complete(
-            unavailable == null
-                ? const <PlaybackLine>[]
-                : <PlaybackLine>[unavailable],
-          );
+          finish(firstUnavailable);
         } else {
           dispatch();
         }
@@ -186,17 +184,20 @@ Future<List<PlaybackLine>> _collectPlaybackCandidates(
   }
 
   dispatch = () {
-    while (!completer.isCompleted &&
-        active < concurrency &&
-        nextIndex < requests.length) {
+    while (!completer.isCompleted && active < concurrency && hasNext()) {
       final start = requests[nextIndex++];
       active++;
       unawaited(run(start));
     }
   };
 
-  dispatch();
-  return completer.future;
+  final unlink = token?.register(() => finish(null));
+  try {
+    dispatch();
+    return await completer.future;
+  } finally {
+    unlink?.call();
+  }
 }
 
 bool _isHlsPlaybackLine(PlaybackLine line) =>
@@ -318,7 +319,7 @@ int? _catalogYear(Object? value) => int.tryParse(
 final _movieEditionSuffix = RegExp(
   r'[\[【（(]?(?:国(?:语|配)?|粤(?:语)?|普通话|原声|原音|英语|日语|韩语|双语|中英双字|中文字幕|中字|修复|重映|加长|导演剪辑|高清|4k|1080p)(?:版)?[\]】）)]?$',
 );
-final _movieYearSuffix = RegExp(r'[\[【（(]?((?:19|20)\d{2})[\]】）)]?$');
+final _titleYearSuffix = RegExp(r'[\[【（(]?((?:19|20)\d{2})[\]】）)]?$');
 
 bool _matchesFilmTitle(String title, AnimeSubject subject, int? year) {
   final names = {
@@ -328,7 +329,7 @@ bool _matchesFilmTitle(String title, AnimeSubject subject, int? year) {
   var key = _normalizeTitle(title);
   if (names.contains(key)) return true;
   for (var i = 0; i < 2; i++) {
-    final date = _movieYearSuffix.firstMatch(key);
+    final date = _titleYearSuffix.firstMatch(key);
     if (date != null) {
       if (year == null || int.tryParse(date[1]!) != year) return false;
       key = key.substring(0, date.start);

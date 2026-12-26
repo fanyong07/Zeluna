@@ -2,7 +2,6 @@ import 'dart:async';
 
 import '../../data/playback_source_repository.dart';
 import '../../domain/anime_models.dart';
-import '../../playback/local_route_ranker.dart';
 import '../../rules/rule_playback_resolver.dart';
 import '../playback_line_display.dart';
 import 'playback_route_selector.dart';
@@ -165,9 +164,6 @@ final class PlaybackLineRepository {
         discovered,
         parent: token,
         verify: _verifyLine,
-        allowBurnedInFallback: LocalRouteRanker.allowsBurnedInFallbackFor(
-          subject,
-        ),
       );
       if (!_isCurrentLookup(serial, episodeId, token)) return null;
       final published = hasActivePlayableLine && preserveLoadedLine != null

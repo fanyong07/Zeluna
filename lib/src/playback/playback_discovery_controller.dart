@@ -128,6 +128,7 @@ PlaybackLine _failedPlaybackProbe(
   clientVerified: false,
   startupProfile: line.startupProfile,
   captionAdRisk: line.captionAdRisk,
+  adFallback: line.adFallback,
   vodSeconds: line.vodSeconds,
   cacheState: line.cacheState,
   sourceErrorCategory: timedOut ? 'probe_timeout' : 'probe_error',
@@ -319,6 +320,9 @@ final class PlaybackDiscoveryController {
   // In-flight only (not another cache): detail warmup and the Play action
   // share discovery/probes, while each caller retains independent cancellation.
   final Map<String, _PlaybackLookupOperation> _quickLookups = {};
+  // One handoff from the player's quick request to its own immediate expansion.
+  // Never turn an empty result into a shared or persistent negative cache.
+  final _emptyQuickAttempt = Expando<({String episode, DateTime until})>();
   final Map<String, Future<void>> _prefetches = <String, Future<void>>{};
   final Map<String, RulePlaybackCancellationToken> _prefetchTokens =
       <String, RulePlaybackCancellationToken>{};
@@ -576,12 +580,32 @@ final class PlaybackDiscoveryController {
             if (identical(_quickLookups[key], owned)) _quickLookups.remove(key);
           });
     }
-    return _subscribeToLookup(
+    final result = await _subscribeToLookup(
       key,
       operation,
       lookups: _quickLookups,
       cancellationToken: cancellationToken,
     );
+    if (cancellationToken != null &&
+        !cancellationToken.isCancelled &&
+        _isCurrent(scope)) {
+      // The server can return a row for every registered provider even
+      // when none supplied a URL or a chapter that the device can resolve.
+      final noCandidates = result.every(
+        (line) =>
+            !line.available &&
+            !line.requiresClientProbe &&
+            line.clientResolver == null &&
+            (line.url?.trim().isEmpty ?? true),
+      );
+      _emptyQuickAttempt[cancellationToken] = noCandidates
+          ? (
+              episode: _episodePrefetchKey(scope, subject, episode),
+              until: _now().add(const Duration(seconds: 2)),
+            )
+          : null;
+    }
+    return result;
   }
 
   /// Offline jobs persist routes. Only search the public/rule inventory here.
@@ -611,8 +635,7 @@ final class PlaybackDiscoveryController {
     final minExpiry = _now().add(const Duration(seconds: 15));
     final ready = ranked.where(
       (line) =>
-          _isVerifiedLookupLine(line, minExpiry) &&
-          (line.clientVerified || line.cacheState != 'stale'),
+          _isVerifiedLookupLine(line, minExpiry) && !_needsDeviceCheck(line),
     );
     final preferred = ready.where(
       (line) =>
@@ -738,20 +761,30 @@ final class PlaybackDiscoveryController {
     final pending =
         <String, Future<({String kind, List<PlaybackLine> lines})>>{};
 
-    final allowBurnedInFallback = LocalRouteRanker.allowsBurnedInFallbackFor(
-      subject,
-    );
+    // A stale server URL can still be marked available. Keep it in the
+    // inventory, but don't let it stop a parallel search for a usable route.
+    bool hasReadyRoute(
+      List<PlaybackLine> lines,
+      bool Function(PlaybackLine) exclude,
+    ) {
+      final threshold = _now().add(const Duration(seconds: 15));
+      return lines.any(
+        (line) =>
+            line.available &&
+            (line.url?.trim().isNotEmpty ?? false) &&
+            !_needsDeviceCheck(line) &&
+            (line.expiresAt == null || line.expiresAt!.isAfter(threshold)) &&
+            !exclude(line),
+      );
+    }
+
+    bool hasOrdinaryRoute(List<PlaybackLine> lines) =>
+        hasReadyRoute(lines, ranker.hasAdRisk);
+
     void allowAlternative(List<PlaybackLine> lines) {
       if (expandAll ||
           pending.isEmpty ||
-          !hasPlayableLine(
-            lines.where(
-              (line) => !ranker.manualOnly(
-                line,
-                allowBurnedInFallback: allowBurnedInFallback,
-              ),
-            ),
-          )) {
+          !hasReadyRoute(lines, ranker.isLastResort)) {
         return;
       }
       pending.putIfAbsent(
@@ -771,15 +804,11 @@ final class PlaybackDiscoveryController {
           alternativeSettleStarted ||
           !alternativeSettleEligible ||
           pending.isEmpty ||
-          !hasPlayableLine(lines)) {
+          !hasOrdinaryRoute(lines)) {
         return;
       }
-      final playableCount = lines
-          .where(
-            (line) => line.available && (line.url?.trim().isNotEmpty ?? false),
-          )
-          .length;
-      if (playableCount < 2 && !pending.containsKey('probe')) return;
+      // A single ready route can arrive after the backend head start. Do not
+      // wait for an unrelated provider's entire timeout in that case.
       alternativeSettleStarted = true;
       pending.putIfAbsent(
         'alternative-settle',
@@ -813,11 +842,7 @@ final class PlaybackDiscoveryController {
       if (backendLines.isEmpty || pending.containsKey('probe')) return;
       final threshold = _now().add(const Duration(seconds: 15));
       final hasCandidate = backendLines.any(
-        (line) =>
-            line.requiresClientProbe &&
-            ((line.url?.trim().isNotEmpty ?? false) ||
-                line.clientResolver != null) &&
-            (line.expiresAt == null || line.expiresAt!.isAfter(threshold)),
+        (line) => _canProbeAtStartup(line, threshold),
       );
       if (!hasCandidate) return;
       pending['probe'] = tagged(
@@ -826,7 +851,6 @@ final class PlaybackDiscoveryController {
           scope,
           backendLines,
           cancellationToken: lookupWorkToken,
-          allowBurnedInFallback: allowBurnedInFallback,
         ).onError((_, _) => const <PlaybackLine>[]),
       );
     }
@@ -857,7 +881,7 @@ final class PlaybackDiscoveryController {
         alternativeSettleEligible = true;
         startBackendCandidateProbe();
         if (!expandAll &&
-            hasPlayableLine(merged) &&
+            hasOrdinaryRoute(merged) &&
             !pending.containsKey('probe')) {
           // Keep the original low-latency path for a single already usable
           // server route. The settle window is only needed when device-side
@@ -908,6 +932,18 @@ final class PlaybackDiscoveryController {
         }
         final merged = currentLines();
         if (!expandAll && hasPlayableLine(merged)) {
+          // Several ad mirrors are still only a fallback. Wait for genuine
+          // independent work, never for a timer after all sources finished.
+          if (!hasOrdinaryRoute(merged)) {
+            final searching = pending.keys.any(
+              (key) => key == 'backend' || key == 'probe' || key == 'rules',
+            );
+            if (!searching || event.kind == 'ad-grace') {
+              return finish(ranker.fallbacksLast(merged));
+            }
+            allowAlternative(merged);
+            continue;
+          }
           final routeCount = merged
               .where(
                 (line) =>
@@ -1112,11 +1148,7 @@ final class PlaybackDiscoveryController {
       if (backendLines.isEmpty || pending.containsKey('probe')) return;
       final threshold = _now().add(const Duration(seconds: 15));
       final hasCandidate = backendLines.any(
-        (line) =>
-            line.requiresClientProbe &&
-            ((line.url?.trim().isNotEmpty ?? false) ||
-                line.clientResolver != null) &&
-            (line.expiresAt == null || line.expiresAt!.isAfter(threshold)),
+        (line) => _canProbeAtStartup(line, threshold),
       );
       if (!hasCandidate) return;
       pending['probe'] = tagged(
@@ -1127,9 +1159,6 @@ final class PlaybackDiscoveryController {
           // The two-line limit applies only to verified warmup results.
           // A remembered provider must not hide later usable candidates.
           cancellationToken: workToken,
-          allowBurnedInFallback: LocalRouteRanker.allowsBurnedInFallbackFor(
-            subject,
-          ),
         ).onError((_, _) => const <PlaybackLine>[]),
       );
     }
@@ -1142,11 +1171,9 @@ final class PlaybackDiscoveryController {
           lines.isEmpty) {
         return;
       }
-      final playable = lines.where(
-        (line) => line.available && (line.url?.trim().isNotEmpty ?? false),
-      );
-      if (!playable.any((_) => true)) return;
-      if (playable.length < 2 && !pending.containsKey('probe')) return;
+      // currentVerifiedLines already enforces readiness. Only give peers
+      // extra time when an ordinary alternative could start on its own.
+      if (lines.every(LocalRouteRanker.instance.avoidForAutoplay)) return;
       alternativeSettleStarted = true;
       pending.putIfAbsent(
         'alternative-settle',
@@ -1162,13 +1189,20 @@ final class PlaybackDiscoveryController {
 
     List<PlaybackLine> currentVerifiedLines() {
       final minExpiry = _now().add(const Duration(seconds: 15));
-      final merged = mergePlaybackLines(<PlaybackLine>[
-        ...preferredRuleLines,
-        ...fallbackRuleLines,
-        ...genericRuleLines,
-        ...probedBackendLines,
-        ...backendLines,
-      ]).where((line) => _isVerifiedLookupLine(line, minExpiry)).toList();
+      final merged =
+          mergePlaybackLines(<PlaybackLine>[
+                ...preferredRuleLines,
+                ...fallbackRuleLines,
+                ...genericRuleLines,
+                ...probedBackendLines,
+                ...backendLines,
+              ])
+              .where(
+                (line) =>
+                    !_needsDeviceCheck(line) &&
+                    _isVerifiedLookupLine(line, minExpiry),
+              )
+              .toList();
       if (lookupIntent == PlaybackLookupIntent.warmup || !hasPreferredSignal) {
         return _warmupShortlist(merged, preferredProviderId);
       }
@@ -1272,14 +1306,7 @@ final class PlaybackDiscoveryController {
           if (pending.keys.every((key) => key == 'ad-grace')) {
             return finish(lines);
           }
-          if (lines.every(
-            (line) => LocalRouteRanker.instance.manualOnly(
-              line,
-              allowBurnedInFallback: LocalRouteRanker.allowsBurnedInFallbackFor(
-                subject,
-              ),
-            ),
-          )) {
+          if (lines.every(LocalRouteRanker.instance.isLastResort)) {
             continue;
           }
           pending.putIfAbsent(
@@ -1347,6 +1374,16 @@ final class PlaybackDiscoveryController {
         ranked.where((line) => !identical(line, primary)).firstOrNull;
     return List<PlaybackLine>.unmodifiable([primary, ?second]);
   }
+
+  static bool _needsDeviceCheck(PlaybackLine line) =>
+      !line.clientVerified &&
+      (line.requiresClientProbe || line.cacheState == 'stale');
+
+  static bool _canProbeAtStartup(PlaybackLine line, DateTime minExpiry) =>
+      _needsDeviceCheck(line) &&
+      (line.requiresClientProbe || (line.available && line.serverVerified)) &&
+      ((line.url?.trim().isNotEmpty ?? false) || line.clientResolver != null) &&
+      (line.expiresAt == null || line.expiresAt!.isAfter(minExpiry));
 
   static bool _isVerifiedLookupLine(PlaybackLine line, DateTime minExpiry) {
     if (!line.available || (!line.serverVerified && !line.clientVerified)) {
@@ -1458,8 +1495,7 @@ final class PlaybackDiscoveryController {
         !line.isLive &&
         !playbackRepeatsMediaRequest(currentLine, line) &&
         _isVerifiedLookupLine(line, _now().add(const Duration(seconds: 15))) &&
-        (line.clientVerified ||
-            (!line.requiresClientProbe && line.cacheState != 'stale')) &&
+        !_needsDeviceCheck(line) &&
         !ranker.avoidForAutoplay(line);
     try {
       final server = _singleBackendBackup(
@@ -1543,8 +1579,7 @@ final class PlaybackDiscoveryController {
     bool ready(PlaybackLine line) =>
         isOther(line) &&
         _isVerifiedLookupLine(line, _now().add(const Duration(seconds: 15))) &&
-        (line.clientVerified ||
-            (!line.requiresClientProbe && line.cacheState != 'stale'));
+        !_needsDeviceCheck(line);
 
     // The first partial response can still contain just the current route and
     // failed quick candidates. Collect at most one more snapshot, sharing the
@@ -1611,24 +1646,20 @@ final class PlaybackDiscoveryController {
   }) async* {
     final scope = _scope();
     final token = cancellationToken ?? RulePlaybackCancellationToken();
-    final backendLines = await _backendLinesForEpisode(
-      scope,
-      subject,
-      episode,
-      cancellationToken: token,
-    );
     if (!_isCurrent(scope) || token.isCancelled) return;
-    var baseLines = mergePlaybackLines(backendLines);
-    yield PlaybackLineLookupUpdate(
-      lines: baseLines,
-      completedRules: 0,
-      totalRules: 1,
-      phase: PlaybackLineLookupPhase.discovery,
-    );
-    // Full backend discovery and installed rules are independent producers.
-    // A slow source must not prevent already-found rule routes from appearing.
-    Stream<PlaybackLineLookupUpdate> backendUpdates() async* {
-      var checked = baseLines;
+    final previous = _emptyQuickAttempt[token];
+    _emptyQuickAttempt[token] = null;
+    final skipQuick =
+        previous != null &&
+        previous.episode == _episodePrefetchKey(scope, subject, episode) &&
+        previous.until.isAfter(_now());
+    // Never serialize a full scan, private media or local rules behind a
+    // second network round trip. Each producer can publish independently.
+    final backendToken = RulePlaybackCancellationToken();
+    Stream<PlaybackLineLookupUpdate> backendUpdates(
+      RulePlaybackCancellationToken token,
+    ) async* {
+      var checked = const <PlaybackLine>[];
       final scheduled = <Object, PlaybackLine>{};
       var scheduledHttpProbes = 0;
       var scheduledWebViewResolves = 0;
@@ -1762,11 +1793,22 @@ final class PlaybackDiscoveryController {
         }
       }
 
-      // Quick candidates can be checked immediately; neither a slow full scan
-      // nor a slow quick probe may hold the other producer's usable routes.
+      Stream<(List<PlaybackLine>?, PlaybackLine?)> quickEvents() async* {
+        if (skipQuick) return;
+        final quick = await _backendLinesForEpisode(
+          scope,
+          subject,
+          episode,
+          cancellationToken: token,
+        );
+        if (!_isCurrent(scope) || token.isCancelled) return;
+        yield (mergePlaybackLines(quick), null);
+      }
+
+      const quickIndex = 0;
       const expandedIndex = 1;
       final iterators = [
-        StreamIterator(probes(baseLines)),
+        StreamIterator(quickEvents()),
         StreamIterator(expandedEvents()),
         if (_mediaLibrary != null && _usesBackendPlayback(subject))
           StreamIterator(privateLibraryEvents()),
@@ -1783,8 +1825,17 @@ final class PlaybackDiscoveryController {
           if (!hasNext) continue;
           final (discovered, verified) = iterators[index].current;
           if (discovered != null) {
-            checked = _mergeBackendRouteUpdates(checked, discovered);
-            if (index == expandedIndex) {
+            // A late shortlist may add a route, but cannot resurrect a
+            // rejected request or overwrite fresher full-scan metadata.
+            Iterable<PlaybackLine> incoming = discovered;
+            if (index == quickIndex && checked.isNotEmpty) {
+              final existing = checked.map(_backendRouteRequestKey).toSet();
+              incoming = discovered.where(
+                (line) => !existing.contains(_backendRouteRequestKey(line)),
+              );
+            }
+            checked = _mergeBackendRouteUpdates(checked, incoming);
+            if (index == expandedIndex || index == quickIndex) {
               // A partial reply can contain the first working alternative. Probe
               // it alongside the next poll, using the same request keys, total
               // budgets and four shared slots as the initial quick wave.
@@ -1824,6 +1875,7 @@ final class PlaybackDiscoveryController {
           );
         }
       } finally {
+        if (next.isNotEmpty) token.cancel();
         await Future.wait(iterators.map((iterator) => iterator.cancel()));
       }
       if (!_isCurrent(scope) || token.isCancelled) return;
@@ -1837,12 +1889,18 @@ final class PlaybackDiscoveryController {
     }
 
     final ruleState = _ruleState;
+    final unlinkBackend = token.register(backendToken.cancel);
     if (!_mayHaveRuleProviders(ruleState)) {
-      yield* backendUpdates();
+      try {
+        yield* backendUpdates(backendToken);
+      } finally {
+        unlinkBackend();
+        backendToken.cancel();
+      }
       return;
     }
     final backendIterator = StreamIterator<PlaybackLineLookupUpdate>(
-      backendUpdates(),
+      backendUpdates(backendToken),
     );
     final ruleIterator = StreamIterator<PlaybackLineLookupUpdate>(
       _ruleRepository(
@@ -1860,7 +1918,6 @@ final class PlaybackDiscoveryController {
         PlaybackLineLookupUpdate(
           lines: mergePlaybackLines(<PlaybackLine>[
             ...?latestBackendUpdate?.lines,
-            if (latestBackendUpdate == null) ...baseLines,
             ...?latestRuleUpdate?.lines,
           ]),
           completedRules:
@@ -1915,6 +1972,8 @@ final class PlaybackDiscoveryController {
         if (changed) yield combined();
       }
     } finally {
+      unlinkBackend();
+      backendToken.cancel();
       await backendIterator.cancel();
       await ruleIterator.cancel();
     }
@@ -2398,16 +2457,9 @@ final class PlaybackDiscoveryController {
     _PlaybackDiscoveryScope scope,
     List<PlaybackLine> lines, {
     required RulePlaybackCancellationToken cancellationToken,
-    bool allowBurnedInFallback = false,
   }) async {
     final threshold = _now().add(const Duration(seconds: 15));
-    final eligible = lines.where(
-      (line) =>
-          line.requiresClientProbe &&
-          ((line.url?.trim().isNotEmpty ?? false) ||
-              line.clientResolver != null) &&
-          (line.expiresAt == null || line.expiresAt!.isAfter(threshold)),
-    );
+    final eligible = lines.where((line) => _canProbeAtStartup(line, threshold));
     final ranker = LocalRouteRanker.instance;
     final candidates = ranker
         .fallbacksLast(_prioritizeProbeHosts(eligible))
@@ -2446,12 +2498,7 @@ final class PlaybackDiscoveryController {
           backup = backup == null
               ? line
               : ranker.fallbacksLast([backup, line]).first;
-          if (ranker.manualOnly(
-            line,
-            allowBurnedInFallback: allowBurnedInFallback,
-          )) {
-            continue;
-          }
+          if (ranker.isLastResort(line)) continue;
           backupDeadline ??= Timer(
             LocalRouteRanker.alternativeWait,
             group.cancel,

@@ -1583,6 +1583,69 @@ void main() {
   );
 
   test(
+    'progressive candidates are checked before a stalled peer finishes discovery',
+    () async {
+      final rules = List.generate(
+        8,
+        (index) => _animekoLookupRule(
+          id: 'custom:animeko:staggered-$index',
+          name: 'Staggered $index',
+          host: 'staggered-$index.example',
+          groupId: 'staggered:$index',
+          priority: index,
+        ),
+      );
+      final blocked = Completer<void>();
+      final resolver = _DelayedRulePlaybackResolver(
+        delays: const {},
+        availableRuleIds: {rules.first.id},
+        discoveryGates: {rules[1].id: blocked.future},
+      );
+      final source = RulePlaybackSourceRepository(
+        repository: RulePluginRepository(extraRules: rules),
+        ruleState: _approvedRuleState(rules),
+        resolver: resolver,
+        cacheNamespace: 'progressive-staggered-test',
+      );
+      final validated = Completer<void>();
+      final updates = <PlaybackLineLookupUpdate>[];
+      final done = source
+          .lineUpdatesForEpisode(_animeSubject, _episode)
+          .forEach((update) {
+            updates.add(update);
+            if (update.phase == PlaybackLineLookupPhase.verification &&
+                update.resolvedProviderId == rules.first.id &&
+                !validated.isCompleted) {
+              validated.complete();
+            }
+          });
+      try {
+        await validated.future.timeout(const Duration(seconds: 1));
+        expect(
+          updates.any((u) => u.resolvedProviderId == rules[1].id),
+          isFalse,
+        );
+        expect(updates.last.isComplete, isFalse);
+      } finally {
+        blocked.complete();
+        await done;
+      }
+      expect(resolver.maxActive, lessThanOrEqualTo(6));
+      expect(
+        resolver.verifyPlayableCalls.where((flag) => flag),
+        hasLength(rules.length),
+      );
+      expect(updates.last.isComplete, isTrue);
+      expect(
+        updates.last.lines
+            .singleWhere((l) => l.providerId == rules.first.id)
+            .available,
+        isTrue,
+      );
+    },
+  );
+
+  test(
     'progressive verification removes an optimistic provider result',
     () async {
       final rule = _animekoLookupRule(
@@ -2039,7 +2102,10 @@ class _DelayedRulePlaybackResolver extends RulePlaybackResolver {
     required this.delays,
     this.availableRuleIds = const {},
     this.emptyVerifiedRuleIds = const {},
+    this.discoveryGates = const {},
   });
+
+  final Map<String, Future<void>> discoveryGates;
 
   final Map<String, Duration> delays;
   final Set<String> availableRuleIds;
@@ -2062,6 +2128,9 @@ class _DelayedRulePlaybackResolver extends RulePlaybackResolver {
     active++;
     if (active > maxActive) maxActive = active;
     try {
+      if (!verifyPlayable && discoveryGates.containsKey(rule.id)) {
+        await discoveryGates[rule.id];
+      }
       await Future<void>.delayed(delays[rule.id] ?? Duration.zero);
       if (verifyPlayable && emptyVerifiedRuleIds.contains(rule.id)) {
         return const [];

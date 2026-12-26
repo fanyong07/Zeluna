@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "curate_clean_sources.py"
@@ -270,6 +271,135 @@ class CurateCleanSourcesTests(unittest.TestCase):
             self.assertTrue(hit_result["ok"])
         finally:
             curator._http_get_text = original
+
+    def test_search_echo_and_incomplete_rows_never_become_curated_rules(self) -> None:
+        for rows in ([], [{"name": "葬送的芙莉莲"}, {"id": 5}], [{"name": "另一部", "id": 2}]):
+            with self.subTest(rows=rows):
+                body = json.dumps({
+                    "q": "葬送的芙莉莲", "message": "no matches for this query", "list": rows,
+                }, ensure_ascii=False)
+                with patch.object(curator, "_http_get_text", return_value=(
+                    200, body, 20.0, "https://catalog.example/search",
+                )), patch.object(curator, "probe_url", side_effect=AssertionError):
+                    candidates = curator.probe_candidates(
+                        [self._api_candidate(), self._indexed_candidate()], workers=1,
+                    )
+                self.assertTrue(all(candidate.reject_reason for candidate in candidates))
+                accepted = curator.curate_sources(candidates)["accepted"]
+                self.assertEqual(accepted, [])
+                self.assertFalse(curator.build_bootstrap(accepted)["subscriptions"])
+
+    def test_live_run_does_not_copy_verification_to_a_different_same_site_parser(self) -> None:
+        stale, chosen = self._api_candidate(), self._api_candidate()
+        stale.name, stale.ttfb_ms = "unprobed", 12.0
+        stale.raw["searchApiConfig"]["listPath"] = "$.missing[*]"
+        chosen.name, chosen.ttfb_ms = "chosen", 10.0
+        search = json.dumps({"list": [{"name": "葬送的芙莉莲", "id": 7}]})
+        detail = json.dumps({"urls": "第1集$https://cdn.example/a.m3u8"})
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            curator, "load_fixture", return_value=[stale, chosen],
+        ), patch.object(curator, "_http_get_text", side_effect=[
+            (200, search, 100.0, "https://catalog.example/search"),
+            (200, detail, 45.0, "https://catalog.example/detail"),
+        ]) as fetch:
+            result = curator.run(fixture=Path("local.json"), output_dir=Path(directory), skip_probe=False)
+            seed = json.loads((Path(directory) / "rules_bootstrap_v6.json").read_text(encoding="utf-8"))
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual([item.name for item in result["accepted"]], ["chosen"])
+        self.assertIsNone(stale.verified_episodes)
+        self.assertEqual(seed["subscriptions"][0]["rules"][0]["name"], "chosen")
+
+    @staticmethod
+    def _api_candidate():
+        return curator.SourceCandidate(
+            "native", "https://catalog.example/", source="kazumi", engine="native",
+            raw={
+                "searchMode": "api", "chapterMode": "api",
+                "searchApiConfig": {
+                    "request": {"url": "https://catalog.example/search?q=@keyword"},
+                    "listPath": "$.list[*]", "namePath": "$.name", "sourcePath": "$.id",
+                },
+                "chapterApiConfig": {
+                    "request": {"url": "https://catalog.example/detail", "query": {"id": "@source"}},
+                    "format": "delimited", "roadEpisodesPath": "$.urls",
+                },
+            },
+        )
+
+    @staticmethod
+    def _indexed_candidate():
+        return curator.SourceCandidate(
+            "indexed", "https://catalog.example/", engine="animeko-web-selector",
+            raw={"arguments": {"searchConfig": {
+                "searchUrl": "https://catalog.example/search?q={keyword}",
+                "rawBaseUrl": "https://catalog.example/",
+                "subjectFormatId": "json-path-indexed",
+                "selectorSubjectFormatJsonPathIndexed": {
+                    "selectNames": "$.list[*]['name']", "selectLinks": "$.list[*].id",
+                    "linkTemplate": "/detail/{value}",
+                },
+                "selectorChannelFormatFlattened": {
+                    "selectEpisodeLists": ".playlist", "selectEpisodesFromList": "a",
+                },
+            }}},
+        )
+
+    def test_kazumi_requires_usable_detail_with_episodes_before_curation(self) -> None:
+        search = json.dumps({"list": [{"name": "葬送的芙莉莲", "id": 7}]})
+        for links, expected in (
+            ("", 0), ("第1集$javascript:void(0)", 0), ("第1集$data:text/html,no", 0),
+            ("第1集$//play.modujx14.example/a.m3u8", 0), ("第1集$https://cdn.example/a.m3u8", 1),
+        ):
+            with self.subTest(links=links):
+                with patch.object(curator, "_http_get_text", side_effect=[
+                    (200, search, 20.0, "https://catalog.example/search"),
+                    (200, json.dumps({"urls": links}), 45.0, "https://catalog.example/detail"),
+                ]) as fetch:
+                    candidate, = curator.probe_candidates([self._api_candidate()])
+                self.assertEqual(fetch.call_args.args[0], "https://catalog.example/detail?id=7")
+                self.assertEqual(len(curator.curate_sources([candidate])["accepted"]), expected)
+                if expected:
+                    self.assertEqual(candidate.verified_episodes, expected)
+                    self.assertNotIn("clean", curator.candidate_to_rule(candidate, 0)["tags"])
+
+    def test_nested_kazumi_verifies_rendered_episode_page_and_risk_host(self) -> None:
+        search = json.dumps({"list": [{"name": "葬送的芙莉莲", "id": 7}]})
+        for template, expected in (
+            ("/play/@source/@episodeUrl", 1), ("", 0),
+            ("https://play.modujx14.example/@source/@episodeUrl", 0),
+        ):
+            with self.subTest(template=template):
+                seed = self._api_candidate()
+                seed.raw["chapterApiConfig"].update({
+                    "format": "nested", "roadsPath": "$.roads[*]", "episodesPath": "$.items[*]",
+                    "episodeNamePath": "$.name", "episodeUrlPath": "$.id",
+                    "episodePage": {"url": template},
+                })
+                detail = {"roads": [{"items": [{"name": "第1集", "id": 42}, {"name": "第2集"}]}]}
+                with patch.object(curator, "_http_get_text", side_effect=[
+                    (200, search, 20.0, "https://catalog.example/search"),
+                    (200, json.dumps(detail), 45.0, "https://catalog.example/detail"),
+                ]):
+                    candidate, = curator.probe_candidates([seed])
+                self.assertEqual(len(curator.curate_sources([candidate])["accepted"]), expected)
+
+    @unittest.skipUnless(importlib.util.find_spec("bs4"), "HTML verifier requires bs4")
+    def test_animeko_uses_matching_json_row_then_checks_episode_links(self) -> None:
+        search = json.dumps({"list": [{"id": 3}, {"name": "葬送的芙莉莲", "id": 7}]})
+        for detail, expected in (('<div class="playlist"><a>1</a></div>', 0),
+                                 ('<div class="playlist"><a href="/play/1">1</a></div>', 1)):
+            with self.subTest(expected=expected):
+                with patch.object(curator, "_http_get_text", side_effect=[
+                    (200, search, 20.0, "https://catalog.example/search"),
+                    (200, detail, 45.0, "https://catalog.example/detail/7"),
+                    (200, "<video></video>", 55.0, "https://catalog.example/play/1"),
+                ]) as fetch:
+                    candidate, = curator.probe_candidates([self._indexed_candidate()])
+                self.assertEqual(fetch.call_args_list[1].args[0], "https://catalog.example/detail/7")
+                self.assertEqual(len(curator.curate_sources([candidate])["accepted"]), expected)
+                if expected:
+                    self.assertEqual(candidate.verified_episodes, expected)
+                    self.assertNotIn("clean", curator.candidate_to_rule(candidate, 0)["tags"])
 
     def test_video_ad_fallback_keeps_movie_and_series_mirrors_without_polluting_anime(self) -> None:
         records = [

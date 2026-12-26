@@ -370,6 +370,7 @@ class PlaybackLine {
     this.requiresClientProbe = false,
     this.clientVerified = false,
     this.captionAdRisk = false,
+    this.adFallback = false,
     this.vodSeconds,
     this.catalogRuntime = '',
     this.startupProfile = PlaybackStartupProfile.unknown,
@@ -426,6 +427,10 @@ class PlaybackLine {
   /// The actual media response or verified HLS segment came from a known
   /// subtitle-ad origin. Keep only this local signal, never the segment URL.
   final bool captionAdRisk;
+
+  /// Source policy applies even when the current media host is unfamiliar.
+  /// It cannot establish that a particular video contains caption ads.
+  final bool adFallback;
 
   /// Duration measured from a finite media playlist or a file, never a
   /// catalogue estimate. Different cuts can have the same episode number.

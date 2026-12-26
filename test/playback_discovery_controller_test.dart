@@ -13,6 +13,162 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  for (final host in ['play.modujx16.test', 'cdn.ryplay9.test']) {
+    test('quick video lookup checks rules before accepting $host', () async {
+      final movie = AnimeSubject.fromJson({
+        ..._subject.toJson(),
+        'source': 'tmdb:movie:7',
+        'platform': '电影',
+      });
+      final risky = _line(
+        'early',
+        url: 'https://$host/index.m3u8',
+        serverVerified: true,
+      );
+      final normal = _line('normal', provider: _rule.id, clientVerified: true);
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            risky,
+          ],
+        ),
+        rule: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            normal,
+          ],
+        ),
+        activeVersion: () => 1,
+      );
+      addTearDown(controller.dispose);
+      _load(
+        controller,
+        accountId: 'a',
+        contextVersion: 1,
+        ruleState: _ruleState,
+      );
+      final lines = await controller.linesForEpisodeMode(movie, _episode);
+      expect(lines.map((line) => line.id), ['normal', 'early']);
+    });
+  }
+
+  for (final (pending, preferred) in [
+    (false, false),
+    (true, false),
+    (false, true),
+  ]) {
+    test('unconfirmed server mirror does not suppress the ordinary rule '
+        '(pending=$pending preferred=$preferred)', () async {
+      final movie = AnimeSubject.fromJson({
+        ..._subject.toJson(),
+        'source': 'tmdb:movie:7',
+        'platform': '电影',
+      });
+      final backend = Completer<List<PlaybackLine>>();
+      final unchecked = _line(
+        'unchecked',
+        serverVerified: true,
+        requiresClientProbe: pending,
+        cacheState: pending ? 'partial' : 'stale',
+      );
+      final mirrors = [
+        unchecked,
+        _line(
+          'captioned',
+          serverVerified: true,
+          url: 'https://play.modujx16.test/index.m3u8',
+        ),
+      ];
+      final verification = Completer<PlaybackLine>();
+      final controller = _controller(
+        interactivePreferredHeadStart: const Duration(milliseconds: 10),
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async =>
+              pending ? backend.future : mirrors,
+        ),
+        rule: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async {
+            if (pending) {
+              backend.complete(mirrors);
+              await Future<void>.delayed(Duration.zero);
+            }
+            return [
+              _line('ordinary', provider: _rule.id, clientVerified: true),
+            ];
+          },
+        ),
+        verify:
+            (
+              line, {
+              enrichMetadata = true,
+              forceRefresh = false,
+              cancellationToken,
+            }) => verification.future,
+        activeVersion: () => 1,
+      );
+      addTearDown(() {
+        verification.complete(_verified(unchecked));
+        controller.dispose();
+      });
+      _load(
+        controller,
+        accountId: 'a',
+        contextVersion: 1,
+        ruleState: _ruleState,
+      );
+      final lines = await controller.linesForEpisodeMode(
+        movie,
+        _episode,
+        preferredProviderId: preferred ? unchecked.providerId : null,
+      );
+      expect(lines.map((line) => line.id), contains('ordinary'));
+    });
+  }
+
+  test(
+    'two flagged rules cannot cancel a pending normal video server',
+    () async {
+      final video = AnimeSubject.fromJson({
+        ..._subject.toJson(),
+        'source': 'tmdb:tv:7',
+        'platform': '电视剧',
+      });
+      final backend = Completer<List<PlaybackLine>>();
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) =>
+              backend.future,
+        ),
+        rule: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async {
+            Timer.run(
+              () => backend.complete([_line('ordinary', serverVerified: true)]),
+            );
+            return [
+              for (final id in ['one', 'two'])
+                _line(
+                  id,
+                  provider: _rule.id,
+                  url: 'https://play.modujx16.test/$id.m3u8',
+                  clientVerified: true,
+                ),
+            ];
+          },
+        ),
+        activeVersion: () => 1,
+      );
+      addTearDown(controller.dispose);
+      _load(
+        controller,
+        accountId: 'a',
+        contextVersion: 1,
+        ruleState: _ruleState,
+      );
+      final lines = await controller.linesForEpisodeMode(video, _episode);
+      expect(lines.first.id, 'ordinary');
+      expect(lines.map((line) => line.id), containsAll(['one', 'two']));
+    },
+  );
+
   test(
     'feedback overrides provider memory during discovery and after warmup',
     () async {
@@ -2738,6 +2894,65 @@ void main() {
     });
   }
 
+  for (final remembered in [false, true]) {
+    testWidgets(
+      'single verified route escapes a stalled peer (remembered=$remembered)',
+      (tester) async {
+        final backend = Completer<List<PlaybackLine>>();
+        final rule = Completer<List<PlaybackLine>>();
+        final controller = _controller(
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) =>
+                backend.future,
+          ),
+          rule: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) =>
+                rule.future,
+          ),
+          activeVersion: () => 1,
+        );
+        _load(
+          controller,
+          accountId: 'account-a',
+          contextVersion: 1,
+          ruleState: _ruleState,
+        );
+        List<PlaybackLine>? result;
+        final lookup = controller
+            .linesForEpisode(
+              _subject,
+              _episode,
+              preferredProviderId: remembered ? 'zeluna:previous' : null,
+            )
+            .then((lines) {
+              result = lines;
+            });
+        try {
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 1));
+          if (remembered) {
+            rule.complete([
+              _line('ready', provider: _rule.id, clientVerified: true),
+            ]);
+          } else {
+            backend.complete([_line('ready', serverVerified: true)]);
+          }
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 700));
+          expect(result?.single.id, 'ready');
+          expect((remembered ? backend : rule).isCompleted, isFalse);
+        } finally {
+          if (!backend.isCompleted) backend.complete([]);
+          if (!rule.isCompleted) rule.complete([]);
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 22));
+          await lookup;
+          controller.dispose();
+        }
+      },
+    );
+  }
+
   testWidgets('cold quick reply still has a bounded deadline', (tester) async {
     final reply = Completer<List<PlaybackLine>>();
     RulePlaybackCancellationToken? request;
@@ -3180,6 +3395,125 @@ void main() {
       await done;
       expect(calls, ['quick']);
       expect(snapshots.last.lines.every((line) => line.available), isTrue);
+    },
+  );
+
+  for (final placeholders in [false, true]) {
+    test(
+      'expansion reuses a matching empty quick attempt once (placeholders=$placeholders)',
+      () async {
+        var quickCalls = 0;
+        var fullCalls = 0;
+        final controller = _controller(
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async {
+              if (expandAll) {
+                fullCalls++;
+                return [_line('ready', clientVerified: true)];
+              }
+              quickCalls++;
+              return [
+                if (placeholders) _line('missing', available: false, url: ''),
+              ];
+            },
+          ),
+          activeVersion: () => 1,
+        );
+        addTearDown(controller.dispose);
+        _load(controller, accountId: 'account-a', contextVersion: 1);
+        final token = RulePlaybackCancellationToken();
+        final quick = await controller.linesForEpisode(
+          _subject,
+          _episode,
+          cancellationToken: token,
+        );
+        expect(quick.where((line) => line.available), isEmpty);
+        expect(quickCalls, 1);
+        final result = await controller
+            .lineUpdatesForEpisode(_subject, _episode, cancellationToken: token)
+            .last;
+        expect(
+          quickCalls,
+          1,
+          reason: 'the first empty lookup was already made',
+        );
+        expect(fullCalls, 1);
+        expect(result.lines.where((line) => line.available).single.id, 'ready');
+        await controller
+            .lineUpdatesForEpisode(_subject, _episode, cancellationToken: token)
+            .drain<void>();
+        expect(quickCalls, 2, reason: 'a new scan must remain retryable');
+        await controller.linesForEpisode(
+          _subject,
+          _episode,
+          cancellationToken: token,
+        );
+        await controller
+            .lineUpdatesForEpisode(
+              _subject,
+              _episode,
+              cancellationToken: RulePlaybackCancellationToken(),
+            )
+            .drain<void>();
+        expect(
+          quickCalls,
+          4,
+          reason: 'different player requests stay independent',
+        );
+      },
+    );
+  }
+
+  test(
+    'expansion publishes rules and full results during a stalled quick request',
+    () async {
+      final slow = Completer<List<PlaybackLine>>();
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async =>
+              expandAll ? [_line('full', clientVerified: true)] : slow.future,
+        ),
+        rule: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [],
+          updates: (_, _, {cancellationToken}) async* {
+            yield PlaybackLineLookupUpdate(
+              lines: [
+                _line(
+                  'rule-fast',
+                  provider: 'rule:enabled',
+                  clientVerified: true,
+                ),
+              ],
+              completedRules: 1,
+              totalRules: 1,
+              phase: PlaybackLineLookupPhase.complete,
+            );
+          },
+        ),
+        activeVersion: () => 1,
+      );
+      _load(
+        controller,
+        accountId: 'account-a',
+        contextVersion: 1,
+        ruleState: _ruleState,
+      );
+      final visible = <String>{};
+      final done = controller
+          .lineUpdatesForEpisode(_subject, _episode)
+          .forEach(
+            (snapshot) => visible.addAll(snapshot.lines.map((l) => l.id)),
+          );
+      addTearDown(() async {
+        if (!slow.isCompleted) slow.complete([]);
+        await done;
+        controller.dispose();
+      });
+      await _waitUntil(() => visible.containsAll(['full', 'rule-fast']));
+      expect(slow.isCompleted, isFalse);
+      slow.complete([_line('quick-later', clientVerified: true)]);
+      await done;
+      expect(visible, containsAll(['full', 'rule-fast', 'quick-later']));
     },
   );
 

@@ -9,32 +9,43 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  testWidgets('caption risks and general promotions have distinct warnings', (
+  testWidgets('route tiles keep ad risk internal at both layout sizes', (
     tester,
   ) async {
-    addTearDown(LocalRouteRanker.instance.resetForTesting);
-    for (final (host, warning) in [
-      ('v.bfvvs.example', '疑似字幕广告'),
-      ('v.dbokutv.example', '可能含推广'),
-      ('v.ordinary.example', null),
+    final ranker = LocalRouteRanker.instance;
+    addTearDown(ranker.resetForTesting);
+    for (final (line, risk) in [
+      (
+        _line(url: 'https://v.bfvvs.example/feature.m3u8'),
+        RouteAdRisk.burnedIn,
+      ),
+      (
+        _line(url: 'https://v.dbokutv.example/feature.m3u8'),
+        RouteAdRisk.promotion,
+      ),
+      (_line(adFallback: true), RouteAdRisk.fallbackOnly),
+      (_line(), RouteAdRisk.unknown),
     ]) {
-      final line = _line(url: 'https://$host/feature.m3u8');
-      await tester.pumpWidget(
-        _host(
-          SizedBox(
-            width: 280,
-            child: PlaybackLineTile(line: line, selected: true, compact: true),
+      expect(ranker.adRisk(line), risk);
+      for (final compact in [true, false]) {
+        await tester.pumpWidget(
+          _host(
+            SizedBox(
+              width: compact ? 280 : 640,
+              child: PlaybackLineTile(
+                line: line,
+                selected: true,
+                compact: compact,
+              ),
+            ),
+            textScale: 1.35,
           ),
-          textScale: 1.35,
-        ),
-      );
-      final label = find.byKey(ValueKey('line-ad-risk-${line.id}'));
-      if (warning == null) {
-        expect(label, findsNothing);
-      } else {
-        expect(tester.widget<Text>(label).data, warning);
+        );
+        expect(find.byKey(ValueKey('line-ad-risk-${line.id}')), findsNothing);
+        expect(find.textContaining(RegExp('广告|推广|仅作备选')), findsNothing);
+        expect(find.text('当前'), findsOneWidget);
+        expect(tester.takeException(), isNull);
       }
-      expect(tester.takeException(), isNull);
     }
   });
 
@@ -64,7 +75,8 @@ void main() {
       expect(taps, 0);
       expect(ranker.isAdDemoted(line), isTrue);
       await tester.pumpWidget(host(false));
-      expect(find.text('已标记有广告'), findsOneWidget);
+      expect(find.text('已标记有广告'), findsNothing);
+      expect(find.byKey(ValueKey('line-ad-risk-${line.id}')), findsNothing);
       expect(find.text('标记有广告'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
@@ -614,6 +626,7 @@ PlaybackLine _line({
   String quality = '1080P',
   String format = 'HLS',
   String url = 'https://cdn.example/index.m3u8',
+  bool adFallback = false,
   bool available = true,
   bool requiresClientProbe = false,
   String diagnosticStatus = '',
@@ -628,6 +641,7 @@ PlaybackLine _line({
   quality: quality,
   format: format,
   url: url,
+  adFallback: adFallback,
   clientResolver: clientResolver,
   latency: latencyMs == null ? null : Duration(milliseconds: latencyMs),
   sizeBytes: sizeBytes,

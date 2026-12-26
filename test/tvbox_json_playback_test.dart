@@ -1,9 +1,13 @@
+import 'dart:async';
+
 import 'package:anime/src/data/playback_source_repository.dart';
 import 'package:anime/src/rules/rule_plugin_repository.dart';
 import 'dart:convert';
 import 'package:anime/src/core/network/media_request_headers.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/playback/local_route_ranker.dart';
+import 'package:anime/src/player/lines/playback_line_controller.dart';
+import 'package:anime/src/player/playback_line_display.dart';
 import 'package:anime/src/rules/rule_models.dart';
 import 'package:anime/src/rules/rule_playback_resolver.dart';
 import 'package:anime/src/rules/rule_security.dart';
@@ -93,6 +97,99 @@ void main() {
       }
     });
   }
+
+  group('same-title series from different regions', () {
+    const domestic = {
+      'vod_name': '三体',
+      'type_name': '国产剧',
+      'vod_year': '2023',
+      'vod_area': '中国大陆',
+      'vod_play_url': r'第1集$https://cdn.example.com/domestic.m3u8',
+    };
+    const remake = {
+      'vod_name': '三体 第一季',
+      'type_name': '欧美剧',
+      'vod_year': '2024',
+      'vod_area': '美国 / 中国大陆 / 英国',
+      'vod_play_url': r'第1集$https://cdn.example.com/remake.m3u8',
+    };
+    Future<Set<String>> resolve(
+      List<Map<String, String>> items, {
+      String region = 'CN',
+      String date = '2023-01-15',
+    }) async {
+      final probes = <String>{};
+      final resolver = RulePlaybackResolver(
+        client: MockClient((request) async {
+          if (request.url.host == 'api.example.com') {
+            return http.Response(
+              jsonEncode({'list': items}),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (request.url.path.endsWith('.m3u8')) {
+            probes.add(request.url.path);
+            return _playableHls();
+          }
+          return _playableSegment();
+        }),
+      );
+      addTearDown(resolver.clearCaches);
+      await resolver.resolveRule(
+        rule: _jsonApiRule.copyWith(contentType: RuleContentType.series),
+        subject: AnimeSubject.fromJson({
+          ..._videoSubject(RuleContentType.series).toJson(),
+          'title': '三体',
+          'originalTitle': '三体',
+          'region': region,
+          'date': date,
+          'totalEpisodes': 30,
+        }),
+        episode: AnimeEpisode.fromJson({
+          ..._firstEpisode.toJson(),
+          'seasonNumber': 1,
+          'seasonEpisodeNumber': 1,
+        }),
+        verifyPlayable: false,
+      );
+      return probes;
+    }
+
+    test('an inferred first season cannot outrank the exact title', () async {
+      expect(await resolve([remake, domestic], region: ''), {'/domestic.m3u8'});
+    });
+    test(
+      'rejects a different adaptation even with the same listed year',
+      () async {
+        expect(
+          await resolve([
+            {...remake, 'vod_year': '2023'},
+          ]),
+          isEmpty,
+        );
+        expect(await resolve([remake, domestic]), {'/domestic.m3u8'});
+        expect(
+          await resolve([domestic, remake], region: 'US', date: '2024-03-21'),
+          {'/remake.m3u8'},
+        );
+      },
+    );
+    test('explicit year suffix beats an inconsistent metadata field', () async {
+      expect(
+        await resolve([
+          {...domestic, 'vod_name': '三体2024', 'type_name': '电视剧'},
+        ]),
+        isEmpty,
+      );
+      expect(
+        await resolve([
+          {...domestic, 'vod_name': '三体2023', 'type_name': '电视剧'},
+        ]),
+        {'/domestic.m3u8'},
+      );
+    });
+  });
 
   group('flat catalogue against a season-by-season series feed', () {
     Map<String, String> season(
@@ -962,6 +1059,175 @@ void main() {
     },
   );
 
+  for (final marker in ['curation', 'video-fallback', 'ad-risk']) {
+    test(
+      'curated $marker stays behind regular video after rechecking',
+      () async {
+        final rule = RulePlugin.fromJson({
+          ..._jsonApiRule.toJson(),
+          'contentType': 'movie',
+          'tags': marker == 'curation' ? ['curated'] : [marker],
+          if (marker == 'curation')
+            'rawConfig': {
+              'curation': {'adFallback': true},
+            },
+        });
+        final subject = _videoSubject(RuleContentType.movie);
+        final resolver = RulePlaybackResolver(
+          client: MockClient((request) async {
+            if (request.url.host == 'api.example.com') {
+              return http.Response(
+                jsonEncode({
+                  'list': [
+                    {
+                      'vod_name': subject.title,
+                      'type_name': '电影',
+                      'vod_play_from': 'one',
+                      'vod_play_url': r'正片$https://cdn.example.com/fast.m3u8',
+                    },
+                  ],
+                }),
+                200,
+                headers: {'content-type': 'application/json; charset=utf-8'},
+              );
+            }
+            return request.url.path.endsWith('.m3u8')
+                ? _playableHls()
+                : _playableSegment();
+          }),
+        );
+        addTearDown(resolver.clearCaches);
+        final first = (await resolver.resolveRule(
+          rule: rule,
+          subject: subject,
+          episode: _firstEpisode,
+          verifyPlayable: false,
+        )).single;
+        final verified = await resolver.verifyPlaybackLine(
+          line: first,
+          forceRefresh: true,
+          enrichMetadata: false,
+        );
+        final merged = mergePlaybackLineSnapshot(
+          currentLines: [first],
+          snapshotLines: [verified],
+        ).single;
+        final video = PlaybackLineController(allowBurnedInFallback: true);
+        final anime = PlaybackLineController();
+        const regular = PlaybackLine(
+          id: 'regular',
+          episodeId: 102,
+          providerId: 'normal',
+          providerName: '普通来源',
+          title: '正片',
+          quality: 'HD',
+          format: 'HLS',
+          url: 'https://cdn.example.com/slower.m3u8',
+          latency: Duration(milliseconds: 900),
+          available: true,
+          clientVerified: true,
+        );
+        final enriched = mergePlaybackLineMediaMetadata(
+          current: merged,
+          metadata: verified,
+        );
+        for (final line in [first, verified, merged, enriched]) {
+          expect(line.available, isTrue);
+          expect(video.preferredPlayableLine([line, regular]), same(regular));
+          expect(video.preferredPlayableLine([line]), same(line));
+          expect(
+            video.nextPlayableLine(
+              currentLine: regular,
+              lines: [regular, line],
+            ),
+            same(line),
+          );
+          expect(anime.preferredPlayableLine([line]), isNull);
+        }
+      },
+    );
+  }
+
+  for (final type in [RuleContentType.movie, RuleContentType.series]) {
+    for (final scenario in ['ready', 'unavailable', 'stalled', 'cancelled']) {
+      test('quick ${type.name} checks past three risky mirrors '
+          '($scenario)', () async {
+        final movie = type == RuleContentType.movie;
+        final subject = _videoSubject(type);
+        final label = movie ? '正片' : '第1集';
+        final cancel = RulePlaybackCancellationToken();
+        final stalled = scenario == 'stalled' || scenario == 'cancelled';
+        final cleanAvailable = scenario != 'unavailable';
+        final release = Completer<void>();
+        final pending = Completer<void>();
+        var cleanRequests = 0;
+        addTearDown(() => release.complete());
+        final client = MockClient((request) async {
+          final uri = request.url;
+          if (uri.host == 'api.example.com') {
+            return http.Response(
+              jsonEncode({
+                'list': [
+                  {
+                    'vod_name': subject.title,
+                    'type_name': type.label,
+                    'vod_play_from': ['a', 'b', 'c', 'd'].join(r'$$$'),
+                    'vod_play_url': [
+                      for (final i in [1, 2, 3])
+                        '$label\$https://play.modujx$i.test/$i.m3u8',
+                      '$label\$https://cdn.example.com/clean.m3u8',
+                    ].join(r'$$$'),
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (stalled && (uri.path == '/2.m3u8' || uri.path == '/3.m3u8')) {
+            if (!pending.isCompleted) pending.complete();
+            await release.future;
+            return http.Response('cancelled', 503);
+          }
+          if (uri.host == 'cdn.example.com') cleanRequests++;
+          if (!cleanAvailable && uri.host == 'cdn.example.com') {
+            return http.Response('not found', 404);
+          }
+          return uri.path.endsWith('.m3u8')
+              ? _playableHls()
+              : _playableSegment();
+        });
+        final resolver = RulePlaybackResolver(client: client);
+        addTearDown(resolver.clearCaches);
+        final lookup = resolver.resolveRule(
+          rule: _jsonApiRule.copyWith(contentType: type),
+          subject: subject,
+          episode: _firstEpisode,
+          verifyPlayable: false,
+          cancellationToken: cancel,
+        );
+        if (scenario == 'cancelled') {
+          await pending.future.timeout(const Duration(seconds: 1));
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          cancel.cancel();
+          final lines = await lookup.timeout(const Duration(milliseconds: 500));
+          expect(lines.any((line) => line.available), isFalse);
+          expect(cleanRequests, 0);
+          return;
+        }
+        final lines = await lookup;
+        expect(lines.single.available, isTrue);
+        expect(
+          LocalRouteRanker.instance.adRisk(lines.single),
+          cleanAvailable ? RouteAdRisk.unknown : RouteAdRisk.burnedIn,
+        );
+        if (cleanAvailable) {
+          expect(lines.single.url, 'https://cdn.example.com/clean.m3u8');
+        }
+      });
+    }
+  }
+
   for (final nextHost in ['regular', 'dbokutv', 'bfvvs']) {
     test(
       'quick multi-route lookup considers a pending $nextHost sibling',
@@ -1125,6 +1391,21 @@ const _subject = AnimeSubject(
   tags: [AnimeTag(name: '番剧')],
   totalEpisodes: 12,
 );
+
+AnimeSubject _videoSubject(RuleContentType type) => AnimeSubject.fromJson({
+  ..._subject.toJson(),
+  'source': type == RuleContentType.movie ? 'tmdb:movie:7' : 'tmdb:tv:7',
+  'platform': type.label,
+  'title': '测试${type.label}',
+  'categories': [],
+  'tags': [],
+  'totalEpisodes': type == RuleContentType.movie ? 1 : 12,
+});
+
+final _firstEpisode = AnimeEpisode.fromJson({
+  ..._episode.toJson(),
+  'number': 1,
+});
 
 const _episode = AnimeEpisode(
   id: 102,

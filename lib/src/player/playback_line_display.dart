@@ -494,6 +494,9 @@ PlaybackLine preservePlaybackLineProbeMetadata({
     requiresClientProbe: preserveCheck ? false : incoming.requiresClientProbe,
     clientVerified: incoming.clientVerified || previous.clientVerified,
     captionAdRisk: incoming.captionAdRisk || previous.captionAdRisk,
+    adFallback:
+        incoming.adFallback ||
+        (incoming.providerId == previous.providerId && previous.adFallback),
     vodSeconds: incoming.vodSeconds ?? previous.vodSeconds,
     catalogRuntime: incoming.catalogRuntime.isEmpty
         ? previous.catalogRuntime
@@ -614,6 +617,8 @@ PlaybackLine mergePlaybackLineMediaMetadata({
             metadata.publicHttpOnly == current.publicHttpOnly
         ? metadata.vodSeconds ?? current.vodSeconds
         : current.vodSeconds,
+    // This flag belongs to the rule, not the bytes at a shared URL.
+    adFallback: current.adFallback,
     captionAdRisk:
         current.captionAdRisk ||
         (metadata.available &&
