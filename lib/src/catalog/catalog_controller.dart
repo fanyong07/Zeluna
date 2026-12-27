@@ -3,14 +3,17 @@ import 'dart:async';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
 import '../accounts/local_account_repository.dart';
+import '../core/identity/account_scope.dart';
 import '../core/identity/stable_identity.dart';
 import '../data/chinese_text.dart';
 import '../domain/anime_models.dart';
 import '../domain/subject_content_type.dart';
 import '../recommendations/recommendation_models.dart';
 import '../settings/settings_controller.dart';
+import 'catalog_detail.dart';
 import 'catalog_query.dart';
 import 'subject_playability.dart';
+export 'catalog_detail.dart';
 export 'catalog_query.dart';
 
 abstract interface class CatalogStorage {
@@ -49,6 +52,7 @@ typedef CatalogSearchLoader =
     Future<List<AnimeSubject>> Function(
       String query,
       ExternalServiceSettings services,
+      SubjectContentType? scope,
     );
 typedef CatalogHomeLoader =
     Future<List<AnimeSubject>> Function(
@@ -159,6 +163,22 @@ bool _regionContainsAlias(String region, String alias) {
   return region == alias || region.contains(alias);
 }
 
+/// Keep equality structural. Hash codes collide and numeric provider IDs can
+/// be temporary until a detail endpoint supplies the canonical identity.
+typedef CatalogDetailKey = (String, String, int, String, Object?);
+
+CatalogDetailKey catalogDetailKey(AnimeSubject subject) => (
+  subject.source,
+  subject.platform,
+  subject.id,
+  subject.identityKey,
+  subject.id == 0 && (subject.stableKey?.trim().isEmpty ?? true)
+      ? subject
+      : null,
+);
+
+typedef _SearchKey = (String, SubjectContentType?);
+
 final class CatalogSnapshot {
   const CatalogSnapshot({
     required this.homeFeed,
@@ -167,12 +187,12 @@ final class CatalogSnapshot {
   });
 
   final AnimeHomeFeed homeFeed;
-  final Map<int, AnimeDetailBundle> selectedSubjects;
+  final Map<CatalogDetailKey, AnimeDetailBundle> selectedSubjects;
   final Map<SubjectContentType, List<CatalogCandidate>> homeCandidates;
 
   CatalogSnapshot copyWith({
     AnimeHomeFeed? homeFeed,
-    Map<int, AnimeDetailBundle>? selectedSubjects,
+    Map<CatalogDetailKey, AnimeDetailBundle>? selectedSubjects,
     Map<SubjectContentType, List<CatalogCandidate>>? homeCandidates,
   }) => CatalogSnapshot(
     homeFeed: homeFeed ?? this.homeFeed,
@@ -256,27 +276,41 @@ final class CatalogController {
 
   late CatalogSnapshot _snapshot;
   ExternalServiceSettings _services = const ExternalServiceSettings();
-  String? _accountId;
-  var _contextVersion = 0;
-  var _scopeEpoch = 0;
-  var _homeRefreshVersion = 0;
-  var _loaded = false;
-  var _disposed = false;
-  var _homeFresh = false;
-  final _metadataRefreshes = <String, Future<List<CatalogCandidate>>>{};
-  final _latestMetadataRefreshes = <String, Future<List<CatalogCandidate>>>{};
-  final _detailLoads = <int, Future<AnimeDetailBundle>>{};
+  final _scope = AccountScopeGate<CatalogController>(
+    notLoaded: 'CatalogController has not been loaded',
+    closed: 'CatalogController has been disposed',
+    interrupted: () => const AccountException('账号已切换，请重新打开内容目录'),
+    stale: () => const AccountException('账号已切换，请在当前账号下重新操作'),
+  );
+  Future<void>? _homeRefresh;
+  DateTime? _homeFetchedAt;
+  late AnimeHomeFeed _fallbackHome;
+  // Bounded by the three content types. Snapshots are immutable, and the
+  // timestamp is checked on each visit, including after device clock changes.
+  final _metadata = <SubjectContentType, _SubjectCacheSnapshot>{};
+  final _metadataRefreshes =
+      <SubjectContentType, Future<List<CatalogCandidate>>>{};
+  final _detailLoads = <CatalogDetailKey, Future<AnimeDetailBundle>>{};
+  final _searchLoads = <_SearchKey, Future<List<AnimeSubject>>>{};
+  _SearchKey? _latestSearch;
+  (_SearchKey, DateTime, List<AnimeSubject>)? _recentSearch;
   final _scheduleLoads = <String, Future<Map<int, List<AnimeSubject>>>>{};
   // Insertion order is least-to-most recently accessed. Tokens also revoke an
   // evicted load's optional enrichment, even if a reload reuses its base object.
-  final _detailRecency = <int, Object>{};
+  final _detailRecency = <CatalogDetailKey, Object>{};
   var _detailGeneration = 0;
   Future<void> _writeQueue = Future<void>.value();
 
   CatalogSnapshot get snapshot => _snapshot;
-  bool get homeFresh => _homeFresh;
-  String? get accountId => _accountId;
-  int get contextVersion => _contextVersion;
+  bool get homeFresh {
+    final fetchedAt = _homeFetchedAt;
+    if (fetchedAt == null) return false;
+    final age = _now().difference(fetchedAt);
+    return !age.isNegative && age <= _homeFeedCacheTtl;
+  }
+
+  String? get accountId => _scope.accountId;
+  int get contextVersion => _scope.contextVersion;
 
   Future<CatalogLoadResult> loadForAccount({
     required String? accountId,
@@ -284,76 +318,58 @@ final class CatalogController {
     required ExternalServiceSettings services,
     required AnimeHomeFeed fallbackHomeFeed,
   }) async {
-    _ensureNotDisposed();
-    final scope = _CatalogScope(
-      accountId: accountId,
-      contextVersion: contextVersion,
-      epoch: ++_scopeEpoch,
-    );
-    _accountId = accountId;
-    _contextVersion = contextVersion;
+    final scope = _scope.begin(accountId, contextVersion);
     _services = services;
-    _loaded = false;
-    _homeRefreshVersion++;
-    _detailGeneration++;
-    _detailLoads.clear();
-    _detailRecency.clear();
-    _scheduleLoads.clear();
-    _metadataRefreshes.clear();
-    _latestMetadataRefreshes.clear();
+    _clearRequests();
     await _writeQueue;
-    _ensureConfigured(scope);
+    _scope.ensureConfigured(scope);
     final cached = _readHomeFeedCache(_servicesSignature(services));
-    final cachedCandidates = <SubjectContentType, List<CatalogCandidate>>{
-      for (final type in SubjectContentType.values)
-        type: _readSubjectCache(
-          _metadataCacheKey(type),
-          _metadataSignature(_metadataKind(type)),
-        ).candidates,
-    };
-    final fallbackCandidates = _fallbackCandidatesFromFeed(
-      cached.feed ?? fallbackHomeFeed,
-    );
+    final feed = cached.feed ?? fallbackHomeFeed;
+    for (final type in SubjectContentType.values) {
+      _metadata[type] = _readSubjectCache(type);
+    }
     _snapshot = _freeze(
-      CatalogSnapshot(
-        homeFeed: cached.feed ?? fallbackHomeFeed,
-        selectedSubjects: const {},
-        homeCandidates: {
-          for (final type in SubjectContentType.values)
-            type: _uniqueCandidates(
-              (cachedCandidates[type] ?? const <CatalogCandidate>[])
-                      .where(
-                        (candidate) =>
-                            candidate.contentType == type &&
-                            subjectMatchesContentType(candidate.subject, type),
-                      )
-                      .isNotEmpty
-                  ? (cachedCandidates[type] ?? const <CatalogCandidate>[])
-                        .where(
-                          (candidate) =>
-                              candidate.contentType == type &&
-                              subjectMatchesContentType(
-                                candidate.subject,
-                                type,
-                              ),
-                        )
-                  : fallbackCandidates[type] ?? const <CatalogCandidate>[],
-            ),
-        },
-      ),
+      CatalogSnapshot(homeFeed: feed, homeCandidates: _candidatesForFeed(feed)),
     );
-    _homeFresh = cached.fresh;
-    _loaded = true;
-    return CatalogLoadResult(snapshot: _snapshot, homeFresh: _homeFresh);
+    _homeFetchedAt = cached.fetchedAt;
+    _fallbackHome = fallbackHomeFeed;
+    _scope.ready(scope);
+    return CatalogLoadResult(snapshot: _snapshot, homeFresh: homeFresh);
   }
 
-  Future<List<AnimeSubject>> search(String keyword) async {
-    final scope = _scope();
+  Future<List<AnimeSubject>> search(
+    String keyword, {
+    SubjectContentType? scope,
+  }) {
+    final context = _scope.capture();
     final query = keyword.trim();
-    if (query.isEmpty) return const [];
-    final result = await _search(query, _services).onError((_, _) => const []);
-    _ensureScope(scope);
-    return result;
+    if (query.isEmpty) return Future.value(const []);
+    final key = (query, scope);
+    _latestSearch = key;
+    // A just-completed suggestion is also the submitted query. Keep at most
+    // one positive result in memory; failures and empty results are retryable.
+    final recent = _recentSearch;
+    if (recent != null && recent.$1 == key) {
+      final age = _now().difference(recent.$2);
+      if (!age.isNegative && age < const Duration(seconds: 3)) {
+        return Future.value(recent.$3);
+      }
+    }
+    return _searchLoads.putIfAbsent(key, () async {
+      try {
+        final result = await Future<List<AnimeSubject>>.sync(
+          () => _search(query, _services, scope),
+        );
+        _scope.ensureCurrent(context);
+        final subjects = List<AnimeSubject>.unmodifiable(result);
+        if (subjects.isNotEmpty && _latestSearch == key) {
+          _recentSearch = (key, _now(), subjects);
+        }
+        return subjects;
+      } finally {
+        if (_scope.isCurrent(context)) _searchLoads.remove(key);
+      }
+    });
   }
 
   Future<List<AnimeSubject>> _allCatalogSubjects() async {
@@ -395,17 +411,14 @@ final class CatalogController {
     SubjectContentType type, {
     bool waitForRefresh = false,
   }) async {
-    final fallback = switch (type) {
-      SubjectContentType.anime =>
-        _homeSubjects
-            .where((subject) => subjectMatchesContentType(subject, type))
-            .toList(growable: false),
-      SubjectContentType.series => _fallbackSeries,
-      SubjectContentType.movie => _fallbackMovies,
-    };
+    final scope = _scope.capture();
+    final live = cachedCandidates(type);
     if (type != SubjectContentType.anime && !_services.mediaMetadataEnabled) {
+      final fallback = type == SubjectContentType.series
+          ? _fallbackSeries
+          : _fallbackMovies;
       return _uniqueCandidates([
-        ...cachedCandidates(type).where(
+        ...live.where(
           (candidate) =>
               candidate.contentType == type &&
               subjectMatchesContentType(candidate.subject, type),
@@ -415,13 +428,28 @@ final class CatalogController {
         ),
       ]);
     }
-    return _metadataCandidates(
-      key: _metadataCacheKey(type),
-      signature: _metadataSignature(_metadataKind(type)),
-      contentType: type,
-      fallback: fallback,
-      waitForRefresh: waitForRefresh,
-    );
+    final cached = _metadata[type];
+    if (cached != null && cached.freshAt(_now())) return cached.candidates;
+    final stored = cached?.candidates;
+    final initial = stored != null && stored.isNotEmpty
+        ? stored
+        : live.isNotEmpty
+        ? live
+        : _uniqueCandidates(
+            _subjectsOfType(switch (type) {
+              SubjectContentType.anime => _homeSubjects,
+              SubjectContentType.series => _fallbackSeries,
+              SubjectContentType.movie => _fallbackMovies,
+            }, type).map((item) => CatalogCandidate(subject: item)),
+          );
+    final refresh = _refreshSubjectCache(scope, type);
+    if (!waitForRefresh) {
+      unawaited(refresh);
+      return initial;
+    }
+    final result = await refresh;
+    _scope.ensureCurrent(scope);
+    return result.isEmpty ? initial : result;
   }
 
   Future<List<AnimeSubject>> discoverSubjects({bool waitForRefresh = false}) =>
@@ -446,7 +474,7 @@ final class CatalogController {
     CatalogQuery query, {
     String? cursor,
   }) async {
-    final scope = _scope();
+    final scope = _scope.capture();
     final loader = _loadQuery;
     if (loader == null) throw StateError('片库查询暂不可用');
     final page = await loader(
@@ -454,7 +482,7 @@ final class CatalogController {
       _services,
       cursor,
     );
-    _ensureScope(scope);
+    _scope.ensureCurrent(scope);
     return CatalogPageResult(
       subjects: page.subjects
           .where((subject) => catalogSubjectMatchesQuery(subject, query))
@@ -471,7 +499,7 @@ final class CatalogController {
   ) => runZoned(load, zoneValues: {_refreshScheduleKey: true});
 
   Future<Map<int, List<AnimeSubject>>> weeklySchedule() {
-    final scope = _scope();
+    final scope = _scope.capture();
     final signature = _servicesSignature(_services);
     final weekKey = _scheduleWeekKey(_now());
     final operationKey = '${scope.epoch}|$weekKey|$signature';
@@ -484,11 +512,11 @@ final class CatalogController {
 
     late final Future<Map<int, List<AnimeSubject>>> task;
     void checkCurrent() {
-      _ensureScope(scope);
       if (!identical(_scheduleLoads[operationKey], task) ||
           weekKey != _scheduleWeekKey(_now())) {
         throw StateError('时间表已变化，请刷新');
       }
+      _scope.ensureCurrent(scope);
     }
 
     Future<Map<int, List<AnimeSubject>>> fetch() async {
@@ -497,20 +525,16 @@ final class CatalogController {
       checkCurrent();
       final schedule = _normalizeSchedule(raw);
       if (schedule.isNotEmpty) {
-        try {
-          await _enqueueWrite(
-            scope,
-            scheduleCacheKey,
-            _scheduleCachePayload(
-              signature: signature,
-              weekKey: weekKey,
-              fetchedAt: _now().toUtc().toIso8601String(),
-              schedule: schedule,
-            ),
-          );
-        } catch (_) {
-          // A storage failure must not hide a successful calendar response.
-        }
+        await _enqueueWrite(
+          scope,
+          scheduleCacheKey,
+          _scheduleCachePayload(
+            signature: signature,
+            weekKey: weekKey,
+            fetchedAt: _now().toUtc().toIso8601String(),
+            schedule: schedule,
+          ),
+        );
         checkCurrent();
       }
       return schedule;
@@ -525,10 +549,10 @@ final class CatalogController {
   }
 
   Future<AnimeDetailBundle> detail(AnimeSubject subject) {
-    final scope = _scope();
-    final cacheKey = Object.hash(subject.source, subject.platform, subject.id);
+    final scope = _scope.capture();
+    final cacheKey = catalogDetailKey(subject);
     final cached = _snapshot.selectedSubjects[cacheKey];
-    if (cached != null) {
+    if (cached != null && cached is! ProvisionalCatalogDetail) {
       final token = _detailRecency.remove(cacheKey) ?? Object();
       _detailRecency[cacheKey] = token;
       // Recency is internal bookkeeping, not a new UI snapshot.
@@ -537,11 +561,20 @@ final class CatalogController {
     return _detailLoads.putIfAbsent(cacheKey, () {
       final services = _services;
       final generation = _detailGeneration;
-      return _loadDetail(subject, services)
+      final requestSubject = cached is CatalogDetailPending
+          ? cached.subject
+          : subject;
+      return _loadDetail(requestSubject, services)
           .then((base) {
-            _ensureScope(scope);
+            _scope.ensureCurrent(scope);
             if (generation != _detailGeneration) {
               throw const AccountException('目录设置已更新，请重新打开详情');
+            }
+            // An interrupted retry must not re-enable guessed episode
+            // numbers after the server explicitly reported an unfilled list.
+            if (cached is CatalogDetailPending &&
+                base is CatalogOfflineDetail) {
+              return cached;
             }
             final token = Object();
             _detailRecency.remove(cacheKey);
@@ -553,12 +586,13 @@ final class CatalogController {
               details.remove(oldest);
             }
             _publish(scope, _snapshot.copyWith(selectedSubjects: details));
+            if (base is CatalogDetailPending) return base;
             _prefetchPlayback(base.subject, base.episodes);
             // Optional cast/staff metadata must not hold up the poster or episodes.
             unawaited(
               _enrichDetail(base, services)
                   .then((enriched) {
-                    if (!_isCurrent(scope) ||
+                    if (!_scope.isCurrent(scope) ||
                         generation != _detailGeneration ||
                         !identical(_detailRecency[cacheKey], token) ||
                         !identical(
@@ -583,66 +617,83 @@ final class CatalogController {
             return base;
           })
           .whenComplete(() {
-            if (_isCurrent(scope) && generation == _detailGeneration) {
+            if (_scope.isCurrent(scope) && generation == _detailGeneration) {
               _detailLoads.remove(cacheKey);
             }
           });
     });
   }
 
-  Future<void> refreshHome() async {
-    final scope = _scope();
-    final refreshVersion = ++_homeRefreshVersion;
-    final groups = await Future.wait([
+  Future<void> refreshHome() {
+    final scope = _scope.capture();
+    return _homeRefresh ??= _refreshHome(scope).whenComplete(() {
+      if (_scope.isCurrent(scope)) _homeRefresh = null;
+    });
+  }
+
+  Future<void> _refreshHome(_CatalogScope scope) async {
+    final previous = {..._metadata};
+    await Future.wait([
       for (final type in SubjectContentType.values)
-        _loadCandidateGroup(
-          type,
-          _services,
-        ).onError((_, _) => const <CatalogCandidate>[]),
+        _refreshSubjectCache(scope, type),
     ]);
-    if (!_isCurrent(scope) || refreshVersion != _homeRefreshVersion) return;
-    final candidates = <SubjectContentType, List<CatalogCandidate>>{
-      for (var index = 0; index < SubjectContentType.values.length; index++)
-        SubjectContentType.values[index]: _uniqueCandidates([
-          ...groups[index],
-          if (groups[index].isEmpty)
-            ..._snapshot.homeCandidates[SubjectContentType.values[index]] ??
-                const <CatalogCandidate>[],
-        ]),
+    if (!_scope.isCurrent(scope)) return;
+    // Assemble from the current revisions. A category may have been
+    // invalidated and replaced while a different provider was still pending.
+    final changed = {
+      for (final entry in _metadata.entries)
+        if (!identical(previous[entry.key], entry.value))
+          entry.key: entry.value.candidates,
     };
-    if (candidates.values.every((items) => items.isEmpty)) return;
+    if (changed.isEmpty) return;
+    final candidates = {
+      for (final type in SubjectContentType.values)
+        type: changed[type] ?? cachedCandidates(type),
+    };
     final feed = _buildHomeFeed(candidates, fallback: _snapshot.homeFeed);
-    final fetchedAt = _now().toUtc().toIso8601String();
-    final writes = <Future<void>>[
-      _enqueueWrite(scope, _homeFeedStorageKey, {
-        'version': _homeFeedCacheVersion,
-        'signature': _servicesSignature(_services),
-        'fetchedAt': fetchedAt,
-        'feed': feed.toJson(),
-      }),
-    ];
-    for (var index = 0; index < SubjectContentType.values.length; index++) {
-      if (groups[index].isEmpty) continue;
-      final type = SubjectContentType.values[index];
-      writes.add(
-        _enqueueWrite(
-          scope,
-          _metadataCacheKey(type),
-          _candidateCachePayload(
-            signature: _metadataSignature(_metadataKind(type)),
-            fetchedAt: fetchedAt,
-            candidates: candidates[type] ?? const <CatalogCandidate>[],
-            refreshCount: groups[index].length,
-          ),
-        ),
-      );
-    }
-    await Future.wait(writes);
-    if (!_isCurrent(scope) || refreshVersion != _homeRefreshVersion) return;
-    _homeFresh = true;
+    // A usable partial page can be persisted, but cannot extend the lifetime
+    // of stale fallback rows. A complete outage leaves the prior feed intact.
+    _homeFetchedAt = changed.length == SubjectContentType.values.length
+        ? _now().toUtc()
+        : null;
     _publish(
       scope,
       _snapshot.copyWith(homeFeed: feed, homeCandidates: candidates),
+    );
+    await _enqueueWrite(scope, _homeFeedStorageKey, {
+      'version': _homeFeedCacheVersion,
+      'signature': _servicesSignature(_services),
+      if (_homeFetchedAt != null)
+        'fetchedAt': _homeFetchedAt!.toIso8601String(),
+      'feed': feed.toJson(),
+    });
+  }
+
+  void _clearRequests() {
+    _homeRefresh = null;
+    _homeFetchedAt = null;
+    _detailGeneration++;
+    _detailLoads.clear();
+    _detailRecency.clear();
+    _scheduleLoads.clear();
+    _searchLoads.clear();
+    _latestSearch = null;
+    _recentSearch = null;
+    _metadata.clear();
+    _metadataRefreshes.clear();
+  }
+
+  void _changeCatalog({bool resetFeed = false}) {
+    _scope.invalidate();
+    _clearRequests();
+    _publish(
+      _scope.capture(),
+      resetFeed
+          ? CatalogSnapshot(
+              homeFeed: _fallbackHome,
+              homeCandidates: _candidatesForFeed(_fallbackHome),
+            )
+          : _snapshot.copyWith(selectedSubjects: const {}),
     );
   }
 
@@ -650,34 +701,30 @@ final class CatalogController {
     ExternalServiceSettings services, {
     required int contextVersion,
   }) async {
-    final scope = _scope();
-    if (scope.contextVersion != contextVersion) return;
+    if (_scope.capture().contextVersion != contextVersion) return;
     final changed =
         _servicesSignature(_services) != _servicesSignature(services);
+    final resetFeed =
+        SettingsController.playbackBackendSignature(_services) !=
+        SettingsController.playbackBackendSignature(services);
     _services = services;
     if (!changed) return;
-    _homeRefreshVersion++;
-    _detailGeneration++;
-    _detailLoads.clear();
-    _detailRecency.clear();
-    _scheduleLoads.clear();
-    _metadataRefreshes.clear();
-    _latestMetadataRefreshes.clear();
-    _publish(scope, _snapshot.copyWith(selectedSubjects: const {}));
+    _changeCatalog(resetFeed: resetFeed);
+    final scope = _scope.capture();
     await _writeQueue;
-    _ensureScope(scope);
+    _scope.ensureCurrent(scope);
     await Future.wait([
       _deleteHomeFeedCaches(),
       _storage.delete(animeMetadataCacheKey),
       _storage.delete(seriesMetadataCacheKey),
       _storage.delete(movieMetadataCacheKey),
     ]);
-    _ensureScope(scope);
+    _scope.ensureCurrent(scope);
     unawaited(refreshHome().onError((_, _) {}));
   }
 
   void clearDetailCache() {
-    final scope = _scope();
+    final scope = _scope.capture();
     _detailGeneration++;
     _detailLoads.clear();
     _detailRecency.clear();
@@ -686,143 +733,79 @@ final class CatalogController {
   }
 
   Future<void> invalidateTmdbCredential() async {
-    final scope = _scope();
-    _detailGeneration++;
-    _detailLoads.clear();
-    _detailRecency.clear();
-    _homeRefreshVersion++;
-    _latestMetadataRefreshes.remove(seriesMetadataCacheKey);
-    _latestMetadataRefreshes.remove(movieMetadataCacheKey);
-    _publish(scope, _snapshot.copyWith(selectedSubjects: const {}));
+    _changeCatalog();
+    final scope = _scope.capture();
     await _writeQueue;
-    _ensureScope(scope);
+    _scope.ensureCurrent(scope);
     await Future.wait([
       _deleteHomeFeedCaches(),
       _storage.delete(seriesMetadataCacheKey),
       _storage.delete(movieMetadataCacheKey),
     ]);
-    _ensureScope(scope);
+    _scope.ensureCurrent(scope);
     if (_services.mediaMetadataEnabled) {
       unawaited(refreshHome().onError((_, _) {}));
     }
   }
 
   Future<void> invalidateMetadataCache(String kind) {
-    final key = switch (kind) {
-      'series' => seriesMetadataCacheKey,
-      'movie' => movieMetadataCacheKey,
-      _ => animeMetadataCacheKey,
-    };
-    return _storage.delete(key);
+    final type =
+        SubjectContentType.values.where((t) => t.name == kind).firstOrNull ??
+        SubjectContentType.anime;
+    _metadata.remove(type);
+    _metadataRefreshes.remove(type);
+    return _queueStorage(
+      _scope.capture(),
+      () => _storage.delete(_metadataCacheKey(type)),
+    );
   }
 
   Future<void> settleWrites() => _writeQueue;
 
   void dispose() {
-    if (_disposed) return;
-    _disposed = true;
-    _loaded = false;
-    _scopeEpoch++;
-    _homeRefreshVersion++;
-    _detailGeneration++;
-    _detailLoads.clear();
-    _detailRecency.clear();
-    _metadataRefreshes.clear();
-    _latestMetadataRefreshes.clear();
-    _scheduleLoads.clear();
-  }
-
-  Future<List<CatalogCandidate>> _metadataCandidates({
-    required String key,
-    required String signature,
-    required SubjectContentType contentType,
-    required List<AnimeSubject> fallback,
-    required bool waitForRefresh,
-  }) async {
-    final scope = _scope();
-    final cached = _readSubjectCache(key, signature);
-    final storedCandidates = cached.candidates
-        .where(
-          (item) =>
-              item.contentType == contentType &&
-              subjectMatchesContentType(item.subject, contentType),
-        )
-        .toList(growable: false);
-    final liveCandidates = cachedCandidates(contentType)
-        .where(
-          (item) =>
-              item.contentType == contentType &&
-              subjectMatchesContentType(item.subject, contentType),
-        )
-        .toList(growable: false);
-    final fallbackCandidates = _subjectsOfType(
-      fallback,
-      contentType,
-    ).map((subject) => CatalogCandidate(subject: subject));
-    final initial = _uniqueCandidates(
-      storedCandidates.isNotEmpty
-          ? storedCandidates
-          : liveCandidates.isNotEmpty
-          ? liveCandidates
-          : fallbackCandidates,
-    );
-    if (cached.fresh) return initial;
-    final refresh = _refreshSubjectCache(
-      scope,
-      key,
-      signature,
-      contentType,
-    ).onError((_, _) => const <CatalogCandidate>[]);
-    if (!waitForRefresh) {
-      unawaited(refresh);
-      return initial;
-    }
-    final refreshed = (await refresh)
-        .where(
-          (item) =>
-              item.contentType == contentType &&
-              subjectMatchesContentType(item.subject, contentType),
-        )
-        .toList(growable: false);
-    _ensureScope(scope);
-    return refreshed.isEmpty ? initial : refreshed;
+    if (_scope.disposed) return;
+    _scope.dispose();
+    _clearRequests();
   }
 
   Future<List<CatalogCandidate>> _refreshSubjectCache(
     _CatalogScope scope,
-    String key,
-    String signature,
     SubjectContentType type,
   ) {
-    final services = _services;
-    final operationKey = '$key\u0000$signature';
-    final active = _metadataRefreshes[operationKey];
-    if (active != null && identical(_latestMetadataRefreshes[key], active)) {
-      return active;
-    }
+    final pending = _metadataRefreshes[type];
+    if (pending != null) return pending;
     late final Future<List<CatalogCandidate>> task;
-    task = () async {
-      final refreshed = _uniqueCandidates(
-        await _loadCandidateGroup(type, services),
-      );
-      if (refreshed.isEmpty || !_isCurrent(scope)) {
-        return const <CatalogCandidate>[];
+    bool current() =>
+        _scope.isCurrent(scope) && identical(_metadataRefreshes[type], task);
+
+    Future<List<CatalogCandidate>> fetch() async {
+      final List<CatalogCandidate> candidates;
+      try {
+        candidates = _uniqueCandidates(
+          await _loadCandidateGroup(type, _services),
+        );
+      } catch (_) {
+        return const [];
       }
-      final candidates = refreshed;
-      if (!identical(_latestMetadataRefreshes[key], task)) {
-        return const <CatalogCandidate>[];
-      }
+      if (candidates.isEmpty || !current()) return const [];
+      final fetchedAt = _now().toUtc();
       await _enqueueWrite(
         scope,
-        key,
+        _metadataCacheKey(type),
         _candidateCachePayload(
-          signature: signature,
-          fetchedAt: _now().toUtc().toIso8601String(),
+          signature: _metadataSignature(type.name),
+          fetchedAt: fetchedAt.toIso8601String(),
           candidates: candidates,
-          refreshCount: refreshed.length,
+          refreshCount: candidates.length,
         ),
       );
-      if (_isCurrent(scope) && identical(_latestMetadataRefreshes[key], task)) {
+      if (!current()) return const [];
+      _metadata[type] = _SubjectCacheSnapshot(
+        candidates: candidates,
+        fetchedAt: fetchedAt,
+      );
+      // Home owns a single composed publication when both views are active.
+      if (_homeRefresh == null) {
         _publish(
           scope,
           _snapshot.copyWith(
@@ -830,44 +813,34 @@ final class CatalogController {
           ),
         );
       }
-      return _isCurrent(scope) && identical(_latestMetadataRefreshes[key], task)
-          ? candidates
-          : const <CatalogCandidate>[];
-    }();
-    _metadataRefreshes[operationKey] = task;
-    _latestMetadataRefreshes[key] = task;
-    return task.whenComplete(() {
-      if (identical(_metadataRefreshes[operationKey], task)) {
-        _metadataRefreshes.remove(operationKey);
-      }
-      if (identical(_latestMetadataRefreshes[key], task)) {
-        _latestMetadataRefreshes.remove(key);
-      }
+      return candidates;
+    }
+
+    task = fetch().whenComplete(() {
+      if (current()) _metadataRefreshes.remove(type);
     });
+    return _metadataRefreshes[type] = task;
   }
 
-  _HomeFeedCacheSnapshot _readHomeFeedCache(String signature) {
+  ({AnimeHomeFeed? feed, DateTime? fetchedAt}) _readHomeFeedCache(
+    String signature,
+  ) {
+    const missing = (feed: null, fetchedAt: null);
     final value = _storage.get(_homeFeedStorageKey);
     if (value is! Map ||
         value['version'] != _homeFeedCacheVersion ||
         value['signature']?.toString() != signature ||
         value['feed'] is! Map) {
-      return const _HomeFeedCacheSnapshot();
+      return missing;
     }
     try {
       final feed = AnimeHomeFeed.fromJson(
         (value['feed'] as Map).cast<String, dynamic>(),
       );
       final fetchedAt = DateTime.tryParse(value['fetchedAt']?.toString() ?? '');
-      final age = fetchedAt == null
-          ? null
-          : _now().toUtc().difference(fetchedAt.toUtc());
-      return _HomeFeedCacheSnapshot(
-        feed: feed,
-        fresh: age != null && !age.isNegative && age <= _homeFeedCacheTtl,
-      );
+      return (feed: feed, fetchedAt: fetchedAt);
     } catch (_) {
-      return const _HomeFeedCacheSnapshot();
+      return missing;
     }
   }
 
@@ -965,9 +938,11 @@ final class CatalogController {
     return '${day.year}-$month-$date';
   }
 
-  _SubjectCacheSnapshot _readSubjectCache(String key, String signature) {
-    final value = _storage.get(key);
-    if (value is! Map || value['subjects'] is! List) {
+  _SubjectCacheSnapshot _readSubjectCache(SubjectContentType type) {
+    final value = _storage.get(_metadataCacheKey(type));
+    if (value is! Map ||
+        value['subjects'] is! List ||
+        value['signature'] != _metadataSignature(type.name)) {
       return const _SubjectCacheSnapshot();
     }
     final candidates = <CatalogCandidate>[];
@@ -989,7 +964,10 @@ final class CatalogController {
             workKey: workKey is String && _hashedWorkKey.hasMatch(workKey)
                 ? workKey
                 : null,
-            evidence: rawRanking is Map
+            evidence:
+                rawRanking is Map &&
+                    rawRanking.length >
+                        (rawRanking.containsKey('workKey') ? 1 : 0)
                 ? CatalogRankingEvidence.fromJson(
                     rawRanking.cast<String, dynamic>(),
                   )
@@ -1001,30 +979,12 @@ final class CatalogController {
       }
     }
     final fetchedAt = DateTime.tryParse(value['fetchedAt']?.toString() ?? '');
-    final refreshCount = (value['refreshCount'] as num?)?.toInt() ?? 0;
-    final ttl = _isSparseMetadataResult(key, refreshCount)
-        ? _sparseMetadataCacheTtl
-        : _metadataCacheTtl;
-    final age = fetchedAt == null ? null : _now().difference(fetchedAt);
     return _SubjectCacheSnapshot(
-      candidates: candidates,
-      fresh:
-          value['version'] == _metadataCacheVersion &&
-          value['signature']?.toString() == signature &&
-          age != null &&
-          !age.isNegative &&
-          age <= ttl,
+      candidates: _uniqueCandidates(
+        candidates.where((c) => c.contentType == type),
+      ),
+      fetchedAt: value['version'] == _metadataCacheVersion ? fetchedAt : null,
     );
-  }
-
-  bool _isSparseMetadataResult(String key, int count) {
-    final expected = switch (key) {
-      animeMetadataCacheKey => 120,
-      seriesMetadataCacheKey => 120,
-      movieMetadataCacheKey => 120,
-      _ => 1,
-    };
-    return count < expected;
   }
 
   List<AnimeSubject> _subjectsOfType(
@@ -1049,6 +1009,7 @@ final class CatalogController {
           .toList(growable: false);
     }
     return (await _loadHome(type, services))
+        .where((subject) => subjectMatchesContentType(subject, type))
         .map((subject) => CatalogCandidate(subject: subject, contentType: type))
         .toList(growable: false);
   }
@@ -1097,28 +1058,36 @@ final class CatalogController {
     };
   }
 
-  Map<SubjectContentType, List<CatalogCandidate>> _fallbackCandidatesFromFeed(
+  Map<SubjectContentType, List<CatalogCandidate>> _candidatesForFeed(
     AnimeHomeFeed feed,
   ) {
-    final all = <AnimeSubject>[
+    final result = <SubjectContentType, List<CatalogCandidate>>{};
+    final missing = <SubjectContentType, List<CatalogCandidate>>{};
+    for (final type in SubjectContentType.values) {
+      final rows = _metadata[type]?.candidates;
+      if (rows != null && rows.isNotEmpty) {
+        result[type] = rows;
+      } else {
+        missing[type] = [];
+      }
+    }
+    if (missing.isEmpty) return result;
+    // Derive work IDs and recommendation features only for missing sections.
+    for (final subject in [
       feed.hero,
       ...feed.index,
       ...feed.recommended,
       ...feed.recent,
       ...feed.seriesHighlights,
       ...feed.movieHighlights,
-    ];
-    return <SubjectContentType, List<CatalogCandidate>>{
-      for (final type in SubjectContentType.values)
-        type: _uniqueCandidates(
-          all
-              .where((subject) => subjectMatchesContentType(subject, type))
-              .map(
-                (subject) =>
-                    CatalogCandidate(subject: subject, contentType: type),
-              ),
-        ),
-    };
+    ]) {
+      final type = subjectContentTypeOf(subject);
+      missing[type]?.add(CatalogCandidate(subject: subject, contentType: type));
+    }
+    for (final entry in missing.entries) {
+      result[entry.key] = _uniqueCandidates(entry.value);
+    }
+    return result;
   }
 
   AnimeHomeFeed _buildHomeFeed(
@@ -1131,19 +1100,25 @@ final class CatalogController {
     final anime = _candidateSubjects(animeCandidates);
     final series = _candidateSubjects(seriesCandidates);
     final movies = _candidateSubjects(movieCandidates);
-    final rankedGroups = <List<CatalogCandidate>>[
-      _sortBaseCandidates(animeCandidates),
-      _sortBaseCandidates(seriesCandidates),
-      _sortBaseCandidates(movieCandidates),
-    ];
+    // One global ordering also gives the exact relative order within each
+    // content group. Compute each evidence score once before sorting.
+    final groups = [animeCandidates, seriesCandidates, movieCandidates];
+    final ordered =
+        [
+          for (final (index, group) in groups.indexed)
+            for (final item in group) (index, item, _baseCandidateScore(item)),
+        ]..sort((a, b) {
+          final byScore = b.$3.compareTo(a.$3);
+          return byScore != 0 ? byScore : a.$2.workKey.compareTo(b.$2.workKey);
+        });
+    final rankedGroups = [for (final _ in groups) <CatalogCandidate>[]];
+    for (final (index, item, _) in ordered) {
+      rankedGroups[index].add(item);
+    }
     final recommended = _candidateSubjects(
       _roundRobinCandidates(rankedGroups, limit: 24),
     );
-    final heroPool = _sortBaseCandidates([
-      ...animeCandidates,
-      ...seriesCandidates,
-      ...movieCandidates,
-    ]);
+    final heroPool = ordered.map((row) => row.$2);
     final hero =
         heroPool
             .where((item) => (item.subject.bannerUrl ?? '').trim().isNotEmpty)
@@ -1154,17 +1129,39 @@ final class CatalogController {
         series.firstOrNull ??
         movies.firstOrNull ??
         fallback.hero;
-    final recentCandidates = [...animeCandidates]
-      ..sort(_compareRecentCandidates);
+    final recentCandidates =
+        [
+          for (final item in animeCandidates)
+            (
+              item,
+              _freshListRank(item.evidence),
+              DateTime.tryParse(item.subject.date ?? ''),
+              _baseCandidateScore(item),
+            ),
+        ]..sort((a, b) {
+          final rank = a.$2.compareTo(b.$2);
+          if (rank != 0) return rank;
+          final left = a.$3;
+          final right = b.$3;
+          if (left != null && right != null) {
+            final date = right.compareTo(left);
+            if (date != 0) return date;
+          } else if (left != right) {
+            return left == null ? 1 : -1;
+          }
+          return b.$4.compareTo(a.$4);
+        });
     final recent = _candidateSubjects(
-      recentCandidates,
+      recentCandidates.map((row) => row.$1),
     ).take(24).toList(growable: false);
-    final allRankedSubjects = _uniqueSubjects([
-      ..._candidateSubjects(heroPool),
-      ...anime,
-      ...series,
-      ...movies,
-    ]);
+    final ranked = _candidateSubjects(heroPool);
+    // A second pass changes the aggregate only when identities were merged
+    // or duplicate/capped labels require the legacy conflict resolution.
+    final allRankedSubjects =
+        ranked.length == ordered.length &&
+            (!_services.preferBangumiChinese || ranked.every(_simpleLabels))
+        ? ranked
+        : _uniqueSubjects([...ranked, ...anime, ...series, ...movies]);
     final categories = _aggregateCategories(allRankedSubjects);
     final tags = _aggregateTags(allRankedSubjects);
     return AnimeHomeFeed(
@@ -1315,15 +1312,12 @@ final class CatalogController {
   bool _isInternalTagLabel(String value) =>
       _internalTagNames.contains(value.trim().toLowerCase());
 
-  List<CatalogCandidate> _sortBaseCandidates(
-    Iterable<CatalogCandidate> values,
-  ) => values.toList(growable: false)
-    ..sort((first, second) {
-      final byScore = _baseCandidateScore(
-        second,
-      ).compareTo(_baseCandidateScore(first));
-      return byScore != 0 ? byScore : first.workKey.compareTo(second.workKey);
-    });
+  bool _simpleLabels(AnimeSubject s) =>
+      s.categories.length <= 8 &&
+      s.tags.length <= 20 &&
+      {for (final item in s.categories) item.name}.length ==
+          s.categories.length &&
+      {for (final item in s.tags) item.name}.length == s.tags.length;
 
   List<CatalogCandidate> _roundRobinCandidates(
     List<List<CatalogCandidate>> groups, {
@@ -1345,39 +1339,21 @@ final class CatalogController {
     return result;
   }
 
-  int _compareRecentCandidates(
-    CatalogCandidate first,
-    CatalogCandidate second,
-  ) {
-    final firstRank = _freshListRank(first.evidence);
-    final secondRank = _freshListRank(second.evidence);
-    if (firstRank != secondRank) return firstRank.compareTo(secondRank);
-    final firstDate = DateTime.tryParse(first.subject.date ?? '');
-    final secondDate = DateTime.tryParse(second.subject.date ?? '');
-    if (firstDate != null || secondDate != null) {
-      if (firstDate == null) return 1;
-      if (secondDate == null) return -1;
-      final byDate = secondDate.compareTo(firstDate);
-      if (byDate != 0) return byDate;
-    }
-    return _baseCandidateScore(second).compareTo(_baseCandidateScore(first));
-  }
-
   int _freshListRank(CatalogRankingEvidence evidence) {
-    final ranks = evidence.lists
-        .where((item) {
-          final kind = item.kind.toLowerCase();
-          return kind.contains('daily') ||
-              kind.contains('calendar') ||
-              kind.contains('airing') ||
-              kind.contains('broadcast') ||
-              kind.contains('on_the_air') ||
-              kind.contains('now_playing');
-        })
-        .map((item) => item.rank)
-        .where((rank) => rank > 0)
-        .toList(growable: false);
-    return ranks.isEmpty ? 1 << 30 : ranks.reduce((a, b) => a < b ? a : b);
+    int? rank;
+    for (final item in evidence.lists) {
+      if (item.rank <= 0 || (rank != null && item.rank >= rank)) continue;
+      final kind = item.kind.toLowerCase();
+      if (kind.contains('daily') ||
+          kind.contains('calendar') ||
+          kind.contains('airing') ||
+          kind.contains('broadcast') ||
+          kind.contains('on_the_air') ||
+          kind.contains('now_playing')) {
+        rank = item.rank;
+      }
+    }
+    return rank ?? 1 << 30;
   }
 
   double _baseCandidateScore(CatalogCandidate candidate) {
@@ -1391,7 +1367,7 @@ final class CatalogController {
   }
 
   String get _homeFeedStorageKey {
-    final account = _accountId?.trim() ?? '';
+    final account = _scope.accountId?.trim() ?? '';
     return account.isEmpty
         ? homeFeedCacheKey
         : 'account.$account.$homeFeedCacheKey';
@@ -1408,12 +1384,6 @@ final class CatalogController {
     SubjectContentType.movie => movieMetadataCacheKey,
   };
 
-  String _metadataKind(SubjectContentType type) => switch (type) {
-    SubjectContentType.anime => 'anime',
-    SubjectContentType.series => 'series',
-    SubjectContentType.movie => 'movie',
-  };
-
   List<AnimeSubject> get _homeSubjects => _uniqueSubjects([
     _snapshot.homeFeed.hero,
     ..._snapshot.homeFeed.index,
@@ -1428,68 +1398,43 @@ final class CatalogController {
       '${SettingsController.servicesSignature(services)}|'
       '${SettingsController.playbackBackendSignature(services)}';
 
-  Future<void> _enqueueWrite(_CatalogScope scope, String key, Object value) {
+  Future<void> _queueStorage(
+    _CatalogScope scope,
+    Future<void> Function() write,
+  ) {
     final operation = _writeQueue.then((_) async {
-      if (!_isCurrent(scope)) return;
-      await _storage.put(key, value);
+      if (_scope.isCurrent(scope)) await write();
     });
-    _writeQueue = operation.then<void>((_) {}, onError: (_, _) {});
+    _writeQueue = operation.onError((_, _) {});
     return operation;
   }
 
+  Future<void> _enqueueWrite(_CatalogScope scope, String key, Object value) {
+    // Cached data is disposable. A full disk cannot hide a valid response.
+    unawaited(_queueStorage(scope, () => _storage.put(key, value)));
+    return _writeQueue;
+  }
+
   void _publish(_CatalogScope scope, CatalogSnapshot snapshot) {
-    _ensureScope(scope);
+    _scope.ensureCurrent(scope);
     _snapshot = _freeze(snapshot);
     _publishSnapshot(_snapshot);
   }
 
   CatalogSnapshot _freeze(CatalogSnapshot snapshot) => CatalogSnapshot(
     homeFeed: snapshot.homeFeed,
-    selectedSubjects: Map<int, AnimeDetailBundle>.unmodifiable(
+    selectedSubjects: Map<CatalogDetailKey, AnimeDetailBundle>.unmodifiable(
       snapshot.selectedSubjects,
     ),
     homeCandidates:
-        _loaded && identical(snapshot.homeCandidates, _snapshot.homeCandidates)
+        _scope.loaded &&
+            identical(snapshot.homeCandidates, _snapshot.homeCandidates)
         ? _snapshot.homeCandidates
         : Map<SubjectContentType, List<CatalogCandidate>>.unmodifiable({
             for (final entry in snapshot.homeCandidates.entries)
               entry.key: List<CatalogCandidate>.unmodifiable(entry.value),
           }),
   );
-
-  _CatalogScope _scope() {
-    _ensureNotDisposed();
-    if (!_loaded) throw StateError('CatalogController has not been loaded');
-    return _CatalogScope(
-      accountId: _accountId,
-      contextVersion: _contextVersion,
-      epoch: _scopeEpoch,
-    );
-  }
-
-  bool _isConfigured(_CatalogScope scope) =>
-      !_disposed &&
-      scope.accountId == _accountId &&
-      scope.contextVersion == _contextVersion &&
-      scope.epoch == _scopeEpoch;
-
-  bool _isCurrent(_CatalogScope scope) => _loaded && _isConfigured(scope);
-
-  void _ensureConfigured(_CatalogScope scope) {
-    if (!_isConfigured(scope)) {
-      throw const AccountException('账号已切换，请重新打开内容目录');
-    }
-  }
-
-  void _ensureScope(_CatalogScope scope) {
-    if (!_isCurrent(scope)) {
-      throw const AccountException('账号已切换，请在当前账号下重新操作');
-    }
-  }
-
-  void _ensureNotDisposed() {
-    if (_disposed) throw StateError('CatalogController has been disposed');
-  }
 
   List<AnimeSubject> _uniqueSubjects(Iterable<AnimeSubject> subjects) =>
       uniqueCatalogSubjects(
@@ -1498,30 +1443,23 @@ final class CatalogController {
       );
 }
 
-final class _CatalogScope {
-  const _CatalogScope({
-    required this.accountId,
-    required this.contextVersion,
-    required this.epoch,
-  });
-
-  final String? accountId;
-  final int contextVersion;
-  final int epoch;
-}
-
-final class _HomeFeedCacheSnapshot {
-  const _HomeFeedCacheSnapshot({this.feed, this.fresh = false});
-
-  final AnimeHomeFeed? feed;
-  final bool fresh;
-}
+typedef _CatalogScope = AccountScope<CatalogController>;
 
 final class _SubjectCacheSnapshot {
-  const _SubjectCacheSnapshot({this.candidates = const [], this.fresh = false});
+  const _SubjectCacheSnapshot({this.candidates = const [], this.fetchedAt});
 
   final List<CatalogCandidate> candidates;
-  final bool fresh;
+  final DateTime? fetchedAt;
+
+  bool freshAt(DateTime now) {
+    final fetched = fetchedAt;
+    if (candidates.isEmpty || fetched == null) return false;
+    final ttl = candidates.length < 120
+        ? CatalogController._sparseMetadataCacheTtl
+        : CatalogController._metadataCacheTtl;
+    final age = now.difference(fetched);
+    return !age.isNegative && age <= ttl;
+  }
 }
 
 extension _FirstOrNull<T> on Iterable<T> {
@@ -1535,82 +1473,87 @@ List<AnimeSubject> uniqueCatalogSubjects(
   Iterable<AnimeSubject> subjects, {
   required bool preferChinese,
 }) {
-  final keyToIndex = <String, int>{};
+  final rows = subjects is List<AnimeSubject>
+      ? subjects
+      : subjects.toList(growable: false);
+  final byId = <String, int>{};
   final unique = <AnimeSubject>[];
-  for (final subject in subjects) {
+  // Cross-provider title matching applies only to a direct source paired
+  // with metadata. Pure metadata pages never need to normalise a title.
+  final mixed = rows.any(_isDirectPlayable) && !rows.every(_isDirectPlayable);
+  final aliases = <(bool, SubjectContentType, String), Set<int>>{};
+  for (final subject in rows) {
     if (subject.title.trim().isEmpty) continue;
-    final keys = _subjectIdentityKeys(subject);
-    var existingIndex = keyToIndex[keys.first];
-    if (existingIndex == null) {
-      for (var index = 0; index < unique.length; index++) {
-        if (_canMergeCrossSource(unique[index], subject)) {
-          existingIndex = index;
-          break;
+    final id = subject.identityKey;
+    var index = byId[id];
+    var keys = mixed ? _aliasKeys(subject) : null;
+    if (index == null && keys != null) {
+      final year = subject.year;
+      for (final (direct, type, title) in keys) {
+        final matches = aliases[(!direct, type, title)];
+        if (matches == null) continue;
+        for (final i in matches) {
+          // Retain provider order even when the original title matches an
+          // earlier candidate than the translated title.
+          if (index != null && i >= index) continue;
+          final otherYear = unique[i].year;
+          if (year == '未知' || otherYear == '未知' || year == otherYear) index = i;
         }
       }
     }
-    if (existingIndex == null) {
-      final index = unique.length;
+    if (index == null) {
+      index = unique.length;
+      byId[id] = index;
       unique.add(subject);
-      for (final key in keys) {
-        keyToIndex[key] = index;
+    } else {
+      final previous = unique[index];
+      if (mixed) {
+        for (final key in _aliasKeys(previous)) {
+          aliases[key]?.remove(index);
+        }
       }
-      continue;
+      final merged = _mergeSubjects(
+        previous,
+        subject,
+        preferChinese: preferChinese,
+      );
+      unique[index] = merged;
+      byId[merged.identityKey] = index;
+      if (mixed) keys = _aliasKeys(merged);
     }
-    final merged = _mergeSubjects(
-      unique[existingIndex],
-      subject,
-      preferChinese: preferChinese,
-    );
-    unique[existingIndex] = merged;
-    for (final key in _subjectIdentityKeys(merged)) {
-      keyToIndex[key] = existingIndex;
+    if (keys != null) {
+      for (final key in keys) {
+        (aliases[key] ??= <int>{}).add(index);
+      }
     }
   }
   return unique;
 }
 
-Set<String> _subjectIdentityKeys(AnimeSubject subject) {
-  final stable = subject.identityKey.trim();
-  if (stable.isNotEmpty) return {'stable:$stable'};
-  final kind = subjectContentTypeOf(subject).name;
-  final year = subject.year == '未知' ? '' : subject.year;
-  final titles = <String>{subject.title, subject.originalTitle}
-      .map(
-        (item) => item.toLowerCase().replaceAll(
-          RegExp(r'[^\p{L}\p{N}]', unicode: true),
-          '',
-        ),
-      )
-      .where((item) => item.isNotEmpty);
-  final keys = titles.map((title) => '$kind:$year:$title').toSet();
-  if (keys.isEmpty) keys.add('$kind:$year:${subject.id}');
-  return keys;
+// A Unicode property scan is expensive for every translated and original
+// title. ASCII and basic Han cover most entries. Everything else retains
+// Unicode letter/number matching, including supplementary-plane characters.
+final _otherAlphabet = RegExp(r'[^\x00-\x7F\u4E00-\u9FFF]');
+final _simpleSeparators = RegExp(r'[^a-z0-9\u4E00-\u9FFF]');
+final _unicodeSeparators = RegExp(r'[^\p{L}\p{N}]', unicode: true);
+
+String _aliasTitle(String raw) {
+  final text = raw.toLowerCase();
+  final separators = _otherAlphabet.hasMatch(text)
+      ? _unicodeSeparators
+      : _simpleSeparators;
+  return text.replaceAll(separators, '');
 }
 
-bool _canMergeCrossSource(AnimeSubject first, AnimeSubject second) {
-  if (_isDirectPlayable(first) == _isDirectPlayable(second)) return false;
-  if (subjectContentTypeOf(first) != subjectContentTypeOf(second)) return false;
-  final firstYear = first.year;
-  final secondYear = second.year;
-  if (firstYear != '未知' && secondYear != '未知' && firstYear != secondYear) {
-    return false;
-  }
-  final firstTitles = _normalizedSubjectTitles(first);
-  final secondTitles = _normalizedSubjectTitles(second);
-  return firstTitles.any(secondTitles.contains);
+Set<(bool, SubjectContentType, String)> _aliasKeys(AnimeSubject subject) {
+  final direct = _isDirectPlayable(subject);
+  final type = subjectContentTypeOf(subject);
+  return {
+    for (final raw in [subject.title, subject.originalTitle])
+      if (_aliasTitle(raw) case final title when title.isNotEmpty)
+        (direct, type, title),
+  };
 }
-
-Set<String> _normalizedSubjectTitles(AnimeSubject subject) =>
-    {subject.title, subject.originalTitle}
-        .map(
-          (item) => item.toLowerCase().replaceAll(
-            RegExp(r'[^\p{L}\p{N}]', unicode: true),
-            '',
-          ),
-        )
-        .where((item) => item.isNotEmpty)
-        .toSet();
 
 AnimeSubject _mergeSubjects(
   AnimeSubject first,
@@ -1664,6 +1607,7 @@ AnimeSubject _mergeSubjects(
         }.values.take(20).toList(growable: false);
   return AnimeSubject(
     id: primary.id,
+    animation: mergedAnimation(primary, secondary),
     title: title,
     originalTitle: primary.originalTitle.trim().isNotEmpty
         ? primary.originalTitle

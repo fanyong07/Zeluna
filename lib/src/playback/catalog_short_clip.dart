@@ -1,3 +1,5 @@
+import '../domain/anime_models.dart';
+
 /// Unlike a Range sample, only a measured *whole file* can rule out a feature.
 const catalogShortClipMessage = '疑似站点贴片广告或无效短片，已自动跳过';
 const incompleteEpisodeMessage = '这条线路的片长明显不足，已跳过。';
@@ -7,20 +9,70 @@ const incompleteEpisodeMessage = '这条线路的片长明显不足，已跳过�
 /// episodes. It must never disqualify a real short programme.
 bool incompleteCatalogEpisode(String runtime, num? seconds) {
   if (seconds == null || !seconds.isFinite || seconds <= 0) return false;
+  final expected = longCatalogRuntimeSeconds(runtime);
+  return expected != null &&
+      expected - seconds >= 300 &&
+      3 * seconds < 2 * expected;
+}
+
+int? longCatalogRuntimeSeconds(String runtime, {int maxSeconds = 10800}) {
   final match = RegExp(
     r'^(\d{1,2}):([0-5]\d):([0-5]\d)$',
   ).firstMatch(runtime.trim());
-  if (match == null) return false;
+  if (match == null) return null;
   final expected =
       int.parse(match[1]!) * 3600 +
       int.parse(match[2]!) * 60 +
       int.parse(match[3]!);
   // Leave short programmes, missing songs, alternate edits, and implausible
   // metadata alone. A 2 or 12 minute extract of a 24 minute episode fails.
-  return expected >= 600 &&
-      expected <= 10800 &&
-      expected - seconds >= 300 &&
-      3 * seconds < 2 * expected;
+  return expected >= 600 && expected <= maxSeconds ? expected : null;
+}
+
+/// A runtime is not proof of identity. Keep unusually different feature cuts
+/// for explicit selection. A rounded catalogue minute, studio logos, credits
+/// or a modest speed change must not by themselves disqualify a film.
+bool conflictingFeatureDuration(String runtime, num? measuredSeconds) {
+  if (measuredSeconds == null ||
+      !measuredSeconds.isFinite ||
+      measuredSeconds <= 0) {
+    return false;
+  }
+  final expected = longCatalogRuntimeSeconds(runtime, maxSeconds: 6 * 3600);
+  if (expected == null || expected < 3600) return false;
+  final gap = (expected - measuredSeconds).abs();
+  return gap >= 900 && gap > expected * .12;
+}
+
+/// A measured cut may be a different title even when its season and number
+/// agree. Only veto automatic use. This never confers playback eligibility.
+bool catalogEditionConflict(
+  PlaybackLine line, {
+  required bool movie,
+  required String catalogKey,
+  double? measuredSeconds,
+}) {
+  if (line.isLive || !line.acceptsPublicProbe) return false;
+  if (line.reviewedHls?.conflictsWith(catalogKey) == true) return true;
+  if (line.catalogRuntime.isEmpty) return false;
+  final seconds = measuredSeconds ?? line.vodSeconds;
+  if (movie) {
+    if (!conflictingFeatureDuration(line.catalogRuntime, seconds)) return false;
+  } else {
+    // Preserve ordinary edits and double-length specials. A missing duration
+    // or the synthetic two-field runtime is not evidence of another title.
+    if (seconds == null || !seconds.isFinite || seconds < 2400) return false;
+    final expected = longCatalogRuntimeSeconds(line.catalogRuntime);
+    if (expected == null ||
+        seconds <= 2 * expected ||
+        seconds - expected < 1800) {
+      return false;
+    }
+  }
+  final uri = Uri.tryParse(line.url ?? '');
+  return uri != null &&
+      uri.host.isNotEmpty &&
+      (uri.isScheme('http') || uri.isScheme('https'));
 }
 
 bool catalogShortClip(

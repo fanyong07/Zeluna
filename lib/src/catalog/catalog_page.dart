@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/gestures.dart';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show SynchronousFuture, listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
@@ -61,18 +62,17 @@ String _publicMetadataValue(String value, {String fallback = ''}) {
   return normalized;
 }
 
+final _attribution = RegExp(
+  '来自\\s*(?:${_internalMetadataProviderNames.map(RegExp.escape).join('|')})\\s*的',
+  caseSensitive: false,
+);
+
 String _publicSummary(String value) {
   var normalized = value.trim();
   if (normalized.isEmpty) return '内容资料正在完善。';
 
   normalized = normalized
-      .replaceAll(
-        RegExp(
-          '来自\\s*(?:${_internalMetadataProviderNames.map(RegExp.escape).join('|')})\\s*的',
-          caseSensitive: false,
-        ),
-        '',
-      )
+      .replaceAll(_attribution, '')
       .replaceAll(_internalMetadataProviderPattern, '')
       .replaceAll(RegExp(r'\s*[/+|]\s*'), ' ')
       .replaceAll(RegExp(r'\s{2,}'), ' ')
@@ -104,6 +104,13 @@ AnimeSubject _publicSubjectMetadata(
     subject.platform,
     fallback: platformFallback,
   );
+  String? publicGenre(String raw) {
+    final label = tmdbGenreLabel(raw);
+    if (label.isEmpty || _isInternalMetadataLabel(label)) return null;
+    if (preferChinese && isAnime && !isLikelyChineseTitle(label)) return null;
+    return label;
+  }
+
   return AnimeSubject(
     id: subject.id,
     title: subject.title,
@@ -124,29 +131,13 @@ AnimeSubject _publicSubjectMetadata(
     status: _publicStatusLabel(subject.status),
     categories: [
       for (final item in subject.categories)
-        if (tmdbGenreLabel(item.name).isNotEmpty &&
-            !_isInternalMetadataLabel(tmdbGenreLabel(item.name)) &&
-            (!preferChinese ||
-                !isAnime ||
-                isLikelyChineseTitle(tmdbGenreLabel(item.name))))
-          AnimeCategory(
-            name: tmdbGenreLabel(item.name),
-            count: item.count,
-            imageUrl: item.imageUrl,
-          ),
+        if (publicGenre(item.name) case final name?)
+          AnimeCategory(name: name, count: item.count, imageUrl: item.imageUrl),
     ],
     tags: [
       for (final item in subject.tags)
-        if (tmdbGenreLabel(item.name).isNotEmpty &&
-            !_isInternalMetadataLabel(tmdbGenreLabel(item.name)) &&
-            (!preferChinese ||
-                !isAnime ||
-                isLikelyChineseTitle(tmdbGenreLabel(item.name))))
-          AnimeTag(
-            name: tmdbGenreLabel(item.name),
-            count: item.count,
-            imageUrl: item.imageUrl,
-          ),
+        if (publicGenre(item.name) case final name?)
+          AnimeTag(name: name, count: item.count, imageUrl: item.imageUrl),
     ],
     totalEpisodes: subject.totalEpisodes,
     ratingScore: subject.ratingScore,
@@ -215,6 +206,36 @@ String _publicStatusLabel(String raw) {
   return labels[normalized] ?? _publicMetadataValue(raw);
 }
 
+extension _CatalogNavigation on BuildContext {
+  void openDetail(AnimeSubject subject) {
+    Navigator.of(
+      this,
+    ).push(MaterialPageRoute(builder: (_) => DetailPage(subject: subject)));
+  }
+
+  void openSearch(String keyword, [SubjectContentType? scope]) {
+    final query = keyword.trim();
+    if (query.isEmpty) return;
+    Navigator.of(this).push(
+      MaterialPageRoute(
+        builder: (_) => SearchPage(keyword: query, scope: scope),
+      ),
+    );
+  }
+}
+
+// Progress belongs to the small history widgets, not the poster grids.
+Object _catalogPreferences(AnimeState state) => (
+  state.history.isEmpty,
+  state.services.preferBangumiChinese,
+  state.homePreferences.personalizedRecommendations,
+  state.accountSession.current?.id,
+);
+
+final _latestEntry = animeControllerProvider.select(
+  (state) => state.value?.history.firstOrNull,
+);
+
 class CatalogPage extends ConsumerStatefulWidget {
   const CatalogPage({super.key});
 
@@ -225,9 +246,7 @@ class CatalogPage extends ConsumerStatefulWidget {
 class _CatalogPageState extends ConsumerState<CatalogPage> {
   AnimeHomeTab _tab = AnimeHomeTab.recommended;
   bool _showFilters = false;
-  String _type = '全部';
-  String _language = '全部';
-  String _year = '全部';
+  final _filters = _FilterSelection();
   final _searchController = TextEditingController();
 
   @override
@@ -239,41 +258,26 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
   @override
   Widget build(BuildContext context) {
     return AsyncAnimeGate(
+      select: _catalogPreferences,
       builder: (context, state) {
         final desktop =
             MediaQuery.sizeOf(context).width >= AppBreakpoints.desktop;
+        final schedule = AppIconButton(
+          icon: Icons.calendar_month_outlined,
+          tooltip: '新番时间表',
+          size: 40,
+          onPressed: () => context.push('/schedule'),
+        );
         return AppChrome(
-          active: _chromeDestination,
+          active: ChromeDestination.home,
           searchController: _searchController,
-          onSearch: _openSearch,
-          onOpenSuggestion: (subject) => Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (context) => DetailPage(subject: subject),
-            ),
-          ),
-          trailing: desktop
-              ? null
-              : AppIconButton(
-                  icon: Icons.calendar_month_outlined,
-                  tooltip: '新番时间表',
-                  size: 40,
-                  onPressed: () => context.push('/schedule'),
-                ),
-          compactAction: AppIconButton(
-            icon: Icons.calendar_month_outlined,
-            tooltip: '新番时间表',
-            size: 40,
-            onPressed: () => context.push('/schedule'),
-          ),
-          bottomPlayer: state.history.isEmpty
-              ? null
-              : _MiniNowPlaying(
-                  subject: state.history.first.subject,
-                  progress: _historyPlaybackProgress(state.history),
-                ),
+          onSearch: context.openSearch,
+          onOpenSuggestion: context.openDetail,
+          trailing: desktop ? null : schedule,
+          compactAction: schedule,
+          bottomPlayer: state.history.isEmpty ? null : const _MiniNowPlaying(),
           child: _body(
-            state.homeFeed,
-            history: state.history,
+            hasHistory: state.history.isNotEmpty,
             personalizedRecommendations:
                 state.homePreferences.personalizedRecommendations,
           ),
@@ -282,83 +286,11 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
     );
   }
 
-  ChromeDestination get _chromeDestination => ChromeDestination.home;
-
-  Widget _body(
-    AnimeHomeFeed feed, {
-    required List<LibraryEntry> history,
+  Widget _body({
+    required bool hasHistory,
     required bool personalizedRecommendations,
   }) {
     final compact = MediaQuery.sizeOf(context).width < 760;
-    final content = switch (_tab) {
-      AnimeHomeTab.recent => _RecentTab(
-        subjects: feed.recent,
-        onOpen: _openDetail,
-        onRefresh: _refreshHome,
-      ),
-      AnimeHomeTab.recommended => _RecommendTab(
-        feed: feed,
-        history: history,
-        personalizedRecommendations: personalizedRecommendations,
-        onOpen: _openDetail,
-        onRefresh: _refreshHome,
-        onRotate: () {
-          zelunaSelectionHaptic();
-          ref.read(animeControllerProvider.notifier).rotateRecommendations();
-        },
-        onNotInterested: (subject) => ref
-            .read(animeControllerProvider.notifier)
-            .markRecommendationNotInterested(subject),
-      ),
-      AnimeHomeTab.browse => _IndexTab(
-        subjects: feed.index,
-        showFilters: _showFilters,
-        type: _type,
-        language: _language,
-        year: _year,
-        onToggleFilters: () => setState(() => _showFilters = !_showFilters),
-        onTypeChanged: (value) => setState(() => _type = value),
-        onLanguageChanged: (value) => setState(() => _language = value),
-        onYearChanged: (value) => setState(() => _year = value),
-        onOpen: _openDetail,
-      ),
-      AnimeHomeTab.category => _TileCloud<AnimeCategory>(
-        items: feed.categories
-            .where((item) => !_isInternalMetadataLabel(item.name))
-            .toList(growable: false),
-        labelOf: (item) => '${item.name}(${item.count})',
-        imageOf: (item) => item.imageUrl,
-        onTap: (item) => Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (context) => SubjectListPage(
-              title: item.name,
-              subtitle: '分类',
-              loader: (ref) => ref
-                  .read(animeControllerProvider.notifier)
-                  .categorySubjects(item.name),
-            ),
-          ),
-        ),
-      ),
-      AnimeHomeTab.tag => _TileCloud<AnimeTag>(
-        items: feed.tags
-            .where((item) => !_isInternalMetadataLabel(item.name))
-            .toList(growable: false),
-        labelOf: (item) => '${item.name}(${item.count})',
-        imageOf: (item) => item.imageUrl,
-        onTap: (item) => Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (context) => SubjectListPage(
-              title: item.name,
-              subtitle: '标签',
-              loader: (ref) => ref
-                  .read(animeControllerProvider.notifier)
-                  .tagSubjects(item.name),
-            ),
-          ),
-        ),
-      ),
-    };
     return Padding(
       padding: EdgeInsets.fromLTRB(
         compact ? 12 : 20,
@@ -379,7 +311,44 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
             onSchedule: () => context.push('/schedule'),
           ),
           const SizedBox(height: 10),
-          Expanded(child: content),
+          Expanded(
+            child: Consumer(
+              builder: (context, ref, _) {
+                final feed = ref.watch(
+                  animeControllerProvider.select(
+                    (state) => state.value?.homeFeed,
+                  ),
+                );
+                if (feed == null) return const SizedBox.shrink();
+                return switch (_tab) {
+                  AnimeHomeTab.recent => RefreshIndicator(
+                    onRefresh: _refreshHome,
+                    child: _SubjectGrid(subjects: feed.recent),
+                  ),
+                  AnimeHomeTab.recommended => _RecommendTab(
+                    feed: feed,
+                    hasHistory: hasHistory,
+                    personalizedRecommendations: personalizedRecommendations,
+                    onRefresh: _refreshHome,
+                    onRotate: () {
+                      zelunaSelectionHaptic();
+                      ref
+                          .read(animeControllerProvider.notifier)
+                          .rotateRecommendations();
+                    },
+                    onNotInterested: (subject) => ref
+                        .read(animeControllerProvider.notifier)
+                        .markRecommendationNotInterested(subject),
+                  ),
+                  AnimeHomeTab.browse => _indexTab(feed.index),
+                  AnimeHomeTab.category || AnimeHomeTab.tag => _TileCloud(
+                    feed: feed,
+                    tags: _tab == AnimeHomeTab.tag,
+                  ),
+                };
+              },
+            ),
+          ),
         ],
       ),
     );
@@ -389,18 +358,77 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
     await ref.read(animeControllerProvider.notifier).refreshHome();
   }
 
-  void _openDetail(AnimeSubject subject) {
-    Navigator.of(context).push(
-      MaterialPageRoute(builder: (context) => DetailPage(subject: subject)),
+  Widget _indexTab(List<AnimeSubject> subjects) {
+    final scheme = Theme.of(context).colorScheme;
+    final year = _filters.yearNumber?.toString();
+    final filtered = _filters.active
+        ? subjects
+              .where((subject) {
+                // 剧场版 is a content type, not a genre, so an exact categories match
+                // would never hit it -- the same reason 正篇/特别篇 were dropped from the
+                // filter row entirely.
+                final typeOk = switch (_filters.type) {
+                  '全部' => true,
+                  '剧场版' => subjectMatchesContentType(
+                    subject,
+                    SubjectContentType.movie,
+                  ),
+                  _ => subject.categories.any(
+                    (item) => item.name == _filters.type,
+                  ),
+                };
+                final languageOk =
+                    _filters.language == '全部' ||
+                    subject.language == _filters.language;
+                final yearOk = year == null || subject.year == year;
+                return typeOk && languageOk && yearOk;
+              })
+              .toList(growable: false)
+        : subjects;
+    return CustomScrollView(
+      slivers: [
+        SliverToBoxAdapter(
+          child: AppPanel(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+            child: Column(
+              children: [
+                InkWell(
+                  onTap: () => setState(() => _showFilters = !_showFilters),
+                  borderRadius: BorderRadius.circular(8),
+                  child: Row(
+                    children: [
+                      Icon(Icons.tune, color: scheme.onSurface, size: 18),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '类型 · 语言 · 年份',
+                          style: Theme.of(context).textTheme.titleMedium
+                              ?.copyWith(
+                                color: scheme.onSurface,
+                                fontWeight: FontWeight.w800,
+                              ),
+                        ),
+                      ),
+                      Icon(
+                        _showFilters
+                            ? Icons.keyboard_arrow_up
+                            : Icons.keyboard_arrow_down,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ],
+                  ),
+                ),
+                if (_showFilters)
+                  _FilterPanel(selection: _filters, update: setState),
+              ],
+            ),
+          ),
+        ),
+        const SliverToBoxAdapter(child: SizedBox(height: 14)),
+        _SubjectGridSliver(subjects: filtered),
+        const SliverToBoxAdapter(child: SizedBox(height: 120)),
+      ],
     );
-  }
-
-  void _openSearch(String keyword) {
-    final query = keyword.trim();
-    if (query.isEmpty) return;
-    Navigator.of(
-      context,
-    ).push(MaterialPageRoute(builder: (context) => SearchPage(keyword: query)));
   }
 }
 
@@ -466,6 +494,15 @@ class _SubjectListPageState extends ConsumerState<SubjectListPage> {
               subtitle: widget.subtitle,
             );
           }
+          if (snapshot.hasError) {
+            return SingleChildScrollView(
+              child: _catalogLoadFailure(() {
+                setState(() {
+                  _subjectsFuture = _loadSubjects();
+                });
+              }),
+            );
+          }
           final compact = MediaQuery.sizeOf(context).width < 760;
           return Padding(
             padding: EdgeInsets.fromLTRB(
@@ -481,6 +518,17 @@ class _SubjectListPageState extends ConsumerState<SubjectListPage> {
     );
   }
 }
+
+Widget _catalogLoadFailure(VoidCallback retry) => Column(
+  children: [
+    const EmptyState(
+      icon: Icons.cloud_off_outlined,
+      title: '片库暂时加载失败',
+      message: '这不代表没有作品。请检查网络后重试。',
+    ),
+    TextButton(onPressed: retry, child: const Text('重试')),
+  ],
+);
 
 class _SubjectListLoading extends StatelessWidget {
   const _SubjectListLoading({required this.title, required this.subtitle});
@@ -506,7 +554,15 @@ class _SubjectListLoading extends StatelessWidget {
   }
 }
 
-enum MetadataHubKind { anime, series, movie }
+enum MetadataHubKind {
+  anime(ChromeDestination.anime, SubjectContentType.anime),
+  series(ChromeDestination.series, SubjectContentType.series),
+  movie(ChromeDestination.movie, SubjectContentType.movie);
+
+  const MetadataHubKind(this.destination, this.contentType);
+  final ChromeDestination destination;
+  final SubjectContentType contentType;
+}
 
 enum _PlaybackFilter {
   all('全部'),
@@ -515,6 +571,66 @@ enum _PlaybackFilter {
   const _PlaybackFilter(this.label);
 
   final String label;
+}
+
+// A new listing owns every cursor, row and pending request for one query.
+// Changing filters replaces the listing, so stale completions cannot mutate it.
+class _CatalogListing {
+  _CatalogListing(this.query, this.playable, this.accountId);
+
+  final CatalogQuery query;
+  final bool playable;
+  final String? accountId;
+  final _consumed = <String>{};
+  final _rows = <String, AnimeSubject>{};
+  final _downranked = <String>{};
+  late Future<List<AnimeSubject>> result;
+  String? next;
+  bool refreshing = false;
+  bool loadingMore = false;
+  bool retry = false;
+
+  bool get paged =>
+      playable ||
+      query.sort != CatalogSortMode.recommended ||
+      query.genre != '全部' ||
+      query.language != '全部' ||
+      query.year != null;
+
+  bool accepts(AnimeSubject subject) =>
+      catalogSubjectMatchesQuery(subject, query) &&
+      (!playable || hasCatalogPlaybackCandidate(subject));
+
+  List<AnimeSubject> append(CatalogPageResult page, [String? cursor]) {
+    for (final subject in page.subjects) {
+      if (accepts(subject)) {
+        _rows[subject.identityKey] = subject;
+      } else {
+        _rows.remove(subject.identityKey);
+      }
+    }
+    if (cursor != null) _consumed.add(cursor);
+    next = _consumed.contains(page.nextCursor) ? null : page.nextCursor;
+    return _ordered();
+  }
+
+  List<AnimeSubject> _ordered() {
+    if (_downranked.isEmpty) return _rows.values.toList(growable: false);
+    return [
+      for (final entry in _rows.entries)
+        if (!_downranked.contains(entry.key)) entry.value,
+      for (final key in _downranked) ?_rows[key],
+    ];
+  }
+
+  void downrank(AnimeSubject subject, {bool undo = false}) {
+    if (undo) {
+      _downranked.remove(subject.identityKey);
+    } else {
+      _downranked.add(subject.identityKey);
+    }
+    result = SynchronousFuture(_ordered());
+  }
 }
 
 class MetadataHubPage extends ConsumerStatefulWidget {
@@ -527,34 +643,11 @@ class MetadataHubPage extends ConsumerStatefulWidget {
 }
 
 class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
-  String _type = '全部';
-  String _language = '全部';
-  String _year = '全部';
+  var _filters = _FilterSelection();
   CatalogSortMode _sortMode = CatalogSortMode.recommended;
-  _PlaybackFilter _playbackFilter = _PlaybackFilter.all;
-  Future<List<AnimeSubject>>? _subjectsFuture;
-  int _subjectsRequestVersion = 0;
-  List<AnimeSubject> _loadedSubjects = const [];
-  String? _nextCursor;
-  bool _loadingMore = false;
-  bool _loadMoreError = false;
+  _CatalogListing? _listing;
   bool _loadMoreCheckScheduled = false;
-  bool _pageReadyForMore = false;
   final _scrollController = ScrollController();
-  bool get _usesFullCatalog =>
-      _sortMode != CatalogSortMode.recommended ||
-      _type != '全部' ||
-      _language != '全部' ||
-      _year != '全部' ||
-      _playbackFilter == _PlaybackFilter.playable;
-  CatalogQuery get _requestedQuery => CatalogQuery(
-    contentType: _subjectContentTypeFor(widget.kind),
-    sort: _sortMode,
-    genre: _type,
-    language: _language,
-    year: int.tryParse(_year.replaceAll('年', '')),
-  );
-  CatalogQuery get _query => catalogQueryForProvider(_requestedQuery);
   final _searchController = TextEditingController();
 
   @override
@@ -562,34 +655,17 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
     super.initState();
     _scrollController.addListener(_scheduleLoadMoreCheck);
     TabReselectBus.register(_active.route, _scrollToTop);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _refreshSubjectsInBackground();
-    });
   }
 
   @override
   void didUpdateWidget(covariant MetadataHubPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.kind == widget.kind) return;
-    final previousRoute = switch (oldWidget.kind) {
-      MetadataHubKind.anime => ChromeDestination.anime.route,
-      MetadataHubKind.series => ChromeDestination.series.route,
-      MetadataHubKind.movie => ChromeDestination.movie.route,
-    };
-    TabReselectBus.unregister(previousRoute, _scrollToTop);
+    TabReselectBus.unregister(oldWidget.kind.destination.route, _scrollToTop);
     TabReselectBus.register(_active.route, _scrollToTop);
-    _subjectsRequestVersion++;
+    _listing = null;
     _sortMode = CatalogSortMode.recommended;
-    _type = _language = _year = '全部';
-    _playbackFilter = _PlaybackFilter.all;
-    _nextCursor = null;
-    _loadedSubjects = const [];
-    _loadingMore = false;
-    _loadMoreError = false;
-    _subjectsFuture = null;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _refreshSubjectsInBackground();
-    });
+    _filters = _FilterSelection();
   }
 
   @override
@@ -611,45 +687,35 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
   @override
   Widget build(BuildContext context) {
     return AsyncAnimeGate(
+      select: _catalogPreferences,
       builder: (context, state) {
+        final refresh = AppIconButton(
+          icon: Icons.refresh_rounded,
+          tooltip: '刷新列表',
+          onPressed: _reloadSubjects,
+        );
+        final account = state.accountSession.current?.id;
+        final listing = _listing != null && _listing!.accountId == account
+            ? _listing!
+            : _startListing(background: true);
         return AppChrome(
           active: _active,
           searchController: _searchController,
-          onSearch: _openSearch,
-          onOpenSuggestion: (subject) => Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (context) => DetailPage(subject: subject),
-            ),
-          ),
-          trailing: AppIconButton(
-            icon: Icons.refresh_rounded,
-            tooltip: '刷新列表',
-            onPressed: _reloadSubjects,
-          ),
-          compactAction: AppIconButton(
-            icon: Icons.refresh_rounded,
-            tooltip: '刷新列表',
-            onPressed: _reloadSubjects,
-          ),
-          bottomPlayer: state.history.isEmpty
-              ? null
-              : _MiniNowPlaying(
-                  subject: state.history.first.subject,
-                  progress: _historyPlaybackProgress(state.history),
-                ),
+          searchScope: widget.kind.contentType,
+          onSearch: (query) =>
+              context.openSearch(query, widget.kind.contentType),
+          onOpenSuggestion: context.openDetail,
+          trailing: refresh,
+          compactAction: refresh,
+          bottomPlayer: state.history.isEmpty ? null : const _MiniNowPlaying(),
           child: FutureBuilder<List<AnimeSubject>>(
-            future: _subjectsFuture ??= _loadSubjects(ref),
+            future: listing.result,
             builder: (context, snapshot) {
-              final rawSubjects = snapshot.data ?? const <AnimeSubject>[];
-              final subjects = _filterSubjects(rawSubjects);
+              final subjects = snapshot.data ?? const <AnimeSubject>[];
               final loading =
-                  snapshot.connectionState == ConnectionState.waiting &&
-                  (!_usesFullCatalog || _loadedSubjects.isEmpty);
+                  snapshot.connectionState == ConnectionState.waiting;
               final compact = MediaQuery.sizeOf(context).width < 760;
-              _pageReadyForMore =
-                  snapshot.connectionState == ConnectionState.done &&
-                  !snapshot.hasError;
-              if (_pageReadyForMore) _scheduleLoadMoreCheck();
+              if (!loading && listing.next != null) _scheduleLoadMoreCheck();
               return NotificationListener<ScrollMetricsNotification>(
                 onNotification: (notification) {
                   if (notification.depth == 0 &&
@@ -666,7 +732,7 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
                     24,
                   ),
                   child: RefreshIndicator(
-                    onRefresh: _pullRefreshSubjects,
+                    onRefresh: _reloadSubjects,
                     child: CustomScrollView(
                       controller: _scrollController,
                       physics: const AlwaysScrollableScrollPhysics(),
@@ -674,12 +740,7 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
                         SliverToBoxAdapter(
                           child: _MetadataHeader(
                             kind: widget.kind,
-                            title: _title,
-                            subtitle: _subtitle(subjects.length),
-                            icon: _icon,
-                            subjects: subjects,
-                            state: state,
-                            onOpen: _openDetail,
+                            count: subjects.length,
                           ),
                         ),
                         SliverToBoxAdapter(
@@ -695,21 +756,10 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
                           child: SizedBox(height: compact ? 10 : 14),
                         ),
                         SliverToBoxAdapter(
-                          child: _InlineFilterPanel(
-                            type: _type,
-                            language: _language,
-                            year: _year,
-                            playbackFilter: _playbackFilter,
-                            typeValues: _typeValues,
-                            languageValues: _languageValues,
-                            onTypeChanged: (value) =>
-                                _changeFilters(() => _type = value),
-                            onLanguageChanged: (value) =>
-                                _changeFilters(() => _language = value),
-                            onYearChanged: (value) =>
-                                _changeFilters(() => _year = value),
-                            onPlaybackFilterChanged: (value) =>
-                                _changeFilters(() => _playbackFilter = value),
+                          child: _FilterPanel(
+                            selection: _filters,
+                            kind: widget.kind,
+                            update: _changeFilters,
                           ),
                         ),
                         SliverToBoxAdapter(
@@ -724,29 +774,17 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
                           )
                         else if (snapshot.hasError)
                           SliverToBoxAdapter(
-                            child: Column(
-                              children: [
-                                const EmptyState(
-                                  icon: Icons.cloud_off_outlined,
-                                  title: '片库暂时加载失败',
-                                  message: '这不代表没有作品。请检查网络后重试。',
-                                ),
-                                TextButton(
-                                  onPressed: _reloadSubjects,
-                                  child: const Text('重试'),
-                                ),
-                              ],
-                            ),
+                            child: _catalogLoadFailure(_reloadSubjects),
                           )
                         else if (subjects.isEmpty)
                           SliverFillRemaining(
                             hasScrollBody: false,
                             child: EmptyState(
-                              icon: _icon,
-                              title: _nextCursor != null
+                              icon: _active.icon,
+                              title: listing.next != null
                                   ? '继续查找匹配作品'
-                                  : '$_title 暂无结果',
-                              message: _nextCursor != null
+                                  : '${_active.label} 暂无结果',
+                              message: listing.next != null
                                   ? '正在自动查找后面的结果，请稍候。'
                                   : _emptyMessage,
                             ),
@@ -754,40 +792,36 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
                         else
                           _SubjectGridSliver(
                             subjects: subjects,
-                            onOpen: _openDetail,
                             showPlaybackAvailability: true,
-                            trailingBuilder:
+                            onDismiss:
                                 _sortMode == CatalogSortMode.recommended &&
                                     state
                                         .homePreferences
                                         .personalizedRecommendations
-                                ? (subject) => _RecommendationCardMenu(
-                                    subject: subject,
-                                    onNotInterested: () =>
-                                        _markMetadataNotInterested(
-                                          subject,
-                                          rawSubjects,
-                                        ),
+                                ? (subject) => _markMetadataNotInterested(
+                                    listing,
+                                    subject,
+                                    subjects,
                                   )
                                 : null,
                           ),
                         if (!loading &&
                             !snapshot.hasError &&
-                            _nextCursor != null)
+                            listing.next != null)
                           SliverToBoxAdapter(
                             child: Padding(
                               padding: const EdgeInsets.all(20),
                               child: Center(
-                                child: _loadMoreError
+                                child: listing.retry
                                     ? TextButton.icon(
                                         key: const ValueKey(
                                           'catalog-retry-more',
                                         ),
-                                        onPressed: _loadMore,
+                                        onPressed: () => _loadMore(listing),
                                         icon: const Icon(Icons.refresh_rounded),
                                         label: const Text('加载失败，点击重试'),
                                       )
-                                    : _loadingMore
+                                    : listing.loadingMore
                                     ? const Row(
                                         key: ValueKey('catalog-loading-more'),
                                         mainAxisSize: MainAxisSize.min,
@@ -820,82 +854,13 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
     );
   }
 
-  ChromeDestination get _active {
-    return switch (widget.kind) {
-      MetadataHubKind.anime => ChromeDestination.anime,
-      MetadataHubKind.series => ChromeDestination.series,
-      MetadataHubKind.movie => ChromeDestination.movie,
-    };
-  }
-
-  String get _title {
-    return switch (widget.kind) {
-      MetadataHubKind.anime => '番剧',
-      MetadataHubKind.series => '剧集',
-      MetadataHubKind.movie => '电影',
-    };
-  }
-
-  IconData get _icon {
-    return switch (widget.kind) {
-      MetadataHubKind.anime => Icons.explore_outlined,
-      MetadataHubKind.series => Icons.live_tv_outlined,
-      MetadataHubKind.movie => Icons.movie_outlined,
-    };
-  }
-
-  List<String> get _typeValues {
-    return switch (widget.kind) {
-      MetadataHubKind.anime => const [
-        '全部',
-        '动画',
-        '奇幻',
-        '喜剧',
-        '冒险',
-        '科幻',
-        '校园',
-        '音乐',
-      ],
-      MetadataHubKind.series => const [
-        '全部',
-        '美剧',
-        '韩剧',
-        '日剧',
-        '英剧',
-        '剧情',
-        '犯罪',
-        '动作',
-        '科幻',
-      ],
-      MetadataHubKind.movie => const [
-        '全部',
-        '电影',
-        '剧情',
-        '动作',
-        '科幻',
-        '奇幻',
-        '冒险',
-        '喜剧',
-      ],
-    };
-  }
-
-  List<String> get _languageValues {
-    return switch (widget.kind) {
-      MetadataHubKind.anime => const ['全部', '日语', '国语', '英语', '韩语', '其他'],
-      MetadataHubKind.series => const ['全部', '英语', '韩语', '日语', '国语', '其他'],
-      MetadataHubKind.movie => const ['全部', '英语', '国语', '日语', '韩语', '其他'],
-    };
-  }
-
-  String _subtitle(int _) => '';
-
+  ChromeDestination get _active => widget.kind.destination;
   String get _emptyMessage {
-    if (_playbackFilter == _PlaybackFilter.playable) {
+    if (_filters.playback == _PlaybackFilter.playable) {
       return '当前筛选条件下没有可播放内容，切回“全部”能看到所有内容。';
     }
-    if (isRegionCatalogGenre(_type)) {
-      return '当前片库没有识别为$_type的作品，换个分类或稍后刷新试试。';
+    if (isRegionCatalogGenre(_filters.type)) {
+      return '当前片库没有识别为${_filters.type}的作品，换个分类或稍后刷新试试。';
     }
     return switch (widget.kind) {
       MetadataHubKind.anime => '这里还没有匹配的番剧，换个筛选条件或稍后刷新试试。',
@@ -904,46 +869,65 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
     };
   }
 
-  Future<List<AnimeSubject>> _loadSubjects(
-    WidgetRef ref, {
-    bool waitForRefresh = false,
-  }) async {
-    _pageReadyForMore = false;
-    final controller = ref.read(animeControllerProvider.notifier);
-    if (_usesFullCatalog) {
-      final version = _subjectsRequestVersion;
-      final page = await controller.queryCatalog(_query);
-      if (!mounted || version != _subjectsRequestVersion) return const [];
-      _nextCursor = page.nextCursor;
-      _loadedSubjects = page.subjects;
-      return page.subjects;
+  _CatalogListing _startListing({bool background = false}) {
+    final listing = _listing = _CatalogListing(
+      CatalogQuery(
+        contentType: widget.kind.contentType,
+        sort: _sortMode,
+        genre: _filters.type,
+        language: _filters.language,
+        year: _filters.yearNumber,
+      ),
+      _filters.playback == _PlaybackFilter.playable,
+      ref.read(animeControllerProvider).value?.accountSession.current?.id,
+    );
+    final first = listing.result = _loadSubjects(listing)..ignore();
+    if (background && !listing.paged) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted || listing != _listing || first != listing.result) {
+          return;
+        }
+        try {
+          final fresh = await _loadSubjects(listing, refresh: true);
+          if (!mounted || listing != _listing || first != listing.result) {
+            return;
+          }
+          setState(() {
+            listing.result = SynchronousFuture(fresh);
+          });
+        } catch (_) {
+          // Keep the cached result while the provider is unavailable.
+        }
+      });
     }
-    _nextCursor = null;
-    return switch (widget.kind) {
-      MetadataHubKind.anime => controller.discoverSubjects(
-        waitForRefresh: waitForRefresh,
-        sort: _sortMode,
-      ),
-      MetadataHubKind.series => controller.seriesSubjects(
-        waitForRefresh: waitForRefresh,
-        sort: _sortMode,
-      ),
-      MetadataHubKind.movie => controller.movieSubjects(
-        waitForRefresh: waitForRefresh,
-        sort: _sortMode,
-      ),
+    return listing;
+  }
+
+  Future<List<AnimeSubject>> _loadSubjects(
+    _CatalogListing listing, {
+    bool refresh = false,
+  }) async {
+    final controller = ref.read(animeControllerProvider.notifier);
+    if (listing.paged) {
+      final query = catalogQueryForProvider(listing.query);
+      return listing.append(await controller.queryCatalog(query));
+    }
+    final load = switch (widget.kind) {
+      MetadataHubKind.anime => controller.discoverSubjects,
+      MetadataHubKind.series => controller.seriesSubjects,
+      MetadataHubKind.movie => controller.movieSubjects,
     };
+    final subjects = await load(
+      waitForRefresh: refresh,
+      sort: listing.query.sort,
+    );
+    return subjects.where(listing.accepts).toList(growable: false);
   }
 
   void _changeFilters(VoidCallback change) {
-    _subjectsRequestVersion++;
     setState(() {
       change();
-      _nextCursor = null;
-      _loadedSubjects = const [];
-      _loadingMore = false;
-      _loadMoreError = false;
-      _subjectsFuture = _loadSubjects(ref)..ignore();
+      _startListing();
     });
   }
 
@@ -952,171 +936,124 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
   }
 
   void _scheduleLoadMoreCheck() {
-    if (_loadMoreCheckScheduled) return;
+    if (_loadMoreCheckScheduled || _listing?.next == null) return;
     _loadMoreCheckScheduled = true;
-    // Defer until layout so short pages and window resizing also load enough
-    // results, without calling setState during a scroll-metrics notification.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _loadMoreCheckScheduled = false;
+      final listing = _listing;
       if (!mounted ||
-          !_pageReadyForMore ||
-          !_usesFullCatalog ||
-          _nextCursor == null ||
-          _loadingMore ||
-          _loadMoreError ||
+          listing == null ||
+          listing.retry ||
           !_scrollController.hasClients) {
         return;
       }
       final position = _scrollController.position;
       if (position.hasContentDimensions && position.extentAfter <= 480) {
-        unawaited(_loadMore());
+        unawaited(_loadMore(listing));
       }
     });
   }
 
-  Future<void> _loadMore() async {
-    final cursor = _nextCursor;
-    if (cursor == null || _loadingMore) return;
-    final version = _subjectsRequestVersion;
-    final query = _query;
+  Future<void> _loadMore(_CatalogListing listing) async {
+    final cursor = listing.next;
+    if (listing != _listing || cursor == null || listing.loadingMore) return;
     setState(() {
-      _loadingMore = true;
-      _loadMoreError = false;
+      listing.loadingMore = true;
+      listing.retry = false;
     });
     try {
       final page = await ref
           .read(animeControllerProvider.notifier)
-          .queryCatalog(query, cursor: cursor);
-      if (!mounted || version != _subjectsRequestVersion) return;
-      final subjects = <String, AnimeSubject>{
-        for (final item in [..._loadedSubjects, ...page.subjects])
-          item.identityKey: item,
-      }.values.toList(growable: false);
-      setState(() {
-        _loadedSubjects = subjects;
-        _nextCursor = page.nextCursor == cursor ? null : page.nextCursor;
-        _loadingMore = false;
-        _subjectsFuture = Future.value(subjects);
-      });
+          .queryCatalog(catalogQueryForProvider(listing.query), cursor: cursor);
+      if (!mounted || listing != _listing) return;
+      listing.result = SynchronousFuture(listing.append(page, cursor));
     } catch (_) {
-      if (!mounted || version != _subjectsRequestVersion) return;
-      setState(() {
-        _loadingMore = false;
-        _loadMoreError = true;
-      });
-    }
-  }
-
-  Future<void> _refreshSubjectsInBackground() async {
-    if (_usesFullCatalog) return;
-    final requestVersion = ++_subjectsRequestVersion;
-    try {
-      await ref.read(animeControllerProvider.future);
-      if (!mounted || requestVersion != _subjectsRequestVersion) return;
-      final subjects = await _loadSubjects(ref, waitForRefresh: true);
-      if (!mounted || requestVersion != _subjectsRequestVersion) return;
-      setState(() {
-        _subjectsFuture = Future.value(subjects);
-      });
-    } catch (_) {
-      // Keep the already visible cache or fallback list on refresh failures.
-    }
-  }
-
-  Future<void> _pullRefreshSubjects() async {
-    await _reloadSubjects();
-    final future = _subjectsFuture;
-    if (future == null) return;
-    try {
-      await future;
-    } catch (_) {
-      // Errors are displayed by FutureBuilder.
+      listing.retry = true;
+    } finally {
+      if (mounted && listing == _listing) {
+        setState(() => listing.loadingMore = false);
+      }
     }
   }
 
   Future<void> _reloadSubjects() async {
-    if (_usesFullCatalog) {
-      _changeFilters(() {});
-      return;
+    final previous = _listing;
+    if (previous == null || previous.refreshing) return;
+    previous.refreshing = true;
+    try {
+      if (!previous.paged) {
+        await ref
+            .read(animeControllerProvider.notifier)
+            .invalidateMetadataCache(widget.kind.name);
+        if (!mounted || previous != _listing) return;
+      }
+      // Keep the current rows and cursors intact until their replacement is ready.
+      final next = _CatalogListing(
+        previous.query,
+        previous.playable,
+        previous.accountId,
+      );
+      final fresh = await _loadSubjects(next, refresh: true);
+      if (!mounted || previous != _listing) return;
+      setState(() {
+        next.result = SynchronousFuture(fresh);
+        _listing = next;
+      });
+    } catch (_) {
+      if (mounted && previous == _listing) {
+        _showToast(context, '暂时无法刷新列表，请稍后重试。');
+      }
+    } finally {
+      previous.refreshing = false;
     }
-    final kind = switch (widget.kind) {
-      MetadataHubKind.anime => 'anime',
-      MetadataHubKind.series => 'series',
-      MetadataHubKind.movie => 'movie',
-    };
-    await ref
-        .read(animeControllerProvider.notifier)
-        .invalidateMetadataCache(kind);
-    if (!mounted) return;
-    _subjectsRequestVersion++;
-    setState(() {
-      _nextCursor = null;
-      _loadingMore = false;
-      _loadMoreError = false;
-      _subjectsFuture = _loadSubjects(ref, waitForRefresh: true)..ignore();
-    });
   }
 
   Future<void> _markMetadataNotInterested(
+    _CatalogListing listing,
     AnimeSubject subject,
-    List<AnimeSubject> currentSubjects,
+    List<AnimeSubject> subjects,
   ) async {
-    final requestVersion = ++_subjectsRequestVersion;
-    final reordered = <AnimeSubject>[
-      ...currentSubjects.where((item) => !sameSubjectIdentity(item, subject)),
-      subject,
-    ];
+    if (!mounted || listing != _listing) return;
+    final original = listing.result;
     setState(() {
-      _subjectsFuture = Future.value(reordered);
+      if (listing.paged) {
+        listing.downrank(subject);
+      } else {
+        listing.result = SynchronousFuture([
+          ...subjects.where((item) => !sameSubjectIdentity(item, subject)),
+          subject,
+        ]);
+      }
     });
+    final optimistic = listing.result;
     try {
       await ref
           .read(animeControllerProvider.notifier)
           .markRecommendationNotInterested(subject);
-      if (!mounted || requestVersion != _subjectsRequestVersion) return;
-      final refreshed = await _loadSubjects(ref);
-      if (!mounted || requestVersion != _subjectsRequestVersion) return;
+      if (!mounted ||
+          listing != _listing ||
+          listing.paged ||
+          listing.result != optimistic) {
+        return;
+      }
+      final refreshed = await _loadSubjects(listing);
+      if (!mounted || listing != _listing || listing.result != optimistic) {
+        return;
+      }
       setState(() {
-        _subjectsFuture = Future.value(refreshed);
+        listing.result = SynchronousFuture(refreshed);
       });
     } catch (_) {
-      if (!mounted || requestVersion != _subjectsRequestVersion) return;
+      if (!mounted || listing != _listing) return;
       setState(() {
-        _subjectsFuture = Future.value(currentSubjects);
+        if (listing.paged) {
+          listing.downrank(subject, undo: true);
+        } else if (listing.result == optimistic) {
+          listing.result = original;
+        }
       });
       _showToast(context, '暂时无法更新推荐偏好');
     }
-  }
-
-  List<AnimeSubject> _filterSubjects(List<AnimeSubject> subjects) => subjects
-      .where((subject) {
-        if (!catalogSubjectMatchesQuery(subject, _requestedQuery)) {
-          return false;
-        }
-        return _playbackFilter != _PlaybackFilter.playable ||
-            hasCatalogPlaybackCandidate(subject);
-      })
-      .toList(growable: false);
-
-  void _openDetail(AnimeSubject subject) {
-    Navigator.of(context).push(
-      MaterialPageRoute(builder: (context) => DetailPage(subject: subject)),
-    );
-  }
-
-  void _openSearch(String keyword) {
-    final query = keyword.trim();
-    if (query.isEmpty) return;
-    final scope = switch (widget.kind) {
-      MetadataHubKind.anime => SubjectContentType.anime,
-      MetadataHubKind.series => SubjectContentType.series,
-      MetadataHubKind.movie => SubjectContentType.movie,
-    };
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (context) => SearchPage(keyword: query, scope: scope),
-      ),
-    );
   }
 }
 
@@ -1190,27 +1127,20 @@ class _CatalogSortControl extends StatelessWidget {
   }
 }
 
-class _MetadataHeader extends StatelessWidget {
-  const _MetadataHeader({
-    required this.kind,
-    required this.title,
-    required this.subtitle,
-    required this.icon,
-    required this.subjects,
-    required this.state,
-    required this.onOpen,
-  });
+class _MetadataHeader extends ConsumerWidget {
+  const _MetadataHeader({required this.kind, required this.count});
   final MetadataHubKind kind;
-  final String title;
-  final String subtitle;
-  final IconData icon;
-  final List<AnimeSubject> subjects;
-  final AnimeState state;
-  final ValueChanged<AnimeSubject> onOpen;
+  final int count;
 
   @override
-  Widget build(BuildContext context) {
-    final entry = state.history.firstOrNull;
+  Widget build(BuildContext context, WidgetRef ref) {
+    final subject = kind == MetadataHubKind.anime
+        ? ref.watch(
+            animeControllerProvider.select(
+              (state) => state.value?.history.firstOrNull?.subject,
+            ),
+          )
+        : null;
     final scheme = Theme.of(context).colorScheme;
     return Padding(
       padding: const EdgeInsets.only(top: 4, bottom: 2),
@@ -1224,28 +1154,28 @@ class _MetadataHeader extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                title,
+                kind.destination.label,
                 style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                   fontWeight: FontWeight.w800,
                 ),
               ),
               const SizedBox(width: 8),
               Text(
-                '${subjects.length} 部',
+                '$count 部',
                 style: Theme.of(context).textTheme.labelMedium?.copyWith(
                   color: scheme.onSurfaceVariant,
                 ),
               ),
             ],
           ),
-          if (kind == MetadataHubKind.anime && entry != null)
+          if (subject != null)
             ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 300),
               child: TextButton.icon(
-                onPressed: () => onOpen(entry.subject),
+                onPressed: () => context.openDetail(subject),
                 icon: const Icon(Icons.play_circle_outline_rounded, size: 18),
                 label: Text(
-                  '续看 ${entry.subject.title}',
+                  '续看 ${subject.title}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -1257,33 +1187,80 @@ class _MetadataHeader extends StatelessWidget {
   }
 }
 
-class _InlineFilterPanel extends StatelessWidget {
-  const _InlineFilterPanel({
-    required this.type,
-    required this.language,
-    required this.year,
-    required this.playbackFilter,
-    required this.typeValues,
-    required this.languageValues,
-    required this.onTypeChanged,
-    required this.onLanguageChanged,
-    required this.onYearChanged,
-    required this.onPlaybackFilterChanged,
-  });
+class _FilterSelection {
+  String type = '全部';
+  String language = '全部';
+  String year = '全部';
+  _PlaybackFilter playback = _PlaybackFilter.all;
 
-  final String type;
-  final String language;
-  final String year;
-  final _PlaybackFilter playbackFilter;
-  final List<String> typeValues;
-  final List<String> languageValues;
-  final ValueChanged<String> onTypeChanged;
-  final ValueChanged<String> onLanguageChanged;
-  final ValueChanged<String> onYearChanged;
-  final ValueChanged<_PlaybackFilter> onPlaybackFilterChanged;
+  int? get yearNumber => int.tryParse(year.replaceAll('年', ''));
+  bool get active =>
+      type != '全部' ||
+      language != '全部' ||
+      year != '全部' ||
+      playback != _PlaybackFilter.all;
+}
+
+class _FilterPanel extends StatelessWidget {
+  const _FilterPanel({
+    required this.selection,
+    required this.update,
+    this.kind,
+  });
+  final _FilterSelection selection;
+  final ValueChanged<VoidCallback> update;
+  final MetadataHubKind? kind;
+
+  List<String> get _typeValues {
+    return switch (kind) {
+      // These are work genres. The local index handles 剧场版 as a film type.
+      null => const ['全部', '动画', '剧场版', '奇幻', '喜剧', '冒险'],
+      MetadataHubKind.anime => const [
+        '全部',
+        '动画',
+        '奇幻',
+        '喜剧',
+        '冒险',
+        '科幻',
+        '校园',
+        '音乐',
+      ],
+      MetadataHubKind.series => const [
+        '全部',
+        '美剧',
+        '韩剧',
+        '日剧',
+        '英剧',
+        '剧情',
+        '犯罪',
+        '动作',
+        '科幻',
+      ],
+      MetadataHubKind.movie => const [
+        '全部',
+        '电影',
+        '剧情',
+        '动作',
+        '科幻',
+        '奇幻',
+        '冒险',
+        '喜剧',
+      ],
+    };
+  }
+
+  List<String> get _languageValues {
+    return switch (kind) {
+      null ||
+      MetadataHubKind.anime => const ['全部', '日语', '国语', '英语', '韩语', '其他'],
+      MetadataHubKind.series => const ['全部', '英语', '韩语', '日语', '国语', '其他'],
+      MetadataHubKind.movie => const ['全部', '英语', '国语', '日语', '韩语', '其他'],
+    };
+  }
 
   @override
   Widget build(BuildContext context) {
+    final _FilterSelection(:type, :language, :year, :playback) = selection;
     final years = [
       '全部',
       for (var y = DateTime.now().year; y >= 2013; y--) '$y年',
@@ -1293,33 +1270,42 @@ class _InlineFilterPanel extends StatelessWidget {
     final rows = <Widget>[
       _FilterRow(
         label: '类型',
-        values: typeValues,
+        values: _typeValues,
         selected: type,
-        onChanged: onTypeChanged,
+        onChanged: (value) => update(() => selection.type = value),
       ),
       _FilterRow(
         label: '语言',
-        values: languageValues,
+        values: _languageValues,
         selected: language,
-        onChanged: onLanguageChanged,
+        onChanged: (value) => update(() => selection.language = value),
       ),
       _FilterRow(
         label: '年份',
         values: years,
         selected: year,
-        onChanged: onYearChanged,
+        onChanged: (value) => update(() => selection.year = value),
       ),
-      _FilterRow(
-        label: '播放',
-        values: _PlaybackFilter.values
-            .map((value) => value.label)
-            .toList(growable: false),
-        selected: playbackFilter.label,
-        onChanged: (value) => onPlaybackFilterChanged(
-          _PlaybackFilter.values.firstWhere((item) => item.label == value),
+      if (kind != null)
+        _FilterRow(
+          label: '播放',
+          values: _PlaybackFilter.values
+              .map((value) => value.label)
+              .toList(growable: false),
+          selected: playback.label,
+          onChanged: (value) => update(() {
+            selection.playback = _PlaybackFilter.values.firstWhere(
+              (item) => item.label == value,
+            );
+          }),
         ),
-      ),
     ];
+    if (kind == null) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
+        child: Column(children: rows),
+      );
+    }
     return Column(
       children: [
         if (compact) ...[
@@ -1341,9 +1327,9 @@ class _InlineFilterPanel extends StatelessWidget {
               subtitle:
                   language == '全部' &&
                       year == '全部' &&
-                      playbackFilter == _PlaybackFilter.all
+                      playback == _PlaybackFilter.all
                   ? null
-                  : Text('$language · $year · ${playbackFilter.label}'),
+                  : Text('$language · $year · ${playback.label}'),
               children: rows.skip(1).toList(growable: false),
             ),
           ),
@@ -1379,6 +1365,7 @@ class SchedulePage extends ConsumerStatefulWidget {
 class _SchedulePageState extends ConsumerState<SchedulePage>
     with SingleTickerProviderStateMixin {
   late final TabController _tabController;
+  late final ValueNotifier<int> _selectedDay;
   late Future<Map<int, List<AnimeSubject>>> _scheduleFuture;
   Future<Map<int, List<AnimeSubject>>>? _inFlightSchedule;
   final _searchController = TextEditingController();
@@ -1391,7 +1378,16 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
       vsync: this,
       initialIndex: DateTime.now().weekday % 7,
     );
+    _selectedDay = ValueNotifier(_tabController.index);
+    _tabController.animation!.addListener(_trackDay);
     _scheduleFuture = _requestSchedule(refresh: false)..ignore();
+  }
+
+  void _trackDay() {
+    _selectedDay.value = _tabController.animation!.value.round().clamp(
+      0,
+      _tabController.length - 1,
+    );
   }
 
   void _reloadSchedule() => setState(() {
@@ -1428,47 +1424,38 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
 
   @override
   void dispose() {
+    _tabController.animation!.removeListener(_trackDay);
+    _selectedDay.dispose();
     _tabController.dispose();
     _searchController.dispose();
     super.dispose();
   }
 
-  void _openSearch(String keyword) {
-    final query = keyword.trim();
-    if (query.isEmpty) return;
-    Navigator.of(
-      context,
-    ).push(MaterialPageRoute(builder: (context) => SearchPage(keyword: query)));
-  }
-
   @override
   Widget build(BuildContext context) {
     final desktop = MediaQuery.sizeOf(context).width >= AppBreakpoints.desktop;
+    final refresh = AppIconButton(
+      icon: Icons.refresh_rounded,
+      tooltip: '刷新时间表',
+      onPressed: _reloadSchedule,
+    );
     return AppChrome(
       active: ChromeDestination.schedule,
       title: '新番时间表',
       showSearch: desktop,
       searchController: desktop ? _searchController : null,
-      onSearch: desktop ? _openSearch : null,
-      onOpenSuggestion: desktop
-          ? (subject) => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (context) => DetailPage(subject: subject),
-              ),
-            )
-          : null,
-      trailing: AppIconButton(
-        icon: Icons.refresh_rounded,
-        tooltip: '刷新时间表',
-        onPressed: _reloadSchedule,
-      ),
-      compactAction: AppIconButton(
-        icon: Icons.refresh_rounded,
-        tooltip: '刷新时间表',
-        onPressed: _reloadSchedule,
-      ),
+      onSearch: desktop ? context.openSearch : null,
+      onOpenSuggestion: desktop ? context.openDetail : null,
+      trailing: refresh,
+      compactAction: refresh,
       onBack: desktop ? null : () => safeNavigateBack(context),
       rightRail: AsyncAnimeGate(
+        select: (state) => (
+          state.following,
+          state.favorites.length,
+          state.history,
+          state.services.preferBangumiChinese,
+        ),
         builder: (context, state) => _ScheduleRightRail(state: state),
       ),
       child: FutureBuilder<Map<int, List<AnimeSubject>>>(
@@ -1485,13 +1472,11 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
             ),
             child: Column(
               children: [
-                AnimatedBuilder(
-                  animation: _tabController.animation!,
-                  builder: (context, child) => _WeekCalendarStrip(
+                ValueListenableBuilder<int>(
+                  valueListenable: _selectedDay,
+                  builder: (_, index, _) => _WeekCalendarStrip(
                     schedule: schedule,
-                    selectedIndex: _tabController.animation!.value
-                        .round()
-                        .clamp(0, SchedulePage._weekdays.length - 1),
+                    selectedIndex: index,
                     onSelected: _tabController.animateTo,
                   ),
                 ),
@@ -1564,12 +1549,7 @@ class _SubjectResultView extends StatelessWidget {
         message: '暂时没有内容，稍后刷新或换个分类试试。',
       );
     }
-    final grid = _SubjectGrid(
-      subjects: subjects,
-      onOpen: (subject) => Navigator.of(context).push(
-        MaterialPageRoute(builder: (context) => DetailPage(subject: subject)),
-      ),
-    );
+    final grid = _SubjectGrid(subjects: subjects);
     if (onRefresh == null) return grid;
     return RefreshIndicator(onRefresh: onRefresh!, child: grid);
   }
@@ -1596,10 +1576,12 @@ class SearchPage extends ConsumerStatefulWidget {
 }
 
 class _SearchPageState extends ConsumerState<SearchPage> {
-  late Future<_SearchPageData> _search;
   SubjectContentType? _scope;
   late final TextEditingController _queryController;
   late String _keyword;
+  late AsyncValue<List<AnimeSubject>> _catalog;
+  late AsyncValue<SourceAdapterBatch<TorrentResource>> _external;
+  int _request = 0;
 
   @override
   void initState() {
@@ -1607,26 +1589,66 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     _scope = widget.scope;
     _keyword = widget.keyword;
     _queryController = TextEditingController(text: _keyword);
-    _search = _load();
+    _load();
   }
 
   @override
   void didUpdateWidget(covariant SearchPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.keyword != widget.keyword) {
+    if (oldWidget.keyword != widget.keyword ||
+        oldWidget.scope != widget.scope) {
       _keyword = widget.keyword;
+      _scope = widget.scope;
       _queryController.text = _keyword;
-      _search = _load();
+      _load();
     }
   }
 
-  Future<_SearchPageData> _load() async {
+  void _load({bool retry = false}) {
     final controller = ref.read(animeControllerProvider.notifier);
-    final subjectsFuture = controller.search(_keyword);
-    final torrentsFuture = controller.searchTorrentResources(_keyword);
-    final subjects = await subjectsFuture;
-    final torrents = await torrentsFuture;
-    return _SearchPageData(subjects: subjects, torrents: torrents);
+    final request = retry ? _request : ++_request;
+    final query = _keyword;
+    final scope = _scope;
+    Future<void> load<T>(
+      Future<T> Function() action,
+      void Function(AsyncValue<T>) update,
+    ) async {
+      final result = await AsyncValue.guard(action);
+      if (!mounted || request != _request) return;
+      setState(() => update(result));
+    }
+
+    // A retry belongs to the same query and only replaces failed sections.
+    if (!retry || _catalog.hasError) {
+      _catalog = const AsyncLoading();
+      unawaited(
+        load(
+          () => controller.search(query, scope: scope),
+          (value) => _catalog = value,
+        ),
+      );
+    }
+    if (scope != null) {
+      _external = const AsyncData(SourceAdapterBatch<TorrentResource>());
+    } else if (!retry ||
+        _external.hasError ||
+        _external.value?.hasFailures == true) {
+      final previous = retry ? _external.value : null;
+      final keep = previous != null && previous.items.isNotEmpty;
+      _external = keep
+          ? AsyncData(SourceAdapterBatch(items: previous.items))
+          : const AsyncLoading();
+      unawaited(
+        load(() => controller.searchTorrentResources(query), (value) {
+          final batch = value.value;
+          _external =
+              keep &&
+                  (batch == null || (batch.items.isEmpty && batch.hasFailures))
+              ? AsyncData(previous)
+              : value;
+        }),
+      );
+    }
   }
 
   @override
@@ -1637,98 +1659,112 @@ class _SearchPageState extends ConsumerState<SearchPage> {
 
   void _submit(String value) {
     final query = value.trim();
-    if (query.isEmpty) return;
+    if (query.isEmpty ||
+        (query == _keyword && (_catalog.isLoading || _external.isLoading))) {
+      return;
+    }
     setState(() {
       _keyword = query;
-      _search = _load();
+      _load();
     });
   }
 
-  void _retry() {
-    setState(() => _search = _load());
+  void _setScope(SubjectContentType? value) {
+    if (value == _scope) return;
+    setState(() {
+      _scope = value;
+      _load();
+    });
   }
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(
+      animeControllerProvider.select(
+        (value) => value.value?.accountSession.current?.id ?? '',
+      ),
+      (_, _) {
+        setState(() {
+          _request++;
+          _keyword = '';
+          _queryController.clear();
+          _catalog = const AsyncData([]);
+          _external = const AsyncData(SourceAdapterBatch<TorrentResource>());
+        });
+      },
+    );
     return AppChrome(
       active: ChromeDestination.anime,
-      title: '搜索：$_keyword',
+      title: _keyword.isEmpty ? '搜索' : '搜索：$_keyword',
       searchController: _queryController,
+      searchScope: _scope,
       onSearch: _submit,
-      onOpenSuggestion: (subject) => Navigator.of(context).push(
-        MaterialPageRoute(builder: (context) => DetailPage(subject: subject)),
-      ),
+      onOpenSuggestion: context.openDetail,
       onBack: () => safeNavigateBack(context),
-      // _SearchRightRail is gone: its "热门搜索" panel was the current keyword
-      // plus five hardcoded words, and its "类型筛选" chips had no onTap. Real
-      // search history exists (searchHistoryStore) if this rail is ever rebuilt.
-      child: FutureBuilder<_SearchPageData>(
-        future: _search,
-        builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
-            return const SearchPageSkeleton();
-          }
-          if (snapshot.hasError || snapshot.data == null) {
-            return _SearchLoadError(onRetry: _retry);
-          }
-          return _SearchResultBody(
-            data: snapshot.data!,
-            keyword: _keyword,
-            scope: _scope,
-            onScopeChanged: (value) => setState(() => _scope = value),
-            onOpenSubject: (subject) => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (context) => DetailPage(subject: subject),
+      child: _SearchResultBody(
+        key: ValueKey(_request),
+        catalog: _catalog,
+        preview: _catalog.hasValue
+            ? const []
+            : previewSearchSubjects(
+                _keyword,
+                ref.watch(
+                  animeControllerProvider.select(
+                    (state) => state.value?.homeFeed,
+                  ),
+                ),
+                scope: _scope,
               ),
-            ),
-            onOpenTorrent: (resource) =>
-                _openTorrentResource(context, resource),
-          );
-        },
+        external: _external,
+        keyword: _keyword,
+        scope: _scope,
+        onRetry: () => setState(() => _load(retry: true)),
+        onScopeChanged: _setScope,
+        onOpenTorrent: (resource) => _openTorrentResource(context, resource),
       ),
     );
   }
 }
 
-class _SearchPageData {
-  const _SearchPageData({required this.subjects, required this.torrents});
-
-  final List<AnimeSubject> subjects;
-  final SourceAdapterBatch<TorrentResource> torrents;
-}
-
 class _SearchResultBody extends StatelessWidget {
   const _SearchResultBody({
-    required this.data,
+    super.key,
+    required this.catalog,
+    required this.preview,
+    required this.external,
     required this.keyword,
     required this.scope,
+    required this.onRetry,
     required this.onScopeChanged,
-    required this.onOpenSubject,
     required this.onOpenTorrent,
   });
 
-  final _SearchPageData data;
+  final AsyncValue<List<AnimeSubject>> catalog;
+  final List<AnimeSubject> preview;
+  final AsyncValue<SourceAdapterBatch<TorrentResource>> external;
   final String keyword;
   final SubjectContentType? scope;
+  final VoidCallback onRetry;
   final ValueChanged<SubjectContentType?> onScopeChanged;
-  final ValueChanged<AnimeSubject> onOpenSubject;
   final ValueChanged<TorrentResource> onOpenTorrent;
 
   @override
   Widget build(BuildContext context) {
+    final subjects = catalog.value ?? preview;
     final liveSubjects = scope == null
-        ? data.subjects
+        ? subjects
               .where((item) => item.source.startsWith('m3u-channel:'))
               .toList(growable: false)
         : const <AnimeSubject>[];
     final mediaSubjects = rankSearchSubjects(
       keyword,
-      data.subjects.where((item) => !item.source.startsWith('m3u-channel:')),
+      subjects.where((item) => !item.source.startsWith('m3u-channel:')),
       scope: scope,
     );
-    final torrents = scope == null
-        ? data.torrents.items
-        : const <TorrentResource>[];
+    final torrents = external.value?.items ?? const <TorrentResource>[];
+    final externalError =
+        external.hasError || external.value?.hasFailures == true;
+    final loading = catalog.isLoading || external.isLoading;
     final scopeChips = SliverToBoxAdapter(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(24, 10, 8, 2),
@@ -1746,6 +1782,18 @@ class _SearchResultBody extends StatelessWidget {
       ),
     );
     if (mediaSubjects.isEmpty && liveSubjects.isEmpty && torrents.isEmpty) {
+      if (loading || catalog.hasError || externalError) {
+        return CustomScrollView(
+          slivers: [
+            scopeChips,
+            SliverFillRemaining(
+              child: loading
+                  ? const PosterGridSkeleton(count: 10)
+                  : _SearchLoadError(onRetry: onRetry),
+            ),
+          ],
+        );
+      }
       return CustomScrollView(
         slivers: [
           scopeChips,
@@ -1766,15 +1814,21 @@ class _SearchResultBody extends StatelessWidget {
     return CustomScrollView(
       slivers: [
         scopeChips,
-        if (scope == null && data.torrents.hasFailures)
+        if (catalog.isLoading && preview.isNotEmpty)
           const SliverToBoxAdapter(
             child: Padding(
-              padding: EdgeInsets.fromLTRB(24, 6, 8, 8),
-              child: AppPanel(
-                borderColor: AppColors.borderBright,
-                child: Text('部分外部资源暂时打不开，已展示其余结果。'),
-              ),
+              padding: EdgeInsets.fromLTRB(24, 8, 16, 4),
+              child: Text('首页匹配，正在查找更多结果…'),
             ),
+          ),
+        if (catalog.hasError || externalError)
+          _retryNotice(
+            catalog.hasError
+                ? preview.isNotEmpty
+                      ? '影视搜索暂时失败，已展示首页匹配项。'
+                      : '影视搜索暂时失败，已展示其他资源。'
+                : '部分外部资源暂时打不开，已展示其余结果。',
+            onRetry,
           ),
         if (mediaSubjects.isNotEmpty) ...[
           const _SearchSectionHeader(
@@ -1783,10 +1837,7 @@ class _SearchResultBody extends StatelessWidget {
           ),
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(24, 0, 0, 0),
-            sliver: _SubjectGridSliver(
-              subjects: mediaSubjects,
-              onOpen: onOpenSubject,
-            ),
+            sliver: _SubjectGridSliver(subjects: mediaSubjects),
           ),
         ],
         if (liveSubjects.isNotEmpty) ...[
@@ -1797,10 +1848,7 @@ class _SearchResultBody extends StatelessWidget {
           ),
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(24, 0, 0, 0),
-            sliver: _SubjectGridSliver(
-              subjects: liveSubjects,
-              onOpen: onOpenSubject,
-            ),
+            sliver: _SubjectGridSliver(subjects: liveSubjects),
           ),
         ],
         if (torrents.isNotEmpty) ...[
@@ -1927,6 +1975,27 @@ class _TorrentResourceCard extends StatelessWidget {
   }
 }
 
+Widget _retryNotice(
+  String message,
+  VoidCallback retry, {
+  String label = '重试',
+}) => SliverToBoxAdapter(
+  child: Padding(
+    padding: const EdgeInsets.fromLTRB(24, 6, 8, 8),
+    child: AppPanel(
+      borderColor: AppColors.borderBright,
+      child: Wrap(
+        spacing: 12,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(message),
+          TextButton(onPressed: retry, child: Text(label)),
+        ],
+      ),
+    ),
+  ),
+);
+
 class _SearchLoadError extends StatelessWidget {
   const _SearchLoadError({required this.onRetry});
 
@@ -2006,6 +2075,9 @@ class DetailPage extends ConsumerStatefulWidget {
 
 class _DetailPageState extends ConsumerState<DetailPage> {
   late Future<AnimeDetailBundle> _detailFuture;
+  Timer? _retryTimer;
+  int _attempt = 0;
+  CatalogDetailPending? _preview;
 
   @override
   void initState() {
@@ -2016,13 +2088,42 @@ class _DetailPageState extends ConsumerState<DetailPage> {
   @override
   void didUpdateWidget(covariant DetailPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!sameSubjectIdentity(oldWidget.subject, widget.subject)) {
+    if (catalogDetailKey(oldWidget.subject) !=
+        catalogDetailKey(widget.subject)) {
+      _preview = null;
       _detailFuture = _loadDetail();
     }
   }
 
-  Future<AnimeDetailBundle> _loadDetail() {
-    return ref.read(animeControllerProvider.notifier).detail(widget.subject);
+  Future<AnimeDetailBundle> _loadDetail({bool autoRetry = true}) async {
+    _retryTimer?.cancel();
+    final attempt = ++_attempt;
+    final controller = ref.read(animeControllerProvider.notifier);
+    final account = controller.accountContextVersion;
+    final detail = await controller.detail(widget.subject);
+    if (mounted && attempt == _attempt && detail is CatalogDetailPending) {
+      _preview = detail;
+      if (autoRetry) {
+        _retryTimer = Timer(const Duration(seconds: 1), () {
+          if (!mounted ||
+              attempt != _attempt ||
+              controller.accountContextVersion != account ||
+              ModalRoute.of(context)?.isCurrent == false) {
+            return;
+          }
+          setState(() {
+            _detailFuture = _loadDetail(autoRetry: false);
+          });
+        });
+      }
+    }
+    return detail;
+  }
+
+  @override
+  void dispose() {
+    _retryTimer?.cancel();
+    super.dispose();
   }
 
   @override
@@ -2030,11 +2131,7 @@ class _DetailPageState extends ConsumerState<DetailPage> {
     return FutureBuilder<AnimeDetailBundle>(
       future: _detailFuture,
       builder: (context, snapshot) {
-        final cacheKey = Object.hash(
-          widget.subject.source,
-          widget.subject.platform,
-          widget.subject.id,
-        );
+        final cacheKey = catalogDetailKey(widget.subject);
         final selected = ref.watch(
           animeControllerProvider.select((async) {
             final state = async.value;
@@ -2058,7 +2155,9 @@ class _DetailPageState extends ConsumerState<DetailPage> {
             );
           }),
         );
-        final detail = selected.detail ?? snapshot.data;
+        final waiting = snapshot.connectionState != ConnectionState.done;
+        final detail =
+            selected.detail ?? (waiting ? null : snapshot.data) ?? _preview;
         final bundle =
             detail ??
             AnimeDetailBundle(
@@ -2068,25 +2167,17 @@ class _DetailPageState extends ConsumerState<DetailPage> {
               staff: const [],
               recommendations: const [],
             );
-        final showCharacters = bundle.characters.isNotEmpty;
-        final showStaff = bundle.staff.isNotEmpty;
-        final showRecommendations = bundle.recommendations.isNotEmpty;
         final showEpisodes =
             subjectContentTypeOf(bundle.subject) != SubjectContentType.movie ||
             bundle.episodes.length > 1;
-        final detailTabCount =
-            (showEpisodes ? 2 : 1) +
-            (showCharacters ? 1 : 0) +
-            (showStaff ? 1 : 0) +
-            (showRecommendations ? 1 : 0);
         final following = selected.following;
         final collected = selected.collected;
         final historyEntry = selected.history;
         final compact = MediaQuery.sizeOf(context).width < 760;
 
-        final downloadsSupported = ref
-            .read(animeControllerProvider.notifier)
-            .supportsOfflineDownloads;
+        final owner = ref.read(animeControllerProvider.notifier);
+        final accountContextVersion = owner.accountContextVersion;
+        final downloadsSupported = owner.supportsOfflineDownloads;
         final live = bundle.subject.source.startsWith('m3u-channel:');
         final canBatch =
             downloadsSupported && !live && bundle.episodes.any(isMainEpisode);
@@ -2098,10 +2189,8 @@ class _DetailPageState extends ConsumerState<DetailPage> {
         );
 
         void play(AnimeEpisode episode) {
-          final controller = ref.read(animeControllerProvider.notifier);
-          final accountContextVersion = controller.accountContextVersion;
           if (!context.mounted ||
-              !controller.isAccountContextCurrent(accountContextVersion)) {
+              !owner.isAccountContextCurrent(accountContextVersion)) {
             return;
           }
           final resumePosition =
@@ -2113,7 +2202,8 @@ class _DetailPageState extends ConsumerState<DetailPage> {
               episodes: bundle.episodes,
               episode: episode,
               resumePosition: resumePosition,
-              initialLine: controller.prefetchedLineForEpisode(
+              inventoryScope: owner.playbackInventoryScope,
+              initialLine: owner.prefetchedLineForEpisode(
                 bundle.subject,
                 episode,
               ),
@@ -2121,18 +2211,54 @@ class _DetailPageState extends ConsumerState<DetailPage> {
           );
         }
 
-        AnimeEpisode? continueEpisode() {
-          if (historyEntry != null) {
-            final watched = bundle.episodes
-                .where(historyEntry.matchesEpisode)
-                .firstOrNull;
-            if (watched != null) return watched;
-          }
-          return bundle.episodes.firstOrNull;
-        }
+        final start = episodeToStart(bundle.episodes, historyEntry);
+        // One ordered definition keeps tab counts, labels and bodies in sync.
+        final tabs = <String, Widget>{
+          '简介': _DetailInfo(bundle: bundle),
+          if (showEpisodes)
+            '选集': _EpisodeGrid(
+              bundle: bundle,
+              onPlay: play,
+              onBatch: canBatch ? batchDownload : null,
+            ),
+          if (bundle.characters.isNotEmpty)
+            '角色': _DetailGrid(
+              items: bundle.characters,
+              tile: (context, item) => _PersonTile(
+                imageUrl: item.imageUrl,
+                name: item.name,
+                role: item.relation,
+                line: 'CV: ${item.cv}',
+              ),
+            ),
+          if (bundle.staff.isNotEmpty)
+            '职员': _DetailGrid(
+              items: bundle.staff,
+              tile: (context, item) => _PersonTile(
+                imageUrl: item.imageUrl,
+                name: item.name,
+                role: item.role,
+                line: item.career,
+              ),
+            ),
+          if (bundle.recommendations.isNotEmpty)
+            '推荐': _DetailGrid(
+              items: bundle.recommendations,
+              delegate: _gridDelegate,
+              tile: (context, item) => PosterCard(
+                subject: _publicSubjectMetadata(context, item.subject),
+                badge: _publicMetadataValue(item.relation),
+                onTap: () => Navigator.of(context).pushReplacement(
+                  MaterialPageRoute(
+                    builder: (_) => DetailPage(subject: item.subject),
+                  ),
+                ),
+              ),
+            ),
+        };
 
         return DefaultTabController(
-          length: detailTabCount,
+          length: tabs.length,
           child: AppChrome(
             active: _activeForSubject(bundle.subject),
             showSearch: false,
@@ -2140,22 +2266,39 @@ class _DetailPageState extends ConsumerState<DetailPage> {
             onBack: () => safeNavigateBack(context),
             bottomPlayer: historyEntry == null
                 ? null
-                : _MiniNowPlaying(
-                    subject: historyEntry.subject,
-                    progress: historyEntry.playbackProgress,
-                  ),
+                : _MiniNowPlaying(historyEntry),
             child: NestedScrollView(
               key: const ValueKey('detailUnifiedScroll'),
               headerSliverBuilder: (context, innerBoxIsScrolled) => [
+                if (waiting &&
+                    (detail == null || detail is CatalogDetailPending))
+                  const SliverToBoxAdapter(
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(24, 8, 16, 4),
+                      child: Text('正在获取分集资料，可先查看作品介绍。'),
+                    ),
+                  )
+                else if (detail is CatalogDetailPending ||
+                    (detail == null && snapshot.hasError))
+                  _retryNotice(
+                    snapshot.error is FormatException
+                        ? '作品或分集信息有误，暂时无法播放。'
+                        : detail is CatalogDetailPending
+                        ? '分集资料还没准备好，请稍后重试。'
+                        : '作品详情加载失败，请稍后重试。',
+                    () => setState(() {
+                      _detailFuture = _loadDetail(autoRetry: false);
+                    }),
+                    label: '重新加载',
+                  ),
                 SliverToBoxAdapter(
                   child: _DetailHero(
                     key: const ValueKey('detailHero'),
                     subject: bundle.subject,
                     following: following,
                     collected: collected,
-                    onPlay: continueEpisode() == null
-                        ? null
-                        : () => play(continueEpisode()!),
+                    onPlay: start == null ? null : () => play(start),
+                    missingHistory: start == null && bundle.episodes.isNotEmpty,
                     onFollowing: () async {
                       zelunaSelectionHaptic();
                       final selected = await ref
@@ -2214,10 +2357,7 @@ class _DetailPageState extends ConsumerState<DetailPage> {
                   pinned: true,
                   delegate: _DetailTabsHeaderDelegate(
                     compact: compact,
-                    showCharacters: showCharacters,
-                    showStaff: showStaff,
-                    showRecommendations: showRecommendations,
-                    showEpisodes: showEpisodes,
+                    labels: tabs.keys.toList(growable: false),
                   ),
                 ),
               ],
@@ -2228,34 +2368,9 @@ class _DetailPageState extends ConsumerState<DetailPage> {
                   compact ? 14 : 24,
                   0,
                 ),
-                child: snapshot.connectionState == ConnectionState.waiting
+                child: waiting
                     ? const DetailTabsSkeleton()
-                    : TabBarView(
-                        children: [
-                          _DetailInfo(bundle: bundle),
-                          if (showEpisodes)
-                            _EpisodeGrid(
-                              bundle: bundle,
-                              onPlay: play,
-                              onBatch: canBatch ? batchDownload : null,
-                            ),
-                          if (showCharacters)
-                            _CharacterGrid(items: bundle.characters),
-                          if (showStaff) _StaffGrid(items: bundle.staff),
-                          if (showRecommendations)
-                            _RecommendationGrid(
-                              items: bundle.recommendations,
-                              onOpen: (item) {
-                                Navigator.of(context).pushReplacement(
-                                  MaterialPageRoute(
-                                    builder: (context) =>
-                                        DetailPage(subject: item.subject),
-                                  ),
-                                );
-                              },
-                            ),
-                        ],
-                      ),
+                    : TabBarView(children: tabs.values.toList(growable: false)),
               ),
             ),
           ),
@@ -2371,24 +2486,16 @@ class _CategoryChip extends StatelessWidget {
   }
 }
 
-/// Real playback progress of the most recent history entry, or null when no
-/// entry carries a usable position/duration pair.
-double? _historyPlaybackProgress(List<LibraryEntry> history) {
-  for (final entry in history) {
-    final progress = entry.playbackProgress;
-    if (progress != null) return progress;
-  }
-  return null;
-}
-
-class _MiniNowPlaying extends StatelessWidget {
-  const _MiniNowPlaying({required this.subject, this.progress});
-
-  final AnimeSubject subject;
-  final double? progress;
+class _MiniNowPlaying extends ConsumerWidget {
+  const _MiniNowPlaying([this.current]);
+  final LibraryEntry? current;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final entry = current ?? ref.watch(_latestEntry);
+    if (entry == null) return const SizedBox.shrink();
+    final subject = entry.subject;
+    final progress = entry.playbackProgress;
     final scheme = Theme.of(context).colorScheme;
     return Container(
       padding: const EdgeInsets.all(8),
@@ -2471,41 +2578,19 @@ class _MiniNowPlaying extends StatelessWidget {
   }
 }
 
-class _RecentTab extends StatelessWidget {
-  const _RecentTab({
-    required this.subjects,
-    required this.onOpen,
-    required this.onRefresh,
-  });
-
-  final List<AnimeSubject> subjects;
-  final ValueChanged<AnimeSubject> onOpen;
-  final Future<void> Function() onRefresh;
-
-  @override
-  Widget build(BuildContext context) {
-    return RefreshIndicator(
-      onRefresh: onRefresh,
-      child: _SubjectGrid(subjects: subjects, onOpen: onOpen),
-    );
-  }
-}
-
 class _RecommendTab extends StatefulWidget {
   const _RecommendTab({
     required this.feed,
-    required this.history,
+    required this.hasHistory,
     required this.personalizedRecommendations,
-    required this.onOpen,
     required this.onRefresh,
     required this.onRotate,
     required this.onNotInterested,
   });
 
   final AnimeHomeFeed feed;
-  final List<LibraryEntry> history;
+  final bool hasHistory;
   final bool personalizedRecommendations;
-  final ValueChanged<AnimeSubject> onOpen;
   final Future<void> Function() onRefresh;
   final VoidCallback onRotate;
   final FutureOr<void> Function(AnimeSubject subject) onNotInterested;
@@ -2519,11 +2604,12 @@ class _RecommendTabState extends State<_RecommendTab> {
 
   late final PageController _heroController;
   final _scrollController = ScrollController();
-  int _heroIndex = 0;
+  final _heroIndex = ValueNotifier(0);
   int _heroCount = 0;
   Timer? _heroTimer;
   bool _heroHovering = false;
   final Set<String> _dismissedRecommendationKeys = {};
+  final _posters = _HomePosterPool();
 
   @override
   void initState() {
@@ -2545,21 +2631,22 @@ class _RecommendTabState extends State<_RecommendTab> {
     if (!mounted || _heroHovering || _heroCount < 2) return;
     if (!TickerMode.valuesOf(context).enabled) return;
     if (MediaQuery.disableAnimationsOf(context)) return;
-    _animateToHero((_heroIndex + 1) % _heroCount);
+    _animateToHero((_heroIndex.value + 1) % _heroCount);
   }
 
   @override
   void didUpdateWidget(covariant _RecommendTab oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.feed != widget.feed) {
-      _heroIndex = 0;
-      if (_heroController.hasClients) _heroController.jumpToPage(0);
-      final currentKeys = widget.feed.recommended
-          .map(_recommendationCardKey)
-          .toSet();
-      _dismissedRecommendationKeys.removeWhere(
-        (key) => !currentKeys.contains(key),
-      );
+      _heroIndex.value = 0;
+      if (_heroController.hasClients && _heroController.page != 0) {
+        _heroController.jumpToPage(0);
+      }
+      if (_dismissedRecommendationKeys.isNotEmpty) {
+        _dismissedRecommendationKeys.retainAll(
+          widget.feed.recommended.map(_recommendationCardKey),
+        );
+      }
     }
   }
 
@@ -2568,6 +2655,7 @@ class _RecommendTabState extends State<_RecommendTab> {
     TabReselectBus.unregister('/', _scrollToTop);
     _heroTimer?.cancel();
     _heroController.dispose();
+    _heroIndex.dispose();
     _scrollController.dispose();
     super.dispose();
   }
@@ -2576,16 +2664,15 @@ class _RecommendTabState extends State<_RecommendTab> {
   Widget build(BuildContext context) {
     final heroSubjects = _heroSubjects(widget.feed);
     _heroCount = heroSubjects.length;
-    final heroIndex = heroSubjects.isEmpty
-        ? 0
-        : _heroIndex.clamp(0, heroSubjects.length - 1).toInt();
-    final recommendations = widget.feed.recommended
-        .where(
-          (subject) => !_dismissedRecommendationKeys.contains(
-            _recommendationCardKey(subject),
-          ),
-        )
-        .toList(growable: false);
+    final recommended = widget.feed.recommended;
+    final recommendations = _dismissedRecommendationKeys.isEmpty
+        ? recommended
+        : recommended.where(_notDismissed).toList(growable: false);
+    final posters = _posters.bind(
+      recommendations,
+      _preferChineseMetadata(context),
+      widget.personalizedRecommendations,
+    );
     return RefreshIndicator(
       onRefresh: widget.onRefresh,
       child: CustomScrollView(
@@ -2602,9 +2689,7 @@ class _RecommendTabState extends State<_RecommendTab> {
                   child: _HeroCarousel(
                     controller: _heroController,
                     subjects: heroSubjects,
-                    index: heroIndex,
-                    onChanged: (index) => setState(() => _heroIndex = index),
-                    onOpen: widget.onOpen,
+                    currentPage: _heroIndex,
                     onDotTap: _animateToHero,
                   ),
                 ),
@@ -2628,78 +2713,66 @@ class _RecommendTabState extends State<_RecommendTab> {
           else
             _SubjectGridSliver(
               subjects: recommendations,
-              onOpen: widget.onOpen,
-              trailingBuilder: widget.personalizedRecommendations
-                  ? (subject) => _RecommendationCardMenu(
-                      subject: subject,
-                      onNotInterested: () => _markNotInterested(subject),
-                    )
+              pool: posters,
+              onDismiss: widget.personalizedRecommendations
+                  ? _markNotInterested
                   : null,
             ),
-          if (widget.history.isNotEmpty) ...[
+          if (widget.hasHistory) ...[
             const SliverToBoxAdapter(child: SizedBox(height: 20)),
-            SliverToBoxAdapter(
-              child: _HomeContinueWatchingStrip(
-                entries: widget.history.take(8).toList(growable: false),
-                onOpen: widget.onOpen,
-              ),
-            ),
+            SliverToBoxAdapter(child: const _HomeContinueWatchingStrip()),
           ],
           const SliverToBoxAdapter(child: SizedBox(height: 20)),
           const SliverToBoxAdapter(
             child: SectionTitle(title: '新番更新', icon: Icons.update),
           ),
           const SliverToBoxAdapter(child: SizedBox(height: 10)),
-          _SubjectGridSliver(
-            subjects: widget.feed.recent,
-            onOpen: widget.onOpen,
-          ),
+          _SubjectGridSliver(subjects: widget.feed.recent),
           const SliverToBoxAdapter(child: SizedBox(height: 120)),
         ],
       ),
     );
   }
 
+  bool _notDismissed(AnimeSubject subject) =>
+      !_dismissedRecommendationKeys.contains(_recommendationCardKey(subject));
+
   List<AnimeSubject> _heroSubjects(AnimeHomeFeed feed) {
-    if (feed.recommended.isEmpty) return const [];
-    final heroKey = _recommendationCardKey(feed.hero);
-    final leadingRecommendedKeys = feed.recommended
-        .take(8)
-        .map(_recommendationCardKey)
-        .toSet();
-    final auxiliaryPool = _uniqueSubjectList([
-      ...feed.recent,
-      ...feed.seriesHighlights,
-      ...feed.movieHighlights,
-    ]).where((item) => _recommendationCardKey(item) != heroKey).toList();
-    final distinctAuxiliaryWithBanner = auxiliaryPool
+    final recommendations = feed.recommended;
+    if (recommendations.isEmpty) return const [];
+    final hero = _recommendationCardKey(feed.hero);
+    bool other(AnimeSubject s) => _recommendationCardKey(s) != hero;
+    bool banner(AnimeSubject s) => (s.bannerUrl ?? '').trim().isNotEmpty;
+    final first = recommendations.take(8);
+    final leading = first.map(_recommendationCardKey).toSet();
+    final pool = feed.recent
+        .followedBy(feed.seriesHighlights)
+        .followedBy(feed.movieHighlights);
+    final extra = _distinctWorks(pool).where(other);
+    final fallback = _distinctWorks(
+      recommendations.skip(8).followedBy(first).followedBy(extra),
+    ).where(other);
+    // Deduplicate each pool before preferring banners. A later alternate
+    // edition must never replace a hidden first match.
+    Iterable<AnimeSubject> ordered() sync* {
+      yield feed.hero;
+      final hasExtraBanner = pool.any(banner);
+      if (hasExtraBanner) {
+        yield* extra.where(
+          (s) => banner(s) && !leading.contains(_recommendationCardKey(s)),
+        );
+      }
+      if (hasExtraBanner || recommendations.any(banner)) {
+        yield* fallback.where(banner);
+      }
+      yield* fallback;
+    }
+
+    return _distinctWorks(ordered())
         .where(
-          (item) =>
-              (item.bannerUrl ?? '').trim().isNotEmpty &&
-              !leadingRecommendedKeys.contains(_recommendationCardKey(item)),
-        )
-        .toList(growable: false);
-    final fallbackPool = _uniqueSubjectList([
-      ...feed.recommended.skip(8),
-      ...feed.recommended.take(8),
-      ...auxiliaryPool,
-    ]).where((item) => _recommendationCardKey(item) != heroKey).toList();
-    final fallbackWithBanner = fallbackPool
-        .where((item) => (item.bannerUrl ?? '').trim().isNotEmpty)
-        .toList(growable: false);
-    final ordered = _uniqueSubjectList([
-      feed.hero,
-      ...distinctAuxiliaryWithBanner,
-      ...fallbackWithBanner,
-      ...fallbackPool,
-    ]);
-    return ordered
-        .where(
-          (subject) =>
-              !feed.hiddenBannerSubjectKeys.contains(subject.identityKey) &&
-              !_dismissedRecommendationKeys.contains(
-                _recommendationCardKey(subject),
-              ),
+          (s) =>
+              _notDismissed(s) &&
+              !feed.hiddenBannerSubjectKeys.contains(s.identityKey),
         )
         .take(7)
         .toList(growable: false);
@@ -2775,106 +2848,10 @@ class _RecommendationCardMenu extends StatelessWidget {
 
 enum _RecommendationCardAction { notInterested }
 
-class _IndexTab extends StatelessWidget {
-  const _IndexTab({
-    required this.subjects,
-    required this.showFilters,
-    required this.type,
-    required this.language,
-    required this.year,
-    required this.onToggleFilters,
-    required this.onTypeChanged,
-    required this.onLanguageChanged,
-    required this.onYearChanged,
-    required this.onOpen,
-  });
-
-  final List<AnimeSubject> subjects;
-  final bool showFilters;
-  final String type;
-  final String language;
-  final String year;
-  final VoidCallback onToggleFilters;
-  final ValueChanged<String> onTypeChanged;
-  final ValueChanged<String> onLanguageChanged;
-  final ValueChanged<String> onYearChanged;
-  final ValueChanged<AnimeSubject> onOpen;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final filtered = subjects.where((subject) {
-      // 剧场版 is a content type, not a genre, so an exact categories match
-      // would never hit it -- the same reason 正篇/特别篇 were dropped from the
-      // filter row entirely.
-      final typeOk = switch (type) {
-        '全部' => true,
-        '剧场版' => subjectMatchesContentType(subject, SubjectContentType.movie),
-        _ => subject.categories.any((item) => item.name == type),
-      };
-      final languageOk = language == '全部' || subject.language == language;
-      final yearOk = year == '全部' || subject.year == year.replaceAll('年', '');
-      return typeOk && languageOk && yearOk;
-    }).toList();
-    return CustomScrollView(
-      slivers: [
-        SliverToBoxAdapter(
-          child: AppPanel(
-            padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
-            child: Column(
-              children: [
-                InkWell(
-                  onTap: onToggleFilters,
-                  borderRadius: BorderRadius.circular(8),
-                  child: Row(
-                    children: [
-                      Icon(Icons.tune, color: scheme.onSurface, size: 18),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          '类型 · 语言 · 年份',
-                          style: Theme.of(context).textTheme.titleMedium
-                              ?.copyWith(
-                                color: scheme.onSurface,
-                                fontWeight: FontWeight.w800,
-                              ),
-                        ),
-                      ),
-                      Icon(
-                        showFilters
-                            ? Icons.keyboard_arrow_up
-                            : Icons.keyboard_arrow_down,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ],
-                  ),
-                ),
-                if (showFilters)
-                  _FilterPanel(
-                    type: type,
-                    language: language,
-                    year: year,
-                    onTypeChanged: onTypeChanged,
-                    onLanguageChanged: onLanguageChanged,
-                    onYearChanged: onYearChanged,
-                  ),
-              ],
-            ),
-          ),
-        ),
-        const SliverToBoxAdapter(child: SizedBox(height: 14)),
-        _SubjectGridSliver(subjects: filtered, onOpen: onOpen),
-        const SliverToBoxAdapter(child: SizedBox(height: 120)),
-      ],
-    );
-  }
-}
-
 class _SubjectGrid extends StatelessWidget {
-  const _SubjectGrid({required this.subjects, required this.onOpen});
+  const _SubjectGrid({required this.subjects});
 
   final List<AnimeSubject> subjects;
-  final ValueChanged<AnimeSubject> onOpen;
 
   @override
   Widget build(BuildContext context) {
@@ -2893,7 +2870,7 @@ class _SubjectGrid extends StatelessWidget {
           // "releasing" or "Returning Series" on the poster badge while the
           // hero and detail pages showed Chinese for the same field.
           badge: display.status,
-          onTap: () => onOpen(subject),
+          onTap: () => context.openDetail(subject),
         );
       },
     );
@@ -2903,15 +2880,15 @@ class _SubjectGrid extends StatelessWidget {
 class _SubjectGridSliver extends StatelessWidget {
   const _SubjectGridSliver({
     required this.subjects,
-    required this.onOpen,
     this.showPlaybackAvailability = false,
-    this.trailingBuilder,
+    this.pool,
+    this.onDismiss,
   });
 
   final List<AnimeSubject> subjects;
-  final ValueChanged<AnimeSubject> onOpen;
   final bool showPlaybackAvailability;
-  final Widget Function(AnimeSubject subject)? trailingBuilder;
+  final _HomePosterPool? pool;
+  final ValueChanged<AnimeSubject>? onDismiss;
 
   @override
   Widget build(BuildContext context) {
@@ -2920,37 +2897,115 @@ class _SubjectGridSliver extends StatelessWidget {
       padding: EdgeInsets.fromLTRB(0, 0, compact ? 0 : 8, 0),
       sliver: SliverGrid(
         gridDelegate: _gridDelegate(context),
-        delegate: SliverChildBuilderDelegate((context, index) {
-          final subject = subjects[index];
-          return PosterCard(
-            subject: _publicSubjectMetadata(context, subject),
-            badge: showPlaybackAvailability
-                ? subjectPlaybackLabel(subject)
-                : null,
-            trailing: trailingBuilder?.call(subject),
-            onTap: () => onOpen(subject),
-          );
-        }, childCount: subjects.length),
+        delegate: _PosterDelegate(this, _preferChineseMetadata(context)),
       ),
     );
   }
+
+  Widget _poster(BuildContext context, int index) {
+    final subject = subjects[index];
+    final dismiss = onDismiss;
+    final playback = showPlaybackAvailability;
+    Widget buildCard(BuildContext context) => PosterCard(
+      subject: _publicSubjectMetadata(context, subject),
+      badge: playback ? subjectPlaybackLabel(subject) : null,
+      trailing: dismiss == null
+          ? null
+          : _RecommendationCardMenu(
+              subject: subject,
+              onNotInterested: () => dismiss(subject),
+            ),
+      onTap: () => context.openDetail(subject),
+    );
+    return pool?.cell(subject, buildCard) ?? buildCard(context);
+  }
 }
 
-class _TileCloud<T> extends StatelessWidget {
-  const _TileCloud({
-    required this.items,
-    required this.labelOf,
-    required this.imageOf,
-    required this.onTap,
-  });
+// Retain only visited items in the active recommendation batch. The builder
+// always receives the current mounted context, even after scrolling back.
+class _HomePosterPool {
+  final _cells = Map<AnimeSubject, Widget>.identity();
+  final _indices = Map<AnimeSubject, int>.identity();
+  (bool, bool)? _style;
 
-  final List<T> items;
-  final String Function(T item) labelOf;
-  final String? Function(T item) imageOf;
-  final ValueChanged<T> onTap;
+  _HomePosterPool? bind(List<AnimeSubject> items, bool chinese, bool menus) {
+    final style = (chinese, menus);
+    if (style != _style) _cells.clear();
+    _style = style;
+    _indices.clear();
+    for (var index = 0; index < items.length; index++) {
+      _indices[items[index]] = index;
+    }
+    _cells.removeWhere((subject, _) => !_indices.containsKey(subject));
+    // Repeated objects need independent slots, so leave those batches unkeyed.
+    return _indices.length == items.length ? this : null;
+  }
+
+  int? locate(Key key) => key is ObjectKey ? _indices[key.value] : null;
+
+  Widget cell(AnimeSubject subject, WidgetBuilder build) => _cells.putIfAbsent(
+    subject,
+    () => Builder(key: ObjectKey(subject), builder: build),
+  );
+}
+
+// Flutter's default builder delegate recreates every visible child whenever a
+// parent rebuilds. Compare all poster inputs, including actions and language.
+class _PosterDelegate extends SliverChildBuilderDelegate {
+  _PosterDelegate(this.grid, this.chinese)
+    : super(
+        grid._poster,
+        childCount: grid.subjects.length,
+        findChildIndexCallback: grid.pool?.locate,
+      );
+
+  final _SubjectGridSliver grid;
+  final bool chinese;
+
+  @override
+  bool shouldRebuild(covariant _PosterDelegate oldDelegate) {
+    final old = oldDelegate.grid;
+    return chinese != oldDelegate.chinese ||
+        grid.showPlaybackAvailability != old.showPlaybackAvailability ||
+        grid.onDismiss != old.onDismiss ||
+        !listEquals(grid.subjects, old.subjects);
+  }
+}
+
+class _TileCloud extends StatelessWidget {
+  const _TileCloud({required this.feed, required this.tags});
+
+  final AnimeHomeFeed feed;
+  final bool tags;
+
+  void _open(BuildContext context, String name) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => SubjectListPage(
+          title: name,
+          subtitle: tags ? '标签' : '分类',
+          loader: (ref) {
+            final controller = ref.read(animeControllerProvider.notifier);
+            return tags
+                ? controller.tagSubjects(name)
+                : controller.categorySubjects(name);
+          },
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
+    final items = [
+      if (tags) ...[
+        for (final t in feed.tags)
+          if (!_isInternalMetadataLabel(t.name)) (t.name, t.count, t.imageUrl),
+      ] else ...[
+        for (final c in feed.categories)
+          if (!_isInternalMetadataLabel(c.name)) (c.name, c.count, c.imageUrl),
+      ],
+    ];
     return GridView.builder(
       padding: const EdgeInsets.fromLTRB(0, 8, 8, 120),
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
@@ -2964,9 +3019,10 @@ class _TileCloud<T> extends StatelessWidget {
       ),
       itemCount: items.length,
       itemBuilder: (context, index) {
-        final item = items[index];
+        final (name, count, imageUrl) = items[index];
+        final label = '$name($count)';
         return InkWell(
-          onTap: () => onTap(item),
+          onTap: () => _open(context, name),
           borderRadius: BorderRadius.circular(AppRadius.md),
           child: AppPanel(
             padding: EdgeInsets.zero,
@@ -2976,7 +3032,7 @@ class _TileCloud<T> extends StatelessWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  PosterArt(coverUrl: imageOf(item), title: labelOf(item)),
+                  PosterArt(coverUrl: imageUrl, title: label),
                   const DecoratedBox(
                     decoration: BoxDecoration(
                       gradient: LinearGradient(
@@ -2996,7 +3052,7 @@ class _TileCloud<T> extends StatelessWidget {
                     child: Padding(
                       padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
                       child: Text(
-                        labelOf(item),
+                        label,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: Theme.of(context).textTheme.titleSmall?.copyWith(
@@ -3023,17 +3079,16 @@ class _TileCloud<T> extends StatelessWidget {
   }
 }
 
-class _HomeContinueWatchingStrip extends StatelessWidget {
-  const _HomeContinueWatchingStrip({
-    required this.entries,
-    required this.onOpen,
-  });
-
-  final List<LibraryEntry> entries;
-  final ValueChanged<AnimeSubject> onOpen;
+class _HomeContinueWatchingStrip extends ConsumerWidget {
+  const _HomeContinueWatchingStrip();
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final count = ref.watch(
+      animeControllerProvider.select(
+        (state) => math.min(8, state.value?.history.length ?? 0),
+      ),
+    );
     final compact = MediaQuery.sizeOf(context).width < 760;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -3049,108 +3104,120 @@ class _HomeContinueWatchingStrip extends StatelessWidget {
             builder: (context, controller) => ListView.separated(
               controller: controller,
               scrollDirection: Axis.horizontal,
-              itemCount: entries.length,
+              itemCount: count,
               separatorBuilder: (_, _) => const SizedBox(width: 12),
-              itemBuilder: (context, index) {
-                final entry = entries[index];
-                final duration = entry.durationSeconds;
-                final progress = duration > 0
-                    ? (entry.positionSeconds / duration).clamp(0.0, 1.0)
-                    : null;
-                return SizedBox(
-                  width: compact ? 196 : 226,
-                  child: Material(
-                    color: Colors.transparent,
-                    borderRadius: BorderRadius.circular(AppRadius.md),
-                    clipBehavior: Clip.antiAlias,
-                    child: InkWell(
-                      onTap: () => onOpen(entry.subject),
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(AppRadius.md),
-                          border: Border.all(
-                            color: Theme.of(context).colorScheme.outlineVariant
-                                .withValues(alpha: 0.55),
+              itemBuilder: (context, index) => Consumer(
+                builder: (context, ref, _) {
+                  final entry = ref.watch(
+                    animeControllerProvider.select(
+                      (state) => state.value?.history.elementAtOrNull(index),
+                    ),
+                  );
+                  if (entry == null) return const SizedBox.shrink();
+                  final duration = entry.durationSeconds;
+                  final progress = duration > 0
+                      ? (entry.positionSeconds / duration).clamp(0.0, 1.0)
+                      : null;
+                  return SizedBox(
+                    width: compact ? 196 : 226,
+                    child: Material(
+                      color: Colors.transparent,
+                      borderRadius: BorderRadius.circular(AppRadius.md),
+                      clipBehavior: Clip.antiAlias,
+                      child: InkWell(
+                        onTap: () => context.openDetail(entry.subject),
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(AppRadius.md),
+                            border: Border.all(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .outlineVariant
+                                  .withValues(alpha: 0.55),
+                            ),
+                            boxShadow: AppShadows.poster,
                           ),
-                          boxShadow: AppShadows.poster,
-                        ),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(AppRadius.md),
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              PosterArt(
-                                coverUrl: entry.subject.bannerUrl,
-                                fallbackCoverUrl: entry.subject.coverUrl,
-                                title: entry.subject.title,
-                              ),
-                              const DecoratedBox(
-                                decoration: BoxDecoration(
-                                  gradient: AppOverlays.mediaCaption,
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(AppRadius.md),
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                PosterArt(
+                                  coverUrl: entry.subject.bannerUrl,
+                                  fallbackCoverUrl: entry.subject.coverUrl,
+                                  title: entry.subject.title,
                                 ),
-                              ),
-                              Positioned(
-                                left: 11,
-                                right: 11,
-                                bottom: 10,
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      entry.subject.title,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .labelLarge
-                                          ?.copyWith(
-                                            color: AppColors.theaterInk,
-                                            fontWeight: FontWeight.w800,
-                                          ),
-                                    ),
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      entry.episode?.displayTitle ??
-                                          (entry.note.isEmpty
-                                              ? '继续观看'
-                                              : entry.note),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .bodySmall
-                                          ?.copyWith(
-                                            color: AppColors.theaterMuted,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                    ),
-                                    if (progress != null) ...[
-                                      const SizedBox(height: 6),
-                                      ClipRRect(
-                                        borderRadius: BorderRadius.circular(2),
-                                        child: LinearProgressIndicator(
-                                          value: progress,
-                                          minHeight: 3,
-                                          backgroundColor: Colors.white
-                                              .withValues(alpha: 0.24),
-                                          color: Theme.of(
-                                            context,
-                                          ).colorScheme.primary,
-                                        ),
+                                const DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    gradient: AppOverlays.mediaCaption,
+                                  ),
+                                ),
+                                Positioned(
+                                  left: 11,
+                                  right: 11,
+                                  bottom: 10,
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        entry.subject.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .labelLarge
+                                            ?.copyWith(
+                                              color: AppColors.theaterInk,
+                                              fontWeight: FontWeight.w800,
+                                            ),
                                       ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        entry.episode?.displayTitle ??
+                                            (entry.note.isEmpty
+                                                ? '继续观看'
+                                                : entry.note),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall
+                                            ?.copyWith(
+                                              color: AppColors.theaterMuted,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                      ),
+                                      if (progress != null) ...[
+                                        const SizedBox(height: 6),
+                                        ClipRRect(
+                                          borderRadius: BorderRadius.circular(
+                                            2,
+                                          ),
+                                          child: LinearProgressIndicator(
+                                            value: progress,
+                                            minHeight: 3,
+                                            backgroundColor: Colors.white
+                                                .withValues(alpha: 0.24),
+                                            color: Theme.of(
+                                              context,
+                                            ).colorScheme.primary,
+                                          ),
+                                        ),
+                                      ],
                                     ],
-                                  ],
+                                  ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                );
-              },
+                  );
+                },
+              ),
             ),
           ),
         ),
@@ -3163,21 +3230,17 @@ class _HeroCarousel extends StatelessWidget {
   const _HeroCarousel({
     required this.controller,
     required this.subjects,
-    required this.index,
-    required this.onChanged,
-    required this.onOpen,
+    required this.currentPage,
     required this.onDotTap,
   });
   final PageController controller;
   final List<AnimeSubject> subjects;
-  final int index;
-  final ValueChanged<int> onChanged;
-  final ValueChanged<AnimeSubject> onOpen;
+  final ValueNotifier<int> currentPage;
   final ValueChanged<int> onDotTap;
 
   @override
   Widget build(BuildContext context) {
-    final items = subjects.isEmpty ? [_fallbackHeroSubject] : subjects;
+    final items = subjects;
     final scheme = Theme.of(context).colorScheme;
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -3197,11 +3260,11 @@ class _HeroCarousel extends StatelessWidget {
                 PageView.builder(
                   controller: controller,
                   itemCount: items.length,
-                  onPageChanged: onChanged,
+                  onPageChanged: (page) => currentPage.value = page,
                   itemBuilder: (context, page) => _HeroBannerSlide(
                     subject: items[page],
                     hasControls: items.length > 1,
-                    onTap: () => onOpen(items[page]),
+                    onTap: () => context.openDetail(items[page]),
                   ),
                 ),
                 if (items.length > 1)
@@ -3209,61 +3272,72 @@ class _HeroCarousel extends StatelessWidget {
                     left: compact ? 14 : 22,
                     right: compact ? 14 : 22,
                     bottom: 8,
-                    child: Row(
-                      key: const ValueKey('homeCarouselControls'),
-                      children: [
-                        for (var i = 0; i < items.length; i++)
-                          Semantics(
-                            label: '第 ${i + 1} 张推荐',
-                            selected: i == index,
-                            button: true,
-                            child: InkWell(
-                              onTap: () => onDotTap(i),
-                              borderRadius: BorderRadius.circular(6),
-                              child: SizedBox(
-                                width: i == index ? 26 : 16,
-                                height: 24,
-                                child: Center(
-                                  child: AnimatedContainer(
-                                    duration:
-                                        MediaQuery.disableAnimationsOf(context)
-                                        ? Duration.zero
-                                        : AppMotion.quick,
-                                    height: 3.5,
-                                    width: i == index ? 20 : 6,
-                                    decoration: BoxDecoration(
-                                      color: i == index
-                                          ? (scheme.brightness ==
-                                                    Brightness.dark
-                                                ? scheme.primary
-                                                : Colors.white)
-                                          : Colors.white.withValues(
-                                              alpha: 0.36,
-                                            ),
-                                      borderRadius: BorderRadius.circular(3),
+                    child: ValueListenableBuilder<int>(
+                      valueListenable: currentPage,
+                      builder: (context, page, _) {
+                        final index = page.clamp(0, items.length - 1);
+                        return Row(
+                          key: const ValueKey('homeCarouselControls'),
+                          children: [
+                            for (var i = 0; i < items.length; i++)
+                              Semantics(
+                                label: '第 ${i + 1} 张推荐',
+                                selected: i == index,
+                                button: true,
+                                child: InkWell(
+                                  onTap: () => onDotTap(i),
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: SizedBox(
+                                    width: i == index ? 26 : 16,
+                                    height: 24,
+                                    child: Center(
+                                      child: AnimatedContainer(
+                                        duration:
+                                            MediaQuery.disableAnimationsOf(
+                                              context,
+                                            )
+                                            ? Duration.zero
+                                            : AppMotion.quick,
+                                        height: 3.5,
+                                        width: i == index ? 20 : 6,
+                                        decoration: BoxDecoration(
+                                          color: i == index
+                                              ? (scheme.brightness ==
+                                                        Brightness.dark
+                                                    ? scheme.primary
+                                                    : Colors.white)
+                                              : Colors.white.withValues(
+                                                  alpha: 0.36,
+                                                ),
+                                          borderRadius: BorderRadius.circular(
+                                            3,
+                                          ),
+                                        ),
+                                      ),
                                     ),
                                   ),
                                 ),
                               ),
-                            ),
-                          ),
-                        const Spacer(),
-                        if (!compact) ...[
-                          _HeroArrowButton(
-                            icon: Icons.chevron_left_rounded,
-                            tooltip: '上一张',
-                            onTap: () => onDotTap(
-                              (index - 1 + items.length) % items.length,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          _HeroArrowButton(
-                            icon: Icons.chevron_right_rounded,
-                            tooltip: '下一张',
-                            onTap: () => onDotTap((index + 1) % items.length),
-                          ),
-                        ],
-                      ],
+                            const Spacer(),
+                            if (!compact) ...[
+                              _HeroArrowButton(
+                                icon: Icons.chevron_left_rounded,
+                                tooltip: '上一张',
+                                onTap: () => onDotTap(
+                                  (index - 1 + items.length) % items.length,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              _HeroArrowButton(
+                                icon: Icons.chevron_right_rounded,
+                                tooltip: '下一张',
+                                onTap: () =>
+                                    onDotTap((index + 1) % items.length),
+                              ),
+                            ],
+                          ],
+                        );
+                      },
                     ),
                   ),
               ],
@@ -3508,61 +3582,6 @@ class _HeroBannerSlide extends StatelessWidget {
   }
 }
 
-class _FilterPanel extends StatelessWidget {
-  const _FilterPanel({
-    required this.type,
-    required this.language,
-    required this.year,
-    required this.onTypeChanged,
-    required this.onLanguageChanged,
-    required this.onYearChanged,
-  });
-
-  final String type;
-  final String language;
-  final String year;
-  final ValueChanged<String> onTypeChanged;
-  final ValueChanged<String> onLanguageChanged;
-  final ValueChanged<String> onYearChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    final years = [
-      '全部',
-      for (var y = DateTime.now().year; y >= 2013; y--) '$y年',
-    ];
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
-      child: Column(
-        children: [
-          _FilterRow(
-            label: '类型',
-            // 正篇 and 特别篇 used to sit here, but they are Bangumi *episode*
-            // types and this row matches against subject.categories (genres),
-            // so neither could ever select anything. 剧场版 stays because
-            // _IndexTab special-cases it against the content type below.
-            values: const ['全部', '动画', '剧场版', '奇幻', '喜剧', '冒险'],
-            selected: type,
-            onChanged: onTypeChanged,
-          ),
-          _FilterRow(
-            label: '语言',
-            values: const ['全部', '日语', '国语', '英语', '韩语', '其他'],
-            selected: language,
-            onChanged: onLanguageChanged,
-          ),
-          _FilterRow(
-            label: '年份',
-            values: years,
-            selected: year,
-            onChanged: onYearChanged,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 class _FilterRow extends StatelessWidget {
   const _FilterRow({
     required this.label,
@@ -3668,6 +3687,7 @@ class _DetailHero extends StatelessWidget {
     required this.following,
     required this.collected,
     required this.onPlay,
+    required this.missingHistory,
     required this.onFollowing,
     required this.onCollect,
     required this.onDownload,
@@ -3676,6 +3696,7 @@ class _DetailHero extends StatelessWidget {
   final bool following;
   final bool collected;
   final VoidCallback? onPlay;
+  final bool missingHistory;
   final VoidCallback onFollowing;
   final VoidCallback onCollect;
   final VoidCallback onDownload;
@@ -3962,7 +3983,7 @@ class _DetailHero extends StatelessWidget {
                     if (onPlay == null) ...[
                       const SizedBox(height: 10),
                       Text(
-                        '暂无可播放集数',
+                        missingHistory ? '上次观看的集数暂未找到，请手动选集' : '暂无可播放集数',
                         style: Theme.of(context).textTheme.bodySmall?.copyWith(
                           color: AppColors.theaterMuted,
                         ),
@@ -3979,69 +4000,14 @@ class _DetailHero extends StatelessWidget {
   }
 }
 
-class _DetailTabs extends StatelessWidget {
-  const _DetailTabs({
-    required this.showEpisodes,
-    required this.showCharacters,
-    required this.showStaff,
-    required this.showRecommendations,
-  });
-
-  final bool showEpisodes;
-  final bool showCharacters;
-  final bool showStaff;
-  final bool showRecommendations;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final compact = MediaQuery.sizeOf(context).width < 760;
-    // Flat underline tabs only — no rounded dark card behind the labels.
-    // That card read as a second bottom bar on phones.
-    return TabBar(
-      isScrollable: true,
-      tabAlignment: TabAlignment.start,
-      dividerColor: scheme.outlineVariant.withValues(alpha: 0.55),
-      indicatorSize: TabBarIndicatorSize.label,
-      indicatorWeight: 2.5,
-      indicatorColor: scheme.primary,
-      labelColor: scheme.primary,
-      unselectedLabelColor: scheme.onSurfaceVariant,
-      overlayColor: WidgetStatePropertyAll(
-        scheme.primary.withValues(alpha: 0.08),
-      ),
-      labelStyle: Theme.of(
-        context,
-      ).textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w800),
-      unselectedLabelStyle: Theme.of(
-        context,
-      ).textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
-      labelPadding: EdgeInsets.symmetric(horizontal: compact ? 14 : 18),
-      tabs: [
-        Tab(height: compact ? 44 : 52, text: '简介'),
-        if (showEpisodes) Tab(height: compact ? 44 : 52, text: '选集'),
-        if (showCharacters) Tab(height: compact ? 44 : 52, text: '角色'),
-        if (showStaff) Tab(height: compact ? 44 : 52, text: '职员'),
-        if (showRecommendations) Tab(height: compact ? 44 : 52, text: '推荐'),
-      ],
-    );
-  }
-}
-
 class _DetailTabsHeaderDelegate extends SliverPersistentHeaderDelegate {
   const _DetailTabsHeaderDelegate({
     required this.compact,
-    required this.showEpisodes,
-    required this.showCharacters,
-    required this.showStaff,
-    required this.showRecommendations,
+    required this.labels,
   });
 
   final bool compact;
-  final bool showEpisodes;
-  final bool showCharacters;
-  final bool showStaff;
-  final bool showRecommendations;
+  final List<String> labels;
 
   /// Text-only row; no icon stack, no card chrome.
   double get _extent => compact ? 48.0 : 56.0;
@@ -4065,11 +4031,31 @@ class _DetailTabsHeaderDelegate extends SliverPersistentHeaderDelegate {
         padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 16),
         child: Align(
           alignment: Alignment.bottomLeft,
-          child: _DetailTabs(
-            showEpisodes: showEpisodes,
-            showCharacters: showCharacters,
-            showStaff: showStaff,
-            showRecommendations: showRecommendations,
+          // Flat underline tabs only — no rounded dark card behind the labels.
+          // That card read as a second bottom bar on phones.
+          child: TabBar(
+            isScrollable: true,
+            tabAlignment: TabAlignment.start,
+            dividerColor: scheme.outlineVariant.withValues(alpha: 0.55),
+            indicatorSize: TabBarIndicatorSize.label,
+            indicatorWeight: 2.5,
+            indicatorColor: scheme.primary,
+            labelColor: scheme.primary,
+            unselectedLabelColor: scheme.onSurfaceVariant,
+            overlayColor: WidgetStatePropertyAll(
+              scheme.primary.withValues(alpha: 0.08),
+            ),
+            labelStyle: Theme.of(
+              context,
+            ).textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w800),
+            unselectedLabelStyle: Theme.of(
+              context,
+            ).textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
+            labelPadding: EdgeInsets.symmetric(horizontal: compact ? 14 : 18),
+            tabs: [
+              for (final label in labels)
+                Tab(height: compact ? 44 : 52, text: label),
+            ],
           ),
         ),
       ),
@@ -4079,10 +4065,7 @@ class _DetailTabsHeaderDelegate extends SliverPersistentHeaderDelegate {
   @override
   bool shouldRebuild(covariant _DetailTabsHeaderDelegate oldDelegate) {
     return oldDelegate.compact != compact ||
-        oldDelegate.showEpisodes != showEpisodes ||
-        oldDelegate.showCharacters != showCharacters ||
-        oldDelegate.showStaff != showStaff ||
-        oldDelegate.showRecommendations != showRecommendations;
+        !listEquals(oldDelegate.labels, labels);
   }
 }
 
@@ -4256,98 +4239,24 @@ class _EpisodeGrid extends StatelessWidget {
   }
 }
 
-class _CharacterGrid extends StatelessWidget {
-  const _CharacterGrid({required this.items});
+class _DetailGrid<T> extends StatelessWidget {
+  const _DetailGrid({
+    required this.items,
+    required this.tile,
+    this.delegate = _peopleDelegate,
+  });
 
-  final List<AnimeCharacter> items;
-
-  @override
-  Widget build(BuildContext context) {
-    if (items.isEmpty) {
-      return const EmptyState(
-        icon: Icons.person_outline_rounded,
-        title: '暂无角色资料',
-        message: '这部作品暂时没有角色信息。',
-        compact: true,
-      );
-    }
-    return GridView.builder(
-      padding: const EdgeInsets.fromLTRB(0, 0, 8, 120),
-      gridDelegate: _peopleDelegate(context),
-      itemCount: items.length,
-      itemBuilder: (context, index) {
-        final item = items[index];
-        return _PersonTile(
-          imageUrl: item.imageUrl,
-          name: item.name,
-          role: item.relation,
-          line: 'CV: ${item.cv}',
-        );
-      },
-    );
-  }
-}
-
-class _StaffGrid extends StatelessWidget {
-  const _StaffGrid({required this.items});
-
-  final List<AnimeStaff> items;
+  final List<T> items;
+  final Widget Function(BuildContext, T) tile;
+  final SliverGridDelegate Function(BuildContext) delegate;
 
   @override
   Widget build(BuildContext context) {
-    if (items.isEmpty) {
-      return const EmptyState(
-        icon: Icons.badge_outlined,
-        title: '暂无制作人员资料',
-        message: '这部作品暂时没有制作人员信息。',
-        compact: true,
-      );
-    }
     return GridView.builder(
       padding: const EdgeInsets.fromLTRB(0, 0, 8, 120),
-      gridDelegate: _peopleDelegate(context),
+      gridDelegate: delegate(context),
       itemCount: items.length,
-      itemBuilder: (context, index) {
-        final item = items[index];
-        return _PersonTile(
-          imageUrl: item.imageUrl,
-          name: item.name,
-          role: item.role,
-          line: item.career,
-        );
-      },
-    );
-  }
-}
-
-class _RecommendationGrid extends StatelessWidget {
-  const _RecommendationGrid({required this.items, required this.onOpen});
-
-  final List<AnimeRecommendation> items;
-  final ValueChanged<AnimeRecommendation> onOpen;
-
-  @override
-  Widget build(BuildContext context) {
-    if (items.isEmpty) {
-      return const EmptyState(
-        icon: Icons.auto_awesome_outlined,
-        title: '暂无相关推荐',
-        message: '这部作品暂时没有相关推荐。',
-        compact: true,
-      );
-    }
-    return GridView.builder(
-      padding: const EdgeInsets.fromLTRB(0, 0, 8, 120),
-      gridDelegate: _gridDelegate(context),
-      itemCount: items.length,
-      itemBuilder: (context, index) {
-        final item = items[index];
-        return PosterCard(
-          subject: _publicSubjectMetadata(context, item.subject),
-          badge: _publicMetadataValue(item.relation),
-          onTap: () => onOpen(item),
-        );
-      },
+      itemBuilder: (context, index) => tile(context, items[index]),
     );
   }
 }
@@ -4464,9 +4373,10 @@ void _showToast(BuildContext context, String message) {
     ..showSnackBar(SnackBar(content: Text(message)));
 }
 
-List<AnimeSubject> _uniqueSubjectList(Iterable<AnimeSubject> subjects) {
+final _nonWord = RegExp(r'[^\p{L}\p{N}]', unicode: true);
+
+Iterable<AnimeSubject> _distinctWorks(Iterable<AnimeSubject> subjects) sync* {
   final seen = <String>{};
-  final result = <AnimeSubject>[];
   for (final subject in subjects) {
     final kind = subjectContentTypeOf(subject).name;
     final normalized =
@@ -4474,44 +4384,14 @@ List<AnimeSubject> _uniqueSubjectList(Iterable<AnimeSubject> subjects) {
                 ? subject.originalTitle
                 : subject.title)
             .toLowerCase()
-            .replaceAll(RegExp(r'[^\p{L}\p{N}]', unicode: true), '');
+            .replaceAll(_nonWord, '');
     final key = '$kind:${subject.year}:$normalized';
-    if (seen.add(key)) result.add(subject);
+    if (seen.add(key)) yield subject;
   }
-  return result;
 }
 
 String _recommendationCardKey(AnimeSubject subject) =>
     '${subject.source}:${subject.id}';
-
-SubjectContentType _subjectContentTypeFor(MetadataHubKind kind) {
-  return switch (kind) {
-    MetadataHubKind.anime => SubjectContentType.anime,
-    MetadataHubKind.series => SubjectContentType.series,
-    MetadataHubKind.movie => SubjectContentType.movie,
-  };
-}
-
-const _fallbackHeroSubject = AnimeSubject(
-  id: -1,
-  title: '为你推荐',
-  originalTitle: 'Daily Picks',
-  summary: '推荐内容正在准备中，稍后会自动刷新。',
-  coverUrl: null,
-  bannerUrl: null,
-  date: null,
-  platform: 'TV',
-  language: '未知',
-  region: '未知',
-  status: '更新中',
-  categories: [],
-  tags: [],
-  totalEpisodes: 0,
-);
-
-extension _FirstOrNull<T> on List<T> {
-  T? get firstOrNull => isEmpty ? null : first;
-}
 
 class _WeekCalendarStrip extends StatefulWidget {
   const _WeekCalendarStrip({
@@ -4529,29 +4409,21 @@ class _WeekCalendarStrip extends StatefulWidget {
 class _WeekCalendarStripState extends State<_WeekCalendarStrip> {
   final _scroll = ScrollController();
 
-  @override
-  void initState() {
-    super.initState();
-    _revealSelectedDay();
-  }
-
+  (int, double, double)? _selection;
   @override
   void dispose() {
     _scroll.dispose();
     super.dispose();
   }
 
-  @override
-  void didUpdateWidget(covariant _WeekCalendarStrip oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.selectedIndex != widget.selectedIndex) _revealSelectedDay();
-  }
-
-  void _revealSelectedDay() {
+  void _revealSelectedDay(double width, double viewport) {
+    final next = (widget.selectedIndex, width, viewport);
+    if (next == _selection) return;
+    _selection = next;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scroll.hasClients) return;
-      final start = widget.selectedIndex * 104.0;
-      final end = start + 96.0;
+      if (!mounted || _selection != next || !_scroll.hasClients) return;
+      final start = widget.selectedIndex * (width + 8);
+      final end = start + width;
       final view = _scroll.position.viewportDimension;
       if (start < _scroll.offset) {
         _moveTo(start);
@@ -4575,6 +4447,7 @@ class _WeekCalendarStripState extends State<_WeekCalendarStrip> {
     builder: (context, constraints) {
       final textScale = MediaQuery.textScalerOf(context).scale(1);
       final pillWidth = (94.0 * textScale).clamp(90.0, 148.0);
+      _revealSelectedDay(pillWidth, constraints.maxWidth);
       final totalWidth = pillWidth * SchedulePage._weekdays.length + 56;
       final overflow = constraints.maxWidth < totalWidth;
       final todayWeekday = DateTime.now().weekday % 7;

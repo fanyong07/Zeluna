@@ -14,6 +14,8 @@ import '../../core/network/network_http_client.dart';
 import '../../core/network/network_security.dart';
 import '../../playback/verified_vod_manifests.dart';
 import '../../rules/rule_http_policy.dart';
+import '../playback_budget.dart';
+import '../playback_line_display.dart' show publicWorkerResumeBuffer;
 import 'hls_ad_cleaner.dart';
 import 'hls_timeline.dart';
 import 'media_transport_failure.dart';
@@ -30,6 +32,63 @@ part 'public_mp4_index.dart';
 /// The capability URL and upstream credentials exist only for this open.
 class NativeMediaTransport {
   final _indexes = _Mp4Indexes();
+  _NextOpening? _nextOpening;
+  int get openingBytes => _worker?.stats.openingBytes ?? 0;
+  bool get preparedHls =>
+      _worker?.stats.hlsReadyUntil?.isAfter(DateTime.now()) == true;
+  void prepareNextOpening(
+    Object owner,
+    String url,
+    Map<String, String> headers, {
+    required bool publicHttpOnly,
+    VerifiedVodManifests? verifiedVod,
+  }) {
+    if (_disposed || !Platform.isWindows) return;
+    cancelNextOpening();
+    final source = Uri.tryParse(url);
+    if (source == null) return;
+    final hls = verifiedVod != null;
+    if (hls ? !verifiedVod.supportsOpening : !_canOpenFile(source)) return;
+    final effective = effectiveMediaRequestHeaders(
+      headers,
+      catalogHls:
+          publicHttpOnly && verifiedVod?.identity.publicHttpOnly == true,
+    );
+    final key = _Mp4Indexes.key(source, effective);
+    if (key == null) return;
+    final plan = verifiedVod?.move(
+      source,
+      effective,
+      fromStart: true,
+      publicHttpOnly: publicHttpOnly,
+    );
+    if (hls && plan == null) return;
+    final next = _nextOpening = _NextOpening(
+      owner,
+      key,
+      publicHttpOnly,
+      plan?.identity,
+    );
+    next.worker = _PublicMediaWorker.start(
+      source,
+      effective,
+      publicHttpOnly,
+      mp4: !hls,
+      prime: true,
+      resumePosition: Duration.zero,
+      indexes: _indexes,
+      verifiedVod: plan,
+      onFailure: next.report,
+    );
+    next.expiry = Timer(_AheadRead.idle, cancelNextOpening);
+  }
+
+  void cancelNextOpening() {
+    final next = _nextOpening;
+    _nextOpening = null;
+    if (next != null) unawaited(next.cancel());
+  }
+
   bool get reusedMp4Index => _worker?.stats.reusedMp4Index ?? false;
   void prepareNextIndex(String url, Map<String, String> headers) {
     if (_disposed || !Platform.isWindows) return;
@@ -42,6 +101,14 @@ class NativeMediaTransport {
   NativeMediaBridge? _bridge;
   _PublicMediaWorker? _worker;
   bool get usesPublicWorker => _worker != null;
+  // Bind the notification to the worker that actually owns this media.
+  void Function()? get hlsCorrection => _worker?.reportHlsCorrection;
+  int get pendingIndexKiB {
+    final stats = _worker?.stats;
+    if (stats == null) return 0;
+    return max(0, stats.indexKiB - stats.deliveredKiB);
+  }
+
   bool get receivingMedia => _worker?.stats.receiving ?? false;
   void updateBufferedAhead(Duration ahead) =>
       _worker?.updateBufferedAhead(ahead);
@@ -117,6 +184,15 @@ class NativeMediaTransport {
         page.origin == values['origin'];
   }
 
+  // The route was verified as MP4 before this call. Domestic CDNs often
+  // serve it from an opaque path. An explicit playlist still wins.
+  static bool _canOpenFile(Uri source) {
+    final path = source.path.toLowerCase();
+    return !path.endsWith('.mpd') &&
+        !path.endsWith('.m3u8') &&
+        !path.endsWith('.m3u');
+  }
+
   static bool _isHlsResource(Uri uri, String format) {
     final upperFormat = format.trim().toUpperCase();
     if (upperFormat == 'DASH') return false;
@@ -155,6 +231,8 @@ class NativeMediaTransport {
     bool serverVerified = false,
     bool recoverPublicMp4 = false,
     VerifiedVodManifests? verifiedVod,
+    void Function(VerifiedHlsOrder)? onVariantOrder,
+    Object? openingOwner,
     bool fromStart = false,
     Duration resumePosition = Duration.zero,
     void Function(MediaTransportFailure)? onFailure,
@@ -169,7 +247,11 @@ class NativeMediaTransport {
     await previous?.dispose();
     await worker?.dispose();
     final uri = Uri.tryParse(resource);
-    final effectiveHeaders = effectiveMediaRequestHeaders(headers);
+    final effectiveHeaders = effectiveMediaRequestHeaders(
+      headers,
+      catalogHls:
+          publicHttpOnly && verifiedVod?.identity.publicHttpOnly == true,
+    );
     final supportedPlatform = Platform.isAndroid || Platform.isWindows;
     final isHttp =
         uri != null &&
@@ -230,21 +312,52 @@ class NativeMediaTransport {
         !_hasOriginOrSensitiveHeader(effectiveHeaders) &&
         (format.trim().toLowerCase() == 'mp4' ||
             uri.path.toLowerCase().endsWith('.mp4'));
+    _PublicMediaWorker? prepared;
+    final next = _nextOpening;
+    if (next != null &&
+        (next.vod == null
+            ? publicMp4
+            : manifestOnlyRelay &&
+                  readAheadPublicHls &&
+                  !serverPlaylist &&
+                  identical(next.vod, verifiedVod?.identity)) &&
+        fromStart &&
+        resumePosition == Duration.zero &&
+        identical(next.owner, openingOwner) &&
+        next.publicHttpOnly == publicHttpOnly &&
+        _Mp4Indexes.key(uri, effectiveHeaders) == next.key) {
+      _nextOpening = null;
+      next.expiry.cancel();
+      next.onFailure = onFailure;
+      prepared = await next.worker;
+    } else {
+      cancelNextOpening();
+    }
     if (pageRelay ||
         publicMp4 ||
         manifestOnlyRelay && readAheadPublicHls && Platform.isWindows) {
-      final session = await _PublicMediaWorker.start(
-        uri,
-        pageRelay ? effectiveHeaders : _directMediaHeaders(effectiveHeaders),
-        publicHttpOnly,
-        mp4: publicMp4,
-        resumePosition: resumePosition,
-        indexes: _indexes,
-        verifiedVod: pageRelay || publicMp4 || publicHttpOnly || serverPlaylist
-            ? null
-            : verifiedVod?.move(uri, effectiveHeaders, fromStart: fromStart),
-        onFailure: onFailure,
-      );
+      final session =
+          prepared ??
+          await _PublicMediaWorker.start(
+            uri,
+            pageRelay
+                ? effectiveHeaders
+                : _directMediaHeaders(effectiveHeaders),
+            publicHttpOnly,
+            mp4: publicMp4,
+            resumePosition: resumePosition,
+            indexes: _indexes,
+            verifiedVod: pageRelay || publicMp4 || serverPlaylist
+                ? null
+                : verifiedVod?.move(
+                    uri,
+                    effectiveHeaders,
+                    fromStart: fromStart,
+                    publicHttpOnly: publicHttpOnly,
+                  ),
+            onVariantOrder: onVariantOrder,
+            onFailure: onFailure,
+          );
       if (_disposed || generation != _generation) {
         await session?.dispose();
         throw StateError('Media open was replaced.');
@@ -272,6 +385,8 @@ class NativeMediaTransport {
       manifestOnly: manifestOnlyRelay,
       publicHttpOnly: publicHttpOnly,
       privateLibraryOrigin: privateLibraryOrigin,
+      verifiedVod: verifiedVod,
+      onVariantOrder: onVariantOrder,
       onFailure: onFailure,
     );
     if (_disposed || generation != _generation) {
@@ -294,6 +409,9 @@ class NativeMediaTransport {
   Future<void> dispose() async {
     _disposed = true;
     _indexes.dispose();
+    final next = _nextOpening;
+    _nextOpening = null;
+    final cancelling = next?.cancel();
     _generation++;
     final bridge = _bridge;
     final worker = _worker;
@@ -301,6 +419,7 @@ class NativeMediaTransport {
     _worker = null;
     await bridge?.dispose();
     await worker?.dispose();
+    await cancelling;
   }
 }
 
@@ -330,14 +449,27 @@ class NativeMediaBridge {
   final bool _recoverPublicMp4;
   final Uri? _privateLibraryOrigin;
   _Mp4Opening? _mp4Opening;
-  bool _pausePrefetch = false;
+  _Mp4Stream? _mp4Stream;
+  int _fileRequests = 0;
+  Future<void> Function()? _joinOpening;
+  bool _openingDenied = false;
+  MediaTransportFailureKind? _pauseReason;
+  bool get _pausePrefetch => _pauseReason != null;
+  bool _hadHlsCorrection = false;
+  void reportHlsCorrection() {
+    if (_manifestOnly && _readAhead && _privateLibraryOrigin == null) {
+      _hadHlsCorrection = true;
+    }
+  }
+
   final _healthyBuffer = Stopwatch();
-  _Resource? _followingSegment;
+  final _prefetchDenials = <String, MediaTransportFailure>{};
+  final deliveries = HlsDeliveryStats();
 
   /// Only the decoder knows how much of the programme is already playable.
   /// This hint expires automatically if it pauses or stops sending progress.
   void updateBufferedAhead(Duration ahead) {
-    if (ahead >= const Duration(seconds: 40)) {
+    if (ahead >= healthyPlaybackReserve) {
       _healthyBuffer
         ..reset()
         ..start();
@@ -346,19 +478,32 @@ class NativeMediaBridge {
     }
   }
 
-  int _lateSegments = 0;
-  int _readySegments = 0;
   int _verifiedBreaks = 0;
+  // At most two metadata checks, private to this worker and its one
+  // exact media playlist. No segment bytes survive digest calculation.
+  Map<Uri, _OpeningProof>? _openingProofs;
   VerifiedVodManifests? _verifiedVod;
+  void Function(VerifiedHlsOrder)? _onVariantOrder;
+  bool _prefersFirst = false;
   ({List<int> bytes, String? range})? _openingPlaylist;
   SendPort? _segmentEvents;
   bool _firstSegment = true;
   Duration _resumePosition = Duration.zero;
+  int get deliveredKiB => _delivered ~/ 1024;
   int _delivered = 0;
   int _reported = 0;
   final _deliveryInterval = Stopwatch();
   final _readTrialCooldown = Stopwatch();
   final _pending = <_Resource, _AheadRead>{};
+  _HlsCursor? _singleTrack;
+  ({
+    _Resource resource,
+    String? range,
+    http.StreamedResponse response,
+    Stopwatch since,
+    Timer expiry,
+  })?
+  _recent;
   // mpv can request the same VOD twice. Never repeat calibration or change
   // the clock on a second read of an identical manifest within this open.
   ({Digest key, Future<String> result})? _timeline;
@@ -393,12 +538,32 @@ class NativeMediaBridge {
       if (_backoff.isBlocked(resource.uri)) {
         failure = failure.asBlockedSegment();
       }
-      _pausePrefetch = true;
+      if (!_pausePrefetch ||
+          _pauseReason == MediaTransportFailureKind.connection) {
+        _pauseReason = failure.kind;
+      }
+      _forgetRecent();
       for (final queued in _pending.values) {
         _dropAhead(queued);
       }
       _pending.clear();
     }
+    _notifyFailure(failure);
+  }
+
+  // Do not let the decoder skip hundreds of segments while a rejected
+  // origin cools down. A new source has its own bridge and timer.
+  Future<void> _deferSegment(HttpRequest request) async {
+    _deferredDenials++;
+    try {
+      await Future<void>.delayed(const Duration(seconds: 2));
+      if (!_disposed) await _reject(request, 403);
+    } finally {
+      _deferredDenials--;
+    }
+  }
+
+  void _notifyFailure(MediaTransportFailure failure) {
     try {
       _onFailure?.call(failure);
     } catch (_) {
@@ -412,7 +577,10 @@ class NativeMediaBridge {
     List.generate(32, (_) => Random.secure().nextInt(256)),
   ).replaceAll('=', '');
   final _resources = <String, _Resource>{};
-  final _resourceIds = <String, String>{};
+  final _resourceIds = <(String, bool, bool, String?, String), String>{};
+  (Map<String, String>, String)? _lastHeaders;
+  late final _localPrefix = 'http://127.0.0.1:${_server.port}/$_token/';
+  _AheadRead? _openingFile;
   final _transfers = <_Transfer>{};
   // One lease per active transfer; only completely consumed responses return
   // to this per-open pool. A cancelled request never closes a peer's socket.
@@ -430,8 +598,12 @@ class NativeMediaBridge {
     bool manifestOnly = false,
     bool readAheadPublicHls = false,
     bool recoverPublicMp4 = false,
+    bool primeMp4 = false,
+    bool primeHls = false,
     bool publicHttpOnly = false,
     Uri? privateLibraryOrigin,
+    VerifiedVodManifests? verifiedVod,
+    void Function(VerifiedHlsOrder)? onVariantOrder,
     http.Client Function()? clientFactory,
     void Function(MediaTransportFailure)? onFailure,
   }) async {
@@ -498,22 +670,75 @@ class NativeMediaBridge {
       recoverPublicMp4,
     );
     bridge._resumePosition = resumePosition;
-    bridge.uri = bridge._register(
+    // The non-worker bridge never reuses a probe response. Android may use
+    // a digest-only variant decision after fetching its own current root.
+    if (manifestOnly &&
+        !publicHttpOnly &&
+        !pageRelay &&
+        verifiedVod?.identity.selectionOnly == true) {
+      bridge._verifiedVod = verifiedVod?.move(source, safeHeaders);
+      bridge._onVariantOrder = onVariantOrder;
+    }
+    final root = bridge._register(
       source,
       safeHeaders,
       playlist: playlist || manifestOnly,
     );
+    bridge.uri = Uri.parse('${bridge._localPrefix}$root');
+    if (primeHls &&
+        readAheadPublicHls &&
+        !pageRelay &&
+        resumePosition == Duration.zero &&
+        verifiedVod?.supportsOpening == true) {
+      final plan = verifiedVod?.move(
+        source,
+        safeHeaders,
+        fromStart: true,
+        publicHttpOnly: publicHttpOnly,
+      );
+      if (plan != null) {
+        bridge._verifiedVod = plan;
+        unawaited(
+          bridge
+              ._prepareHlsOpening(source, root, safeHeaders, plan)
+              .onError((_, _) {}),
+        );
+      }
+    }
+    if (primeMp4 &&
+        recoverPublicMp4 &&
+        NativeMediaTransport._canOpenFile(source) &&
+        VerifiedVodManifests.isPlainResource(source, safeHeaders)) {
+      final transfer = _Transfer(bridge._leaseClient(), bridge._releaseClient);
+      bridge._transfers.add(transfer);
+      final read = bridge._openingFile = _AheadRead(transfer, 'bytes=0-');
+      read.ready = read.start(
+        bridge._resources[root]!,
+        policy,
+        openingFile: true,
+      );
+      read.expiry = Timer(_AheadRead.idle, () {
+        if (bridge._openingFile == read) {
+          bridge._openingFile = null;
+          bridge._dropAhead(read);
+        }
+      });
+    }
     server.listen(bridge._handle, onError: (Object _) {});
     return bridge;
   }
 
-  Uri _register(
+  // Only the generated decimal ID and media extension join the local prefix.
+  // The upstream URL and headers never enter the path returned to the decoder.
+  String _register(
     Uri target,
     Map<String, String> headers, {
     bool playlist = false,
-    bool segment = false,
+    _HlsCursor? track,
+    bool relayedSegment = false,
     String? occurrence,
   }) {
+    final segment = track != null;
     if (_manifestOnly && !playlist && !(_readAhead && segment)) {
       throw const NetworkSecurityException(
         'Manifest-only bridge does not proxy media segments.',
@@ -521,19 +746,15 @@ class NativeMediaBridge {
     }
     final origin = _privateLibraryOrigin;
     final safeHeaders = origin == null
-        ? Map<String, String>.from(headers)
+        ? headers
         : headersForNetworkRedirect(origin, target, headers);
     _policy.ensureUriAllowed(target);
     _policy.ensureHeadersAllowed(target, safeHeaders);
-    final sorted = safeHeaders.entries.toList()
-      ..sort((a, b) => a.key.compareTo(b.key));
-    final key = jsonEncode([
-      target.toString(),
-      playlist,
-      segment,
-      occurrence,
-      {for (final entry in sorted) entry.key: entry.value},
-    ]);
+    final (values, signature) = _headerSnapshot(safeHeaders);
+    // A single file can be both an init map and a ranged media segment.
+    // Keep their demand roles separate even for identical URLs and headers.
+    final media = segment || relayedSegment;
+    final key = (target.toString(), playlist, media, occurrence, signature);
     var id = _resourceIds[key];
     if (id == null) {
       if (_resources.length >= maxResources) {
@@ -543,18 +764,24 @@ class NativeMediaBridge {
           ? '${_resources.length}.ts'
           : '${_resources.length}${playlist || target.path.toLowerCase().endsWith('.m3u8') ? '.m3u8' : ''}';
       _resourceIds[key] = id;
-      _resources[id] = _Resource(
-        target,
-        Map.unmodifiable(safeHeaders),
-        playlist,
-        segment,
-      );
+      _resources[id] = _Resource(target, values, playlist, track, media);
     }
-    return Uri(
-      scheme: 'http',
-      host: '127.0.0.1',
-      port: _server.port,
-      pathSegments: [_token, id],
+    return id;
+  }
+
+  // Reuse an immutable snapshot only after each child's policy checks.
+  // Exact, case-sensitive equality preserves the original request identity.
+  (Map<String, String>, String) _headerSnapshot(Map<String, String> headers) {
+    final saved = _lastHeaders;
+    if (saved != null &&
+        headers.length == saved.$1.length &&
+        headers.entries.every((e) => saved.$1[e.key] == e.value)) {
+      return saved;
+    }
+    final keys = headers.keys.toList()..sort();
+    return _lastHeaders = (
+      Map<String, String>.unmodifiable(headers),
+      jsonEncode({for (final name in keys) name: headers[name]}),
     );
   }
 
@@ -578,22 +805,66 @@ class NativeMediaBridge {
       await _reject(request, 503);
       return;
     }
-    if (resource.segment && _backoff.isBlocked(resource.uri)) {
-      // Do not let the decoder skip hundreds of segments or issue new
-      // upstream requests while a rejected origin is cooling down. A new
-      // source has its own bridge and never waits on this timer.
-      _deferredDenials++;
-      try {
-        await Future<void>.delayed(const Duration(seconds: 2));
-        if (!_disposed) await _reject(request, 403);
-      } finally {
-        _deferredDenials--;
+    final join = _joinOpening;
+    if (join != null) {
+      await join();
+      _joinOpening = null;
+      if (_disposed) return;
+    }
+    final checkDenial = resource.segment || _openingDenied;
+    final denial = checkDenial
+        ? _prefetchDenials.remove(resource.uri.origin)
+        : null;
+    if (checkDenial && _backoff.isBlocked(resource.uri)) {
+      // Speculative denials immediately suspend traffic. Only a real
+      // decoder request should turn one into a visible playback failure.
+      if (denial != null) {
+        _notifyFailure(denial.manifest ? denial : denial.asBlockedSegment());
+        final status = denial.status ?? 403;
+        await _reject(request, status >= 400 && status < 500 ? status : 502);
+        return;
       }
-      return;
+      if (resource.playlist) return _reject(request, 403);
+      return _deferSegment(request);
     }
     final range = request.headers.value('range');
-    final index =
+    final unconditional =
         request.method == 'GET' &&
+        !const [
+          HttpHeaders.ifRangeHeader,
+          HttpHeaders.ifNoneMatchHeader,
+          HttpHeaders.ifModifiedSinceHeader,
+          HttpHeaders.ifMatchHeader,
+          HttpHeaders.ifUnmodifiedSinceHeader,
+        ].any((name) => request.headers[name] != null);
+    if (_recoverPublicMp4 && ++_fileRequests == 3) {
+      _segmentEvents?.send((indexKiB: 0));
+    }
+    final candidate = _mp4Stream;
+    _Mp4Stream? trailer, continued;
+    if (candidate != null) {
+      if (!unconditional || request.uri.path != uri.path) {
+        candidate.discard();
+      } else if (!candidate.requested &&
+          range == 'bytes=${candidate.offsets.trailer}-') {
+        candidate.requested = true;
+        trailer = candidate;
+      } else if (candidate.ready &&
+          candidate.verified &&
+          range == 'bytes=${candidate.offsets.payload}-') {
+        if (await candidate.take()) continued = candidate;
+        if (_disposed) return;
+        if (continued == null &&
+            _transfers.length + _deferredDenials >= maxConcurrentRequests) {
+          return _reject(request, 503);
+        }
+      } else {
+        candidate.discard();
+      }
+    }
+    final index =
+        continued == null &&
+            request.method == 'GET' &&
             request.uri.path == uri.path &&
             request.headers.value('if-range') == null
         ? _mp4Opening
@@ -601,6 +872,7 @@ class NativeMediaBridge {
     if (index != null) {
       try {
         if (index.serve(request, range)) {
+          trailer?.discard();
           await request.response.close();
           return;
         }
@@ -614,12 +886,24 @@ class NativeMediaBridge {
     // Windows mpv probes the root, then immediately asks for it again in
     // the HLS demuxer. Only repeat the exact, already rewritten public VOD
     // root once, on the next request, within this open's handoff window.
+    final entire = unconditional && (range == null || range == 'bytes=0-');
+    if (resource.playlist &&
+        _verifiedVod != null &&
+        (!entire || _verifiedVod!.expired)) {
+      for (final check in _openingProofs?.values ?? const <_OpeningProof>[]) {
+        check.discard();
+      }
+      _openingProofs = null;
+      if (_verifiedVod!.supportsOpening || _verifiedVod!.expired) {
+        _verifiedVod = null;
+        _pending.removeWhere((_, read) {
+          if (read.opening) _dropAhead(read);
+          return read.opening;
+        });
+      }
+    }
     final rootRead =
-        resource.playlist &&
-        request.uri.path == uri.path &&
-        request.method == 'GET' &&
-        (range == null || range == 'bytes=0-') &&
-        request.headers.value('if-range') == null;
+        resource.playlist && request.uri.path == uri.path && entire;
     if (opening != null &&
         rootRead &&
         opening.range == range &&
@@ -631,20 +915,33 @@ class NativeMediaBridge {
       } catch (_) {}
       return;
     }
-    if (resource.segment &&
-        request.method == 'GET' &&
-        (range == null || range == 'bytes=0-') &&
-        request.headers.value('if-range') == null) {
+    if (!entire || resource.playlist) {
+      _singleTrack = null;
+      _forgetRecent();
+    }
+    if (resource.track != null && entire) {
       await _serveSegment(request, resource, range);
       return;
     }
-    final transfer = _Transfer(_leaseClient(), _releaseClient);
+    // A HEAD, conditional or partial read supersedes the opening. Never
+    // hand a previous prefix to a later, apparently matching request.
+    if (_pending[resource]?.opening == true) {
+      _dropAhead(_pending.remove(resource)!);
+    }
+    final transfer =
+        continued?.transfer ?? _Transfer(_leaseClient(), _releaseClient);
+    var watchingIndex = false;
     var upstreamComplete = false;
+    _Mp4Stream? initial;
+    Future<void> stop() async {
+      if (initial?.park() != true) await transfer.cancel();
+    }
+
     _transfers.add(transfer);
     unawaited(
       request.response.done.then<void>(
-        (_) => transfer.cancel(),
-        onError: (Object _) => transfer.cancel(),
+        (_) => stop(),
+        onError: (Object _) => stop(),
       ),
     );
     try {
@@ -655,6 +952,12 @@ class NativeMediaBridge {
         Uri? first,
         bool verified = false,
       }) async {
+        final knownMedia =
+            verified &&
+            _verifiedVod?.supportsOpening == true &&
+            text.contains('#EXTINF:') &&
+            !text.contains('#EXT-X-DISCONTINUITY');
+        resource.cursor.coversReserve = knownMedia;
         final rewritten = await _rewritePlaylist(
           text,
           target,
@@ -662,6 +965,7 @@ class NativeMediaBridge {
           parts.last,
           opening: first,
         );
+        if (knownMedia) _singleTrack = resource.cursor;
         final bytes = utf8.encode(rewritten);
         if (verified &&
             rootRead &&
@@ -709,6 +1013,27 @@ class NativeMediaBridge {
         final ifRange = request.headers.value('if-range');
         if (ifRange != null) headers['If-Range'] = ifRange;
       }
+      // Adopt the same open GET once. A seek, HEAD, changed range or
+      // If-Range invalidates it. Never replay a buffered response.
+      final lead = _openingFile;
+      _openingFile = null;
+      http.StreamedResponse? live = continued?.origin;
+      var openingBytes = 0;
+      if (lead != null) {
+        lead.expiry?.cancel();
+        if (request.method == 'GET' &&
+            request.uri.path == uri.path &&
+            range == lead.range &&
+            request.headers.value('if-range') == null) {
+          openingBytes = lead.prefix.fold<int>(0, (n, part) => n + part.length);
+          lead.claim();
+          live = await lead.ready;
+          if (live != null && !transfer.cancelled) {
+            transfer.exchangeReader(lead.transfer);
+          }
+        }
+        _dropAhead(lead);
+      }
       late http.StreamedResponse response;
       var redirected = false;
       for (var redirects = 0; ; redirects++) {
@@ -718,7 +1043,7 @@ class NativeMediaBridge {
         );
         final sent = Stopwatch()..start();
         try {
-          response = await send();
+          response = live ?? await send();
         } catch (error) {
           // A connection can disappear before the first response header.
           // Do not hand a 502 straight to the demuxer, which would tear
@@ -739,7 +1064,7 @@ class NativeMediaBridge {
           _segmentEvents?.send('manifest_reconnect');
           response = await send();
         }
-        transfer.reader = StreamIterator(response.stream);
+        if (live == null) transfer.reader = StreamIterator(response.stream);
         if (transfer.cancelled) {
           await transfer.reader!.cancel();
           return;
@@ -753,6 +1078,7 @@ class NativeMediaBridge {
         }
         await transfer.reader!.cancel();
         final next = target.resolve(location);
+        live = null;
         redirected = true;
         headers = _childHeaders(target, next, headers);
         _policy.ensureUriAllowed(next);
@@ -783,17 +1109,38 @@ class NativeMediaBridge {
         return;
       }
       final prefix = <int>[];
+      final prepared = continued != null
+          ? [continued.remainder]
+          : live == null
+          ? null
+          : lead?.prefix;
+      if (prepared != null && prepared.isNotEmpty) {
+        // Sniff a few bytes. Keep the body in its original typed chunks.
+        for (final part in prepared) {
+          prefix.addAll(part.take(64 - prefix.length));
+          if (prefix.length >= 64) break;
+        }
+        if (continued == null) {
+          _segmentEvents?.send((openingBytes: openingBytes));
+        }
+      }
       while (prefix.length < 16 &&
           await reader.moveNext().timeout(_idleTimeout)) {
         prefix.addAll(reader.current);
+        if (prepared?.isNotEmpty == true) prepared!.add(reader.current);
       }
       final textPrefix = utf8
           .decode(prefix.take(64).toList(), allowMalformed: true)
           .replaceFirst('\uFEFF', '')
           .trimLeft();
-      final hls = textPrefix.startsWith('#EXTM3U');
+      final hls = continued == null && textPrefix.startsWith('#EXTM3U');
       if (hls) {
-        final bytes = <int>[...prefix];
+        final bytes = <int>[
+          if (prepared?.isNotEmpty == true)
+            for (final chunk in prepared!) ...chunk
+          else
+            ...prefix,
+        ];
         if (bytes.length > maxPlaylistBytes) {
           throw const FormatException('Playlist too large.');
         }
@@ -810,12 +1157,20 @@ class NativeMediaBridge {
           await transfer.finish(reusable: true);
           if (_disposed || transfer.cancelled) return;
         }
+        final plan = rootRead && !redirected ? _verifiedVod : null;
+        final original = utf8.decode(bytes).replaceFirst('\uFEFF', '');
+        final selected = plan?.selectVariants(target, headers, bytes, original);
+        if (rootRead) {
+          final first = selected != null && plan!.identity.preferFirst;
+          if (_prefersFirst != first) {
+            _prefersFirst = first;
+            await _applyVariantOrder(VerifiedHlsOrder(first));
+            if (_disposed || transfer.cancelled) return;
+          }
+        }
         await sendPlaylist(
-          utf8.decode(bytes).replaceFirst('\uFEFF', ''),
-          verified:
-              rootRead &&
-              !redirected &&
-              _verifiedVod?.confirmFreshRoot(target, response, bytes) == true,
+          selected ?? original,
+          verified: plan?.confirmFreshRoot(target, response, bytes) == true,
         );
       } else {
         if (resource.playlist || (_manifestOnly && !resource.segment)) {
@@ -824,21 +1179,67 @@ class NativeMediaBridge {
         request.response.statusCode = response.statusCode;
         _copyMediaHeaders(response, request.response);
         if (_recoverPublicMp4) {
+          if (continued != null) {
+            // The original 206 started at zero. Only the loopback response
+            // skips the MP4 boxes. Resume offsets below remain absolute.
+            final first = continued.offsets.payload;
+            final total = continued.entity.total;
+            request.response
+              ..contentLength = total - first
+              ..headers.set(
+                'content-range',
+                'bytes $first-${total - 1}/$total',
+              );
+          } else if (!redirected &&
+              _fileRequests == 1 &&
+              unconditional &&
+              range == 'bytes=0-' &&
+              _resumePosition == Duration.zero &&
+              request.uri.path == uri.path &&
+              NativeMediaTransport._canOpenFile(target) &&
+              VerifiedVodManifests.isPlainResource(target, resource.headers)) {
+            _mp4Stream = initial = _Mp4Stream.capture(
+              this,
+              transfer,
+              target,
+              response,
+              prefix,
+            );
+          }
+          if (_fileRequests == 2 &&
+              !redirected &&
+              unconditional &&
+              request.uri.path == uri.path &&
+              _resumePosition == Duration.zero &&
+              (response.contentLength ?? 0) > _Mp4Index.maxLength &&
+              _Mp4Index.eligible(response, target) &&
+              VerifiedVodManifests.canStageBody(response) &&
+              VerifiedMediaRange.parse(response)?.isIndexTail(range, prefix) ==
+                  true) {
+            watchingIndex = true;
+            _segmentEvents?.send((indexKiB: response.contentLength! ~/ 1024));
+          }
+
+          Stream<List<int>> observe(Stream<List<int>> body) {
+            final seen = index?.observe(body, target, response, range) ?? body;
+            return trailer?.watchIndex(seen, target, response, prefix) ?? seen;
+          }
+
           final media = _streamPublicMedia(
             transfer,
             target,
             headers,
             response,
-            [prefix],
+            prepared?.isNotEmpty == true ? prepared! : [prefix],
+            handoff: initial,
+            handoffOffset: continued?.offsets.payload ?? 0,
             compareFile:
                 !redirected &&
                 request.headers.value('if-range') == null &&
                 VerifiedVodManifests.isPlainResource(target, resource.headers),
           );
           await request.response.addStream(
-            !redirected && index != null
-                ? index.observe(media, target, response, range)
-                : media,
+            !redirected ? observe(media) : media,
           );
         } else if (_originalFileOnly) {
           // The client controls the pace for large originals; don't enqueue
@@ -853,24 +1254,42 @@ class NativeMediaBridge {
 
           await request.response.addStream(chunks());
         } else {
+          // Only demanded media may delay the silent-open check. A key,
+          // init map, subtitle or HTTP 200 error page is not playback.
+          final payload =
+              resource.segment &&
+              RegExp(
+                r'^(?:video/|audio/|application/octet-stream(?:[ ;]|$))',
+                caseSensitive: false,
+              ).hasMatch(response.headers['content-type'] ?? '');
           request.response.add(prefix);
+          if (payload && !transfer.cancelled) _recordDelivery(prefix.length);
           await request.response.flush();
           while (await reader.moveNext().timeout(_idleTimeout)) {
             if (transfer.cancelled) return;
             request.response.add(reader.current);
+            if (payload) _recordDelivery(reader.current.length);
           }
         }
       }
       upstreamComplete = true;
     } catch (error) {
-      if (!transfer.cancelled) _reportTransferError(resource, error);
+      if (!transfer.cancelled && initial?.park() != true) {
+        _reportTransferError(resource, error);
+      }
       // Runtime exceptions may contain signed URLs. Return a generic status only.
       try {
         request.response.statusCode = 502;
       } catch (_) {}
     } finally {
-      await transfer.finish(reusable: upstreamComplete);
-      _transfers.remove(transfer);
+      if (watchingIndex) _segmentEvents?.send((indexKiB: 0));
+      if (trailer != null && !trailer.verified) trailer.discard();
+      if (initial?.park() == true) {
+        initial!.ready = true;
+      } else {
+        await transfer.finish(reusable: upstreamComplete);
+        _transfers.remove(transfer);
+      }
       try {
         await request.response.close();
       } catch (_) {}
@@ -934,9 +1353,12 @@ class NativeMediaBridge {
     String playlistId, {
     Uri? opening,
   }) async {
+    final cursor = _resources[playlistId]!.cursor;
     final alreadyCleaned = base.path.toLowerCase().contains(
       '/api/v3/playlist/',
     );
+    final proofs = opening == null ? null : _openingProofs;
+    if (opening != null) _openingProofs = null;
     var cleaned = text;
     if (!alreadyCleaned && !(_readAhead && !_manifestOnly)) {
       final result =
@@ -946,12 +1368,23 @@ class NativeMediaBridge {
               text,
               baseUri: base,
               prefixDigest: (target) {
+                final check = proofs?[target];
+                if (check != null) {
+                  return check.take().then(
+                    (digest) =>
+                        digest != null ||
+                            _disposed ||
+                            _backoff.isBlocked(target)
+                        ? digest
+                        : _publicSegmentDigest(base, target, headers),
+                  );
+                }
                 final digest = _publicSegmentDigest(base, target, headers);
                 final first = opening;
                 opening = null;
                 if (first != null &&
                     _readAhead &&
-                    _firstSegment &&
+                    cursor.first &&
                     !_disposed &&
                     !_pausePrefetch &&
                     _transfers.length < maxConcurrentRequests &&
@@ -959,10 +1392,10 @@ class NativeMediaBridge {
                   final local = _register(
                     first,
                     _childHeaders(base, first, headers),
-                    segment: true,
+                    track: cursor,
                     occurrence: '$playlistId:0',
                   );
-                  final resource = _resources[local.pathSegments.last]!;
+                  final resource = _resources[local]!;
                   // Windows libmpv asks for the complete TS via bytes=0-.
                   // Ordinary range, cancellation and memory bounds still apply.
                   _queueAhead(resource, 'bytes=0-');
@@ -1008,31 +1441,61 @@ class NativeMediaBridge {
       }
     }
     final sequential = _readAhead && _supportsReadAhead(cleaned, base);
+    // A finite Origin relay also serves MAP and BYTERANGE playlists. Their
+    // demand reads share backoff and delivery tracking, never speculation.
+    final media =
+        sequential ||
+        (_readAhead &&
+            !_manifestOnly &&
+            cleaned.contains('#EXT-X-ENDLIST') &&
+            cleaned.contains('#EXTINF:'));
     final resumeIndex =
-        sequential && _firstSegment && _resumePosition > Duration.zero
+        sequential && cursor.first && _resumePosition > Duration.zero
         ? _resumeSegmentIndex(cleaned, _resumePosition)
         : null;
     _Resource? openingSegment;
     _Resource? previous;
     var sequence = 0;
     var nextIsPlaylist = false;
+    const variant = '#EXT-X-STREAM-INF:';
+    late final multipleVariants =
+        _readAhead && cleaned.lastIndexOf(variant) > cleaned.indexOf(variant);
+    late final separateTracks =
+        !cursor.singleRendition ||
+        multipleVariants ||
+        cleaned.contains('#EXT-X-MEDIA:');
+    final canPair =
+        sequential &&
+        !separateTracks &&
+        !text.contains('#EXT-X-DISCONTINUITY') &&
+        _verifiedVod == null;
+    var longPart = false;
     String child(String value, {required bool playlist, bool segment = false}) {
       final target = base.resolve(value);
       if (_manifestOnly && !playlist && !segment) {
         _policy.ensureUriAllowed(target);
         return target.toString();
       }
+      final linked = segment && sequential;
       final registered = _register(
         target,
         _childHeaders(base, target, headers),
         playlist: playlist,
-        segment: segment,
+        track: linked ? cursor : null,
+        relayedSegment: segment && !sequential,
         // Repeated URIs are legal. Link occurrences, never shared URLs.
         // Reopening the same VOD playlist reuses the same bounded slots.
-        occurrence: segment ? '$playlistId:${sequence++}' : null,
+        occurrence: linked ? '$playlistId:${sequence++}' : null,
       );
-      if (segment) {
-        final current = _resources[registered.pathSegments.last]!;
+      if (playlist && separateTracks) {
+        final child = _resources[registered]!.cursor;
+        child.singleRendition = false;
+        if (multipleVariants && child.first) child.waitForSelection = true;
+      }
+      if (linked) {
+        final current = _resources[registered]!;
+        current.longPart = longPart;
+        longPart = false;
         if (sequence == 1) {
           openingSegment = current;
           current.resumeLead = null;
@@ -1043,7 +1506,7 @@ class NativeMediaBridge {
         current.next = null;
         previous = current;
       }
-      return registered.toString();
+      return '$_localPrefix$registered';
     }
 
     return cleaned
@@ -1051,16 +1514,25 @@ class NativeMediaBridge {
         .map((line) {
           final trimmed = line.trim();
           if (trimmed.isEmpty) return line;
+          if ((canPair || cursor.coversReserve) &&
+              trimmed.startsWith('#EXTINF:')) {
+            final enough =
+                (_segmentSeconds(trimmed) ?? 0) >
+                publicWorkerResumeBuffer.inSeconds;
+            cursor.coversReserve = cursor.coversReserve && enough;
+            longPart = canPair && enough;
+          }
           if (!trimmed.startsWith('#')) {
             final value = child(
               trimmed,
               playlist: nextIsPlaylist,
-              segment: sequential && !nextIsPlaylist,
+              segment: media && !nextIsPlaylist,
             );
             nextIsPlaylist = false;
             return value;
           }
           if (trimmed.startsWith('#EXT-X-STREAM-INF:')) nextIsPlaylist = true;
+          if (!line.contains('URI="')) return line;
           final playlistAttribute = RegExp(
             r'^#EXT-X-(?:MEDIA|I-FRAME-STREAM-INF|RENDITION-REPORT):',
           ).hasMatch(trimmed);
@@ -1077,17 +1549,24 @@ class NativeMediaBridge {
   Future<String?> _publicSegmentDigest(
     Uri base,
     Uri target,
-    Map<String, String> headers,
-  ) async {
-    final bytes = await _publicSegmentPrefix(base, target, headers);
+    Map<String, String> headers, {
+    _OpeningProof? staging,
+  }) async {
+    final bytes = await _publicSegmentPrefix(
+      base,
+      target,
+      headers,
+      staging: staging,
+    );
     return bytes == null ? null : sha256.convert(bytes).toString();
   }
 
   Future<List<int>?> _publicSegmentPrefix(
     Uri base,
     Uri target,
-    Map<String, String> headers,
-  ) async {
+    Map<String, String> headers, {
+    _OpeningProof? staging,
+  }) async {
     if (_disposed ||
         !_manifestOnly ||
         _transfers.length >= maxConcurrentRequests ||
@@ -1098,6 +1577,7 @@ class NativeMediaBridge {
     }
     final transfer = _Transfer(_leaseClient(), _releaseClient);
     _transfers.add(transfer);
+    staging?.active = transfer;
     var consumed = false;
     Future<List<int>?> read() async {
       final request = http.Request('GET', target)
@@ -1108,6 +1588,11 @@ class NativeMediaBridge {
       final reader = transfer.reader = StreamIterator(response.stream);
       if (_disposed || transfer.cancelled) {
         await reader.cancel();
+        return null;
+      }
+      if (staging != null &&
+          (_openingRejected(target, response, manifest: false) ||
+              !VerifiedVodManifests.canStageBody(response))) {
         return null;
       }
       final interval = response.headers['content-range'] ?? '';
@@ -1131,6 +1616,9 @@ class NativeMediaBridge {
             bytes.length + reader.current.length > hlsSignatureBytes) {
           return null;
         }
+        if (staging != null && reader.current.isNotEmpty) {
+          transfer.openingByte();
+        }
         bytes.addAll(reader.current);
       }
       if (bytes.length != hlsSignatureBytes) return null;
@@ -1147,6 +1635,7 @@ class NativeMediaBridge {
       await transfer.cancel();
       return null;
     } finally {
+      staging?.active = null;
       _transfers.remove(transfer);
       await transfer.finish(reusable: consumed);
     }
@@ -1158,15 +1647,17 @@ class NativeMediaBridge {
     Map<String, String> headers,
   ) => ruleChildHeaders(from, to, headersForNetworkRedirect(from, to, headers));
 
+  static const _mediaHeaders = [
+    'content-type',
+    'content-range',
+    'accept-ranges',
+  ];
+
   static void _copyMediaHeaders(
     http.StreamedResponse source,
     HttpResponse target,
   ) {
-    for (final name in const [
-      'content-type',
-      'content-range',
-      'accept-ranges',
-    ]) {
+    for (final name in _mediaHeaders) {
       final value = source.headers[name];
       if (value != null) target.headers.set(name, value);
     }
@@ -1184,14 +1675,38 @@ class NativeMediaBridge {
     } catch (_) {}
   }
 
+  // A worker must give the current player a chance to set its file-local
+  // option before FFmpeg sees the master. Never wait on a suspended UI.
+  Future<void> _applyVariantOrder(VerifiedHlsOrder order) async {
+    final parent = _segmentEvents;
+    if (parent == null) {
+      _onVariantOrder?.call(order);
+      return;
+    }
+    final reply = ReceivePort();
+    try {
+      parent.send((order, reply.sendPort));
+      await reply.first.timeout(VerifiedHlsOrder.budget, onTimeout: () => null);
+    } finally {
+      reply.close();
+    }
+  }
+
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
     _resources.clear();
     _resourceIds.clear();
+    _lastHeaders = null;
     _openingPlaylist = null;
+    _mp4Stream?.discard();
+    _openingFile?.expiry?.cancel();
+    _openingFile = null;
     _verifiedVod = null;
+    _forgetRecent();
+    _onVariantOrder = null;
     _timeline = null;
+    _openingProofs = null;
     for (final read in _pending.values) {
       read.expiry?.cancel();
     }
@@ -1206,13 +1721,18 @@ class NativeMediaBridge {
 }
 
 class _Resource {
-  _Resource(this.uri, this.headers, this.playlist, this.segment);
+  _Resource(this.uri, this.headers, this.playlist, this.track, this.segment);
   final Uri uri;
   final Map<String, String> headers;
   final bool playlist;
+  // Allocated only for a playlist. Every occurrence of a media segment
+  // links back to the single cursor of its own rendition.
+  late final cursor = _HlsCursor();
+  final _HlsCursor? track;
   final bool segment;
   _Resource? next;
   _Resource? resumeLead;
+  bool longPart = false;
 }
 
 class _Transfer {
@@ -1222,6 +1742,23 @@ class _Transfer {
   StreamIterator<List<int>>? reader;
   bool cancelled = false;
   bool _finished = false;
+
+  // Let a speculative read finish only if bytes are actually arriving.
+  // The decoder must never inherit its eight-second idle timeout.
+  Stopwatch? _openingProgress;
+  void openingByte() => (_openingProgress ??= Stopwatch())
+    ..reset()
+    ..start();
+  Future<void> joinOpening<T>(Future<T> ready) async {
+    const grace = Duration(milliseconds: 120);
+    final progress = _openingProgress;
+    if (progress == null || progress.elapsed >= grace) return;
+    try {
+      await ready.timeout(grace);
+    } on TimeoutException {
+      // The caller abandons this transfer and starts ordinary demand I/O.
+    }
+  }
 
   // Keep the decoder's existing cancellation handle. Both leases belong to
   // this bridge. The losing lease is closed immediately by the caller.

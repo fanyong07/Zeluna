@@ -59,48 +59,73 @@ void main() {
     );
   });
 
-  test('resolver completes CSP search detail player and media probe', () async {
-    final bridge = _FakeCspBridge();
-    final resolver = RulePlaybackResolver(
-      cspBridge: bridge,
-      client: MockClient((request) async {
-        expect(request.url.host, 'media.example');
-        return http.Response(
-          '#EXTM3U\n'
-          '#EXT-X-TARGETDURATION:6\n'
-          '#EXTINF:6,\n'
-          'https://media.example/segment.ts\n'
-          '#EXT-X-ENDLIST\n',
-          200,
-          headers: const {'content-type': 'application/vnd.apple.mpegurl'},
+  for (final validSegment in [true, false]) {
+    test(
+      validSegment
+          ? 'resolver completes CSP search detail player and media probe'
+          : 'resolver rejects a playlist in place of a CSP media segment',
+      () async {
+        final paths = <String>[];
+
+        final bridge = _FakeCspBridge();
+        final resolver = RulePlaybackResolver(
+          cspBridge: bridge,
+          client: MockClient((request) async {
+            expect(request.url.host, 'media.example');
+            paths.add(request.url.path);
+            if (validSegment && request.url.path == '/segment.ts') {
+              final packets = List<int>.filled(188 * 2, 0);
+              packets[0] = packets[188] = 0x47;
+              return http.Response.bytes(
+                packets,
+                206,
+                headers: const {'content-type': 'video/mp2t'},
+              );
+            }
+
+            return http.Response(
+              '#EXTM3U\n'
+              '#EXT-X-TARGETDURATION:6\n'
+              '#EXTINF:6,\n'
+              'https://media.example/segment.ts\n'
+              '#EXT-X-ENDLIST\n',
+              200,
+              headers: const {'content-type': 'application/vnd.apple.mpegurl'},
+            );
+          }),
         );
-      }),
-    );
 
-    final lines = await resolver.resolveRule(
-      rule: _cspRule(),
-      subject: _subject,
-      episode: _episode,
-      verifyPlayable: false,
-    );
+        final lines = await resolver.resolveRule(
+          rule: _cspRule(),
+          subject: _subject,
+          episode: _episode,
+          verifyPlayable: false,
+        );
 
-    expect(lines, hasLength(1));
-    expect(lines.single.available, isTrue);
-    expect(lines.single.url, 'https://media.example/video.m3u8');
-    expect(
-      bridge.calls,
-      containsAllInOrder([
-        'capabilities',
-        'prepare',
-        'initialize',
-        'search',
-        'detail',
-        'player',
-      ]),
+        expect(paths, containsAllInOrder(['/video.m3u8', '/segment.ts']));
+        if (!validSegment) {
+          expect(lines, isEmpty);
+          return;
+        }
+        expect(lines, hasLength(1));
+        expect(lines.single.available, isTrue);
+        expect(lines.single.url, 'https://media.example/video.m3u8');
+        expect(
+          bridge.calls,
+          containsAllInOrder([
+            'capabilities',
+            'prepare',
+            'initialize',
+            'search',
+            'detail',
+            'player',
+          ]),
+        );
+        expect(bridge.lastSite?.spiderMd5, qistCustomSpiderMd5);
+        expect(bridge.lastSite?.api, 'csp_Star');
+      },
     );
-    expect(bridge.lastSite?.spiderMd5, qistCustomSpiderMd5);
-    expect(bridge.lastSite?.api, 'csp_Star');
-  });
+  }
 
   test(
     'unsupported platform or package yields no error playback row',

@@ -1,13 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:anime/src/app/desktop_window.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/player/player_page.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
@@ -33,11 +33,13 @@ void main() {
       final originalDebugPrint = debugPrint;
       var decodedOpens = 0;
       var dispatchedOpens = 0;
+      var bufferedRecoveries = 0;
       debugPrint = (String? message, {int? wrapWidth}) {
         if (message != null && message.startsWith('playback_trace ')) {
           final event = jsonDecode(message.substring('playback_trace '.length));
           if (event['event'] == 'first_frame') decodedOpens++;
           if (event['event'] == 'player_open_dispatched') dispatchedOpens++;
+          if (event['event'] == 'native_error_recovered') bufferedRecoveries++;
         }
         originalDebugPrint(message, wrapWidth: wrapWidth);
       };
@@ -101,7 +103,7 @@ void main() {
       playingSubscription = player.stream.playing.listen(playingEvents.add);
       await _until(
         tester,
-        () => player.state.position > const Duration(seconds: 1),
+        () => player.state.position > const Duration(seconds: 3),
         'real native position advances',
       );
       await _toggleThroughUi(tester, '暂停');
@@ -153,6 +155,8 @@ void main() {
         reason: 'No hidden automatic open while paused',
       );
 
+      expect(find.byType(Video), findsOneWidget);
+      expect(find.textContaining('当前线路播放中断'), findsNothing);
       // Manual resume after failure must be an allowed new playback intent.
       await _toggleThroughUi(tester, '播放');
       await _until(
@@ -160,14 +164,46 @@ void main() {
         () =>
             player.state.playing &&
             decodedOpens > framesBeforeError &&
-            player.state.position > const Duration(seconds: 1),
+            player.state.position >= pausedPosition,
         'manual play reopens real media and decodes another first frame',
       );
       final resumeFrames = decodedOpens;
       final resumeOpens = dispatchedOpens;
       await tester.pump(const Duration(milliseconds: 900));
-      // Positive control: same failure while user intent is playing DOES retry.
-      // Deterministic fault injection only; all playback effects remain native.
+      // A read-ahead warning while video keeps advancing must not discard
+      // decoded frames. Observe the production decision, not just a timer.
+      await _until(
+        tester,
+        () =>
+            player.state.buffer - player.state.position >=
+            const Duration(seconds: 3),
+        'the generated clip is buffered',
+      );
+      final beforeWarning = player.state.position;
+      playingEvents.clear();
+      // ignore: invalid_use_of_protected_member
+      player.platform!.errorController.add(
+        'pause-fixture: buffered read warning',
+      );
+      await _until(
+        tester,
+        () => bufferedRecoveries == 1,
+        'healthy decoder survived the warning',
+      );
+      expect(decodedOpens, resumeFrames);
+      expect(dispatchedOpens, resumeOpens);
+      expect(playingEvents, isNot(contains(false)));
+      expect(
+        player.state.position - beforeWarning,
+        greaterThan(const Duration(milliseconds: 250)),
+      );
+
+      // Stop the engine directly, without a user pause command, then inject
+      // the same error. Playback intent is still active and must recover.
+      await player.pause();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(player.state.playing, isFalse);
+      final stalledAt = player.state.position;
       // ignore: invalid_use_of_protected_member
       player.platform!.errorController.add(
         'pause-fixture: deterministic playing-intent error',
@@ -178,11 +214,13 @@ void main() {
             decodedOpens > resumeFrames &&
             dispatchedOpens > resumeOpens &&
             player.state.playing &&
-            player.state.position > const Duration(seconds: 1),
+            player.state.position > stalledAt,
         'playing-intent automatic retry still opens and decodes',
       );
+      expect(dispatchedOpens, resumeOpens + 1);
+      expect(decodedOpens, resumeFrames + 1);
       debugPrint(
-        'PAUSE_NATIVE ${jsonEncode({'platform': Platform.operatingSystem, 'manual_resume_decoded': true, 'playing_intent_retry_decoded': true, 'decoded_opens': decodedOpens, 'dispatched_opens': dispatchedOpens})}',
+        'PAUSE_NATIVE ${jsonEncode({'platform': Platform.operatingSystem, 'manual_resume_decoded': true, 'buffered_recoveries_without_reopen': bufferedRecoveries, 'playing_intent_retry_decoded': true, 'decoded_opens': decodedOpens, 'dispatched_opens': dispatchedOpens})}',
       );
     },
   );
@@ -201,10 +239,19 @@ Future<void> _until(
 }
 
 Future<void> _toggleThroughUi(WidgetTester tester, String tooltip) async {
-  if (Platform.isWindows) {
-    await tester.sendKeyEvent(LogicalKeyboardKey.space);
-  } else {
-    await tester.tap(find.byTooltip(tooltip).first);
+  final control = find.byTooltip(tooltip).hitTestable();
+  if (Platform.isWindows && control.evaluate().isEmpty) {
+    final rect = tester.getRect(find.byType(Video).first);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    try {
+      await mouse.addPointer(location: rect.center);
+      await mouse.moveTo(Offset(rect.center.dx, rect.bottom - 12));
+      await tester.pump(const Duration(milliseconds: 150));
+    } finally {
+      await mouse.removePointer();
+    }
   }
+  await _until(tester, () => control.evaluate().isNotEmpty, tooltip);
+  await tester.tap(control.first);
   await tester.pump(const Duration(milliseconds: 400));
 }

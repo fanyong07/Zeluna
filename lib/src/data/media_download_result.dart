@@ -2,6 +2,13 @@ enum MediaDownloadOutcome { completed, paused, cancelled, failed, unsupported }
 
 enum MediaDownloadFileStatus { valid, missing, corrupt }
 
+final _strongTag = RegExp(r'^"[\x21\x23-\x7E\x80-\xFF]*"$');
+
+String? strongDownloadTag(String? raw) {
+  final tag = raw?.trim();
+  return tag != null && _strongTag.hasMatch(tag) ? tag : null;
+}
+
 // Playback opens the root manifest; storage and byte counts refer to its package.
 final _hlsRootManifest = RegExp(
   r'\.hls[/\\]index\.m3u8$',
@@ -14,6 +21,39 @@ String downloadStoragePath(String path) {
   return match == null
       ? value
       : value.substring(0, match.start + '.hls'.length);
+}
+
+final _windowsPath = RegExp(r'^[A-Za-z]:[/\\]|^\\\\');
+
+String downloadStorageKey(String path) {
+  final storagePath = downloadStoragePath(path);
+  if (_windowsPath.hasMatch(storagePath)) {
+    return storagePath.replaceAll('\\', '/').toLowerCase();
+  }
+  return storagePath;
+}
+
+bool isDownloadTaskKey(String key) =>
+    key == 'offlineTasks' || key.endsWith('.offlineTasks');
+
+// Recover ownership even before download controllers are initialized.
+// Read only path fields, including old versions that stored paths in notes.
+Iterable<String> storedDownloadKeys(Object? rows, {String? skipTaskId}) sync* {
+  if (rows is! List) return;
+  for (final row in rows.whereType<Map>()) {
+    if (skipTaskId != null && row['id'] == skipTaskId) continue;
+    final legacy = row['legacyLocalPaths'];
+    final note = row['note'];
+    for (final path in [
+      row['localPath'],
+      row['temporaryPath'],
+      if (legacy is List) ...legacy,
+      if (note is String && note.startsWith('已下载') && note.contains('\n'))
+        note.split('\n').last,
+    ].whereType<String>()) {
+      if (path.trim().isNotEmpty) yield downloadStorageKey(path);
+    }
+  }
 }
 
 class MediaDownloadVerification {
@@ -96,4 +136,15 @@ class MediaDownloadResult {
   bool get success => outcome == MediaDownloadOutcome.completed;
   bool get paused => outcome == MediaDownloadOutcome.paused;
   bool get cancelled => outcome == MediaDownloadOutcome.cancelled;
+
+  // Reuse is scoped to the same line and request. HLS revalidates its
+  // playlist fingerprint and any unfinished range on the next attempt.
+  bool get canRetryInPlace =>
+      outcome == MediaDownloadOutcome.failed &&
+      temporaryPath != null &&
+      bytes > 0 &&
+      (totalUnits > 0
+          ? completedUnits < totalUnits
+          : strongDownloadTag(etag) != null &&
+                (totalBytes <= 0 || bytes <= totalBytes));
 }

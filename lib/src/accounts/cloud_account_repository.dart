@@ -683,6 +683,7 @@ class CloudAccountRepository
     String? token,
     Uri? uri,
     int maxResponseBytes = accountBackendDefaultMaxResponseBytes,
+    bool sync = false,
   }) async {
     final response = await _sendRaw(
       method,
@@ -691,6 +692,7 @@ class CloudAccountRepository
       token: token,
       uri: uri,
       maxResponseBytes: maxResponseBytes,
+      sync: sync,
     );
     if (response.statusCode != 401 || token == null || path == 'refresh') {
       return response;
@@ -704,6 +706,7 @@ class CloudAccountRepository
       token: refreshed,
       uri: uri,
       maxResponseBytes: maxResponseBytes,
+      sync: sync,
     );
   }
 
@@ -714,19 +717,27 @@ class CloudAccountRepository
     String? token,
     Uri? uri,
     int maxResponseBytes = accountBackendDefaultMaxResponseBytes,
+    bool sync = false,
   }) async {
     try {
       final request = http.Request(method, uri ?? _endpoint(path));
       request.headers.addAll({
         'Accept': 'application/json',
+        if (sync) 'X-Zeluna-Sync': 'bounded-v1',
+        if (sync) 'X-Zeluna-Sync-Context': '1',
         if (body != null) 'Content-Type': 'application/json; charset=utf-8',
         if (token != null) 'Authorization': 'Bearer $token',
       });
-      if (body != null) request.body = jsonEncode(body);
+      if (body != null) {
+        request.body = jsonEncode(body);
+        if (sync && request.bodyBytes.length > maxResponseBytes) {
+          throw const CloudSyncPageTooLarge();
+        }
+      }
       final streamed = await _client.send(request).timeout(requestTimeout);
       final declaredLength = streamed.contentLength;
       if (declaredLength != null && declaredLength > maxResponseBytes) {
-        throw const AccountException('数据读取失败，请稍后重试');
+        throw const _ResponseTooLarge();
       }
       final responseBytes = await _readBoundedBytes(
         streamed.stream,
@@ -928,15 +939,25 @@ class CloudAccountRepository
     );
   }
 
+  bool? _episodeContextSupported;
+
   @override
   Future<CloudSyncPushResult> push(List<CloudSyncMutation> mutations) async {
     if (mutations.isEmpty || mutations.length > 100) {
       throw const CloudSyncProtocolException();
     }
+    final contexts = {
+      if (_episodeContextSupported != false)
+        for (final item in mutations)
+          if (item.episodeContext != null) item.mutationId: item.episodeContext,
+    };
     final response = await _sendSync(
       'POST',
-      _syncEndpoint('push'),
-      body: {'mutations': mutations.map((item) => item.toJson()).toList()},
+      _syncEndpoint(contexts.isEmpty ? 'push' : 'push-context'),
+      body: {
+        'mutations': mutations.map((item) => item.toWireJson()).toList(),
+        if (contexts.isNotEmpty) 'episodeContexts': contexts,
+      },
     );
     try {
       return CloudSyncPushResult.fromJson(_decodeSyncSuccess(response));
@@ -958,7 +979,10 @@ class CloudAccountRepository
     );
     final response = await _sendSync('GET', endpoint);
     try {
-      return CloudSyncPullResult.fromJson(_decodeSyncSuccess(response));
+      final page = CloudSyncPullResult.fromJson(_decodeSyncSuccess(response));
+      _episodeContextSupported =
+          response.headers['x-zeluna-sync-context'] == '1';
+      return page;
     } on FormatException {
       throw const CloudSyncProtocolException();
     }
@@ -972,13 +996,42 @@ class CloudAccountRepository
     final token = await _readToken();
     if (token == null) throw const CloudSyncAuthenticationException();
     try {
-      return await _send(method, '', body: body, token: token, uri: uri);
+      final response = await _send(
+        method,
+        '',
+        body: body,
+        token: token,
+        uri: uri,
+        sync: true,
+      );
+      if (body != null &&
+          body.containsKey('episodeContexts') &&
+          (response.statusCode == 404 || response.statusCode == 405)) {
+        // Older installations have no context endpoint. Keep the exact v1
+        // mutation IDs and never retry with another account's credentials.
+        _episodeContextSupported = false;
+        if (await _readToken() != token) {
+          throw const CloudSyncUnavailableException();
+        }
+        return await _send(
+          'POST',
+          '',
+          token: token,
+          uri: _syncEndpoint('push'),
+          body: {'mutations': body['mutations']},
+          sync: true,
+        );
+      }
+      return response;
+    } on _ResponseTooLarge {
+      throw const CloudSyncPageTooLarge();
     } on AccountException {
       throw const CloudSyncUnavailableException();
     }
   }
 
   Map<String, dynamic> _decodeSyncSuccess(http.Response response) {
+    if (response.statusCode == 413) throw const CloudSyncPageTooLarge();
     if (response.statusCode == 401) {
       unawaited(_tokenStore.delete().onError((_, _) {}));
       throw const CloudSyncAuthenticationException();
@@ -1026,6 +1079,10 @@ DateTime? _dateTimeFromSeconds(Object? value) {
   );
 }
 
+final class _ResponseTooLarge extends AccountException {
+  const _ResponseTooLarge() : super('数据读取失败，请稍后重试');
+}
+
 Future<Uint8List> _readBoundedBytes(
   Stream<List<int>> stream, {
   required int maxResponseBytes,
@@ -1033,7 +1090,7 @@ Future<Uint8List> _readBoundedBytes(
   final bytes = BytesBuilder(copy: false);
   await for (final chunk in stream) {
     if (bytes.length + chunk.length > maxResponseBytes) {
-      throw const AccountException('数据读取失败，请稍后重试');
+      throw const _ResponseTooLarge();
     }
     bytes.add(chunk);
   }

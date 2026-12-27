@@ -2,10 +2,308 @@ import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/playback/local_route_ranker.dart';
 import 'package:anime/src/playback/playback_discovery_controller.dart';
 import 'package:anime/src/player/lines/playback_line_controller.dart';
+import 'package:anime/src/playback/playback_request_identity.dart';
 import 'package:anime/src/player/playback_line_display.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('a late reserve check cannot displace newer evidence', () {
+    final c = PlaybackLineController(catalogMovie: true);
+    addTearDown(c.dispose);
+    addTearDown(LocalRouteRanker.instance.resetForTesting);
+    PlaybackLine row({String? url, double seconds = 5185}) => _line(
+      'spare',
+      'test',
+      url: url,
+      vodSeconds: seconds,
+    ).withEvidence(catalogRuntime: '01:26:00');
+    final original = row();
+    bool accepts(PlaybackLine current) => c.acceptsReserveCheck(
+      original,
+      current,
+      duration: const Duration(seconds: 5185),
+    );
+    expect(accepts(row()), isTrue);
+    expect(accepts(row(seconds: 5186)), isTrue);
+    expect(accepts(row(seconds: 3850)), isFalse);
+    expect(accepts(row(seconds: 4900)), isFalse);
+    expect(accepts(row(url: 'https://example.invalid/other.m3u8')), isFalse);
+    expect(
+      accepts(row().withEvidence(outcome: ClientProbeOutcome.passed)),
+      isFalse,
+    );
+    expect(
+      accepts(
+        row().withEvidence(captionEvidence: RouteAdRisk.recurringOverlay),
+      ),
+      isFalse,
+    );
+    expect(accepts(row().withEvidence(expiresAt: DateTime.utc(2000))), isFalse);
+    expect(accepts(row().withEvidence(isLive: true)), isFalse);
+    final checked = row().withEvidence(outcome: ClientProbeOutcome.passed);
+    bool acceptsCopy(PlaybackLine changed) => c.acceptsReserveCheck(
+      checked,
+      changed,
+      duration: const Duration(seconds: 5185),
+    );
+    expect(acceptsCopy(checked), isTrue);
+    expect(acceptsCopy(checked.withEvidence(videoWidth: 1280)), isTrue);
+    expect(
+      acceptsCopy(row().withEvidence(outcome: ClientProbeOutcome.passed)),
+      isFalse,
+    );
+    c.reportAd(original);
+    expect(accepts(row()), isFalse);
+  });
+
+  test('a feature-length mirror cannot replace a measured episode', () {
+    final wrong = _line(
+      'feature',
+      '源A-3',
+      vodSeconds: 6739,
+    ).withEvidence(catalogRuntime: '00:20:26');
+    final good = _line(
+      'series',
+      '源A',
+      vodSeconds: 1227,
+    ).withEvidence(catalogRuntime: '00:20:26');
+    final checked = wrong.withEvidence(outcome: ClientProbeOutcome.passed);
+    for (final series in [false, true]) {
+      final c = PlaybackLineController(allowBurnedInFallback: series)
+        ..preferredProviderId = wrong.providerId;
+      addTearDown(c.dispose);
+      final start = c.expandedStartup([wrong, good], episodeId: 1);
+      expect(start.line, same(good));
+      expect(start.hold, isFalse);
+      expect(c.preferredPlayableLine([wrong]), isNull);
+      expect(c.nextPlayableLine(currentLine: good, lines: [checked]), isNull);
+      expect(c.canInterruptFor(checked), isFalse);
+      expect(c.preparedRoutes([checked, good], 1, recentlyDecoded: checked), [
+        good,
+      ]);
+      expect(c.canRememberDecoded(checked), isFalse);
+      expect(c.manualOnly(checked), isTrue);
+      expect(checked.available, isTrue);
+      expect(c.hasFailed(checked), isFalse);
+      expect(LocalRouteRanker.instance.hasAdRisk(checked), isFalse);
+      final pending = _line(
+        'pending',
+        '源A-5',
+        serverVerified: false,
+      ).withEvidence(catalogRuntime: '00:20:26');
+      expect(playbackLineCanStartImmediately(pending), isFalse);
+      expect(c.manualOnly(pending), isFalse);
+      expect(
+        c.rememberDecodedConflict(pending, const Duration(seconds: 6739)),
+        isTrue,
+      );
+      expect(c.manualOnly(pending), isTrue);
+      expect(c.canRememberDecoded(pending), isFalse);
+    }
+  });
+
+  test(
+    'episode guard leaves alternate edits, placeholders and private media alone',
+    () {
+      final c = PlaybackLineController();
+      addTearDown(c.dispose);
+      final long = _line(
+        'long',
+        'test',
+        vodSeconds: 6739,
+      ).withEvidence(catalogRuntime: '00:20:26');
+      for (final line in [
+        long.withEvidence(vodSeconds: 1605),
+        long.withEvidence(vodSeconds: 3025),
+        long.withEvidence(catalogRuntime: '00:45:00', vodSeconds: 5400),
+        long.withEvidence(catalogRuntime: '24:00'),
+        long.withEvidence(catalogRuntime: '00:09:59'),
+        long.withEvidence(vodSeconds: double.infinity),
+        long.withEvidence(isLive: true),
+        _line(
+          'local',
+          'local',
+          url: 'file:///sample.mp4',
+          vodSeconds: 6739,
+        ).withEvidence(catalogRuntime: '00:20:26'),
+      ]) {
+        expect(c.manualOnly(line), isFalse);
+      }
+      final offline = PlaybackLineController(onlineCatalog: false);
+      addTearDown(offline.dispose);
+      expect(offline.manualOnly(long), isFalse);
+      expect(c.manualOnly(long.withEvidence(vodSeconds: 3026)), isTrue);
+      expect(
+        c.manualOnly(long.withEvidence(catalogRuntime: '00:45:00')),
+        isTrue,
+      );
+    },
+  );
+
+  group('feature film editions', () {
+    final short = _line(
+      'wrong',
+      'remembered',
+      clientVerified: true,
+      latencyMs: 1,
+      vodSeconds: 6698.162,
+    ).withEvidence(catalogRuntime: '02:12:00');
+    final full = _line(
+      'feature',
+      'next',
+      clientVerified: true,
+      latencyMs: 800,
+      vodSeconds: 7921.709,
+    ).withEvidence(catalogRuntime: '02:12:00');
+
+    test(
+      'a remembered provider cannot autoplay a 111 min film in a 132 min slot',
+      () {
+        final control = PlaybackLineController(catalogMovie: true)
+          ..preferredProviderId = short.providerId;
+        addTearDown(control.dispose);
+        expect(control.preferredPlayableLine([short, full]), same(full));
+        expect(control.preferredPlayableLine([short]), isNull);
+        expect(
+          control.nextPlayableLine(currentLine: full, lines: [short]),
+          isNull,
+        );
+        expect(control.canInterruptFor(short), isFalse);
+        expect(short.available, isTrue);
+        expect(control.hasFailed(short), isFalse);
+        expect(LocalRouteRanker.instance.hasAdRisk(short), isFalse);
+      },
+    );
+
+    test(
+      'large differences in either direction stay available by hand only',
+      () {
+        final control = PlaybackLineController(catalogMovie: true);
+        addTearDown(control.dispose);
+        expect(
+          control.preferredPlayableLine([
+            short.withEvidence(vodSeconds: 9510),
+            short.withEvidence(vodSeconds: 5800),
+          ]),
+          isNull,
+        );
+        final long = full.withEvidence(catalogRuntime: '03:31:00');
+        expect(control.preferredPlayableLine([long]), isNull);
+      },
+    );
+
+    test(
+      'leave valid alternate cuts, TV and inconclusive measurements alone',
+      () {
+        final tv = PlaybackLineController(allowBurnedInFallback: true);
+        final control = PlaybackLineController(catalogMovie: true);
+        addTearDown(tv.dispose);
+        addTearDown(control.dispose);
+        expect(tv.preferredPlayableLine([short]), same(short));
+        for (final line in [
+          short.withEvidence(catalogRuntime: '01:50:00', vodSeconds: 6423.921),
+          short.withEvidence(catalogRuntime: '00:50:00'),
+          short.withEvidence(catalogRuntime: '132'),
+          short.withEvidence(catalogRuntime: '24:00'),
+          short.withEvidence(catalogRuntime: '12:00:00'),
+          short.withEvidence(isLive: true),
+          short.withEvidence(vodSeconds: double.nan),
+          short.withEvidence(vodSeconds: 0),
+          short.withEvidence(vodSeconds: double.infinity),
+          short.withEvidence(vodSeconds: 7080),
+          _line('unprobed', 'a').withEvidence(catalogRuntime: '02:12:00'),
+          _line(
+            'local',
+            'a',
+            url: 'file:///film.mp4',
+            vodSeconds: 6650,
+          ).withEvidence(catalogRuntime: '02:12:00'),
+        ]) {
+          expect(control.preferredPlayableLine([line]), same(line));
+        }
+      },
+    );
+  });
+
+  test(
+    'a server refresh cannot turn a fast device spare into a slow device',
+    () {
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+      PlaybackLine route(int ms, {bool checked = false}) => PlaybackLine(
+        id: 'same',
+        episodeId: 24,
+        providerId: '源D-2',
+        providerName: '源D-2',
+        animeMirror: true,
+        title: '第24集',
+        quality: '1080p',
+        format: 'mp4',
+        url: 'https://a.byteimg.com/24.mp4',
+        sizeBytes: 384 * 1024 * 1024,
+        available: true,
+        latency: Duration(milliseconds: ms),
+        serverVerified: true,
+        clientVerified: checked,
+      );
+      var spare = route(113, checked: true);
+      for (final ms in [3450, 4234, 4347]) {
+        spare = mergePlaybackLineSnapshot(
+          currentLines: [spare],
+          snapshotLines: [route(ms)],
+          authoritative: ms == 4347,
+        ).single;
+        expect(spare.latency, const Duration(milliseconds: 113));
+        expect(controller.canInterruptFor(spare), isTrue);
+      }
+      final measured = preservePlaybackLineProbeMetadata(
+        previous: spare,
+        incoming: route(2700, checked: true),
+      );
+      expect(measured.latency, const Duration(milliseconds: 2700));
+      expect(controller.canInterruptFor(measured), isFalse);
+    },
+  );
+
+  test(
+    'a silent startup keeps a usable device spare as new server rows arrive',
+    () {
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+      final current = _line(
+        'silent',
+        'crawler.anich',
+        sourceName: '源A-4',
+        url: 'https://a.byteimg.com/silent.mp4',
+        vodSeconds: 1120,
+      );
+      final spare = _line(
+        'spare',
+        'crawler.anich',
+        sourceName: '源D-2',
+        url: 'https://b.byteimg.com/ready.mp4',
+        clientVerified: true,
+      );
+      final newer = _line(
+        'listed',
+        'crawler.anich',
+        sourceName: '源A-2',
+        url: 'https://a.byteimg.com/play.m3u8',
+        vodSeconds: 1120,
+      );
+      PlaybackLine? next(Duration d) => controller.nextPlayableLine(
+        currentLine: current,
+        currentDuration: d,
+        starting: d == Duration.zero,
+        lines: [current, newer, spare],
+      );
+      expect(next(Duration.zero), same(spare));
+      expect(next(const Duration(seconds: 1120)), same(newer));
+      controller.markFailure(spare, definitive: true);
+      expect(next(Duration.zero), same(newer));
+    },
+  );
+
   test('recovery prefers a matching edit without losing the last backup', () {
     final controller = PlaybackLineController();
     addTearDown(controller.dispose);
@@ -20,6 +318,137 @@ void main() {
     expect(next([alternate]), same(alternate));
     expect(next([similar, alternate]), same(similar));
   });
+
+  test(
+    'a recent fallback cannot hide a verified warmup for the same episode',
+    () {
+      final controller = PlaybackLineController(catalogMovie: true);
+      addTearDown(controller.dispose);
+      final recent = _line('ordinary', 'saved', clientVerified: true);
+      PlaybackLine mirror({
+        int episode = 1,
+        double duration = 6600,
+        String provider = '源C-1',
+        String? address,
+      }) => PlaybackLine(
+        id: 'ready-$episode-$duration',
+        episodeId: episode,
+        providerId: provider,
+        providerName: provider,
+        animeMirror: true,
+        title: '正片',
+        quality: '1080p',
+        format: 'mp4',
+        url: address ?? 'https://a.byteimg.com/$episode-$duration.mp4',
+        available: true,
+        catalogRuntime: '01:50:00',
+        vodSeconds: duration,
+        clientVerified: true,
+      );
+      final primary = mirror();
+      final rows = [
+        recent,
+        mirror(episode: 2),
+        mirror(duration: 1200),
+        primary,
+        primary,
+      ];
+      expect(controller.preparedRoutes(rows, 1), [primary, recent]);
+      final ranker = LocalRouteRanker.instance;
+      addTearDown(ranker.resetForTesting);
+      List<PlaybackLine> returning(PlaybackLine decoded) =>
+          controller.preparedRoutes(rows, 1, recentlyDecoded: decoded);
+      ranker.recordInterruption(mirror(episode: 2));
+      expect(controller.preparedRoutes(rows, 1), [recent]);
+      expect(returning(primary), [primary, recent]);
+      expect(returning(mirror()), [recent]);
+      expect(
+        ranker.canReplayDecodedMirror(mirror(address: 'https:relative.mp4')),
+        isFalse,
+      );
+
+      ranker.recordInterruption(mirror(provider: '源B-1'));
+      expect(returning(primary), [recent]);
+      ranker.resetForTesting();
+      ranker.recordInterruption(primary);
+      ranker.recordInterruption(mirror(episode: 2));
+      expect(returning(primary), [recent]);
+    },
+  );
+
+  for (final kind in ['clip', 'large', 'slow']) {
+    test(
+      'preparing a reserve keeps a usable animation source first ($kind)',
+      () {
+        final controller = PlaybackLineController(catalogMovie: true);
+        addTearDown(controller.dispose);
+        final other = _line('ordinary', 'saved', clientVerified: true);
+        final primary = PlaybackLine(
+          id: 'warm',
+          episodeId: 1,
+          providerId: '源B-3',
+          providerName: '源B-3',
+          animeMirror: true,
+          title: '正片',
+          quality: '1080p',
+          format: kind == 'large' ? 'hls' : 'mp4',
+          startupProfile: kind == 'large'
+              ? PlaybackStartupProfile.hlsLargeOpening
+              : PlaybackStartupProfile.mp4TailMoov,
+          url: 'https://a.byteimg.com/24.${kind == 'large' ? 'm3u8' : 'mp4'}',
+          available: true,
+          sizeBytes: 512 * 1024 * 1024,
+          latency: const Duration(milliseconds: 1900),
+          catalogRuntime: '01:50:00',
+          vodSeconds: kind == 'clip' ? 1200 : 6600,
+          clientVerified: true,
+        );
+        final ranker = LocalRouteRanker.instance;
+        expect(ranker.needsStartupReserve(primary), isTrue);
+        controller.rememberDecodedLine(other);
+        final lines = [other, primary];
+        if (kind == 'clip') {
+          expect(controller.preferredPlayableLine(lines), same(other));
+          return;
+        }
+        expect(controller.preferredPlayableLine(lines), same(primary));
+        expect(rankPlaybackLinesForStartup(lines).first, same(primary));
+        expect(controller.canInterruptFor(primary), isFalse);
+        expect(
+          controller.nextPlayableLine(currentLine: null, lines: lines),
+          same(primary),
+        );
+        controller.markFailure(primary, definitive: true);
+        expect(controller.preferredPlayableLine(lines), same(other));
+      },
+    );
+  }
+
+  test(
+    'a previously decoded fallback cannot displace the next available animation source',
+    () {
+      final ctrl = PlaybackLineController(catalogMovie: true);
+      addTearDown(ctrl.dispose);
+      final other = _line('ordinary', 'saved');
+      const primary = PlaybackLine(
+        id: 'verified',
+        episodeId: 24,
+        providerId: '源B-3',
+        providerName: '源B-3',
+        animeMirror: true,
+        title: '正片',
+        quality: '1080p',
+        format: 'mp4',
+        url: 'https://a.byteimg.com/24.mp4',
+        available: true,
+        clientVerified: true,
+      );
+      ctrl.rememberDecodedLine(other);
+      expect(ctrl.preferredPlayableLine([other, primary]), same(primary));
+      ctrl.markFailure(primary, definitive: true);
+      expect(ctrl.preferredPlayableLine([other, primary]), same(other));
+    },
+  );
 
   test('a new episode keeps the decoded mirror only while it is safe', () {
     final controller = PlaybackLineController();
@@ -36,6 +465,100 @@ void main() {
     controller.preferredProviderId = provider;
     expect(controller.preferredPlayableLine([other, sameTag]), same(other));
   });
+
+  test('a healthy preference cannot be shadowed by dead or URL-less rows', () {
+    final controller = PlaybackLineController()..preferredProviderId = 'source';
+    addTearDown(controller.dispose);
+    final dead = _line('dead', 'source', available: false);
+    final pending = _line('pending', 'source', url: ' ');
+    final ready = _line('ready', 'source', latencyMs: 900);
+    final fast = _line('fast', 'other', latencyMs: 10);
+    for (final preferred in [ready, fast]) {
+      expect(
+        controller.preferredPlayableLine([dead, pending, preferred]),
+        same(preferred),
+      );
+    }
+    expect(controller.preferredPlayableLine([dead, pending]), isNull);
+    expect(
+      controller.preferredPlayableLine([fast, dead, pending, ready]),
+      same(ready),
+    );
+    controller.markFailure(ready, definitive: true);
+    expect(controller.preferredPlayableLine([ready, fast]), same(fast));
+  });
+
+  test(
+    'equal automatic priorities retain source order for startup and failover',
+    () {
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+      final a = _line('a', 'one');
+      final b = _line('b', 'two');
+      for (final order in [
+        [a, b],
+        [b, a],
+      ]) {
+        expect(controller.preferredPlayableLine(order), same(order.first));
+        expect(
+          controller.nextPlayableLine(currentLine: null, lines: order),
+          same(order.first),
+        );
+      }
+    },
+  );
+
+  test(
+    'a preferred mirror still compares all its healthy request variants',
+    () {
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+      const provider = 'crawler.anich';
+      PlaybackLine variant(
+        String name, {
+        String source = '源A',
+        String host = 'media.xhscdn.com',
+        int height = 1080,
+        int latency = 80,
+        bool ad = false,
+      }) => _line(
+        'same-slot',
+        provider,
+        url: 'https://$host/video',
+        sourceName: source,
+        headers: {'Origin': 'https://$name.example'},
+        videoHeight: height,
+        latencyMs: latency,
+        captionAdRisk: ad,
+        clientVerified: true,
+      );
+      final foreign = variant('foreign', host: 'media.vzcdn.net', latency: 8);
+      final poor = variant('poor', height: 480);
+      final slow = variant('slow', latency: 800);
+      final unsafe = variant('ad', height: 2160, latency: 3, ad: true);
+      final other = variant('other', source: '源B', latency: 7);
+      final healthy = variant('fresh');
+      final failed = variant('failed', latency: 1);
+      controller.rememberDecodedLine(variant('old'));
+      controller.markFailure(failed, definitive: true);
+      final pool = [other, unsafe, failed, foreign, slow, poor, healthy];
+      for (final rows in [pool, pool.reversed.toList()]) {
+        expect(controller.preferredPlayableLine(rows), same(healthy));
+      }
+      expect(controller.preferredPlayableLine([poor, healthy]), same(healthy));
+      expect(controller.preferredPlayableLine([foreign, poor]), same(poor));
+      expect(
+        controller.preferredPlayableLine([unsafe, failed, other]),
+        same(other),
+      );
+      controller.preferredProviderId = null;
+      controller.preferredProviderId = provider;
+      expect(
+        controller.preferredPlayableLine([poor, healthy, other]),
+        same(other),
+      );
+    },
+  );
 
   test('server-only startup prefers the fastest measured route', () {
     final controller = PlaybackLineController();
@@ -87,7 +610,7 @@ void main() {
       controller.preferredPlayableLine([...onlyAds, ordinary]),
       same(ordinary),
     );
-    expect(controller.failedLineIds, isEmpty);
+    expect(controller.failedCount, 0);
     expect(onlyAds.every((line) => line.available), isTrue);
   });
 
@@ -110,6 +633,97 @@ void main() {
       expect(opened, 1);
     },
   );
+
+  test('expanded episode hints require independent measured versions', () {
+    final control = PlaybackLineController();
+    addTearDown(control.dispose);
+    PlaybackLine item(
+      String id,
+      double seconds, {
+      String? source,
+      String? host,
+      String? media,
+      String inventory = '',
+      bool mirror = false,
+      int episode = 2,
+      bool measured = true,
+      bool blocked = false,
+      bool expire = false,
+    }) => PlaybackLine(
+      id: id,
+      providerId: source ?? id,
+      sourceInventoryId: inventory,
+      providerName: id,
+      episodeId: episode,
+      queryLocation: 'local',
+      title: id,
+      format: 'HLS',
+      quality: 'Original',
+      url: media ?? 'https://${host ?? '$id.example.test'}/$id.m3u8',
+      animeMirror: mirror,
+      clientVerified: measured,
+      captionAdRisk: blocked,
+      available: true,
+      latency: Duration(milliseconds: id == 'long' ? 1 : 50),
+      expiresAt: expire ? DateTime.utc(2000) : null,
+      vodSeconds: seconds,
+    );
+    final original = item('long', 6739.983);
+    final one = item('one', 1643.750, blocked: true);
+    final two = item('two', 1713.133, blocked: true);
+    final peer = item('peer', 1715.559);
+    final primary = item(
+      'primary',
+      6739.983,
+      mirror: true,
+      host: 'a.byteimg.com',
+    );
+    ({PlaybackLine? line, bool hold}) pick(List<PlaybackLine> lines) =>
+        control.expandedStartup(lines, episodeId: 2);
+    final now = (line: original, hold: false);
+    for (final other in [
+      item('alias', 1679, source: 'one', blocked: true),
+      item('copy', 1679, host: 'one.example.test', blocked: true),
+      item('next', 1679, episode: 3),
+      item('stale', 1679, expire: true),
+      item('unknown', 1679, measured: false),
+      item('blank', double.nan, blocked: true),
+      item('other', 2147.283, blocked: true),
+      item('different-edit', 1733.750, blocked: true),
+    ]) {
+      expect(pick([original, one, other]), now, reason: other.id);
+    }
+    expect(pick([original, one, two]), (line: original, hold: true));
+    expect(pick([original, one, two, peer]), (line: peer, hold: false));
+    expect(pick([peer, original, two, one]), (line: peer, hold: false));
+    expect(pick([original, primary, one, two, peer]).line, same(primary));
+    expect(pick([original, one, two, item('alt', 6658)]), now);
+    final sameSupplier = [
+      item('version1', 1713, inventory: 'one-site', blocked: true),
+      item('version2', 1717, inventory: 'one-site', blocked: true),
+    ];
+    expect(pick([original, ...sameSupplier]), now);
+    final known = original.withEvidence(catalogRuntime: '01:52:20');
+    expect(pick([known, one, two, peer]), (line: known, hold: false));
+    final duplicate = item('alias', 1715, media: original.url);
+    expect(pick([original, duplicate, one, two]), (line: original, hold: true));
+    final corroborated = item(
+      'corroborated',
+      6737,
+      source: 'one',
+      blocked: true,
+    );
+    expect(pick([original, one, corroborated, two, peer]), now);
+    final longer = item('long', 2399);
+    expect(pick([longer, one, two, peer]).line, same(longer));
+    control.preferredProviderId = original.providerId;
+    expect(pick([original, one, two, peer]), now);
+    control.preferredProviderId = null;
+    control.markFailure(peer, definitive: true);
+    expect(pick([original, one, two, peer]).line, same(original));
+    expect(control.manualOnly(original), isFalse);
+    expect(control.hasFailed(original), isFalse);
+  });
 
   testWidgets('expanded discovery gives safer videos one shared window', (
     tester,
@@ -142,6 +756,22 @@ void main() {
   });
 
   testWidgets(
+    'a new lookup holds an interrupted route only until the backup deadline',
+    (tester) async {
+      final ranker = LocalRouteRanker.instance;
+      addTearDown(ranker.resetForTesting);
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+      final line = _line('interrupted', 'remembered', clientVerified: true);
+      ranker.recordInterruption(line);
+      var count = 0;
+      expect(controller.deferRiskyStartup(line, () => count++), isTrue);
+      await tester.pump(LocalRouteRanker.alternativeWait);
+      expect(count, 1);
+    },
+  );
+
+  testWidgets(
     'scan completion, manual changes and disposal own pending opens',
     (tester) async {
       final controller = PlaybackLineController();
@@ -166,6 +796,111 @@ void main() {
       expect(opens, 1);
     },
   );
+
+  test(
+    'a retry blocks the exact request even when one id has multiple URLs',
+    () {
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+      final old = _line('slot', '源C', url: 'https://cdn.example/m?id=1');
+      final alias = _line('alias', '源D', url: old.url);
+      final refreshed = _line('slot', '源C', url: 'https://cdn.example/m?id=2');
+      final alternate = _line(
+        'slot',
+        '源C',
+        url: old.url,
+        headers: const {'Referer': 'https://player.example/'},
+      );
+      for (final candidate in [refreshed, alternate]) {
+        expect(
+          controller.nextPlayableLine(
+            currentLine: old,
+            lines: [alias, candidate],
+          ),
+          same(candidate),
+        );
+      }
+    },
+  );
+
+  test(
+    'retry snapshots freeze sent headers and keep duplicate-name order visible',
+    () {
+      final fields = {
+        'Origin': 'https://one.example',
+        'origin': 'https://two.example',
+      };
+      final line = _line('slot', '源A', headers: fields);
+      final key = playbackMediaRequestKey(line);
+      final reversed = _line(
+        'slot',
+        '源A',
+        headers: {
+          'origin': 'https://two.example',
+          'Origin': 'https://one.example',
+        },
+      );
+      expect(key, isNot(playbackMediaRequestKey(reversed)));
+      fields['Origin'] = 'https://different.example';
+      expect(key, isNot(playbackMediaRequestKey(line)));
+      expect(key.toString(), isNot(contains('example')));
+    },
+  );
+
+  test('one failed request does not consume its refreshed sibling retry', () {
+    final controller = PlaybackLineController();
+    addTearDown(controller.dispose);
+    final first = _line('slot', '源C', url: 'https://cdn.example/item?id=1');
+    final alias = _line('alias', '源D', url: first.url);
+    final fresh = _line(
+      'slot',
+      '源C',
+      url: first.url,
+      headers: const {'Origin': 'https://two.example'},
+    );
+    expect(controller.markFailure(first, definitive: true), isTrue);
+    expect(controller.preferredPlayableLine([alias, fresh]), same(fresh));
+    expect(controller.markFailure(fresh), isFalse);
+    expect(
+      controller.nextPlayableLine(currentLine: first, lines: [fresh]),
+      same(fresh),
+    );
+    expect(controller.markFailure(fresh), isTrue);
+    expect(
+      controller.nextPlayableLine(
+        currentLine: null,
+        lines: [first, alias, fresh],
+      ),
+      isNull,
+    );
+    expect(controller.failedCount, 2);
+    controller.clearFailure(fresh);
+    expect(controller.hasFailed(first), isTrue);
+    expect(controller.hasFailed(alias), isTrue);
+    expect(controller.failedRequestKeys, {playbackMediaRequestKey(alias)});
+    expect(
+      controller.nextPlayableLine(currentLine: first, lines: [fresh]),
+      same(fresh),
+    );
+  });
+
+  test('a report is not a global ban on a reused line id', () {
+    final controller = PlaybackLineController();
+    addTearDown(controller.dispose);
+    addTearDown(LocalRouteRanker.instance.resetForTesting);
+    final reported = _line('slot', '源A', url: 'https://one.example/v');
+    final alias = _line('alias', '源B', url: reported.url);
+    final fresh = _line('slot', '源C-3', url: 'https://two.example/v');
+    controller.reportAd(reported);
+    expect(
+      controller.preferredPlayableLine([reported, alias, fresh]),
+      same(fresh),
+    );
+    expect(
+      controller.nextPlayableLine(currentLine: reported, lines: [alias, fresh]),
+      same(fresh),
+    );
+  });
 
   test('a delayed discovery update cannot autoplay a reported alias', () {
     final controller = PlaybackLineController();
@@ -201,7 +936,7 @@ void main() {
     final next = _line('c', 'source-c', url: 'https://other.example/2.m3u8');
     final last = _line('d', 'source-d', url: 'https://last.example/3.m3u8');
     controller.reportAd(ad);
-    controller.onFirstFrame(ad.id, Duration.zero);
+    controller.onFirstFrame(ad, Duration.zero);
     expect(
       controller.nextPlayableLine(currentLine: next, lines: [ad, mirror]),
       isNull,
@@ -210,8 +945,8 @@ void main() {
       controller.nextPlayableLine(currentLine: next, lines: [ad, mirror, last]),
       same(last),
     );
-    expect(controller.failedLineIds, isEmpty);
-    expect(controller.failureCounts, isEmpty);
+    expect(controller.failedCount, 0);
+    expect(controller.failureCount(ad), 0);
     controller.clearFailures();
     expect(controller.nextPlayableLine(currentLine: next, lines: [ad]), isNull);
     expect(LocalRouteRanker.instance.isAdDemoted(ad), isTrue);
@@ -261,6 +996,18 @@ void main() {
     controller.preferredProviderId = bad.providerId;
     ranker.recordInterruption(bad);
     expect(ranker.preferredProvider(bad.providerId), isNull);
+    final sameHost = _line(
+      'sibling',
+      'another',
+      url: 'https://a.example/next.m3u8',
+      clientVerified: true,
+    );
+    expect(
+      controller.preferredPlayableLine([mirror, sameHost]),
+      same(sameHost),
+    );
+    expect(controller.canInterruptFor(sameHost), isTrue);
+    expect(controller.canInterruptFor(mirror), isFalse);
     expect(controller.preferredPlayableLine([mirror, other]), same(other));
     expect(
       controller.nextPlayableLine(currentLine: bad, lines: [ad, mirror, other]),
@@ -432,11 +1179,11 @@ void main() {
       addTearDown(controller.dispose);
       final line = _line('line', 'provider');
       expect(controller.markFailure(line), isFalse);
-      controller.onFirstFrame(line.id, Duration.zero);
-      controller.onProgress(line.id, const Duration(seconds: 90));
-      expect(controller.failureCounts[line.id], 1);
+      controller.onFirstFrame(line, Duration.zero);
+      controller.onProgress(line, const Duration(seconds: 90));
+      expect(controller.failureCount(line), 1);
       for (var second = 91; second <= 100; second++) {
-        controller.onProgress(line.id, Duration(seconds: second));
+        controller.onProgress(line, Duration(seconds: second));
       }
       expect(controller.markFailure(line), isFalse);
     },
@@ -448,13 +1195,13 @@ void main() {
     final line = _line('line-a', 'provider-a');
 
     expect(controller.markFailure(line), isFalse);
-    expect(controller.failedLineIds, isEmpty);
+    expect(controller.failedCount, 0);
     expect(controller.markFailure(line), isTrue);
-    expect(controller.failedLineIds, contains(line.id));
+    expect(controller.hasFailed(line), isTrue);
 
-    controller.clearFailure(line.id);
-    expect(controller.failureCounts, isEmpty);
-    expect(controller.failedLineIds, isEmpty);
+    controller.clearFailure(line);
+    expect(controller.failureCount(line), 0);
+    expect(controller.failedCount, 0);
   });
 
   test(
@@ -471,13 +1218,38 @@ void main() {
         controller.preferredPlayableLine([first, preferred, third]),
         same(preferred),
       );
-      controller.failedLineIds.add(preferred.id);
+      controller.markFailure(preferred, definitive: true);
       expect(
         controller.nextPlayableLine(
           currentLine: first,
           lines: [first, preferred, third],
         ),
         same(third),
+      );
+    },
+  );
+
+  test(
+    'a playable signed refresh preserves the actual open and the replacement',
+    () {
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+      final old = _line('slot', '源C-3', url: 'https://cdn.example/v?id=1');
+      final refreshed = _line(
+        'slot',
+        '源C-3',
+        url: 'https://cdn.example/v?id=2',
+      );
+      final rows = controller.preserveLoadedLineIfProbeDisagrees(
+        lines: [refreshed],
+        currentLine: old,
+        loadedUrl: old.url,
+        playbackFailed: false,
+      );
+      expect(rows, unorderedEquals([same(old), same(refreshed)]));
+      expect(
+        controller.nextPlayableLine(currentLine: old, lines: rows),
+        same(refreshed),
       );
     },
   );
@@ -763,6 +1535,49 @@ void main() {
     },
   );
 
+  test('a proven video fallback wins a latency tie-break only in its tier', () {
+    final good = _line(
+      'e5-a',
+      'route-a',
+      url: 'https://play.modujx16.com/a/index.m3u8',
+      latencyMs: 620,
+      clientVerified: true,
+    );
+    final fast = _line(
+      'e5-b',
+      'route-b',
+      url: 'https://bfikuncdn.com/a/index.m3u8',
+      latencyMs: 180,
+      clientVerified: true,
+    );
+    final clean = _line(
+      'normal',
+      'route-c',
+      url: 'https://www.ppnix.com/b/index.m3u8',
+      latencyMs: 1500,
+      clientVerified: true,
+    );
+    final c = PlaybackLineController(allowBurnedInFallback: true);
+    expect(c.preferredPlayableLine([fast, good]), same(fast));
+    c.rememberDecodedLine(good);
+    c.onFirstFrame(good, Duration.zero);
+    c.onProgress(good, const Duration(milliseconds: 350));
+    expect(c.preferredPlayableLine([fast, good]), same(fast));
+    c.onProgress(good, const Duration(milliseconds: 2600));
+    expect(c.preferredProviderId, isNull);
+    expect(c.preferredPlayableLine([fast, good]), same(good));
+    expect(c.preferredPlayableLine([fast, good, clean]), same(clean));
+    c.markFailure(good, definitive: true);
+    expect(c.preferredPlayableLine([fast, good]), same(fast));
+    c.clearFailures();
+    expect(c.preferredPlayableLine([fast, good]), same(fast));
+    c.rememberDecodedLine(good);
+    c.onFirstFrame(good, Duration.zero);
+    c.onProgress(good, const Duration(milliseconds: 2300));
+    c.preferredProviderId = null;
+    expect(c.preferredPlayableLine([fast, good]), same(fast));
+  });
+
   test(
     'video fallback allows burned-in mirrors only when enabled, keeping clean routes first and anime strictly clean',
     () {
@@ -857,6 +1672,7 @@ PlaybackLine _line(
   String providerId, {
   String sourceName = '',
   double? vodSeconds,
+  int? videoHeight,
   String? url,
   Map<String, String> headers = const {},
   int latencyMs = 30,
@@ -873,6 +1689,7 @@ PlaybackLine _line(
     providerName: providerId,
     sourceName: sourceName,
     vodSeconds: vodSeconds,
+    videoHeight: videoHeight,
     title: id,
     quality: '1080p',
     url: url ?? 'https://example.invalid/$id.m3u8',

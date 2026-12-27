@@ -8,7 +8,6 @@ import 'dart:collection';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
-import 'package:image/image.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart';
 import 'package:safe_local_storage/safe_local_storage.dart';
@@ -1170,69 +1169,48 @@ class NativePlayer extends PlatformPlayer {
       {String? format = 'image/jpeg',
       bool synchronized = true,
       bool includeLibassSubtitles = false}) async {
-    Future<Uint8List?> function() async {
-      if (![
-        'image/jpeg',
-        'image/png',
-        null,
-      ].contains(format)) {
-        throw ArgumentError.value(
-          format,
-          'format',
-          'Supported values are: image/jpeg, image/png, null',
-        );
-      }
-      if (disposed) {
-        throw AssertionError('[Player] has been disposed');
-      }
-
-      await waitForPlayerInitialization;
-      await waitForVideoControllerInitializationIfAttached;
-
-      return compute(
-        _screenshot,
-        _ScreenshotData(
-          ctx.address,
-          NativeLibrary.path,
-          format,
-          includeLibassSubtitles,
-        ),
+    if (format != null && format != 'image/jpeg' && format != 'image/png') {
+      throw ArgumentError.value(
+        format,
+        'format',
+        'Supported values are: image/jpeg, image/png, null',
       );
     }
-
-    if (synchronized) {
-      return lock.synchronized(function);
-    } else {
-      return function();
-    }
+    return _capture(_screenshot,
+        format: format,
+        includeLibassSubtitles: includeLibassSubtitles,
+        synchronized: synchronized);
   }
 
-  /// Local extension: whether screenshot-raw returned a decoded video frame.
-  ///
-  /// This is evidence from a real frame, not playback position or dimensions.
-  /// It still asks libmpv for a raw screenshot, but does not encode an image or
-  /// transfer pixel bytes back from the worker isolate. Only a bool is returned.
-  /// The existing lock is held through compute, just as for [screenshot], so
-  /// default stop/dispose calls cannot invalidate the context during the probe.
-  /// Callers using synchronized: false must provide their own serialization.
-  Future<bool> hasDecodedVideoFrame({bool synchronized = true}) {
-    Future<bool> function() async {
+  /// Local extension exposing a raw BGRA copy and its own native layout.
+  Future<DecodedScreenshot?> screenshotWithLayout() => _capture(_rawScreenshot);
+
+  /// Only real decoded-frame evidence crosses the worker boundary here.
+  Future<bool> hasDecodedVideoFrame({bool synchronized = true}) =>
+      _capture(_hasDecodedVideoFrame, synchronized: synchronized);
+
+  // Hold the same lock through the worker for all three forms. Stop/dispose
+  // must not invalidate the command context during a capture.
+  Future<T> _capture<T>(
+    T Function(_ScreenshotData) read, {
+    String? format,
+    bool includeLibassSubtitles = false,
+    bool synchronized = true,
+  }) {
+    Future<T> function() async {
       if (disposed) {
         throw AssertionError('[Player] has been disposed');
       }
       await waitForPlayerInitialization;
       await waitForVideoControllerInitializationIfAttached;
       return compute(
-        _hasDecodedVideoFrame,
-        _ScreenshotData(ctx.address, NativeLibrary.path, null, false),
+        read,
+        _ScreenshotData(
+            ctx.address, NativeLibrary.path, format, includeLibassSubtitles),
       );
     }
 
-    if (synchronized) {
-      return lock.synchronized(function);
-    } else {
-      return function();
-    }
+    return synchronized ? lock.synchronized(function) : function();
   }
 
   /// Internal platform specific identifier for this [Player] instance.
@@ -2183,7 +2161,8 @@ class NativePlayer extends PlatformPlayer {
         try {
           final uri = _propertyString('path');
           // Get the headers for current [Media] by looking up [uri] in the [HashMap].
-          final headers = uri == null || uri.isEmpty ? null : Media(uri).httpHeaders;
+          final headers =
+              uri == null || uri.isEmpty ? null : Media(uri).httpHeaders;
           if (headers != null) {
             final property = 'http-header-fields'.toNativeUtf8();
             // Allocate & fill the [mpv_node] with the headers.
@@ -2769,122 +2748,31 @@ class _ScreenshotData {
   );
 }
 
-Uint8List? _screenshot(_ScreenshotData data) {
-  // ---------
+T? _captureResult<T>(
+  _ScreenshotData data,
+  T Function(Pointer<generated.mpv_node>) read,
+) {
   final mpv = generated.MPV(DynamicLibrary.open(data.lib));
   final ctx = Pointer<generated.mpv_handle>.fromAddress(data.ctx);
-  // ---------
-  final format = data.format;
-  final includeLibassSubtitles = data.includeLibassSubtitles;
-  // ---------
-
-  return withScreenshotResult<Uint8List?>(
-    includeLibassSubtitles: includeLibassSubtitles,
+  return withScreenshotResult<T>(
+    includeLibassSubtitles: data.includeLibassSubtitles,
     command: (args, result) => mpv.mpv_command_ret(ctx, args, result),
     freeNodeContents: mpv.mpv_free_node_contents,
-    readResult: (result) => _readScreenshot(result, format),
+    readResult: read,
   );
 }
 
-bool _hasDecodedVideoFrame(_ScreenshotData data) {
-  final mpv = generated.MPV(DynamicLibrary.open(data.lib));
-  final ctx = Pointer<generated.mpv_handle>.fromAddress(data.ctx);
-  return withScreenshotResult<bool>(
-        includeLibassSubtitles: false,
-        command: (args, result) => mpv.mpv_command_ret(ctx, args, result),
-        freeNodeContents: mpv.mpv_free_node_contents,
-        readResult: hasDecodedScreenshotFrame,
-      ) ??
-      false;
-}
+bool _hasDecodedVideoFrame(_ScreenshotData data) =>
+    _captureResult(data, hasDecodedScreenshotFrame) ?? false;
 
-Uint8List? _readScreenshot(
-  Pointer<generated.mpv_node> result,
-  String? format,
-) {
-  Uint8List? image;
+DecodedScreenshot? _rawScreenshot(_ScreenshotData data) =>
+    _captureResult<DecodedScreenshot?>(data, copyDecodedScreenshot);
 
-  if (result.ref.format == generated.mpv_format.MPV_FORMAT_NODE_MAP) {
-    int? w, h, stride;
-    Uint8List? bytes;
-
-    final map = result.ref.u.list;
-    for (int i = 0; i < map.ref.num; i++) {
-      final key = map.ref.keys[i].cast<Utf8>().toDartString();
-      final value = map.ref.values[i];
-      switch (value.format) {
-        case generated.mpv_format.MPV_FORMAT_INT64:
-          switch (key) {
-            case 'w':
-              w = value.u.int64;
-              break;
-            case 'h':
-              h = value.u.int64;
-              break;
-            case 'stride':
-              stride = value.u.int64;
-              break;
-          }
-          break;
-        case generated.mpv_format.MPV_FORMAT_BYTE_ARRAY:
-          switch (key) {
-            case 'data':
-              final data = value.u.ba.ref.data.cast<Uint8>();
-              bytes = data.asTypedList(value.u.ba.ref.size);
-              break;
-          }
-          break;
-      }
-    }
-
-    if (w != null && h != null && stride != null && bytes != null) {
-      switch (format) {
-        case 'image/jpeg':
-          {
-            final pixels = Image(
-              width: w,
-              height: h,
-              numChannels: 3,
-            );
-            for (final pixel in pixels) {
-              final x = pixel.x;
-              final y = pixel.y;
-              final i = (y * stride) + (x * 4);
-              pixel.b = bytes[i];
-              pixel.g = bytes[i + 1];
-              pixel.r = bytes[i + 2];
-            }
-            image = encodeJpg(pixels);
-            break;
-          }
-        case 'image/png':
-          {
-            final pixels = Image(
-              width: w,
-              height: h,
-              numChannels: 3,
-            );
-            for (final pixel in pixels) {
-              final x = pixel.x;
-              final y = pixel.y;
-              final i = (y * stride) + (x * 4);
-              pixel.b = bytes[i];
-              pixel.g = bytes[i + 1];
-              pixel.r = bytes[i + 2];
-            }
-            image = encodePng(pixels);
-            break;
-          }
-        case null:
-          {
-            image = bytes.sublist(0);
-            break;
-          }
-      }
-    }
-  }
-
-  return image;
+Uint8List? _screenshot(_ScreenshotData data) {
+  final format = data.format;
+  if (format == null) return _rawScreenshot(data)?.bytes;
+  return _captureResult<Uint8List?>(
+      data, (node) => encodeDecodedScreenshot(node, format));
 }
 
 class _GetPlaylistData {

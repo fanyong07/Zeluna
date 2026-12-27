@@ -5,6 +5,7 @@ import '../app/anime_app.dart';
 import '../data/anime_controller.dart';
 import '../shared_ui/app_chrome.dart';
 import '../shared_ui/app_navigation.dart';
+import '../shared_ui/settings_navigation.dart';
 import 'source_catalog_models.dart';
 
 class SourceManagementPage extends ConsumerWidget {
@@ -13,35 +14,37 @@ class SourceManagementPage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     return AsyncAnimeGate(
+      select: (state) => (state.accountSession, state.sourceCatalog),
       builder: (context, state) {
         final catalog = state.sourceCatalog;
+        final showSources = !catalog.hasError && catalog.sources.isNotEmpty;
         return AppChrome(
           active: ChromeDestination.favorite,
           showSearch: false,
           title: '外部来源',
           onBack: () => safeNavigateBack(context, fallbackRoute: '/profile'),
           rightRail: _SourceStatsRail(catalog: catalog),
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(24, 6, 0, 120),
-            children: [
-              _SourceHeader(catalog: catalog),
-              const SizedBox(height: 16),
-              if (catalog.hasError)
-                _SourceLoadError(message: catalog.loadError ?? '读取失败')
-              else if (catalog.sources.isEmpty)
-                const _SourceEmpty()
-              else
-                for (final source in catalog.sources) ...[
-                  _SourceCard(
-                    source: source,
-                    playbackRuleCount: catalog.playbackRuleCountFor(source.id),
-                    onChanged: (enabled) => ref
-                        .read(animeControllerProvider.notifier)
-                        .toggleVideoSource(source.id, enabled),
-                  ),
-                  const SizedBox(height: 12),
-                ],
-            ],
+          child: ListView.separated(
+            padding: EdgeInsets.fromLTRB(24, 6, 0, showSources ? 132 : 120),
+            itemCount: showSources ? 1 + catalog.sources.length : 2,
+            separatorBuilder: (_, index) =>
+                SizedBox(height: index == 0 ? 16 : 12),
+            itemBuilder: (context, index) {
+              if (index == 0) return _SourceHeader(catalog: catalog);
+              if (!showSources) {
+                return _SourceNotice(
+                  error: catalog.hasError ? catalog.loadError ?? '读取失败' : null,
+                );
+              }
+              final source = catalog.sources[index - 1];
+              return _SourceCard(
+                source: source,
+                playbackRuleCount: catalog.playbackRuleCountFor(source.id),
+                onChanged: (enabled) => ref
+                    .read(animeControllerProvider.notifier)
+                    .toggleVideoSource(source.id, enabled),
+              );
+            },
           ),
         );
       },
@@ -74,13 +77,12 @@ class _SourceHeader extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 18),
-          Row(
-            children: [
-              _SourceMetric(label: '来源', value: '${catalog.importedCount}'),
-              const SizedBox(width: 10),
-              _SourceMetric(label: '启用', value: '${catalog.enabledCount}'),
-              const SizedBox(width: 10),
-              _SourceMetric(label: '可搜索', value: '${catalog.searchableCount}'),
+          SettingsMetricRow(
+            borderColor: AppColors.border,
+            items: [
+              ('来源', catalog.importedCount),
+              ('启用', catalog.enabledCount),
+              ('可搜索', catalog.searchableCount),
             ],
           ),
           if (catalog.generatedAt != null) ...[
@@ -93,47 +95,6 @@ class _SourceHeader extends StatelessWidget {
             ),
           ],
         ],
-      ),
-    );
-  }
-}
-
-class _SourceMetric extends StatelessWidget {
-  const _SourceMetric({required this.label, required this.value});
-
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) {
-    return Expanded(
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: Theme.of(context).colorScheme.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: AppColors.border),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 14),
-          child: Column(
-            children: [
-              Text(
-                value,
-                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                  color: context.ink,
-                  fontWeight: FontWeight.w900,
-                ),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                label,
-                style: Theme.of(
-                  context,
-                ).textTheme.bodySmall?.copyWith(color: context.inkMuted),
-              ),
-            ],
-          ),
-        ),
       ),
     );
   }
@@ -164,6 +125,12 @@ class _SourceCard extends StatelessWidget {
     );
   }
 
+  Widget get _toggle => Switch(
+    key: ValueKey('sourceToggle:${source.id}'),
+    value: source.enabled,
+    onChanged: onChanged,
+  );
+
   Widget _wideLayout(BuildContext context) {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -182,11 +149,7 @@ class _SourceCard extends StatelessWidget {
           children: [
             _HealthBadge(source: source),
             const SizedBox(height: 12),
-            Switch(
-              key: ValueKey('sourceToggle:${source.id}'),
-              value: source.enabled,
-              onChanged: onChanged,
-            ),
+            _toggle,
           ],
         ),
       ],
@@ -212,11 +175,7 @@ class _SourceCard extends StatelessWidget {
                 ),
               ),
             ),
-            Switch(
-              key: ValueKey('sourceToggle:${source.id}'),
-              value: source.enabled,
-              onChanged: onChanged,
-            ),
+            _toggle,
           ],
         ),
         const SizedBox(height: 10),
@@ -390,142 +349,50 @@ class _SourceStatsRail extends StatelessWidget {
     final tvBoxCount = catalog.sources
         .where((source) => source.kind == VideoSourceKind.tvBox)
         .length;
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(0, 6, 20, 24),
-      children: [
-        AppPanel(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SectionTitle(title: '源状态', subtitle: '按已导入的源统计'),
-              const SizedBox(height: 14),
-              _RailSourceLine(
-                icon: Icons.account_tree_outlined,
-                label: 'TVBox 配置',
-                value: '$tvBoxCount',
-              ),
-              _RailSourceLine(
-                icon: Icons.live_tv_outlined,
-                label: 'M3U 直播',
-                value: '${catalog.liveCount}',
-              ),
-              _RailSourceLine(
-                icon: Icons.cloud_download_outlined,
-                label: 'BT/磁力',
-                value: '${catalog.torrentCount}',
-              ),
-              _RailSourceLine(
-                icon: Icons.search_rounded,
-                label: '支持搜索',
-                value: '${catalog.searchableCount}',
-              ),
-              _RailSourceLine(
-                icon: Icons.rule_folder_outlined,
-                label: '可查找播放地址',
-                value: '${catalog.activePlaybackRuleCount}',
-              ),
-            ],
-          ),
+    return SettingsStatusRail(
+      title: '源状态',
+      subtitle: '按已导入的源统计',
+      accent: AppColors.primary,
+      values: [
+        (Icons.account_tree_outlined, 'TVBox 配置', '$tvBoxCount'),
+        (Icons.live_tv_outlined, 'M3U 直播', '${catalog.liveCount}'),
+        (Icons.cloud_download_outlined, 'BT/磁力', '${catalog.torrentCount}'),
+        (Icons.search_rounded, '支持搜索', '${catalog.searchableCount}'),
+        (
+          Icons.rule_folder_outlined,
+          '可查找播放地址',
+          '${catalog.activePlaybackRuleCount}',
         ),
-        const SizedBox(height: 14),
-        const AppPanel(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SectionTitle(title: '来源与规则'),
-              SizedBox(height: 12),
-              _RailNote(text: '启用/禁用会保存到本地设置'),
-              _RailNote(text: '能识别的 TVBox 站点会自动用于查找播放地址'),
-              _RailNote(text: 'M3U、BT 和公开媒体仍按各自功能使用'),
-            ],
-          ),
-        ),
+      ],
+      noteTitle: '来源与规则',
+      notes: const [
+        '启用/禁用会保存到本地设置',
+        '能识别的 TVBox 站点会自动用于查找播放地址',
+        'M3U、BT 和公开媒体仍按各自功能使用',
       ],
     );
   }
 }
 
-class _RailSourceLine extends StatelessWidget {
-  const _RailSourceLine({
-    required this.icon,
-    required this.label,
-    required this.value,
-  });
+class _SourceNotice extends StatelessWidget {
+  const _SourceNotice({this.error});
 
-  final IconData icon;
-  final String label;
-  final String value;
+  final String? error;
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Row(
+    final failed = error != null;
+    return AppPanel(
+      child: Column(
         children: [
-          Icon(icon, color: AppColors.primary, size: 18),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              label,
-              style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                color: context.ink,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-          ),
-          SmallBadge(label: value),
-        ],
-      ),
-    );
-  }
-}
-
-class _RailNote extends StatelessWidget {
-  const _RailNote({required this.text});
-
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Icon(
-            Icons.check_circle_outline,
-            size: 16,
+          Icon(
+            failed ? Icons.error_outline : Icons.hub_outlined,
             color: AppColors.primary,
+            size: 34,
           ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              text,
-              style: Theme.of(
-                context,
-              ).textTheme.bodySmall?.copyWith(color: context.inkMuted),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _SourceLoadError extends StatelessWidget {
-  const _SourceLoadError({required this.message});
-
-  final String message;
-
-  @override
-  Widget build(BuildContext context) {
-    return AppPanel(
-      child: Column(
-        children: [
-          const Icon(Icons.error_outline, color: AppColors.primary, size: 34),
           const SizedBox(height: 12),
           Text(
-            '来源读取失败',
+            failed ? '来源读取失败' : '还没有导入源',
             style: Theme.of(context).textTheme.titleLarge?.copyWith(
               color: context.ink,
               fontWeight: FontWeight.w900,
@@ -533,38 +400,7 @@ class _SourceLoadError extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Text(
-            message,
-            textAlign: TextAlign.center,
-            style: Theme.of(
-              context,
-            ).textTheme.bodyMedium?.copyWith(color: context.inkMuted),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _SourceEmpty extends StatelessWidget {
-  const _SourceEmpty();
-
-  @override
-  Widget build(BuildContext context) {
-    return AppPanel(
-      child: Column(
-        children: [
-          const Icon(Icons.hub_outlined, color: AppColors.primary, size: 34),
-          const SizedBox(height: 12),
-          Text(
-            '还没有导入源',
-            style: Theme.of(context).textTheme.titleLarge?.copyWith(
-              color: context.ink,
-              fontWeight: FontWeight.w900,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            '导入外部源之后，这里会列出可管理的资源。',
+            error ?? '导入外部源之后，这里会列出可管理的资源。',
             textAlign: TextAlign.center,
             style: Theme.of(
               context,

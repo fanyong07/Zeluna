@@ -1,8 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ffi';
 import 'dart:io';
-import 'dart:isolate';
 
 import 'package:anime/src/rules/drpy_runtime.dart';
 import 'package:anime/src/rules/rule_playback_cancellation.dart';
@@ -11,12 +9,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
+import 'support/windows_jsf.dart';
+
 void main() {
-  setUpAll(() async {
-    if (!Platform.isWindows) return;
-    final dllUri = await _resolveJsfDllUri();
-    DynamicLibrary.open(File.fromUri(dllUri).path);
-  });
+  setUpAll(preloadJsfForWindowsTests);
 
   const scopeRequest = DrpyRuntimeRequest(
     ruleId: 'inline:scope',
@@ -711,30 +707,6 @@ void main() {
     },
     skip: Platform.environment['DRPY_LIVE_SMOKE'] != '1',
   );
-}
-
-Future<Uri> _resolveJsfDllUri() async {
-  try {
-    final packageUri = await Isolate.resolvePackageUri(
-      Uri.parse('package:jsf/jsf.dart'),
-    );
-    if (packageUri != null) return packageUri.resolve('../windows/jsf.dll');
-  } on UnsupportedError {
-    // The Flutter test runner does not expose package URI resolution on every
-    // host, so fall back to the same package configuration it compiled with.
-  }
-  final configFile = File('.dart_tool/package_config.json').absolute;
-  final config = jsonDecode(await configFile.readAsString()) as Map;
-  final packages = config['packages'] as List? ?? const [];
-  final jsf = packages.whereType<Map>().firstWhere(
-    (entry) => entry['name'] == 'jsf',
-    orElse: () => throw StateError('Unable to locate jsf in package_config.'),
-  );
-  final rootUri = configFile.uri.resolve(jsf['rootUri'].toString());
-  final directoryUri = rootUri.path.endsWith('/')
-      ? rootUri
-      : rootUri.replace(path: '${rootUri.path}/');
-  return directoryUri.resolve('windows/jsf.dll');
 }
 
 DrpyRuntime _testRuntime({

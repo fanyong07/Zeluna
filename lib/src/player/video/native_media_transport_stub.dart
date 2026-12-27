@@ -7,9 +7,21 @@ import 'media_transport_failure.dart';
 /// Non-IO platforms retain their existing playback transport.
 class NativeMediaTransport {
   bool get reusedMp4Index => false;
+  int get openingBytes => 0;
+  bool get preparedHls => false;
+  void prepareNextOpening(
+    Object owner,
+    String url,
+    Map<String, String> headers, {
+    required bool publicHttpOnly,
+    VerifiedVodManifests? verifiedVod,
+  }) {}
+  void cancelNextOpening() {}
   void prepareNextIndex(String url, Map<String, String> headers) {}
   void cancelNextIndex() {}
   bool get usesPublicWorker => false;
+  void Function()? get hlsCorrection => null;
+  int get pendingIndexKiB => 0;
   bool get receivingMedia => false;
   void updateBufferedAhead(Duration ahead) {}
   int get deliveredKiB => 0;
@@ -36,6 +48,8 @@ class NativeMediaTransport {
     bool serverVerified = false,
     bool recoverPublicMp4 = false,
     VerifiedVodManifests? verifiedVod,
+    void Function(VerifiedHlsOrder)? onVariantOrder,
+    Object? openingOwner,
     bool fromStart = false,
     Duration resumePosition = Duration.zero,
     void Function(MediaTransportFailure)? onFailure,

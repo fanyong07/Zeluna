@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:anime/src/core/identity/stable_identity.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/playback/local_route_ranker.dart';
 import 'package:anime/src/playback/playback_discovery_controller.dart';
@@ -50,7 +52,440 @@ PlaybackLine _line({
 }
 
 void main() {
+  test(
+    'only a complete ordered duration vector identifies the verified edition',
+    () {
+      const manifest = [
+        '#EXTM3U',
+        '#EXTINF:3.500,',
+        'one.ts',
+        '#EXTINF:4.125,',
+        'two.ts',
+        '#EXT-X-ENDLIST',
+      ];
+      final hash = stableDigest('3500,4125');
+      expect(RouteAdRisk.timelineDigest(manifest), hash);
+      final mirror = [...manifest]
+        ..[2] = 'https://other.example/a?part=1'
+        ..[4] = 'different.ts';
+      expect(RouteAdRisk.timelineDigest(mirror), hash);
+      for (final other in [
+        [...manifest]
+          ..[1] = '#EXTINF:4.125,'
+          ..[3] = '#EXTINF:3.500,',
+        [...manifest]
+          ..[1] = '#EXTINF:3.501,'
+          ..[3] = '#EXTINF:4.124,',
+        [...manifest]..removeLast(),
+        [...manifest]..removeAt(4),
+        [...manifest, 'extra.ts'],
+        [...manifest]..[1] = '#EXTINF:NaN,',
+        [...manifest]..[3] = '#EXTINF:1e300,',
+        [...manifest]..insert(2, '#EXTINF:0,'),
+      ]) {
+        expect(RouteAdRisk.timelineDigest(other), isNot(hash));
+      }
+      for (final seconds in [
+        null,
+        7921.709,
+        6176.250,
+        2502.291,
+        2769.821,
+        double.nan,
+        double.infinity,
+      ]) {
+        expect(
+          RouteAdRisk.observedPlaylist(seconds, manifest),
+          RouteAdRisk.unknown,
+        );
+      }
+    },
+  );
+
+  test('a reviewed timeline cannot be promoted again by changing hosts', () {
+    const proof =
+        '879778dbb9d7d5fa57d690cbf2b973eaaee528883b414e63a9f2c66f152d5ced';
+    expect(RouteAdRisk.reviewedTimeline(7921.709), proof);
+    expect(RouteAdRisk.reviewedTimeline(7921.71), isNull);
+    expect(RouteAdRisk.reviewedTimeline(7920.786), isNull);
+  });
+  for (final (ms, total, proof) in [
+    (
+      2754167,
+      2754195,
+      'ecf51aa3a30a21dac4993489652a8c58fbd3883297b4ad082e0bfc6bb9af6d97',
+    ),
+    (
+      2936708,
+      2936749,
+      'e9b9f78af631991ace8db08d93e2b23116b7508b0aafe95c7ddce452ef2abf98',
+    ),
+    (
+      5250897,
+      5250897,
+      '535f7be66ed1ae494f779af4d3acceadb77e32ba0cb2a5b603145e7be0f0f0c1',
+    ),
+    (
+      5268464,
+      5268464,
+      'ce48fb193ac19cd55841e11c5071b1dbcb2a8aee6833d5249e74837c804b18af',
+    ),
+    (
+      5352208,
+      5352278,
+      'c59a69a1ca994ccc019b2ee65f9d35b6e5d0414fb2046d797e9270555269a22b',
+    ),
+    (
+      7057167,
+      7057211,
+      '837e63857407903e7488e875cfdb0ebaab35d0d316b0a563f70abc3344c7261b',
+    ),
+  ]) {
+    test('reviewed playback $ms keeps its complete ordered sequence', () {
+      expect(RouteAdRisk.reviewedTimeline(ms / 1000), proof);
+      expect(RouteAdRisk.reviewedTimeline((ms - 1) / 1000), isNull);
+      final seconds = total / 1000;
+      expect(
+        RouteAdRisk.reviewedTimeline(seconds, confirm: () => proof),
+        proof,
+      );
+      expect(
+        RouteAdRisk.reviewedTimeline(seconds, confirm: () => null),
+        isNull,
+      );
+      expect(
+        RouteAdRisk.reviewedTimeline(seconds, confirm: () => 'different'),
+        isNull,
+      );
+      expect(
+        RouteAdRisk.reviewedTimeline(seconds + 8, confirm: () => proof),
+        isNull,
+      );
+    });
+  }
+  test(
+    'a different full playlist at the same measured length stays eligible',
+    () {
+      const peer =
+          'f314f532b240ca8d4cd702ee93b5397e6eb17adcb5324afa0d3b87353ff5466d';
+      expect(
+        RouteAdRisk.reviewedTimeline(5352.208, confirm: () => peer),
+        isNull,
+      );
+    },
+  );
+  test(
+    'playlist prefilter tolerates rounding but still requires the digest',
+    () {
+      final known = RouteAdRisk.reviewedTimeline(7921.709);
+      var checks = 0;
+      String? probe() {
+        checks++;
+        return known;
+      }
+
+      expect(RouteAdRisk.reviewedTimeline(7921.886, confirm: probe), known);
+      expect(checks, 1);
+      for (final clock in [
+        600.0,
+        0.0,
+        -1.0,
+        double.nan,
+        double.infinity,
+        null,
+      ]) {
+        expect(RouteAdRisk.reviewedTimeline(clock, confirm: probe), isNull);
+      }
+      expect(checks, 1);
+    },
+  );
+  test(
+    'variable breaks require a reviewed clock, host and opening together',
+    () {
+      const host = '441876ee754f859e';
+      const prefix =
+          '12b448c63f7a4770f062f3a5415c160a0e6137719a458cc9dff742f5a19622c1';
+      var checks = 0;
+      ({String host, String prefix}) sample() {
+        checks++;
+        return (host: host, prefix: prefix);
+      }
+
+      for (final seconds in [5250.897, 5268.464]) {
+        expect(RouteAdRisk.reviewedOpening(seconds, sample), isTrue);
+        expect(
+          RouteAdRisk.reviewedOpening(
+            seconds,
+            () => (host: 'other', prefix: prefix),
+          ),
+          isFalse,
+        );
+        expect(
+          RouteAdRisk.reviewedOpening(
+            seconds,
+            () => (host: host, prefix: 'changed'),
+          ),
+          isFalse,
+        );
+        expect(RouteAdRisk.reviewedOpening(seconds + 0.001, sample), isFalse);
+      }
+      for (final seconds in [
+        null,
+        5185.208,
+        0.0,
+        double.infinity,
+        double.nan,
+      ]) {
+        expect(RouteAdRisk.reviewedOpening(seconds, sample), isFalse);
+      }
+      expect(checks, 2);
+    },
+  );
+  test('a matching opening never excuses incomplete duration structure', () {
+    const clock = 5250.897;
+    const proof = (
+      host: '441876ee754f859e',
+      prefix:
+          '12b448c63f7a4770f062f3a5415c160a0e6137719a458cc9dff742f5a19622c1',
+    );
+    final lines = [
+      '#EXTM3U',
+      for (var i = 0; i < 524; i++) ...['#EXTINF:10,', '$i.ts'],
+      '#EXTINF:10.897,',
+      'last.ts',
+      '#EXT-X-ENDLIST',
+    ];
+    RouteAdRisk review(List<String> manifest) =>
+        RouteAdRisk.observedPlaylist(clock, manifest, opening: proof);
+    expect(review(lines), RouteAdRisk.recurringOverlay);
+    expect(
+      review(
+        [...lines]
+          ..[1] = '#EXTINF:9,'
+          ..[3] = '#EXTINF:11,',
+      ),
+      RouteAdRisk.recurringOverlay,
+    );
+    expect(RouteAdRisk.observedPlaylist(clock, lines), RouteAdRisk.unknown);
+    expect(
+      RouteAdRisk.observedPlaylist(clock + .001, lines, opening: proof),
+      RouteAdRisk.unknown,
+    );
+    for (final invalid in [
+      [...lines]..removeLast(),
+      [...lines]..removeAt(lines.length - 2),
+      [...lines]..removeAt(2),
+      [...lines, 'after.ts'],
+    ]) {
+      expect(review(invalid), RouteAdRisk.unknown);
+    }
+  });
+
+  test('an explicit response range must contain the whole opening prefix', () {
+    bool allowed(String? range, [int bytes = 2048]) =>
+        RouteAdRisk.canCheckOpening(5268.464, bytes, range);
+    expect(allowed(null), isTrue);
+    expect(allowed('bytes 0-2047/4096'), isTrue);
+    expect(allowed('BYTES 0-2048/*'), isTrue);
+    expect(allowed(null, 2047), isFalse);
+    for (final invalid in [
+      'bytes 200-2247/4096',
+      'bytes 0-12/4096',
+      'bytes 0-2047/512',
+      'bytes */4096',
+    ]) {
+      expect(allowed(invalid), isFalse);
+    }
+  });
+
+  test('single-edition observations need matching measured clocks', () {
+    for (final (host, seconds) in [
+      ('401b039492aff96b', 6698.162),
+      ('ea3d41576f5420ab', 3388.407),
+    ]) {
+      expect(
+        RouteAdRisk.observedHost(host, seconds: seconds),
+        RouteAdRisk.recurringOverlay,
+      );
+      for (final other in [
+        null,
+        seconds - 2,
+        seconds + 2,
+        10726.496,
+        double.nan,
+        double.infinity,
+      ]) {
+        expect(RouteAdRisk.observedHost(host, seconds: other), isNull);
+      }
+    }
+  });
+
+  test(
+    'a gateway cannot downgrade a recurring overlay on the selected child',
+    () {
+      var now = DateTime.utc(2026, 12, 20);
+      final ranker = LocalRouteRanker(now: () => now);
+      final raw = _line(
+        id: 'a',
+        providerId: 'test',
+        url: 'https://media.example/movie?rendition=1',
+      );
+      final other = _line(
+        id: 'a',
+        providerId: 'test',
+        url: 'https://media.example/movie?rendition=2',
+      );
+      final uri = Uri.parse(raw.url!);
+      final verified = raw.withEvidence(
+        captionEvidence: RouteAdRisk.recurringOverlay,
+      );
+      expect(verified.captionAdRisk, isTrue);
+      expect(ranker.manualOnly(verified, allowBurnedInFallback: true), isTrue);
+      expect(
+        ranker.adRisk(
+          verified.withEvidence(captionEvidence: RouteAdRisk.burnedIn),
+        ),
+        RouteAdRisk.recurringOverlay,
+      );
+      ranker.recordCaptionEvidence(uri, RouteAdRisk.recurringOverlay);
+      expect(ranker.manualOnly(raw, allowBurnedInFallback: true), isTrue);
+      expect(ranker.manualOnly(other), isFalse);
+      now = now.add(const Duration(minutes: 3));
+      expect(ranker.manualOnly(raw), isFalse);
+      expect(ranker.manualOnly(verified, allowBurnedInFallback: true), isTrue);
+      ranker.markLineAsAd(verified);
+      expect(ranker.adRisk(verified), RouteAdRisk.reported);
+    },
+  );
+
+  test(
+    'recurring captions on unrelated film and TV openings require explicit selection',
+    () {
+      // Two unrelated programmes per host, checked at multiple frame times.
+      for (final h in ['10aaee5aa51b73fb', '31cdd8a71559300b']) {
+        final verdict = RouteAdRisk.observedHost(h);
+        expect(verdict, RouteAdRisk.recurringOverlay);
+        expect(
+          verdict!.requiresManualChoice(allowBurnedInFallback: true),
+          isTrue,
+        );
+        expect(RouteAdRisk.observedHost(h.substring(0, 15)), isNull);
+      }
+      // One confirmed edition alone cannot mark every film on a shared host.
+      expect(RouteAdRisk.observedHost('401b039492aff96b'), isNull);
+    },
+  );
+
   tearDown(() => LocalRouteRanker.instance.resetForTesting());
+
+  test(
+    'repeated sampled overlays rank below suspected hosts, above user reports',
+    () {
+      final flagged = RouteAdRisk.observedHost('cbd8ac90266d6c59');
+      expect(flagged, RouteAdRisk.recurringOverlay);
+      expect(flagged!.index, greaterThan(RouteAdRisk.burnedIn.index));
+      expect(flagged.index, lessThan(RouteAdRisk.reported.index));
+      expect(RouteAdRisk.observedHost('84b530c8f8c7ecf6'), isNull);
+      expect(RouteAdRisk.observedHost('cbd8ac90266d6c5'), isNull);
+      expect(RouteAdRisk.observedHost('838e324deea7'), RouteAdRisk.burnedIn);
+    },
+  );
+
+  test(
+    'TV and film fallback never opts in to a confirmed recurring overlay',
+    () {
+      final overlay = RouteAdRisk.observedHost('cbd8ac90266d6c59')!;
+      for (final fallback in [true, false]) {
+        bool manual(RouteAdRisk risk) =>
+            risk.requiresManualChoice(allowBurnedInFallback: fallback);
+        expect(manual(overlay), isTrue);
+        expect(manual(RouteAdRisk.reported), isTrue);
+        expect(manual(RouteAdRisk.burnedIn), !fallback);
+        expect(manual(RouteAdRisk.fallbackOnly), !fallback);
+        expect(manual(RouteAdRisk.promotion), isFalse);
+        expect(manual(RouteAdRisk.unknown), isFalse);
+      }
+    },
+  );
+
+  test('cached network traits never cache account or probe decisions', () {
+    var now = DateTime.utc(2026);
+    final ranker = LocalRouteRanker(now: () => now);
+    final other = LocalRouteRanker(now: () => now);
+    final line = _line(
+      id: 'same',
+      providerId: 'direct',
+      url: 'https://media.xhscdn.com/episode.mp4',
+    );
+    final uri = Uri.parse(line.url!);
+    final clean = ranker.cleanlinessTierOf(line);
+    final order = ranker.networkOrder(line);
+    expect(ranker.networkPriorityTierOf(line), 1);
+    expect(ranker.adRisk(line), RouteAdRisk.unknown);
+    ranker.recordCaptionProbe(uri, captioned: true);
+    expect(ranker.adRisk(line), RouteAdRisk.burnedIn);
+    expect(ranker.cleanlinessTierOf(line), RouteCleanlinessTier.adHeavy);
+    expect(ranker.networkPriorityTierOf(line), 3);
+    expect(other.networkOrder(line), order);
+    ranker.recordCaptionProbe(uri, captioned: false);
+    expect(ranker.networkOrder(line), order);
+    ranker.markLineAsAd(line);
+    expect(ranker.adRisk(line), RouteAdRisk.reported);
+    expect(other.adRisk(line), RouteAdRisk.unknown);
+    now = now.add(const Duration(days: 8));
+    expect(ranker.cleanlinessTierOf(line), clean);
+    expect(ranker.networkOrder(line), order);
+    ranker.recordInterruption(line);
+    expect(ranker.avoidForAutoplay(line), isTrue);
+    expect(other.avoidForAutoplay(line), isFalse);
+    ranker.resetForTesting();
+    expect(ranker.avoidForAutoplay(line), isFalse);
+    expect(ranker.networkOrder(line), order);
+  });
+
+  test('caption observations bind to the request that actually started', () {
+    final ranker = LocalRouteRanker();
+    final uri = Uri.parse('https://media.invalid/shared.m3u8');
+    final headers = {'X-Feed': 'one', 'X-Edition': 'fixed'};
+    final current = _line(id: 'current', url: uri.toString(), headers: headers);
+    final alias = _line(
+      id: 'alias',
+      url: uri.toString(),
+      headers: const {'x-edition': 'fixed', 'x-feed': 'one'},
+    );
+    final frozen = current.withEvidence(freezeHeaders: true);
+    final view = _line(
+      id: 'view',
+      url: uri.toString(),
+      headers: UnmodifiableMapView(headers),
+    );
+    expect(frozen.hasFrozenHeaders, isTrue);
+    expect(view.hasFrozenHeaders, isFalse);
+    final observe = ranker.captionObserver(uri, headers: headers);
+    headers['X-Feed'] = 'two';
+    observe(RouteAdRisk.recurringOverlay);
+    expect(ranker.adRisk(current), RouteAdRisk.unknown);
+    expect(ranker.adRisk(alias), RouteAdRisk.recurringOverlay);
+    ranker.captionObserver(uri, headers: headers)(RouteAdRisk.unknown);
+    ranker.captionObserver(uri, headers: alias.headers, publicHttpOnly: true)(
+      RouteAdRisk.unknown,
+    );
+    expect(ranker.adRisk(alias), RouteAdRisk.recurringOverlay);
+    headers['X-Feed'] = 'one';
+    expect(ranker.adRisk(current), RouteAdRisk.recurringOverlay);
+    expect(
+      ranker.adRisk(current.withEvidence(isLive: true)),
+      RouteAdRisk.unknown,
+    );
+    expect(ranker.adRisk(view), RouteAdRisk.recurringOverlay);
+    expect(ranker.adRisk(frozen), RouteAdRisk.recurringOverlay);
+    headers.clear();
+    expect(ranker.adRisk(current), RouteAdRisk.unknown);
+    expect(ranker.adRisk(view), RouteAdRisk.unknown);
+    expect(ranker.adRisk(frozen), RouteAdRisk.recurringOverlay);
+    ranker.captionObserver(uri, headers: alias.headers)(RouteAdRisk.unknown);
+    expect(ranker.adRisk(alias), RouteAdRisk.unknown);
+  });
 
   test('a fresh gateway probe covers stale aliases of that video only', () {
     var now = DateTime(2026, 12, 16);
@@ -140,6 +575,53 @@ void main() {
       expensive,
       ad,
     ]);
+  });
+
+  test(
+    'a stalled origin cannot disqualify a verified sibling on the same CDN',
+    () {
+      final ranker = LocalRouteRanker();
+      PlaybackLine route(String provider, String path, {int port = 80}) =>
+          _line(
+            id: provider,
+            providerId: provider,
+            url: 'http://edge.example:$port/$path.mp4',
+            format: 'mp4',
+          );
+      final stopped = route('primary', 'episode-1');
+      ranker.recordInterruption(stopped);
+      expect(ranker.needsStartupReserve(route('backup', 'episode-2')), isFalse);
+      expect(
+        ranker.needsStartupReserve(route('backup', 'episode-1', port: 81)),
+        isFalse,
+      );
+      expect(ranker.recentlyInterrupted(route('alias', 'episode-1')), isTrue);
+      expect(ranker.recentlyInterrupted(route('primary', 'next')), isTrue);
+      // A network error remains separate from explicit user feedback.
+      expect(ranker.isAdDemoted(stopped), isFalse);
+      ranker.markLineAsAd(stopped);
+      expect(ranker.isAdDemoted(route('backup', 'episode-2')), isTrue);
+    },
+  );
+
+  test('a failed request is scoped to the actual header snapshot', () {
+    final ranker = LocalRouteRanker();
+    PlaybackLine route(String id, Map<String, String> headers) => _line(
+      id: id,
+      providerId: id,
+      url: 'https://edge.example/movie',
+      headers: headers,
+    );
+    final headers = {'X-Edition': 'one', 'X-Video': 'two'};
+    ranker.recordInterruption(route('main', headers));
+    headers['X-Edition'] = 'other';
+    expect(ranker.recentlyInterrupted(route('sibling', headers)), isFalse);
+    expect(
+      ranker.recentlyInterrupted(
+        route('alias', {'x-video': 'two', 'X-edition': 'one'}),
+      ),
+      isTrue,
+    );
   });
 
   test('playback interruptions expire and cannot become ad reports', () {

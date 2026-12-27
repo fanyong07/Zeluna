@@ -7,6 +7,30 @@ import 'package:anime/src/player/playback_continuity.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('an incomplete VOD is never certified by EOF alone', () {
+    bool early(
+      int seconds,
+      int at,
+      int buffered, {
+      bool error = false,
+      bool reset = false,
+    }) => prematurePlaybackEnd(
+      duration: Duration(seconds: seconds),
+      position: Duration(seconds: at),
+      buffer: Duration(seconds: buffered),
+      readError: error,
+      timelineReset: reset,
+    );
+    expect(early(1440, 30, 31), isTrue);
+    expect(early(1440, 0, 4), isTrue);
+    expect(early(1440, 1409, 1410), isTrue);
+    expect(early(30, 7, 7), isTrue);
+    expect(early(1440, 1423, 1424, error: true), isTrue);
+    expect(early(1440, 5, 1440, reset: true), isTrue);
+    expect(early(1440, 1423, 1440), isFalse);
+    expect(early(1440, 1439, 1439), isFalse);
+    expect(early(1440, 1440, 1440), isFalse);
+  });
   test('visible Windows playback survives loss of keyboard focus', () {
     for (final state in AppLifecycleState.values) {
       expect(
@@ -72,10 +96,154 @@ void main() {
 
   final preparedAt = DateTime.utc(2026, 8, 9, 12);
 
+  test('the network reserve and validity use real time at double speed', () {
+    expect(
+      canSpendBandwidthOnNextEpisode(
+        position: const Duration(seconds: 20),
+        buffer: const Duration(seconds: 32),
+        rate: 2,
+      ),
+      isFalse,
+    );
+    expect(
+      canSpendBandwidthOnNextEpisode(
+        position: const Duration(seconds: 24),
+        buffer: const Duration(seconds: 48),
+        rate: 2,
+      ),
+      isTrue,
+    );
+    for (final (rate, expected) in [
+      (2.0, 90),
+      (0.5, 270),
+      (double.nan, 150),
+      (0.0, 150),
+    ]) {
+      expect(
+        calculateRequiredWarmupValidity(
+          duration: const Duration(minutes: 5),
+          position: const Duration(minutes: 3),
+          safetyMargin: const Duration(seconds: 30),
+          rate: rate,
+        ),
+        Duration(seconds: expected),
+      );
+    }
+  });
+
+  test('a route ready before a safe reserve defers metadata exactly once', () {
+    final coordinator = NextEpisodeWarmupCoordinator()..markLookupStarted();
+    bool tryRead(int seconds, {bool bufferedToEnd = false}) =>
+        coordinator.takeIndexOpportunity(
+          ahead: Duration(seconds: seconds),
+          rate: 2,
+          bufferedToEnd: bufferedToEnd,
+        );
+    expect(tryRead(120), isFalse);
+    coordinator.routeReady();
+    expect(tryRead(79), isFalse);
+    expect(tryRead(80), isTrue);
+    expect(tryRead(80), isFalse);
+    coordinator.routeReady();
+    expect(tryRead(10, bufferedToEnd: true), isTrue);
+    coordinator.routeReady();
+    coordinator.reset();
+    expect(tryRead(120), isFalse);
+  });
+
+  test('the terminal buffering pulse keeps only a covered final frame', () {
+    bool retain(int left, int ahead, {double rate = 1, int at = 1440069}) =>
+        retainOpeningAtBufferBoundary(
+          position: Duration(milliseconds: at),
+          buffer: Duration(milliseconds: at + ahead),
+          duration: Duration(milliseconds: at + left),
+          rate: rate,
+        );
+
+    // Two observed Windows sequences, followed by EOF 7 and 11 ms later.
+    expect(retain(152, 125), isTrue);
+    expect(retain(128, 107), isTrue);
+    expect(retain(0, 0), isTrue);
+    expect(retain(250, 150), isTrue);
+    expect(retain(251, 250), isFalse);
+    expect(retain(250, 149), isFalse);
+    expect(retain(152, 125, rate: .5), isFalse);
+    expect(retain(460, 420, rate: 2), isTrue);
+    expect(retain(0, 0, at: 0), isFalse);
+    expect(retain(-30, 0), isFalse);
+    expect(retain(30, -1), isFalse);
+    expect(retain(30000, 29970), isFalse);
+  });
+
+  test('the last seconds allow a single media read with a healthy reserve', () {
+    final c = NextEpisodeWarmupCoordinator()..markLookupStarted();
+    bool claim(int remaining, {int reserve = 0, bool end = true}) =>
+        c.takeOpeningOpportunity(
+          remaining: Duration(milliseconds: remaining),
+          ahead: Duration(milliseconds: reserve),
+          rate: 2,
+          untilEnd: end
+              ? Duration(milliseconds: remaining)
+              : const Duration(minutes: 2),
+        );
+    expect(claim(4000, reserve: 4000), isFalse);
+    c.routeReady();
+    expect(claim(10001, reserve: 20000), isFalse);
+    expect(claim(-1, reserve: 5000), isFalse);
+    expect(claim(0, reserve: 1000), isFalse);
+    expect(claim(8000), isFalse);
+    expect(claim(1999, reserve: 2100), isFalse);
+    expect(claim(8000, reserve: 7999, end: false), isFalse);
+    expect(claim(8000, reserve: 4000), isFalse);
+    expect(claim(8000, reserve: 60000, end: false), isFalse);
+    // HLS end timestamp can miss the catalogue duration by one frame.
+    expect(claim(8000, reserve: 7899), isFalse);
+    expect(claim(8000, reserve: 7973), isTrue);
+    c.routeReady();
+    expect(claim(8000, reserve: 7900), isTrue);
+    c.routeReady();
+    expect(claim(8000, reserve: 8000), isTrue);
+    expect(claim(7000, reserve: 7000), isFalse);
+    c.routeReady();
+    expect(claim(4000, reserve: 90000, end: false), isTrue);
+    c.routeReady();
+    c.reset();
+    expect(claim(7500, reserve: 8000), isFalse);
+  });
+
+  test('a short episode never cancels an in-flight or valid warmup', () {
+    var now = preparedAt;
+    final coordinator = NextEpisodeWarmupCoordinator(now: () => now)
+      ..markLookupStarted();
+    var checks = 0;
+    bool refresh({required bool busy, required bool valid}) =>
+        coordinator.requestNearTransitionRefresh(
+          duration: const Duration(minutes: 6),
+          position: const Duration(seconds: 10),
+          rate: 2,
+          busy: busy,
+          isReady: () {
+            checks++;
+            return valid;
+          },
+        );
+    expect(refresh(busy: true, valid: false), isFalse);
+    expect(checks, 0);
+    for (var i = 0; i < 100; i++) {
+      expect(refresh(busy: false, valid: true), isFalse);
+    }
+    expect(checks, 1);
+    now = now.add(const Duration(seconds: 30));
+    expect(refresh(busy: false, valid: false), isTrue);
+    expect(refresh(busy: false, valid: false), isFalse);
+    expect(checks, 2);
+  });
+
   PlaybackLine line({
     required String id,
     required DateTime? expiresAt,
     String providerId = 'zeluna:primary',
+    Map<String, String> headers = const {},
     bool serverVerified = true,
     bool clientVerified = false,
   }) {
@@ -88,6 +256,7 @@ void main() {
       quality: '1080P',
       format: 'hls',
       url: 'https://$id.example/video.m3u8',
+      headers: headers,
       available: true,
       serverVerified: serverVerified,
       clientVerified: clientVerified,
@@ -542,7 +711,7 @@ void main() {
       expect(
         warmupFallbackReadyForImmediateRecovery(
           fallback,
-          expectedLineId: 'fallback',
+          expected: fallback,
           now: preparedAt,
           minValidity: const Duration(seconds: 30),
         ),
@@ -551,7 +720,19 @@ void main() {
       expect(
         warmupFallbackReadyForImmediateRecovery(
           fallback,
-          expectedLineId: 'another-line',
+          expected: line(
+            id: 'fallback',
+            expiresAt: null,
+            headers: const {'X-Variant': 'different'},
+          ),
+          now: preparedAt,
+        ),
+        isFalse,
+      );
+      expect(
+        warmupFallbackReadyForImmediateRecovery(
+          fallback,
+          expected: line(id: 'another-line', expiresAt: null),
           now: preparedAt,
         ),
         isFalse,
@@ -562,7 +743,7 @@ void main() {
       expect(
         warmupFallbackReadyForImmediateRecovery(
           line(id: 'expired', expiresAt: preparedAt),
-          expectedLineId: 'expired',
+          expected: line(id: 'expired', expiresAt: null),
           now: preparedAt,
         ),
         isFalse,
@@ -570,7 +751,7 @@ void main() {
       expect(
         warmupFallbackReadyForImmediateRecovery(
           line(id: 'unverified', expiresAt: null, serverVerified: false),
-          expectedLineId: 'unverified',
+          expected: line(id: 'unverified', expiresAt: null),
           now: preparedAt,
         ),
         isFalse,
@@ -578,7 +759,7 @@ void main() {
       expect(
         warmupFallbackReadyForImmediateRecovery(
           null,
-          expectedLineId: 'fallback',
+          expected: line(id: 'fallback', expiresAt: null),
           now: preparedAt,
         ),
         isFalse,

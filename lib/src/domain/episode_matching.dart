@@ -1,9 +1,15 @@
 import 'anime_models.dart';
+import 'subject_content_type.dart';
 
 // Only an episode label (not a URL, resolution or arbitrary substring) can
 // identify an entry in an unordered list. Explicit numbers outrank position.
 final _episodeLabel = RegExp(
-  r'(?:第\s*(\d+)\s*[集话話回期]|(?:^|[^a-z])(?:episode|ep|e)\s*(\d+)(?![\d.])|^(?:备用\s*)?(\d+)(?:\s*[集话話回期])?$)',
+  r'(?:第\s*([0-9零〇一二两兩三四五六七八九十百千]+)\s*[集话話回期]|(?:^|[^a-z])(?:episode|ep|e)\s*(\d+)(?![\d.])|^(?:备用\s*)?(\d+)(?:\s*[集话話回期])?$)',
+  caseSensitive: false,
+);
+final _invalidChapter = RegExp(
+  r'(?:^|第\s*|(?:^|[^a-z])(?:episode|ep|e)\s*)[0-9零〇一二两兩三四五六七八九十百千]+'
+  r'\s*[.．点點~～至到-]\s*(?:第|ep?|s\d+e)?[0-9零〇一二两兩三四五六七八九十百千]',
   caseSensitive: false,
 );
 final _promoLabel = RegExp(
@@ -23,7 +29,37 @@ final _seasonAsciiLabel = RegExp(
   r'(?:^|[^a-z])(?:season\s*0*(\d+)|s0*(\d+)(?=\s*e\s*\d|\b))',
   caseSensitive: false,
 );
-final _seasonChineseLabel = RegExp(r'第\s*([0-9一二三四五六七八九十两兩]+)\s*季');
+const _seasonOrdinal = r'([0-9一二三四五六七八九十两兩]+)';
+final _seasonChineseLabel = RegExp(r'第\s*' + _seasonOrdinal + r'\s*季');
+// 第2期 in a programme's episode list means episode two. Only an anime
+// catalogue title can use this Japanese suffix as a season identifier.
+final _animeTermSuffix = RegExp(
+  r'(?:第\s*' + _seasonOrdinal + r'\s*期|シーズン\s*' + _seasonOrdinal + r')\s*$',
+);
+final _animePart = RegExp(
+  r'(?:第\s*' +
+      _seasonOrdinal +
+      r'\s*(?:部\s*分|クール)|(?:^|[^a-z])((?:part|cour)\s*(\d+)))\s*$',
+  caseSensitive: false,
+);
+
+/// Split broadcasts may restart episode numbers without starting a season.
+({String title, int part})? animeBroadcastPart(String text) {
+  final title = normalizeOrdinalDigits(text.trim());
+  final m = _animePart.firstMatch(title);
+  if (m == null) return null;
+  final n = _parseSeasonOrdinal(m[1] ?? m[3]!);
+  if (n == null) return null;
+  final start = m[2] == null ? m.start : m.end - m[2]!.length;
+  if (start == 0) return null;
+  return (title: title.substring(0, start).trim(), part: n);
+}
+
+final _wideDigit = RegExp('[０-９]');
+String normalizeOrdinalDigits(String text) => text.replaceAllMapped(
+  _wideDigit,
+  (match) => String.fromCharCode(text.codeUnitAt(match.start) - 0xfee0),
+);
 
 bool isMainEpisode(AnimeEpisode episode) =>
     episode.number > 0 &&
@@ -31,63 +67,238 @@ bool isMainEpisode(AnimeEpisode episode) =>
     !_specialLabel.hasMatch(episode.title) &&
     !_collectionLabel.hasMatch(episode.title);
 
+/// Detail and background discovery must agree on the catalogue row to open.
+/// A history gap is actionable by the viewer, never an implicit restart.
+AnimeEpisode? episodeToStart(
+  List<AnimeEpisode> episodes, [
+  LibraryEntry? history,
+]) {
+  if (history != null && history.episode != null) {
+    AnimeEpisode? match;
+    for (final candidate in episodes) {
+      if (!history.matchesEpisode(candidate)) continue;
+      if (match != null) return null;
+      match = candidate;
+    }
+    return match;
+  }
+  AnimeEpisode? first;
+  for (final item in episodes) {
+    if (!isMainEpisode(item)) continue;
+    final season = item.seasonNumber ?? 0;
+    if (first == null ||
+        season < (first.seasonNumber ?? 0) ||
+        (season == (first.seasonNumber ?? 0) &&
+            item.displayNumber < first.displayNumber)) {
+      first = item;
+    }
+  }
+  return first ?? episodes.firstOrNull;
+}
+
+/// One immutable navigation index per player. Null entries denote ambiguity.
+/// Do not reorder the UI list or renumber history and subtitle identities.
+final class EpisodeSequence {
+  EpisodeSequence(List<AnimeEpisode> episodes) {
+    for (final item in episodes) {
+      if (!isMainEpisode(item)) continue;
+      final key = (item.seasonNumber, item.displayNumber);
+      _local[key] = _local.containsKey(key) ? null : item;
+      if (item.seasonNumber != null) {
+        _absolute[item.number] = _absolute.containsKey(item.number)
+            ? null
+            : item;
+      }
+    }
+  }
+
+  final _local = <(int?, int), AnimeEpisode?>{};
+  final _absolute = <int, AnimeEpisode?>{};
+
+  AnimeEpisode? _current, _previous, _next;
+
+  // Playback ticks, controls and warmup repeatedly ask about the same row.
+  // Recompute once per change, even when the next or previous row is absent.
+  void _select(AnimeEpisode current) {
+    if (identical(current, _current)) return;
+    _current = current;
+    _previous = _neighbor(current, -1);
+    _next = _neighbor(current, 1);
+  }
+
+  AnimeEpisode? next(AnimeEpisode current) {
+    _select(current);
+    return _next;
+  }
+
+  AnimeEpisode? previous(AnimeEpisode current) {
+    _select(current);
+    return _previous;
+  }
+
+  AnimeEpisode? _neighbor(AnimeEpisode current, int step) {
+    final season = current.seasonNumber;
+    final n = current.displayNumber;
+    final here = _local[(season, n)];
+    if (here == null ||
+        here.id != current.id ||
+        here.subjectId != current.subjectId ||
+        here.number != current.number) {
+      return null;
+    }
+    final key = (season, n + step);
+    if (_local.containsKey(key)) {
+      final adjacent = _local[key];
+      return adjacent?.subjectId == current.subjectId ? adjacent : null;
+    }
+    // Cross seasons only with a unique absolute successor and a local reset.
+    if (season == null || _absolute[current.number] != here) return null;
+    final other = _absolute[current.number + step];
+    if (other == null ||
+        other.subjectId != current.subjectId ||
+        other.seasonNumber != season + step ||
+        _local[(other.seasonNumber, other.displayNumber)] != other ||
+        (step > 0 ? other : here).seasonEpisodeNumber != 1 ||
+        _local.containsKey((other.seasonNumber, other.displayNumber - step))) {
+      return null;
+    }
+    return other;
+  }
+}
+
+/// A part can publish 1..13 or 13..25 for the same thirteen episodes.
+/// Only scope a local index to a catalogue that named this part.
+typedef BroadcastNumbering = ({int length, bool named});
+
+BroadcastNumbering? broadcastNumbering(AnimeSubject subject, String candidate) {
+  final wanted =
+      animeBroadcastPart(subject.title) ??
+      animeBroadcastPart(subject.originalTitle);
+  if (wanted == null) return null;
+  return (
+    length: subject.totalEpisodes,
+    named: animeBroadcastPart(candidate)?.part == wanted.part,
+  );
+}
+
+int? _broadcastSlot(
+  BroadcastNumbering part,
+  AnimeEpisode episode,
+  Set<int> slots,
+) {
+  final absolute = episode.number;
+  final local = episode.displayNumber;
+  if (!part.named) return absolute;
+  final first = absolute - local + 1;
+  final length = part.length;
+  if (slots.isEmpty || local < 1 || local > length) return null;
+  // A partial list can still disambiguate the two ranges. Every chapter
+  // must fit one system and at least one must rule out the other.
+  final relative = slots.every((n) => n >= 1 && n <= length);
+  final global = slots.every((n) => n >= first && n < first + length);
+  if (relative == global ||
+      (slots.length < length &&
+          slots.contains(local) &&
+          slots.contains(absolute))) {
+    return null;
+  }
+  return relative ? local : absolute;
+}
+
 List<T> matchingEpisodes<T>(
   List<T> items,
   AnimeEpisode episode,
   String Function(T) label, {
   int? Function(String)? ruleNumber,
+  BroadcastNumbering? broadcast,
   bool ordered = true,
   bool movie = false,
 }) {
-  if (items.isEmpty || episode.number < 1) return [];
-  final titles = items.map((item) => label(item).trim()).toList();
+  if (items.isEmpty ||
+      episode.number < 1 ||
+      _promoLabel.hasMatch(episode.title)) {
+    return [];
+  }
+  final titles = items
+      .map((item) => normalizeOrdinalDigits(label(item).trim()))
+      .toList();
   final targetIsSpecial = _specialLabel.hasMatch(episode.title);
   final numbers = [
     for (final title in titles)
-      _numberInEpisodeLabel(title) ??
+      episodeLabelNumber(title) ??
           (targetIsSpecial ? _specialNumberInLabel(title) : null) ??
           ruleNumber?.call(title),
   ];
-  final seasons = [for (final title in titles) seasonNumberInLabel(title)];
-  final targetSeason = (episode.seasonNumber ?? 0) > 0
+  final seasons = [for (final title in titles) _seasonNumber(title)];
+  final explicitSeason = (episode.seasonNumber ?? 0) > 0;
+  final targetSeason = explicitSeason
       ? episode.seasonNumber
+      : seasonNumberInLabel(episode.title);
+  // A label for another chapter cannot resolve a choice between seasons.
+  // A bare absolute slot remains usable, as does an explicit catalog season.
+  final namedSlot = !explicitSeason && targetSeason != null
+      ? episodeLabelNumber(normalizeOrdinalDigits(episode.title))
       : null;
+  final disputed = namedSlot != null && namedSlot != episode.displayNumber;
+  if (targetSeason == null && seasons.whereType<int>().toSet().length > 1) {
+    return [];
+  }
 
   bool seasonConflict(int index) =>
       targetSeason != null &&
       seasons[index] != null &&
-      seasons[index] != targetSeason;
+      (disputed || seasons[index] != targetSeason);
 
   bool excludedKind(String title) {
     if (_promoLabel.hasMatch(title) || _collectionLabel.hasMatch(title)) {
       return true;
     }
-    if (!targetIsSpecial && _specialLabel.hasMatch(title)) {
-      return true;
-    }
-    return false;
+    return _specialLabel.hasMatch(title) != targetIsSpecial;
   }
 
   bool anyExtraOrConflict(int index) =>
       excludedKind(titles[index]) || seasonConflict(index);
 
-  final targets = {
-    episode.number,
-    if ((episode.seasonEpisodeNumber ?? 0) > 0) episode.seasonEpisodeNumber!,
-  };
-  for (final target in targets) {
-    final hits = [
-      for (var i = 0; i < items.length; i++)
-        if (!anyExtraOrConflict(i) && numbers[i] == target) items[i],
-    ];
-    if (hits.isNotEmpty) return hits;
+  // S02E39 is season-local. An unqualified 39 can instead be the
+  // series-wide ordinal of S02E01. Never mix those numbering systems.
+  final split =
+      broadcast != null &&
+      !targetIsSpecial &&
+      episode.number > episode.displayNumber;
+  final exact = <T>[], absolute = <T>[], relative = <T>[];
+  for (var i = 0; i < items.length; i++) {
+    if (anyExtraOrConflict(i)) continue;
+    if (!split && seasons[i] != null && targetSeason != null) {
+      if (numbers[i] == episode.displayNumber) exact.add(items[i]);
+    } else if (numbers[i] == episode.number) {
+      // An unknown season does not turn S02E27 into episode two. A split
+      // broadcast can, however, restart its numbering within one season.
+      if (seasons[i] == null ||
+          split ||
+          episode.number == episode.displayNumber) {
+        absolute.add(items[i]);
+      }
+    } else if (numbers[i] == episode.displayNumber) {
+      relative.add(items[i]);
+    }
   }
+  if (exact.isNotEmpty) return exact;
+  if (split) {
+    final slot = _broadcastSlot(broadcast, episode, {
+      for (final (i, n) in numbers.indexed)
+        if (n != null && n > 0 && !anyExtraOrConflict(i)) n,
+    });
+    if (slot == null) return [];
+    return slot == episode.number ? absolute : relative;
+  }
+  if (absolute.isNotEmpty) return absolute;
+  if (relative.isNotEmpty) return relative;
   if (movie &&
       items.length == 1 &&
       episode.number == 1 &&
       numbers.single == null &&
       !_promoLabel.hasMatch(titles.single) &&
-      (!_specialLabel.hasMatch(titles.single) || targetIsSpecial) &&
+      _specialLabel.hasMatch(titles.single) == targetIsSpecial &&
       !seasonConflict(0)) {
     return [items.single];
   }
@@ -97,17 +308,50 @@ List<T> matchingEpisodes<T>(
   if (!ordered || items.length < 2) return [];
   for (var i = 0; i < items.length; i++) {
     if (anyExtraOrConflict(i)) return [];
-    if (numbers[i] != null && numbers[i] != i + 1) return [];
+    if (numbers[i] != null) return [];
   }
-  for (final target in targets) {
-    if (target <= items.length) return [items[target - 1]];
-  }
-  return [];
+  final hasSeasonLabels = targetSeason != null && seasons.any((s) => s != null);
+  final target = !hasSeasonLabels && episode.number <= items.length
+      ? episode.number
+      : episode.displayNumber;
+  return target <= items.length ? [items[target - 1]] : [];
 }
 
-int? _numberInEpisodeLabel(String title) {
-  final match = _episodeLabel.firstMatch(title);
-  return match == null ? null : int.tryParse(match[1] ?? match[2] ?? match[3]!);
+// Zero is explicit evidence against positional fallback. Unknown text
+// returns null, and only a completely unnumbered list can use position.
+int? episodeLabelNumber(String title) {
+  if (_invalidChapter.hasMatch(title)) return 0;
+  int? slot;
+  for (final match in _episodeLabel.allMatches(title)) {
+    final value = match[1] ?? match[2] ?? match[3]!;
+    final n = _chapterOrdinal(value);
+    if (n == null || slot != null && slot != n) return 0;
+    slot = n;
+  }
+  return slot;
+}
+
+int? _chapterOrdinal(String value) {
+  if (!value.contains('百') && !value.contains('千')) {
+    return _parseSeasonOrdinal(value);
+  }
+  var total = 0;
+  for (final (unit, multiplier) in const [('千', 1000), ('百', 100)]) {
+    final i = value.indexOf(unit);
+    if (i < 0) continue;
+    if (i != 1) return null;
+    final digit = _parseSeasonOrdinal(value[0]);
+    if (digit == null || digit > 9) return null;
+    total += digit * multiplier;
+    value = value.substring(2);
+  }
+  if (value.isEmpty) return total;
+  final zero = value.startsWith('零') || value.startsWith('〇');
+  final tail = _parseSeasonOrdinal(zero ? value.substring(1) : value);
+  if (tail == null || tail >= 100 || zero != (total % 1000 == 0 || tail < 10)) {
+    return null;
+  }
+  return total + tail;
 }
 
 int? _specialNumberInLabel(String title) {
@@ -115,8 +359,50 @@ int? _specialNumberInLabel(String title) {
   return match == null ? null : int.tryParse(match[1] ?? '');
 }
 
+/// A split broadcast, a bare name and contradictory translations cannot
+/// establish a season. The caller decides whether movies are in scope.
+int? catalogSeason(AnimeSubject subject, SubjectContentType type) {
+  if (type == SubjectContentType.movie) return null;
+  int? season(String value) =>
+      seasonNumberInLabel(value, animeTitle: type == SubjectContentType.anime);
+  final title = season(subject.title);
+  final original = season(subject.originalTitle);
+  return title != null && original != null && title != original
+      ? null
+      : title ?? original;
+}
+
+/// A chapter label is usable only when it identifies the same local slot.
+int? chapterSeason(AnimeEpisode episode) {
+  if ((episode.seasonNumber ?? 0) > 0) return episode.seasonNumber;
+  final title = normalizeOrdinalDigits(episode.title);
+  final named = _seasonNumber(title);
+  return named != null && episodeLabelNumber(title) == episode.displayNumber
+      ? named
+      : null;
+}
+
+int? playbackEpisodeSeason(
+  AnimeSubject subject,
+  AnimeEpisode episode, {
+  SubjectContentType? type,
+}) {
+  final category = type ?? subjectContentTypeOf(subject);
+  if (category == SubjectContentType.movie) return null;
+  return chapterSeason(episode) ?? catalogSeason(subject, category);
+}
+
+AnimeEpisode playbackChapterTarget(AnimeSubject subject, AnimeEpisode episode) {
+  if ((episode.seasonNumber ?? 0) > 0) return episode;
+  final season = playbackEpisodeSeason(subject, episode);
+  return season == null ? episode : episode.withSeasonMetadata(season: season);
+}
+
 /// Explicit season labels can occur in a catalogue title or an episode label.
-int? seasonNumberInLabel(String title) {
+int? seasonNumberInLabel(String title, {bool animeTitle = false}) =>
+    _seasonNumber(normalizeOrdinalDigits(title), animeTitle: animeTitle);
+
+int? _seasonNumber(String title, {bool animeTitle = false}) {
   final ascii = _seasonAsciiLabel.firstMatch(title);
   if (ascii != null) {
     final parsed = int.tryParse(ascii[1] ?? ascii[2] ?? '');
@@ -125,6 +411,10 @@ int? seasonNumberInLabel(String title) {
   final chinese = _seasonChineseLabel.firstMatch(title);
   if (chinese != null) {
     return _parseSeasonOrdinal(chinese[1] ?? '');
+  }
+  if (animeTitle) {
+    final term = _animeTermSuffix.firstMatch(title);
+    if (term != null) return _parseSeasonOrdinal(term[1] ?? term[2]!);
   }
   return null;
 }
@@ -146,12 +436,12 @@ int? _parseSeasonOrdinal(String raw) {
     '七': 7,
     '八': 8,
     '九': 9,
-    '十': 10,
   };
-  if (map.containsKey(trimmed)) return map[trimmed];
-  if (trimmed.startsWith('十') && trimmed.length == 2) {
-    final ones = map[trimmed[1]];
-    if (ones != null && ones < 10) return 10 + ones;
-  }
-  return null;
+  if (trimmed.length > 3) return null;
+  final parts = trimmed.split('十');
+  if (parts.length == 1) return map[trimmed];
+  if (parts.length != 2) return null;
+  final tens = parts.first.isEmpty ? 1 : map[parts.first];
+  final ones = parts.last.isEmpty ? 0 : map[parts.last];
+  return tens == null || ones == null ? null : tens * 10 + ones;
 }

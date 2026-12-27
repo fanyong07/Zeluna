@@ -27,6 +27,8 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'support/live_switch_account.dart';
+import 'support/live_video_diagnostics.dart';
+import 'support/review_frame_writer.dart';
 
 part 'support/live_continuity.dart';
 
@@ -35,12 +37,18 @@ part 'support/live_continuity.dart';
 /// ZELUNA_LIVE_CASES accepts title/stable_id/first[/source] separated with
 /// semicolons. Source is server (default), combined, or a one-based managed
 /// subscription number. Only Windows supports multiple cases per run.
+/// 'scenes' checks the opening and four later positions on one route. Inspect
+/// the local frames to verify the actual title. Motion alone cannot prove it.
 /// Set ZELUNA_LIVE_WATCH to 'end' or seconds for uninterrupted Windows
 /// playback instead of taps. This can consume multiple gigabytes.
 /// With 'end', ZELUNA_LIVE_AUTONEXT also verifies the automatic transition
 /// from a full episode into the next 90 seconds without any taps or seeks.
+/// 'tail' with AUTONEXT seeks to 98%, then checks the automatic switch.
+/// It is a transition test and does not count as uninterrupted playback.
 /// ZELUNA_LIVE_RETURN_ONLY runs the reverse and rapid sequence from first+2.
 /// ZELUNA_LIVE_RAPID_ONLY runs two rapid pairs on a short budget.
+/// ZELUNA_LIVE_BURST with RAPID_ONLY drives 20 real Windows taps and checks
+/// the requested episode at every decode, including late callbacks.
 /// ZELUNA_LIVE_CHANGE_ROUTE adds a manual desktop route change and resume.
 /// ZELUNA_LIVE_REPORT_AD tests local feedback on a public Windows source.
 /// ZELUNA_LIVE_SELECT_AD first opens a flagged alternate if needed.
@@ -92,14 +100,29 @@ void _registerCase(
   final movie = catalogId.startsWith('tmdb:movie:');
   const returnOnly = bool.fromEnvironment('ZELUNA_LIVE_RETURN_ONLY');
   const rapidOnly = bool.fromEnvironment('ZELUNA_LIVE_RAPID_ONLY');
+  const burst = bool.fromEnvironment('ZELUNA_LIVE_BURST');
   const watch = String.fromEnvironment('ZELUNA_LIVE_WATCH');
   const autoNext = bool.fromEnvironment('ZELUNA_LIVE_AUTONEXT');
-  if (autoNext && (watch != 'end' || movie || !Platform.isWindows)) {
+  const tail = watch == 'tail';
+  const scenes = watch == 'scenes';
+  if (scenes &&
+      (!const bool.fromEnvironment('ZELUNA_LIVE_FRAMES') ||
+          (Platform.environment['ZELUNA_QA_FRAME_DIR'] ?? '').isEmpty ||
+          rapidOnly ||
+          returnOnly ||
+          const bool.fromEnvironment('ZELUNA_LIVE_ROUTE_ONLY') ||
+          const bool.fromEnvironment('ZELUNA_LIVE_REPORT_AD'))) {
+    throw ArgumentError('Use scene verification with a local frame directory');
+  }
+  if (tail && !autoNext) throw ArgumentError('Use tail with automatic next');
+  if (autoNext && ((!tail && watch != 'end') || movie || !Platform.isWindows)) {
     throw ArgumentError('Automatic transition requires a full Windows episode');
   }
   if (watch.isNotEmpty &&
       (!Platform.isWindows ||
-          (watch != 'end' &&
+          (!tail &&
+              !scenes &&
+              watch != 'end' &&
               ((int.tryParse(watch) ?? 0) < 60 || int.parse(watch) > 10800)))) {
     throw ArgumentError('Long playback requires Windows and a valid duration');
   }
@@ -111,6 +134,17 @@ void _registerCase(
   final manualOnly =
       Platform.isWindows &&
       const bool.fromEnvironment('ZELUNA_LIVE_MANUAL_ONLY');
+  if (burst &&
+      (!Platform.isWindows ||
+          !rapidOnly ||
+          movie ||
+          returnOnly ||
+          routeOnly ||
+          reportAd ||
+          manualOnly ||
+          watch.isNotEmpty)) {
+    throw ArgumentError('Use burst with rapid-only Windows episodes');
+  }
   if (manualOnly &&
       (routeOnly || reportAd || returnOnly || rapidOnly || watch.isNotEmpty)) {
     throw ArgumentError('Use the manual-only check on its own');
@@ -149,7 +183,7 @@ void _registerCase(
           original(message, wrapWidth: wrapWidth);
         }
       };
-      final account = run.account;
+      final account = run.account..observe = run.report;
       final container = ProviderContainer(
         overrides: [animeControllerProvider.overrideWith(() => account)],
       );
@@ -178,6 +212,7 @@ void _registerCase(
         run.episodes = detail.episodes;
         run.report({
           'catalog_episodes': detail.episodes.length,
+          'catalog_year': int.tryParse(detail.subject.year, radix: 10),
           'source': source,
           'supplied': account.supplied,
           'enabled': account.ruleState.enabledIds.length,
@@ -207,6 +242,29 @@ void _registerCase(
         // switches and cached previous results without forcing a particular route.
         if (manualOnly) {
           await run.verifyManualChoice(first);
+        } else if (tail) {
+          await run.fromTail(first);
+        } else if (scenes) {
+          await run.prove(first, seconds: 12);
+          const editionMs = int.fromEnvironment('ZELUNA_LIVE_MATCH_MS');
+          if (editionMs > 0) {
+            bool matches() =>
+                (run.player.state.duration.inMilliseconds - editionMs).abs() <=
+                2;
+            if (const bool.fromEnvironment('ZELUNA_QA_WRONG_WORK')) {
+              expect(matches(), isFalse);
+            }
+            if (!matches()) await run.changeRoute(editionMs: editionMs);
+            expect(matches(), isTrue);
+            run.report({'matched_edition_ms': editionMs});
+          }
+          final originalOpen = run.serial();
+          final length = run.player.state.duration.inMinutes;
+          for (final percent in [if (length >= 75) 2 else 9, 17, 46, 79]) {
+            await run.seekFromBar(first, percent);
+            expect(run.serial(), originalOpen);
+          }
+          run.report({'scene_samples': 5, 'same_open': true});
         } else if (run.longPlayback) {
           if (autoNext) run.episode(first + 1);
           await run.watchThrough(first, seconds: int.tryParse(watch));
@@ -239,7 +297,9 @@ void _registerCase(
             await run.hop(first + 2);
           }
         }
-        if (!run.longPlayback &&
+        if (burst) {
+          await run.rapidBurst(first);
+        } else if (!run.longPlayback &&
             !routeOnly &&
             !reportAd &&
             !movie &&
@@ -252,7 +312,7 @@ void _registerCase(
           }
           await run.hop(first + 2, rapid: true);
         }
-        if (!run.longPlayback && Platform.isWindows) {
+        if (!run.longPlayback || scenes) {
           // Finish all requested taps before assessing continuity. An
           // eventual picture after a failed open isn't a smooth transition.
           run.stage = 'continuity';
@@ -261,15 +321,26 @@ void _registerCase(
             [0, 0, 0, 0],
           );
         }
+        expect(account.unexpectedMirrors, 0);
+        run.stage = 'evidence';
+        await run._frames.finish();
         run.stage = 'finish';
         expect(tester.takeException() == null, isTrue);
         success = true;
       } catch (error, stack) {
         // Third party exceptions may contain media URLs or signed query strings.
         final location = RegExp(
-          r'(production_episode_switching_test|live_continuity)\.dart:(\d+)',
+          r'(production_episode_switching_test|live_continuity|live_switch_account|review_frame_writer|zeluna_backend_catalog_repository)\.dart:(\d+)',
         ).firstMatch(stack.toString());
         run.report({
+          'bootstrap': account.loadStage,
+          'error_kind': error is FormatException
+              ? 'format'
+              : error is StateError
+              ? 'state'
+              : error is TimeoutException
+              ? 'timeout'
+              : 'other',
           'failure_file': location?.group(1),
           'failure_line': int.tryParse(location?.group(2) ?? ''),
           'timeout': error is TimeoutException,
@@ -291,6 +362,13 @@ void _registerCase(
             await Hive.close();
             if (await temporary.exists()) {
               await temporary.delete(recursive: true);
+            }
+          }
+          if (!success) {
+            try {
+              await run._frames.finish();
+            } catch (_) {
+              run.report({'frame_write_failed': true});
             }
           }
           await run.finish(success);
@@ -375,7 +453,33 @@ class _LiveRun {
     final diagnostics = video.frameDiagnostics;
     return {
       'host_slot': _hosts.toList().indexOf(uri.host) + 1,
+      'ad_kind': LocalRouteRanker.instance.adRisk(line).name,
+      if (!path.contains('/api/v3/playlist/') &&
+          uri.isScheme('https') &&
+          !uri.host.contains(':') &&
+          RegExp('[a-zA-Z]').hasMatch(uri.host))
+        'host_hash': sha256
+            .convert(utf8.encode(uri.host.toLowerCase()))
+            .toString()
+            .substring(0, 16),
       'managed_rule': account.ruleState.enabledIds.contains(line.providerId),
+      if (line.animeMirror &&
+          RegExp(
+            r'^源[A-Za-z](?:-\d{1,3})?$',
+          ).hasMatch(playbackLineProviderLabel(line)))
+        'route_label': playbackLineProviderLabel(line),
+      'domestic_cdn': LocalRouteRanker.domesticCdnFamily(line),
+      'network_tier': LocalRouteRanker.instance.networkPriorityTierOf(line),
+      'source_verified': line.serverVerified,
+      'client_verified': line.clientVerified,
+      'bitrate': line.bitrate,
+      if (line.vodSeconds?.isFinite == true)
+        'observed_length_ms': (line.vodSeconds! * 1000).round(),
+      if (line.catalogRuntime.isNotEmpty)
+        'expected_length_s': longCatalogRuntimeSeconds(line.catalogRuntime),
+      'mp4_index_at_end':
+          line.startupProfile == PlaybackStartupProfile.mp4TailMoov,
+      'signed_query': uri.hasQuery,
       'hls':
           path.endsWith('.m3u8') ||
           path.contains('/api/v3/playlist/') ||
@@ -396,6 +500,7 @@ class _LiveRun {
         'verified_breaks',
         'reused_manifests',
         'reused_mp4_index',
+        'opening_bytes',
         'manifest_reconnects',
         'repeated_root_served',
         'delayed_audio_start',
@@ -484,6 +589,7 @@ class _LiveRun {
       'auto_switches': autoSwitches,
       'runtime_failures': failures,
       'sampled_stalls': sampledStalls,
+      'unexpected_mirrors': account.unexpectedMirrors,
       'native_errors': errors,
     });
   }
@@ -491,8 +597,60 @@ class _LiveRun {
   NativeVideoController controller(int Function() readSerial) {
     serial = readSerial;
     video = NativeVideoController(readOpenSerial: readSerial);
+    final owner = video;
+    var signals = 0;
+
+    Future<void> readMode(int id, int attempt, int episode) async {
+      final native = owner.player.platform;
+      if (native is! NativePlayer) {
+        return;
+      }
+      var mode = 'unknown';
+      try {
+        mode = liveAcceleration(
+          await native
+              .getProperty('hwdec-current')
+              .timeout(const Duration(milliseconds: 150)),
+        );
+      } catch (_) {
+        // The decoder can already be gone at END_FILE.
+      }
+      if (owner.isDisposed ||
+          !identical(video, owner) ||
+          readSerial() != attempt ||
+          requested != episode) {
+        return;
+      }
+      report({'video_signal': id, 'serial': attempt, 'acceleration': mode});
+    }
+
     video.track(
       player.stream.log.listen((entry) {
+        if (Platform.isWindows &&
+            signals < 6 &&
+            identical(video, owner) &&
+            !owner.isDisposed) {
+          final issue = liveVideoIssue(entry.prefix, entry.level, entry.text);
+          if (issue != null) {
+            final id = ++signals;
+            final attempt = readSerial();
+            final state = owner.player.state;
+            report({
+              'video_signal': id,
+              'video_issue': issue,
+              'fatal': entry.level == 'fatal',
+              'serial': attempt,
+              'decoded': owner.hasDecodedFrame,
+              'width': state.videoParams.w,
+              'height': state.videoParams.h,
+              'position_ms': state.position.inMilliseconds,
+              'buffer_ms': state.buffer.inMilliseconds,
+              'buffering': state.buffering,
+              'playing': state.playing,
+            });
+            unawaited(readMode(id, attempt, requested));
+          }
+        }
         if (entry.level != 'error' || nativeLogs++ >= 20) return;
         const allowed = {'file', 'ffmpeg', 'vd', 'ad', 'cplayer', 'stream'};
         report({
@@ -580,10 +738,126 @@ class _LiveRun {
     return 'other';
   }
 
+  // Optional Android QA only. Reuse foreground test ticks, never start a timer,
+  // probe the texture, inspect a URL, or use this data for switching decisions.
+  static const _traceOpen = bool.fromEnvironment('ZELUNA_QA_ANDROID_OPEN');
+  Future<void> Function()? _sampleOpen;
+
+  void _armOpenTrace(bool arm) {
+    _sampleOpen = null;
+    if (!arm || account.source != 'server') return;
+    final owner = video;
+    final native = owner.player.platform;
+    if (native is! NativePlayer) return;
+    final attempt = serial();
+    final number = requested;
+    final open = opens;
+    final dispatch = now;
+    var busy = false;
+    var lastSlot = 0;
+    (int, int)? previous;
+    late final Future<void> Function() sample;
+    bool current() =>
+        identical(_sampleOpen, sample) &&
+        !owner.isDisposed &&
+        identical(video, owner) &&
+        serial() == attempt &&
+        opens == open &&
+        requested == number &&
+        firstFrame == null &&
+        owner.awaitingFirstFrame &&
+        binding.lifecycleState == AppLifecycleState.resumed &&
+        owner.events
+            .readStartupSnapshot(
+              currentOpenSerial: attempt,
+              playerState: owner.player.state,
+              hasAlternative: false,
+            )
+            .matchesCurrentOpen;
+
+    sample = () async {
+      final age = now - dispatch;
+      final slot = age < 1200 ? 0 : (age < 2700 ? 1 : 2);
+      if (busy || slot <= lastSlot || age > 3200 || !current()) return;
+      lastSlot = slot;
+      busy = true;
+      Object? cache;
+      try {
+        cache = jsonDecode(
+          await native
+              .getProperty('demuxer-cache-state')
+              .timeout(const Duration(milliseconds: 240)),
+        );
+      } catch (_) {
+        // An unavailable packet queue is unknown, never evidence of a stall.
+      } finally {
+        busy = false;
+      }
+      if (!current()) return;
+      final queue = switch (cache) {
+        {'total-bytes': int total && >= 0, 'fw-bytes': int ahead && >= 0} => (
+          total,
+          ahead,
+        ),
+        _ => null,
+      };
+      final before = previous;
+      previous = queue;
+      final state = owner.player.state;
+      final percent = state.bufferingPercentage;
+      final surface = owner.surfaceController;
+      final frame = surface is NativeAndroidSurfaceController
+          ? surface.lastFrame
+          : null;
+      report({
+        'open_cache_sample': slot,
+        'serial': attempt,
+        'open_index': open,
+        'open_age_ms': age,
+        'sample_ms': now - dispatch - age,
+        'queue_known': queue != null,
+        if (queue != null) ...{
+          'cache_nonempty': queue.$1 > 0,
+          'queue_nonempty': queue.$2 > 0,
+          if (before != null) ...{
+            'cache_grew': queue.$1 > before.$1,
+            'queue_grew': queue.$2 > before.$2,
+          },
+        },
+        if (percent.isFinite && percent >= 0 && percent <= 100)
+          'buffer_percent': percent.round(),
+        'buffer_ms': state.buffer.inMilliseconds,
+        'frame_probe_count': owner.frameDiagnostics['frame_probe_count'],
+        if (frame != null && frame.openSerial == attempt)
+          'sampled_image': frame.hasImage,
+      });
+    };
+    _sampleOpen = sample;
+  }
+
   void trace(String json) {
     final data = jsonDecode(json) as Map;
     final event = data['event'];
     if (!_events.contains(event)) return;
+    if (_traceOpen &&
+        Platform.isAndroid &&
+        const {
+          'play_requested',
+          'line_open_requested',
+          'player_open_dispatched',
+          'native_startup_timeout',
+          'auto_switch_started',
+          'runtime_failure',
+          'line_open_failed',
+          'first_frame',
+          'playback_failed',
+        }.contains(event)) {
+      _armOpenTrace(
+        event == 'player_open_dispatched' &&
+            data['player'] == 'native' &&
+            data['server_verified'] == true,
+      );
+    }
     if (event == 'play_requested') {
       requested = data['episode_number'] as int;
       started = now;
@@ -602,6 +876,9 @@ class _LiveRun {
       'event': event,
       'elapsed': now - started,
       if (provider != null) 'route': _providers.toList().indexOf(provider) + 1,
+      if (provider is String &&
+          RegExp(r'^源[A-Za-z](?:-\d{1,3})?$').hasMatch(provider))
+        'route_label': provider,
       if (event == 'media_request_failed') ...{
         if (const {
           'http',
@@ -666,6 +943,7 @@ class _LiveRun {
         stage = 'traffic_limit';
         throw StateError(stage);
       }
+      if (_traceOpen) unawaited(_sampleOpen?.call());
     }
     await tester.pump(Duration(milliseconds: ms));
   }
@@ -720,23 +998,77 @@ class _LiveRun {
     await tester.tapAt(
       Offset(area.left + area.width * percent / 100, area.center.dy),
     );
-    await until(
-      'seek_from_bar',
-      () =>
-          current(target) &&
-          !player.state.buffering &&
-          player.state.playing &&
-          (player.state.position.inMilliseconds - destination).abs() < 2500,
-      seconds: 35,
-    );
+    // mpv can echo the requested offset before the first frame of the
+    // new segment and then move tens of seconds past it. Require the
+    // clock to stay near the target through real, uninterrupted progress.
+    int? near;
+    var maximum = 0;
+    await until('seek_from_bar', () {
+      final position = player.state.position.inMilliseconds;
+      final error = (position - destination).abs();
+      if (serial() != before) throw StateError('seek_reopened');
+      if (!current(target) ||
+          player.state.buffering ||
+          !player.state.playing ||
+          video.resumeSeek.isPending ||
+          error >= 2500) {
+        near = null;
+        return false;
+      }
+      near ??= position;
+      if (error > maximum) maximum = error;
+      return position - near! >= 300;
+    }, seconds: 35);
     report({
       'seek_percent': percent,
       'seek_ms': now - start,
+      'landing_error_ms': near! - destination,
+      'settled_max_error_ms': maximum,
       'destination_ms': destination,
       'position_ms': player.state.position.inMilliseconds,
     });
-    await sampleDecoded(target, seconds: 7, resumed: true);
+    await sampleDecoded(
+      target,
+      seconds: 7,
+      resumed: true,
+      seekTarget: destination,
+    );
     expect(serial(), before);
+  }
+
+  Future<void> rapidBurst(int first) async {
+    stage = 'burst';
+    final priorSerial = serial();
+    final begin = now;
+    final orders = <int>[
+      for (var i = 0; i < 4; i++) ...[-1, -1, 1, 1],
+      -1,
+      1,
+      -1,
+      -1,
+    ];
+    var expected = first + 2;
+    var stale = 0;
+    account.observeDecoded = (id) {
+      if (episode(requested).id != id) stale++;
+    };
+    try {
+      for (final delta in orders) {
+        expected += delta;
+        await tap(delta > 0 ? '下一集' : '上一集', delay: 120);
+        switches++;
+        expect(requested, expected);
+      }
+      expect(expected, first);
+      expect(serial() - priorSerial, greaterThanOrEqualTo(orders.length));
+      report({'burst_taps': orders.length, 'burst_ms': now - begin});
+      await prove(first, seconds: 12);
+      report({'stale_decodes': stale});
+      expect(stale, 0);
+      expect(account.conflictingMedia, isFalse);
+    } finally {
+      account.observeDecoded = null;
+    }
   }
 
   Future<void> hop(int target, {bool rapid = false, int? seconds}) async {
@@ -774,6 +1106,34 @@ class _LiveRun {
         );
   }
 
+  // Opt-in, isolated Windows QA. Reuse the already-read native BGRA
+  // buffer so that sampling needs no additional decoder lock or seeking.
+  final _frames = ReviewFrameWriter();
+  int _frameIndex = 0;
+  void _saveTestPicture(Uint8List bytes, int width, int height, int stride) {
+    final directory = Platform.environment['ZELUNA_QA_FRAME_DIR'];
+    if (directory == null || directory.isEmpty || !Platform.isWindows) return;
+    if (_frameIndex == 0) {
+      report({
+        'capture_width': width,
+        'capture_height': height,
+        'capture_stride': stride,
+        'capture_bytes': bytes.length,
+        'track_width': player.state.videoParams.w,
+        'track_height': player.state.videoParams.h,
+      });
+    }
+    final at = player.state.position.inMilliseconds;
+    final id = ++_frameIndex;
+    _frames.add(
+      '$directory/c${caseNumber}_e${requested}_${id}_${at}ms.png',
+      bytes,
+      width,
+      height,
+      stride,
+    );
+  }
+
   Future<Object> picture() async {
     final surface = video.surfaceController;
     if (surface is NativeAndroidSurfaceController) {
@@ -787,18 +1147,25 @@ class _LiveRun {
     }
     // Read native pixels without spending seconds encoding HD JPEGs while
     // holding media-kit's command lock. Retain only a sparse in-memory digest.
-    final frame = await player
-        .screenshot(format: null)
+    final frame = await (player.platform as NativePlayer)
+        .screenshotWithLayout()
         .timeout(const Duration(seconds: 4));
-    if (frame == null || frame.length < 128) throw StateError('no_image');
+    if (frame == null || frame.bytes.length < 128) throw StateError('no_image');
+    if (const bool.fromEnvironment('ZELUNA_LIVE_FRAMES')) {
+      _saveTestPicture(frame.bytes, frame.width, frame.height, frame.stride);
+    }
+    // Padding bytes do not describe the picture and can vary on a frozen frame.
     return sha256.convert([
-      for (var i = 0; i < frame.length; i += 127) frame[i],
+      for (var y = 0; y < frame.height; ++y)
+        for (var x = 0; x < frame.width * 4; x += 4 * 71)
+          for (var channel = 0; channel < 3; channel++)
+            frame.bytes[y * frame.stride + x + channel],
     ]);
   }
 
   void checkEpisodeLength(int target) {
     final actual = player.state.duration.inMilliseconds / 1000;
-    if (incompleteCatalogEpisode(episode(target).duration, actual)) {
+    if (incompleteCatalogEpisode(episode(target).catalogRuntime, actual)) {
       stage = 'episode_length';
       report({'duration_mismatch': true, 'duration_s': actual.round()});
       throw StateError('incomplete_episode');
@@ -824,6 +1191,7 @@ class _LiveRun {
     int target, {
     required int seconds,
     bool resumed = false,
+    int? seekTarget,
   }) async {
     opened = serial();
     frameCount = account.decodedEpisodes.length;
@@ -842,14 +1210,27 @@ class _LiveRun {
     await tick(260);
     final start = now;
     final from = player.state.position.inMilliseconds;
+    if (seekTarget != null) {
+      expect((from - seekTarget).abs(), lessThan(2500));
+    }
     stage = 'sustained';
     while (now - start < seconds * 1000) {
       await tick(180);
       if (serial() != opened || !current(target)) throw StateError('ownership');
     }
+    var last = await picture();
+    // Opening slates and fades can last longer than a 3 s rapid-switch
+    // sample. Keep checking ownership and motion for a full 12 s in that
+    // case. A running clock alone must never count as a moving picture.
+    final heldOpening = last == initial;
+    if (heldOpening) report({'static_sample_ms': now - start});
+    while (last == initial && now - start < 12000) {
+      await tick(750);
+      if (serial() != opened || !current(target)) throw StateError('ownership');
+      last = await picture();
+    }
     final progress = player.state.position.inMilliseconds - from;
     final sampleMs = now - start;
-    final last = await picture();
     final changed = last != initial;
     sampling = false;
     sampledStalls += stalls;
@@ -859,6 +1240,10 @@ class _LiveRun {
       if (!resumed) 'first_ms': firstFrame,
       'progress_ms': progress,
       'sample_ms': sampleMs,
+      'started_at_ms': from,
+      'saved_s': account.library.snapshot.history.firstOrNull
+          ?.checkpointFor(episode(target))
+          ?.position,
       'buffer_ahead_ms':
           (player.state.buffer - player.state.position).inMilliseconds,
       'picture_changed': changed,
@@ -879,7 +1264,11 @@ class _LiveRun {
           !player.state.buffering,
       isTrue,
     );
+    if (seekTarget != null) {
+      expect((progress - sampleMs).abs(), lessThan(1500));
+    }
     expect(progress, greaterThanOrEqualTo(seconds * 800));
+    if (heldOpening) expect(progress, greaterThanOrEqualTo(sampleMs * 0.8));
     expect(changed, isTrue);
     expect(tester.takeException() == null, isTrue);
   }
@@ -999,6 +1388,7 @@ class _LiveRun {
   }
 
   Future<void> changeRoute({
+    int? editionMs,
     bool preferMp4 = false,
     bool requireAd = false,
   }) async {
@@ -1018,6 +1408,8 @@ class _LiveRun {
           widget.onTap != null &&
           widget.line.episodeId == initial.episodeId &&
           widget.line.url != initial.url &&
+          (editionMs == null ||
+              ((widget.line.vodSeconds ?? 0) * 1000 - editionMs).abs() <= 2) &&
           (!requireAd || LocalRouteRanker.instance.hasAdRisk(widget.line)) &&
           widget.line.clientResolver == null &&
           widget.line.diagnosticStatus !=
@@ -1027,44 +1419,106 @@ class _LiveRun {
     stage = 'available_alternative';
     final end = now + 20000;
     var scrolled = 0;
-    while (alternatives.evaluate().isEmpty && now < end) {
-      final rows = tester.widgetList<PlaybackLineTile>(tiles).toList();
-      if (scrolled % 5 == 0) {
-        report({
-          'rows': rows.length,
-          'clickable': rows.where((row) => row.onTap != null).length,
-          'verified': rows.where((row) => row.line.clientVerified).length,
-          'same_episode': rows
-              .where((row) => row.line.episodeId == initial.episodeId)
-              .length,
-        });
+    double drag = -245;
+    Future<PlaybackLineTile> visibleChoice() async {
+      while (now < end) {
+        final choices = tester
+            .widgetList<PlaybackLineTile>(alternatives)
+            .toList();
+        if (choices.isNotEmpty) {
+          final lowerRisk = choices
+              .where(
+                (row) => !LocalRouteRanker.instance.avoidForAutoplay(row.line),
+              )
+              .toList();
+          final pool = lowerRisk.isNotEmpty ? lowerRisk : choices;
+          final mp4 = pool
+              .where((row) => row.line.format.toLowerCase() == 'mp4')
+              .firstOrNull;
+          final choice =
+              (preferMp4 ? mp4 : null) ??
+              pool.where((row) => row.line.clientVerified).firstOrNull ??
+              pool.first;
+          final key = ValueKey('route-tap-${choice.line.id}');
+          final route = find.byKey(key);
+          if (route.evaluate().length == 1) {
+            await tester.ensureVisible(route);
+            await tick(200);
+            // A probe can replace/reorder a row while it is scrolling.
+            // Reacquire the eligible tile before tapping, within the same budget.
+            final fresh = tester
+                .widgetList<PlaybackLineTile>(alternatives)
+                .where(
+                  (row) =>
+                      row.line.id == choice.line.id &&
+                      row.line.url == choice.line.url,
+                )
+                .firstOrNull;
+            if (fresh != null && route.hitTestable().evaluate().length == 1) {
+              return fresh;
+            }
+          }
+        }
+        final rows = tester.widgetList<PlaybackLineTile>(tiles).toList();
+        if (scrolled % 5 == 0) {
+          report({
+            'rows': rows.length,
+            'clickable': rows.where((row) => row.onTap != null).length,
+            'verified': rows.where((row) => row.line.clientVerified).length,
+            'same_episode': rows
+                .where((row) => row.line.episodeId == initial.episodeId)
+                .length,
+          });
+        }
+        if (rows.isNotEmpty) {
+          final position = Scrollable.of(tester.element(tiles.first)).position;
+          if (position.extentAfter < 1) {
+            drag = 245;
+          } else if (position.extentBefore < 1) {
+            drag = -245;
+          }
+          final list = find.ancestor(
+            of: tiles.first,
+            matching: find.byType(ListView),
+          );
+          await tester.drag(list.first, Offset(0, drag));
+        }
+        await tick(360);
+        scrolled++;
       }
-      if (rows.isNotEmpty) {
-        final list = find.ancestor(
-          of: tiles.first,
-          matching: find.byType(ListView),
-        );
-        await tester.drag(list.first, const Offset(0, -245));
-      }
-      await tick(360);
-      scrolled++;
+      throw StateError('no_visible_alternative');
     }
-    final choices = tester.widgetList<PlaybackLineTile>(alternatives).toList();
-    expect(choices.isNotEmpty, isTrue);
-    final lowerRisk = choices
-        .where((row) => !LocalRouteRanker.instance.avoidForAutoplay(row.line))
-        .toList();
-    final pool = lowerRisk.isNotEmpty ? lowerRisk : choices;
-    final mp4 = pool
-        .where((row) => row.line.format.toLowerCase() == 'mp4')
-        .firstOrNull;
-    final selected =
-        (preferMp4 ? mp4 : null) ??
-        pool.where((row) => row.line.clientVerified).firstOrNull ??
-        pool.first;
+
+    final selected = await visibleChoice();
+    final visibleAlternatives = alternatives.evaluate().length;
+    final checkMismatch =
+        editionMs != null && const bool.fromEnvironment('ZELUNA_QA_WRONG_WORK');
+    if (checkMismatch) {
+      final page = tester.widget<PlayerPage>(find.byType(PlayerPage));
+      expect(
+        selected.line.reviewedHls?.conflictsWith(
+          page.request.subject.identityKey,
+        ),
+        isTrue,
+      );
+    }
+    bool choseTarget() {
+      if (!checkMismatch) return account.lastSuccessful?.id == selected.line.id;
+      // A verified misfiling must never replace the last successful provider.
+      // Check the actual selection and media clock separately from memory.
+      return account.lastSuccessful?.id == initial.id &&
+          (player.state.duration.inMilliseconds - editionMs).abs() <= 2 &&
+          tester
+              .widgetList<PlaybackLineTile>(tiles)
+              .any(
+                (row) =>
+                    row.selected &&
+                    row.line.id == selected.line.id &&
+                    row.line.url == selected.line.url,
+              );
+    }
+
     final route = find.byKey(ValueKey('route-tap-${selected.line.id}'));
-    await tester.ensureVisible(route);
-    await tick(200);
     expect(tester.widget<InkWell>(route).onTap, isNotNull);
     expect(route.hitTestable(), findsOneWidget);
     final currentTile = tester.widget<PlaybackLineTile>(
@@ -1109,8 +1563,7 @@ class _LiveRun {
       }
       return serial() > oldSerial &&
           current(target) &&
-          (account.lastSuccessful?.id == selected.line.id ||
-              autoSwitches > previousSwitches) &&
+          (choseTarget() || autoSwitches > previousSwitches) &&
           player.state.playing &&
           !player.state.buffering &&
           player.state.position.inMilliseconds >= prior + 300;
@@ -1128,15 +1581,17 @@ class _LiveRun {
     final progress = player.state.position.inMilliseconds - resumed;
     report({
       'manual_resume_ms': took,
-      'manual_target': account.lastSuccessful?.id == selected.line.id,
+      'manual_target': choseTarget(),
+      if (checkMismatch)
+        'retained_previous': account.lastSuccessful?.id == initial.id,
       'resume_delta_ms': resumed - prior,
-      'visible_alternatives': choices.length,
+      'visible_alternatives': visibleAlternatives,
       'picture_changed': before != after,
       'progress_ms': progress,
       'serial': serial(),
     });
     expect((resumed - prior).abs(), lessThan(3500));
-    expect(account.lastSuccessful?.id == selected.line.id, isTrue);
+    expect(choseTarget(), isTrue);
     expect(active, serial());
     expect(autoSwitches, previousSwitches);
     expect(before != after && progress >= 2300 && current(target), isTrue);

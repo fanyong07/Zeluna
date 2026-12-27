@@ -48,18 +48,45 @@ void _expectInternalMetadataProvidersHidden() {
 }
 
 void main() {
-  testWidgets('windowed calendar can scroll with a mouse drag', (tester) async {
-    tester.view.physicalSize = const Size(480, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+  testWidgets('calendar reveals the selected day at enlarged text scale', (
+    tester,
+  ) async {
+    _setCatalogViewport(tester, const Size(430, 860));
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
           animeControllerProvider.overrideWith(_FakeAnimeController.new),
         ],
-        child: const MaterialApp(home: SchedulePage()),
+        child: MaterialApp(
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: const TextScaler.linear(1.5)),
+            child: child!,
+          ),
+          home: const SchedulePage(),
+        ),
       ),
+    );
+    await tester.pumpAndSettle();
+    final tabs = tester.widget<TabBarView>(find.byType(TabBarView)).controller!;
+    tabs.index = 6;
+    await tester.pumpAndSettle();
+    final strip = find.byWidgetPredicate(
+      (w) => w is ListView && w.scrollDirection == Axis.horizontal,
+    );
+    final day = find.byKey(const ValueKey('schedule-day-6'));
+    expect(
+      tester.getRect(day).right,
+      lessThanOrEqualTo(tester.getRect(strip).right + 0.5),
+    );
+    expect(day.hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('windowed calendar can scroll with a mouse drag', (tester) async {
+    _setCatalogViewport(tester, const Size(480, 800));
+    await tester.pumpWidget(
+      _catalogFixture(const MaterialApp(home: SchedulePage())),
     );
     await tester.pumpAndSettle();
     final strip = find.byWidgetPredicate(
@@ -92,17 +119,9 @@ void main() {
   testWidgets(
     'calendar wheel and arrows expose hidden weekend on narrow windows',
     (tester) async {
-      tester.view.physicalSize = const Size(480, 800);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      _setCatalogViewport(tester, const Size(480, 800));
       await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            animeControllerProvider.overrideWith(_FakeAnimeController.new),
-          ],
-          child: const MaterialApp(home: SchedulePage()),
-        ),
+        _catalogFixture(const MaterialApp(home: SchedulePage())),
       );
       await tester.pumpAndSettle();
       final strip = find.byWidgetPredicate(
@@ -289,6 +308,267 @@ void main() {
     },
   );
 
+  testWidgets('catalogue pagination stops a cycle longer than one page', (
+    tester,
+  ) async {
+    _QueryTrackingController.requests.clear();
+    _QueryTrackingController.loader = (_, cursor) async {
+      final call = _QueryTrackingController.requests.length;
+      return CatalogPageResult(
+        subjects: [_querySubject(5000 + call, '作品 $call')],
+        nextCursor: call > 3
+            ? null
+            : cursor == 'A'
+            ? 'B'
+            : 'A',
+      );
+    };
+    addTearDown(() => _QueryTrackingController.loader = null);
+    await _mountQueryHub(tester);
+    await tester.tap(find.widgetWithText(FilterChip, '科幻'));
+    await tester.pumpAndSettle();
+    expect(_QueryTrackingController.requests.map((r) => r.$2), [
+      null,
+      'A',
+      'B',
+    ]);
+    expect(_catalogGridCount(tester), 3);
+  });
+
+  testWidgets('catalogue downranking preserves an in-flight page', (
+    tester,
+  ) async {
+    final pending = Completer<CatalogPageResult>();
+    _QueryTrackingController.requests.clear();
+    _QueryTrackingController.loader = (_, cursor) async {
+      if (cursor != null) return pending.future;
+      return CatalogPageResult(
+        subjects: [_querySubject(5000, '第一部'), _querySubject(5001, '第二部')],
+        nextCursor: 'page-2',
+      );
+    };
+    addTearDown(() => _QueryTrackingController.loader = null);
+    await _mountQueryHub(tester);
+    await tester.tap(find.widgetWithText(FilterChip, '科幻'));
+    for (var i = 0; i < 5; i++) {
+      await tester.pump();
+    }
+    expect(_QueryTrackingController.requests.last.$2, 'page-2');
+    await tester.tap(
+      find.byKey(const ValueKey('recommendation-menu-bangumi:5000')),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.tap(find.text('不感兴趣'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    pending.complete(CatalogPageResult(subjects: [_querySubject(5002, '第三部')]));
+    for (var i = 0; i < 5; i++) {
+      await tester.pump();
+    }
+    expect(_QueryTrackingController.requests, hasLength(2));
+    expect(find.byKey(const ValueKey('catalog-loading-more')), findsNothing);
+    expect(_catalogGridCount(tester), 3);
+    expect(
+      tester
+          .widgetList<PosterCard>(find.byType(PosterCard))
+          .map((c) => c.subject.id),
+      [5001, 5002, 5000],
+    );
+  });
+
+  testWidgets('catalogue refresh cannot invalidate a newer filter', (
+    tester,
+  ) async {
+    final pending = Completer<void>();
+    _QueryTrackingController.refresh = pending.future;
+    addTearDown(() => _QueryTrackingController.refresh = null);
+    _QueryTrackingController.requests.clear();
+    await _mountQueryHub(tester);
+    await tester.tap(find.byTooltip('刷新列表').first);
+    await tester.pump();
+    await tester.tap(find.widgetWithText(FilterChip, '科幻'));
+    await tester.pumpAndSettle();
+    expect(_QueryTrackingController.requests, hasLength(1));
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(_QueryTrackingController.requests, hasLength(1));
+  });
+
+  testWidgets(
+    'catalogue refresh coalesces taps and keeps usable rows when cache reset fails',
+    (tester) async {
+      final pending = Completer<void>();
+      _QueryTrackingController.refresh = pending.future;
+      _QueryTrackingController.refreshCalls = 0;
+      addTearDown(() => _QueryTrackingController.refresh = null);
+      await _mountQueryHub(tester);
+      final refresh = find.byTooltip('刷新列表').first;
+      await tester.tap(refresh);
+      await tester.tap(refresh);
+      await tester.pump();
+      pending.completeError(StateError('offline'));
+      await tester.pumpAndSettle();
+      expect(_QueryTrackingController.refreshCalls, 1);
+      expect(find.byType(PosterCard), findsWidgets);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'subject list distinguishes failed loads and retries the original category',
+    (tester) async {
+      var calls = 0;
+      await _mountCatalogView(
+        tester,
+        SubjectListPage(
+          title: '音乐',
+          loader: (_) async {
+            if (++calls == 1) throw TimeoutException('offline');
+            return const [_subject];
+          },
+        ),
+      );
+      expect(find.text('音乐 暂无结果'), findsNothing);
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(calls, 2);
+      expect(
+        tester.widget<PosterCard>(find.byType(PosterCard)).subject.id,
+        _subject.id,
+      );
+    },
+  );
+
+  testWidgets(
+    'home preserves equivalent poster lists and still reflects a new order',
+    (tester) async {
+      final controller = await _mountCatalogView(tester, const CatalogPage());
+      final finder = find.byType(PosterCard).first;
+      final poster = tester.widget<PosterCard>(finder);
+      controller.replaceRecommendations([..._feed.recommended]);
+      await tester.pumpAndSettle();
+      expect(tester.widget<PosterCard>(finder), same(poster));
+      controller.replaceRecommendations(_feed.recommended.reversed.toList());
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<PosterCard>(finder).subject.id,
+        _feed.recommended.last.id,
+      );
+      expect(
+        tester.widget<PosterCard>(find.byType(PosterCard).at(1)),
+        same(poster),
+      );
+      final menu = find.byKey(const ValueKey('recommendation-menu-bangumi:1'));
+      await tester.tap(menu);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('不感兴趣'));
+      await tester.pumpAndSettle();
+      expect(_FakeAnimeController.lastNotInterested?.id, _subject.id);
+      expect(menu, findsNothing);
+      expect(
+        tester.widget<PosterCard>(finder).subject.id,
+        _feed.recommended.last.id,
+      );
+    },
+  );
+
+  testWidgets('duplicate recommendation objects get independent slots', (
+    tester,
+  ) async {
+    final controller = await _mountCatalogView(tester, const CatalogPage());
+    controller.replaceRecommendations(const [_subject, _subject]);
+    await tester.pumpAndSettle();
+    final posters = tester
+        .widgetList<PosterCard>(find.byType(PosterCard))
+        .take(2)
+        .toList();
+    expect(posters.map((p) => p.subject.id), [_subject.id, _subject.id]);
+    expect(posters.first, isNot(same(posters.last)));
+    controller.replaceRecommendations(_feed.recommended);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final page in <Widget>[
+    const CatalogPage(),
+    const MetadataHubPage(kind: MetadataHubKind.anime),
+  ]) {
+    testWidgets(
+      'unrelated settings preserve visible cards in ${page.runtimeType}',
+      (tester) async {
+        final controller = await _mountCatalogView(tester, page);
+        final posterFinder = find.byType(PosterCard).first;
+        final poster = tester.widget<PosterCard>(posterFinder);
+        final original = _FakeAnimeController.lastSettings;
+        addTearDown(() => _FakeAnimeController.lastSettings = original);
+        await controller.updateSettings(original.copyWith(speed: 1.25));
+        await tester.pumpAndSettle();
+        expect(tester.widget<PosterCard>(posterFinder), same(poster));
+      },
+    );
+  }
+
+  testWidgets('playback progress updates only the visible history widgets', (
+    tester,
+  ) async {
+    final controller = await _mountCatalogView(tester, const CatalogPage());
+    final poster = tester.widget<PosterCard>(find.byType(PosterCard).first);
+    controller.updateHistory([
+      _historyEntries.first.copyWith(positionSeconds: 360),
+      ..._historyEntries.skip(1),
+    ]);
+    await tester.pumpAndSettle();
+    final progress = find.byWidgetPredicate(
+      (w) => w is LinearProgressIndicator && w.value == .25,
+    );
+    expect(progress, findsNWidgets(2));
+    expect(
+      tester.widget<PosterCard>(find.byType(PosterCard).first),
+      same(poster),
+    );
+    controller.updateHistory(const []);
+    await tester.pumpAndSettle();
+    expect(progress, findsNothing);
+    expect(find.text('继续观看'), findsNothing);
+  });
+
+  testWidgets(
+    'a language preference change invalidates preserved poster metadata',
+    (tester) async {
+      final initial = _FakeAnimeController.lastServices;
+      addTearDown(() => _FakeAnimeController.lastServices = initial);
+      final controller = await _mountCatalogView(tester, const CatalogPage());
+      const summary = 'A new season of music.';
+      controller.replaceRecommendations([_subject.copyWith(summary: summary)]);
+      await tester.pumpAndSettle();
+      String visibleSummary() => tester
+          .widget<PosterCard>(find.byType(PosterCard).first)
+          .subject
+          .summary;
+      expect(visibleSummary(), '暂无中文简介。');
+      await controller.updateServices(
+        const ExternalServiceSettings(preferBangumiChinese: false),
+      );
+      await tester.pumpAndSettle();
+      expect(visibleSummary(), summary);
+    },
+  );
+
+  testWidgets('home carousel preserves visible recommendation cards', (
+    tester,
+  ) async {
+    await _mountCatalogView(tester, const CatalogPage());
+    final posterFinder = find.byType(PosterCard).first;
+    final poster = tester.widget<PosterCard>(posterFinder);
+    final controller = tester
+        .widget<PageView>(find.byType(PageView))
+        .controller!;
+    controller.jumpToPage(1);
+    await tester.pumpAndSettle();
+    expect(controller.page, 1);
+    expect(tester.widget<PosterCard>(posterFinder), same(poster));
+  });
   testWidgets(
     'catalogue auto loading keeps one request and ignores stale pages',
     (tester) async {
@@ -487,10 +767,7 @@ void main() {
     testWidgets('calendar $width supports larger text without overflow', (
       tester,
     ) async {
-      tester.view.physicalSize = Size(width, 800);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      _setCatalogViewport(tester, Size(width, 800));
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
@@ -563,9 +840,19 @@ void main() {
         );
         await tester.pumpAndSettle();
         await capture('calendar-${width.toInt()}');
-        await tester.tap(find.byTooltip('后面的日期'));
-        await tester.pumpAndSettle();
-        await capture('calendar-${width.toInt()}-scrolled');
+        if (width < 760) {
+          await tester.tap(find.byTooltip('后面的日期'));
+          await tester.pumpAndSettle();
+          await capture('calendar-${width.toInt()}-scrolled');
+        } else {
+          expect(find.byTooltip('后面的日期'), findsNothing);
+          for (var day = 0; day < 7; day++) {
+            expect(
+              find.byKey(ValueKey('schedule-day-$day')).hitTestable(),
+              findsOneWidget,
+            );
+          }
+        }
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox.shrink());
       }
@@ -593,8 +880,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('更多筛选'));
-      await tester.pumpAndSettle();
+      expect(find.text('更多筛选'), findsNothing);
       await tester.tap(find.widgetWithText(FilterChip, '2026年'));
       await tester.pumpAndSettle();
       await capture('filters-2026');
@@ -604,19 +890,9 @@ void main() {
   );
 
   testWidgets('home shows AniCh style tabs and profile entry', (tester) async {
-    tester.view.physicalSize = const Size(1200, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 800));
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const AnimeApp(),
-      ),
-    );
+    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
     await tester.pump();
 
     expect(tester.takeException(), isNull);
@@ -640,14 +916,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const AnimeApp(),
-      ),
-    );
+    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
     await tester.pump();
 
     const menuKey = ValueKey('recommendation-menu-wikidata:2875');
@@ -667,10 +936,7 @@ void main() {
   testWidgets('pure chart mode hides inactive not-interested actions', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1200, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 800));
 
     await tester.pumpWidget(
       ProviderScope(
@@ -703,14 +969,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const AnimeApp(),
-      ),
-    );
+    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
     await tester.pump();
 
     final rotate = find.byKey(const ValueKey('rotate-home-recommendations'));
@@ -737,14 +996,7 @@ void main() {
       _FakeAnimeController.lastServices = const ExternalServiceSettings();
     });
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const AnimeApp(),
-      ),
-    );
+    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
     await tester.pump();
 
     expect(find.text('ぼっち・ざ・ろっく！'), findsOneWidget);
@@ -758,14 +1010,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const AnimeApp(),
-      ),
-    );
+    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
     await tester.pump();
 
     final searchField = find.byType(TextField);
@@ -791,19 +1036,9 @@ void main() {
   });
 
   testWidgets('home hero carousel can slide and open detail', (tester) async {
-    tester.view.physicalSize = const Size(1200, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 800));
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const AnimeApp(),
-      ),
-    );
+    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
     await tester.pump();
 
     expect(find.text('孤独摇滚！'), findsWidgets);
@@ -843,10 +1078,7 @@ void main() {
   testWidgets('home hero starts with the feed-selected subject', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1200, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 800));
 
     await tester.pumpWidget(
       ProviderScope(
@@ -871,19 +1103,9 @@ void main() {
   testWidgets('schedule selects today and weekday taps stay in sync', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1200, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 800));
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const AnimeApp(),
-      ),
-    );
+    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
     await tester.pump();
 
     expect(find.byTooltip('新番时间表'), findsNothing);
@@ -951,19 +1173,9 @@ void main() {
   });
 
   testWidgets('schedule subjects still open their detail page', (tester) async {
-    tester.view.physicalSize = const Size(1200, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 800));
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const AnimeApp(),
-      ),
-    );
+    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
     await tester.pump();
 
     await tester.tap(find.text('新番时间表'));
@@ -991,19 +1203,9 @@ void main() {
   });
 
   testWidgets('category and tag tiles open result lists', (tester) async {
-    tester.view.physicalSize = const Size(1200, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 800));
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const AnimeApp(),
-      ),
-    );
+    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
     await tester.pump();
 
     await tester.tap(find.text('分类'));
@@ -1025,19 +1227,9 @@ void main() {
   });
 
   testWidgets('side navigation opens metadata pages', (tester) async {
-    tester.view.physicalSize = const Size(1200, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 800));
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const AnimeApp(),
-      ),
-    );
+    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
     await tester.pump();
 
     await tester.tap(find.text('番剧').first);
@@ -1116,10 +1308,7 @@ void main() {
   testWidgets(
     'playable filter loads backend catalogue entries instead of only direct sources',
     (tester) async {
-      tester.view.physicalSize = const Size(1200, 800);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      _setCatalogViewport(tester, const Size(1200, 800));
 
       await tester.pumpWidget(
         ProviderScope(
@@ -1176,19 +1365,11 @@ void main() {
   });
 
   testWidgets('detail hides internal provider metadata', (tester) async {
-    tester.view.physicalSize = const Size(1200, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 800));
 
     await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const MaterialApp(
-          home: DetailPage(subject: _playableMovieSubject),
-        ),
+      _catalogFixture(
+        const MaterialApp(home: DetailPage(subject: _playableMovieSubject)),
       ),
     );
     await tester.pumpAndSettle();
@@ -1200,10 +1381,7 @@ void main() {
   testWidgets('detail does not write history before the player has a frame', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1200, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 800));
     _HistoryTrackingAnimeController.addHistoryCalls = 0;
 
     final router = GoRouter(
@@ -1243,10 +1421,7 @@ void main() {
   testWidgets('detail hands a prefetched verified line directly to player', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1200, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 800));
 
     PlaySessionRequest? capturedRequest;
     final router = GoRouter(
@@ -1283,23 +1458,22 @@ void main() {
 
     expect(find.text('测试播放页'), findsOneWidget);
     expect(capturedRequest?.initialLine?.id, _prefetchedLine.id);
+    expect(capturedRequest?.inventoryScope, isNotNull);
+    final request = capturedRequest!;
+    final origin = request.inventoryScope!;
+    expect(request.forInventory(origin), same(request));
+    expect(request.forInventory((origin.$1 + 1, origin.$2)), isNull);
+    final refreshed = request.forInventory((origin.$1, Object()))!;
+    expect(refreshed.initialLine, isNull);
+    expect(refreshed.episode, same(request.episode));
+    expect(refreshed.resumePosition, request.resumePosition);
     expect(capturedRequest?.resumePosition, const Duration(minutes: 2));
   });
 
   testWidgets('profile history preview expands in place', (tester) async {
-    tester.view.physicalSize = const Size(1200, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 800));
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const AnimeApp(),
-      ),
-    );
+    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
     await tester.pump();
 
     await tester.tap(find.text('我的'));
@@ -1320,10 +1494,7 @@ void main() {
   testWidgets('side history opens standalone playable history page', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1200, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 800));
 
     final router = GoRouter(
       routes: [
@@ -1360,10 +1531,7 @@ void main() {
   testWidgets(
     'history does not open player after the account context changes',
     (tester) async {
-      tester.view.physicalSize = const Size(1200, 800);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      _setCatalogViewport(tester, const Size(1200, 800));
 
       final router = GoRouter(
         routes: [
@@ -1399,19 +1567,9 @@ void main() {
   testWidgets('top back on root navigation falls back instead of blanking', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1200, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 800));
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const AnimeApp(),
-      ),
-    );
+    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
     await tester.pump();
 
     await tester.tap(find.text('我的'));
@@ -1429,19 +1587,9 @@ void main() {
   testWidgets('settings navigation opens consolidated playback entries', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1200, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 800));
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const AnimeApp(),
-      ),
-    );
+    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
     await tester.pump();
 
     await tester.tap(find.text('设置').last);
@@ -1463,21 +1611,174 @@ void main() {
     expect(find.text('播放速度'), findsOneWidget);
   });
 
+  for (final width in [390.0, 1200.0]) {
+    testWidgets(
+      'a slow old search cannot replace a selected movie scope on $width',
+      (tester) async {
+        _setCatalogViewport(tester, Size(width, 880));
+        final account = _RaceSearch();
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [animeControllerProvider.overrideWith(() => account)],
+            child: const MaterialApp(home: SearchPage(keyword: '测试')),
+          ),
+        );
+        await tester.pump();
+        await tester.tap(find.widgetWithText(FilterChip, '电影'));
+        await tester.pumpAndSettle();
+        expect(account.queries, [null, SubjectContentType.movie]);
+        expect(account.resourceCalls, 1);
+        expect(find.text('Inception'), findsWidgets);
+        account.catalog.complete([_subject, _liveSubject]);
+        account.resources.completeError(TimeoutException('old request'));
+        await tester.pumpAndSettle();
+        expect(find.text('Inception'), findsWidgets);
+        expect(find.text('孤独摇滚！'), findsNothing);
+        expect(find.text('直播频道'), findsNothing);
+        expect(find.text('重试'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'home previews give way to authoritative results and obey their category',
+    (tester) async {
+      final account = _RaceSearch();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [animeControllerProvider.overrideWith(() => account)],
+          child: const MaterialApp(home: SearchPage(keyword: '孤独')),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('孤独摇滚！'), findsWidgets);
+      expect(find.text('首页匹配，正在查找更多结果…'), findsOneWidget);
+      expect(find.text('Inception'), findsNothing);
+      expect(account.queries, [null]);
+      account.catalog.complete([_movieSubject]);
+      account.resources.complete(const SourceAdapterBatch());
+      await tester.pumpAndSettle();
+      expect(find.text('孤独摇滚！'), findsNothing);
+      expect(find.text('首页匹配，正在查找更多结果…'), findsNothing);
+      expect(find.text('Inception'), findsWidgets);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'partial BT results survive a second external outage during retry',
+    (tester) async {
+      final account = _PartialResourceSearch();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [animeControllerProvider.overrideWith(() => account)],
+          child: const MaterialApp(home: SearchPage(keyword: '测试')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('测试字幕组资源'), findsOneWidget);
+      await tester.tap(find.text('重试'));
+      await tester.pump();
+      expect(account.resourceCalls, 2);
+      expect(account.catalogCalls, 1);
+      expect(find.text('测试字幕组资源'), findsOneWidget);
+      account.next.completeError(TimeoutException('external'));
+      await tester.pumpAndSettle();
+      expect(find.text('测试字幕组资源'), findsOneWidget);
+      expect(find.text('重试'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a failed catalog retries without hiding valid external resources',
+    (tester) async {
+      final account = _RetrySearch();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [animeControllerProvider.overrideWith(() => account)],
+          child: const MaterialApp(home: SearchPage(keyword: '测试')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('测试字幕组资源'), findsOneWidget);
+      expect(find.text('影视搜索暂时失败，已展示其他资源。'), findsOneWidget);
+      await tester.tap(find.text('重试'));
+      await tester.pump();
+      expect(find.text('测试字幕组资源'), findsOneWidget);
+      expect(account.resourceCalls, 1);
+      expect(account.catalogCalls, 2);
+      account.next.complete([_subject]);
+      await tester.pumpAndSettle();
+      expect(find.text('影视与资料'), findsOneWidget);
+      expect(find.text('重试'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a scoped outage offers a retry and distinguishes a valid empty reply',
+    (tester) async {
+      final account = _RetrySearch();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [animeControllerProvider.overrideWith(() => account)],
+          child: const MaterialApp(
+            home: SearchPage(keyword: '测试', scope: SubjectContentType.anime),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('没有找到相关内容'), findsNothing);
+      await tester.tap(find.text('重新搜索'));
+      await tester.pump();
+      account.next.complete([]);
+      await tester.pumpAndSettle();
+      expect(find.text('没有找到相关内容'), findsOneWidget);
+      expect(account.catalogCalls, 2);
+      expect(account.resourceCalls, 0);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final scope in [null, SubjectContentType.anime]) {
+    testWidgets(
+      'catalog first paint does not wait on external resources $scope',
+      (tester) async {
+        final account = _SlowResourceSearch();
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [animeControllerProvider.overrideWith(() => account)],
+            child: MaterialApp(
+              home: SearchPage(keyword: '测试', scope: scope),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(account.resourceCalls, scope == null ? 1 : 0);
+        expect(find.text('影视与资料'), findsOneWidget);
+        if (scope == null) {
+          account.resources.completeError(TimeoutException('offline'));
+          await tester.pump();
+          await tester.pump();
+          expect(find.text('影视与资料'), findsOneWidget);
+          expect(find.text('部分外部资源暂时打不开，已展示其余结果。'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
+  }
+
   testWidgets('search separates M3U live channels and external BT resources', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1200, 900);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 900));
 
     await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const MaterialApp(home: SearchPage(keyword: '测试')),
-      ),
+      _catalogFixture(const MaterialApp(home: SearchPage(keyword: '测试'))),
     );
     await tester.pumpAndSettle();
 
@@ -1506,21 +1807,11 @@ void main() {
   testWidgets(
     'rule plugin pages separate anime series and movie repositories',
     (tester) async {
-      tester.view.physicalSize = const Size(1200, 900);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      _setCatalogViewport(tester, const Size(1200, 900));
       _FakeAnimeController.lastRulePlugins = const RulePluginRepository()
           .defaultState();
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            animeControllerProvider.overrideWith(_FakeAnimeController.new),
-          ],
-          child: const AnimeApp(),
-        ),
-      );
+      await tester.pumpWidget(_catalogFixture(const AnimeApp()));
       await tester.pump();
 
       await tester.tap(find.text('我的'));
@@ -1669,21 +1960,11 @@ void main() {
   );
 
   testWidgets('external source route opens the source catalog', (tester) async {
-    tester.view.physicalSize = const Size(1200, 900);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 900));
 
     _FakeAnimeController.lastSourceToggle = null;
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const AnimeApp(),
-      ),
-    );
+    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
     await tester.pump();
 
     final container = ProviderScope.containerOf(
@@ -1709,19 +1990,9 @@ void main() {
   }, skip: true); // 旧外部源目录已从统一后端架构中移除。
 
   testWidgets('playback settings rows are actionable', (tester) async {
-    tester.view.physicalSize = const Size(1200, 900);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(1200, 900));
 
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const AnimeApp(),
-      ),
-    );
+    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
     await tester.pump();
 
     await tester.tap(find.text('我的'));
@@ -1748,13 +2019,8 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
 
     await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const MaterialApp(
-          home: MetadataHubPage(kind: MetadataHubKind.anime),
-        ),
+      _catalogFixture(
+        const MaterialApp(home: MetadataHubPage(kind: MetadataHubKind.anime)),
       ),
     );
     await tester.pumpAndSettle();
@@ -1783,12 +2049,7 @@ void main() {
         tester.view.physicalSize = Size(width, 900);
         for (final kind in MetadataHubKind.values) {
           await tester.pumpWidget(
-            ProviderScope(
-              overrides: [
-                animeControllerProvider.overrideWith(_FakeAnimeController.new),
-              ],
-              child: MaterialApp(home: MetadataHubPage(kind: kind)),
-            ),
+            _catalogFixture(MaterialApp(home: MetadataHubPage(kind: kind))),
           );
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 300));
@@ -1815,13 +2076,8 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
 
     await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const MaterialApp(
-          home: MetadataHubPage(kind: MetadataHubKind.movie),
-        ),
+      _catalogFixture(
+        const MaterialApp(home: MetadataHubPage(kind: MetadataHubKind.movie)),
       ),
     );
     await tester.pump();
@@ -1853,13 +2109,8 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
 
     await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const MaterialApp(
-          home: MetadataHubPage(kind: MetadataHubKind.anime),
-        ),
+      _catalogFixture(
+        const MaterialApp(home: MetadataHubPage(kind: MetadataHubKind.anime)),
       ),
     );
     await tester.pump();
@@ -1877,19 +2128,11 @@ void main() {
   testWidgets('mobile metadata filters stay collapsed until requested', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(430, 900);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    _setCatalogViewport(tester, const Size(430, 900));
 
     await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_FakeAnimeController.new),
-        ],
-        child: const MaterialApp(
-          home: MetadataHubPage(kind: MetadataHubKind.movie),
-        ),
+      _catalogFixture(
+        const MaterialApp(home: MetadataHubPage(kind: MetadataHubKind.movie)),
       ),
     );
     await tester.pump();
@@ -1908,24 +2151,50 @@ void main() {
   });
 }
 
+void _setCatalogViewport(WidgetTester tester, Size size) {
+  tester.view.physicalSize = size;
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+}
+
+Widget _catalogFixture(
+  Widget child, {
+  _FakeAnimeController Function() create = _FakeAnimeController.new,
+}) => ProviderScope(
+  overrides: [animeControllerProvider.overrideWith(create)],
+  child: child,
+);
+
 Future<void> _mountQueryHub(
   WidgetTester tester, {
   MetadataHubKind kind = MetadataHubKind.anime,
   double width = 1200,
 }) async {
-  tester.view.physicalSize = Size(width, 1100);
-  tester.view.devicePixelRatio = 1;
-  addTearDown(tester.view.resetPhysicalSize);
-  addTearDown(tester.view.resetDevicePixelRatio);
+  await _mountCatalogView(
+    tester,
+    MetadataHubPage(kind: kind),
+    width: width,
+    create: _QueryTrackingController.new,
+  );
+}
+
+Future<_FakeAnimeController> _mountCatalogView(
+  WidgetTester tester,
+  Widget page, {
+  double width = 1200,
+  _FakeAnimeController Function() create = _FakeAnimeController.new,
+}) async {
+  _setCatalogViewport(tester, Size(width, 1100));
   await tester.pumpWidget(
-    ProviderScope(
-      overrides: [
-        animeControllerProvider.overrideWith(_QueryTrackingController.new),
-      ],
-      child: MaterialApp(home: MetadataHubPage(kind: kind)),
-    ),
+    _catalogFixture(MaterialApp(home: page), create: create),
   );
   await tester.pumpAndSettle();
+  return ProviderScope.containerOf(
+        tester.element(find.byWidget(page)),
+        listen: false,
+      ).read(animeControllerProvider.notifier)
+      as _FakeAnimeController;
 }
 
 ScrollPosition _catalogScrollPosition(WidgetTester tester) => tester
@@ -1975,6 +2244,14 @@ AnimeSubject _querySubject(int id, String title) => AnimeSubject.fromJson({
 class _QueryTrackingController extends _FakeAnimeController {
   static final requests = <(CatalogQuery, String?)>[];
   static Future<CatalogPageResult> Function(CatalogQuery, String?)? loader;
+  static int refreshCalls = 0;
+  static Future<void>? refresh;
+  @override
+  Future<void> invalidateMetadataCache(String kind) async {
+    refreshCalls++;
+    await refresh;
+  }
+
   @override
   Future<CatalogPageResult> queryCatalog(CatalogQuery query, {String? cursor}) {
     requests.add((query, cursor));
@@ -1983,7 +2260,108 @@ class _QueryTrackingController extends _FakeAnimeController {
   }
 }
 
+class _RaceSearch extends _SlowResourceSearch {
+  final catalog = Completer<List<AnimeSubject>>();
+  final queries = <SubjectContentType?>[];
+  @override
+  Future<List<AnimeSubject>> search(
+    String keyword, {
+    SubjectContentType? scope,
+  }) async {
+    queries.add(scope);
+    if (scope == null) return catalog.future;
+    return [_movieSubject];
+  }
+}
+
+class _PartialResourceSearch extends _FakeAnimeController {
+  int resourceCalls = 0;
+  int catalogCalls = 0;
+  final next = Completer<SourceAdapterBatch<TorrentResource>>();
+  @override
+  Future<List<AnimeSubject>> search(
+    String keyword, {
+    SubjectContentType? scope,
+  }) async {
+    catalogCalls++;
+    return const [];
+  }
+
+  @override
+  Future<SourceAdapterBatch<TorrentResource>> searchTorrentResources(
+    String keyword,
+  ) async {
+    if (++resourceCalls > 1) return next.future;
+    final success = await super.searchTorrentResources(keyword);
+    return SourceAdapterBatch(
+      items: success.items,
+      failures: const [
+        SourceAdapterFailure(
+          sourceId: 'offline',
+          sourceName: '离线源',
+          message: '超时',
+        ),
+      ],
+    );
+  }
+}
+
+class _RetrySearch extends _FakeAnimeController {
+  int resourceCalls = 0;
+  int catalogCalls = 0;
+  final next = Completer<List<AnimeSubject>>();
+  @override
+  Future<List<AnimeSubject>> search(
+    String keyword, {
+    SubjectContentType? scope,
+  }) async {
+    if (++catalogCalls == 1) throw TimeoutException('offline');
+    return next.future;
+  }
+
+  @override
+  Future<SourceAdapterBatch<TorrentResource>> searchTorrentResources(
+    String keyword,
+  ) {
+    resourceCalls++;
+    return super.searchTorrentResources(keyword);
+  }
+}
+
+class _SlowResourceSearch extends _FakeAnimeController {
+  int resourceCalls = 0;
+  final resources = Completer<SourceAdapterBatch<TorrentResource>>();
+
+  @override
+  Future<SourceAdapterBatch<TorrentResource>> searchTorrentResources(
+    String keyword,
+  ) {
+    resourceCalls++;
+    return resources.future;
+  }
+}
+
 class _FakeAnimeController extends AnimeController {
+  void updateHistory(List<LibraryEntry> entries) {
+    state = AsyncData(state.requireValue.copyWith(history: entries));
+  }
+
+  void replaceRecommendations(List<AnimeSubject> items) {
+    final feed = state.requireValue.homeFeed;
+    state = AsyncData(
+      state.requireValue.copyWith(
+        homeFeed: AnimeHomeFeed(
+          hero: feed.hero,
+          recent: feed.recent,
+          recommended: items,
+          index: feed.index,
+          categories: feed.categories,
+          tags: feed.tags,
+        ),
+      ),
+    );
+  }
+
   static PlaybackSettings lastSettings = const PlaybackSettings();
   static ExternalServiceSettings lastServices = const ExternalServiceSettings();
   static (String, bool)? lastSourceToggle;
@@ -2149,7 +2527,10 @@ class _FakeAnimeController extends AnimeController {
   }
 
   @override
-  Future<List<AnimeSubject>> search(String keyword) async {
+  Future<List<AnimeSubject>> search(
+    String keyword, {
+    SubjectContentType? scope,
+  }) async {
     return const [_subject, _liveSubject];
   }
 

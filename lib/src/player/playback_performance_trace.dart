@@ -60,21 +60,31 @@ class PlaybackPerformanceTrace {
     this.enabled = true,
     this.maxEvents = 128,
   }) : _sink = sink ?? _debugSink,
-       _clock = clock ?? DateTime.now,
        attemptId = attemptId ?? _nextAttemptId(clock ?? DateTime.now) {
-    _startedAt = _clock();
+    if (clock == null) {
+      final timer = Stopwatch()..start();
+      _elapsed = () => timer.elapsedMilliseconds;
+    } else {
+      final start = clock();
+      var last = 0;
+      _elapsed = () {
+        final ms = clock().difference(start).inMilliseconds;
+        if (ms > last) last = ms;
+        return last;
+      };
+    }
   }
 
   static int _sequence = 0;
 
   final PlaybackTraceSink _sink;
-  final DateTime Function() _clock;
+  late final int Function() _elapsed;
   final String attemptId;
   final bool enabled;
   final int maxEvents;
-  late final DateTime _startedAt;
-  DateTime? _bufferingStartedAt;
-  var _eventCount = 0;
+  int? _bufferingStartedAt;
+  var _bufferingMs = 0;
+  var _intervals = 0;
   int _mediaFailures = 0;
   int _repeatedFailures = 0;
   (String, int?, bool)? _lastFailure;
@@ -86,12 +96,14 @@ class PlaybackPerformanceTrace {
       const JsonEncoder.withIndent('  ').convert({
         'schema': 1,
         if (_mediaFailures > 0) 'media_failures': _mediaFailures,
+        if (_intervals > 0) 'buffering_count': _intervals,
+        if (_intervals > 0) 'total_buffering_ms': _bufferingMs,
         'summary': _safeFields(summary),
         'events': _events,
       });
 
   void record(String event, {Map<String, Object?> fields = const {}}) {
-    if (!enabled || _eventCount >= maxEvents) return;
+    if (!enabled || maxEvents <= 0) return;
     if (event == 'line_open_requested') _lastFailure = null;
     if (event == 'media_request_failed') {
       // A demuxer may try many segments during a single interruption. Keep
@@ -119,8 +131,7 @@ class PlaybackPerformanceTrace {
       if ((_repeatedFailures & (_repeatedFailures - 1)) != 0) return;
       fields = {...fields, 'media_failures': _mediaFailures};
     }
-    final now = _clock();
-    _emit(event, now, fields);
+    _emit(event, _elapsed(), fields);
   }
 
   void recordContinuity(
@@ -142,7 +153,8 @@ class PlaybackPerformanceTrace {
     required bool buffering,
     Map<String, Object?> fields = const {},
   }) {
-    final now = _clock();
+    if (!enabled || maxEvents <= 0) return;
+    final now = _elapsed();
     if (buffering) {
       if (_bufferingStartedAt != null) return;
       _bufferingStartedAt = now;
@@ -152,23 +164,42 @@ class PlaybackPerformanceTrace {
     final startedAt = _bufferingStartedAt;
     if (startedAt == null) return;
     _bufferingStartedAt = null;
+    _intervals++;
+    _bufferingMs += now - startedAt;
     _emit('buffering_ended', now, <String, Object?>{
       ...fields,
-      'buffering_ms': now.difference(startedAt).inMilliseconds,
+      'buffering_ms': now - startedAt,
     });
   }
 
-  void _emit(String event, DateTime now, Map<String, Object?> fields) {
-    if (!enabled || _eventCount >= maxEvents) return;
-    _eventCount++;
+  void _emit(String event, int now, Map<String, Object?> fields) {
+    final full = _events.length >= maxEvents;
+    if (full) {
+      // Bound live output separately. Preserve the opening and recent
+      // outcomes for a local report even during a very long episode.
+      if (!const {
+        'first_frame',
+        'premature_media_end',
+        'runtime_failure',
+        'auto_switch_started',
+        'recovery_started',
+        'playback_recovered',
+        'playback_failed',
+        'native_startup_timeout',
+        'buffering_ended',
+      }.contains(event)) {
+        return;
+      }
+      _events.removeAt(maxEvents ~/ 3);
+    }
     final safe = <String, Object?>{
       ..._safeFields(fields),
       'attempt_id': attemptId,
       'event': event,
-      'elapsed_ms': now.difference(_startedAt).inMilliseconds,
+      'elapsed_ms': now,
     };
     _events.add(Map.unmodifiable(safe));
-    _sink(safe);
+    if (!full) _sink(safe);
   }
 
   static Map<String, Object?> _safeFields(Map<String, Object?> fields) {

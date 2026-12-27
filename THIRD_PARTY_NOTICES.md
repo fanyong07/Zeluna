@@ -8,6 +8,13 @@ Zeluna's own project code is licensed under Apache License 2.0 as recorded in
 `LICENSE`. This project license does not replace or relicense third-party
 components, assets, fonts, or services described below.
 
+The Windows x64 JavaScript engine depends on the mingw-w64 winpthreads
+runtime. The pinned MSYS2 UCRT64 package is
+`mingw-w64-ucrt-x86_64-libwinpthread-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst`
+(SHA-256 `521ff237e112e56378d0a29457e88dabdccc1d8d1718d26cd813ab22e25ea875`).
+The original DLL and notices are in `third_party/winpthreads`. The Windows
+bundle includes the notices in `data/licenses/winpthreads/COPYING`.
+
 ## Direct client dependencies
 
 The client declares Flutter/Riverpod/router/network/parser/storage packages,

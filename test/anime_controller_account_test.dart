@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:anime/src/accounts/account_controller.dart'
+    show historyCheckpointKey;
 import 'package:anime/src/accounts/local_account_repository.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/bangumi_credential_store.dart';
 import 'package:anime/src/data/media_download_backend.dart';
@@ -28,6 +31,97 @@ import 'support/fake_cloud_account_service.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+    'playback checkpoints publish immediately and refresh the hidden home once',
+    () async {
+      final root = await Directory.systemTemp.createTemp('zeluna-lifecycle-');
+      Hive.init(root.path);
+      final settings = await Hive.openBox<dynamic>('anime.settings.v2');
+      await settings.put('services', _offlineServices.toJson());
+      await settings.close();
+      final container = ProviderContainer(
+        overrides: [
+          cloudAccountServiceProvider.overrideWithValue(
+            _SyncCloudAccountService(),
+          ),
+          bangumiCredentialStoreProvider.overrideWithValue(
+            BangumiCredentialStore(backend: _MemoryCredentialBackend()),
+          ),
+          tmdbCredentialStoreProvider.overrideWithValue(
+            TmdbCredentialStore(backend: _MemoryCredentialBackend()),
+          ),
+          sourceCatalogRepositoryProvider.overrideWithValue(
+            const _EmptySourceCatalogRepository(),
+          ),
+          bundledCommunitySubscriptionRepositoryProvider.overrideWithValue(
+            EmptyBundledCommunitySubscriptionRepository(),
+          ),
+        ],
+      );
+      addTearDown(() async {
+        container.dispose();
+        await Hive.close();
+        if (await root.exists()) await root.delete(recursive: true);
+      });
+      await container.read(animeControllerProvider.future);
+      final controller = container.read(animeControllerProvider.notifier);
+      await controller.addHistory(_subject, _episode);
+      final box = Hive.box<dynamic>('anime.library.v2');
+      var changed = 0;
+      final sub = container.listen(animeControllerProvider, (prev, next) {
+        if (!identical(prev?.value?.homeFeed, next.value?.homeFeed)) changed++;
+      });
+      addTearDown(sub.close);
+      final end1 = controller.beginPlaybackSession();
+      final end2 = controller.beginPlaybackSession();
+      final watch = Stopwatch()..start();
+      for (int i = 1; i <= 20; i++) {
+        await controller.updatePlaybackProgress(
+          _subject,
+          _episode,
+          position: Duration(seconds: i * 15),
+          duration: const Duration(minutes: 24),
+        );
+        expect(
+          container
+              .read(animeControllerProvider)
+              .requireValue
+              .history
+              .single
+              .positionSeconds,
+          i * 15,
+        );
+      }
+      watch.stop();
+      debugPrint(
+        'HOME_DURING_PLAYBACK checkpoints=20 updates=$changed elapsed_us=${watch.elapsedMicroseconds}',
+      );
+      expect(changed, 0);
+      expect(box.get(historyCheckpointKey), isNotNull);
+      await end1();
+      await end1();
+      expect(changed, 0);
+      expect(box.get(historyCheckpointKey), isNotNull);
+      await end2();
+      expect(changed, 1);
+      expect(box.get(historyCheckpointKey), isNull);
+      final entries = box.get('history') as List;
+      expect(
+        LibraryEntry.fromJson(
+          (entries.single as Map).cast<String, dynamic>(),
+        ).positionSeconds,
+        300,
+      );
+      await end2();
+      expect(changed, 1);
+      final end3 = controller.beginPlaybackSession();
+      await end3();
+      expect(changed, 1);
+      await controller.toggleFavorite(_subject);
+      expect(changed, 2);
+    },
+  );
 
   test(
     'accounts import legacy guest data once and isolate each library',
@@ -872,7 +966,7 @@ void main() {
     },
   );
 
-  test('interrupted account deletion resumes on next startup', () async {
+  Future<void> interruptedDeletion({required bool shared}) async {
     final root = await Directory.systemTemp.createTemp(
       'anime-controller-account-delete-recovery-',
     );
@@ -962,6 +1056,17 @@ void main() {
     expect(LocalAccountRepository(accountBox).pendingDeletion(), isNotNull);
     expect(accountBox.containsKey('account.$accountId'), isFalse);
 
+    if (shared) {
+      await Hive.box<dynamic>('anime.library.v2').put(
+        'account.b.offlineTasks',
+        [
+          {
+            'id': 'other',
+            'legacyLocalPaths': [mediaFile.path],
+          },
+        ],
+      );
+    }
     firstContainer.dispose();
     failingService.dispose();
     await Hive.close();
@@ -994,7 +1099,8 @@ void main() {
     expect(recovered.accountSession.current, isNull);
     expect(recovered.accountSession.available, isEmpty);
     expect(recovered.accountSession.hasPendingCleanup, isFalse);
-    expect(mediaFile.existsSync(), isFalse);
+    expect(mediaFile.existsSync(), shared);
+    if (shared) expect(await mediaFile.readAsBytes(), [1, 2, 3]);
     final recoveredAccounts = await Hive.openBox<dynamic>(
       LocalAccountRepository.boxName,
     );
@@ -1006,7 +1112,16 @@ void main() {
       ),
       isFalse,
     );
-  });
+  }
+
+  test(
+    'interrupted account deletion resumes on next startup',
+    () => interruptedDeletion(shared: false),
+  );
+  test(
+    'resumed deletion preserves a file now owned by another account',
+    () => interruptedDeletion(shared: true),
+  );
 
   test(
     'cloud account sync is local-first, merges pulls, and isolates logout',

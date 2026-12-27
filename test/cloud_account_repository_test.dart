@@ -6,12 +6,214 @@ import 'package:anime/src/accounts/local_account_repository.dart';
 import 'package:anime/src/core/network/network_security.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/sync/cloud_sync_transport.dart';
+import 'package:anime/src/sync/sync_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  test(
+    'a legacy fallback cannot transfer an old queue after an account switch',
+    () async {
+      final tokens = _MemoryTokenStore()..value = 'one';
+      var calls = 0;
+      final client = MockClient((request) async {
+        calls++;
+        tokens.value = 'two';
+        return http.Response('', 404);
+      });
+      addTearDown(client.close);
+      final repo = CloudAccountRepository(
+        baseUrl: 'https://api.example',
+        client: client,
+        tokenStore: tokens,
+      );
+      final entry = LibraryEntry(
+        subject: AnimeSubject.fromJson({'id': 2, 'title': 'Work'}),
+        episode: AnimeEpisode.fromJson({
+          'id': 3,
+          'subjectId': 2,
+          'number': 30,
+          'seasonNumber': 2,
+        }),
+        updatedAt: DateTime.utc(2026),
+        positionSeconds: 24,
+        durationSeconds: 72,
+      );
+      await expectLater(
+        repo.push([
+          CloudSyncMutation.playbackPosition(
+            mutationId: 'switch-device-episode-1',
+            entry: entry,
+          ),
+        ]),
+        throwsA(isA<CloudSyncUnavailableException>()),
+      );
+      expect(calls, 1);
+      expect(tokens.value, 'two');
+    },
+  );
+
+  for (final supports in [false, true]) {
+    test(
+      'negotiated episode context preserves v1 shape and operation identity (supported=$supports)',
+      () async {
+        const id = 'sync:v1:test-client:000000000057';
+        final entry = LibraryEntry(
+          subject: AnimeSubject.fromJson({'title': 'Series', 'id': 30}),
+          episode: AnimeEpisode.fromJson({
+            'id': 87,
+            'subjectId': 30,
+            'number': 39,
+            'seasonNumber': 2,
+            'seasonEpisodeNumber': 1,
+          }),
+          updatedAt: DateTime.utc(2026, 2),
+          positionSeconds: 72,
+          durationSeconds: 600,
+          watchStage: EpisodeWatchStage.watching,
+          previousEpisodes: {
+            'other': EpisodeCheckpoint(60, 600, null, DateTime.utc(2026, 1)),
+          },
+        );
+        final mutation = CloudSyncMutation.fromJson(
+          CloudSyncMutation.playbackPosition(
+            mutationId: id,
+            entry: entry,
+          ).toJson(),
+        );
+        final calls = <String>[];
+        final client = MockClient((request) async {
+          final name = request.url.pathSegments.last;
+          calls.add(name);
+          final body = jsonDecode(request.body);
+          final row = body['mutations'].single;
+          expect(row['mutationId'], id);
+          expect(row['schemaVersion'], 1);
+          expect(row.containsKey('episodeContext'), isFalse);
+          expect(
+            row['payload']['episode'].containsKey('seasonNumber'),
+            isFalse,
+          );
+          expect(request.body, isNot(contains('previousEpisodes')));
+          if (name == 'push-context') {
+            expect(body['episodeContexts'][id], {
+              'seasonNumber': 2,
+              'seasonEpisodeNumber': 1,
+              'watchStage': 'watching',
+            });
+            if (!supports) return http.Response('', 404);
+          } else {
+            expect(body.keys, ['mutations']);
+          }
+          return http.Response(
+            jsonEncode({'acknowledged': [], 'next_revision': 0}),
+            200,
+          );
+        });
+        addTearDown(client.close);
+        final repo = CloudAccountRepository(
+          baseUrl: 'https://api.example',
+          client: client,
+          tokenStore: _MemoryTokenStore()..value = 'test',
+        );
+        await repo.push([mutation]);
+        expect(calls, supports ? ['push-context'] : ['push-context', 'push']);
+      },
+    );
+  }
+
+  test(
+    'cloud sync advertises byte-limited pages and treats 413 as a split signal',
+    () async {
+      final client = MockClient((request) async {
+        expect(request.headers['X-Zeluna-Sync'], 'bounded-v1');
+        if (request.method == 'POST') return http.Response('', 413);
+        return http.Response(
+          jsonEncode({'records': [], 'next_revision': 7, 'has_more': false}),
+          200,
+        );
+      });
+      final repo = CloudAccountRepository(
+        baseUrl: 'https://api.example',
+        client: client,
+        tokenStore: _MemoryTokenStore()..value = 'test',
+      );
+      addTearDown(client.close);
+      expect((await repo.pull(afterRevision: 7)).nextRevision, 7);
+      final op = CloudSyncMutation.appearance(
+        mutationId: 'sync:v1:local-test:00000001',
+        settings: const AppearanceSettings(),
+      );
+      await expectLater(repo.push([op]), throwsA(isA<CloudSyncPageTooLarge>()));
+    },
+  );
+
+  test(
+    'sync retries oversized pull pages at the same cursor and original byte limit',
+    () async {
+      final tokens = _MemoryTokenStore()..value = 'session-token';
+      final limits = <int>[];
+      final client = MockClient.streaming((request, bodyStream) async {
+        expect(request.url.path, '/api/v1/sync/pull');
+        expect(request.url.queryParameters['after_revision'], '7');
+        final size = int.parse(request.url.queryParameters['limit']!);
+        limits.add(size);
+        if (size == 200) {
+          return http.StreamedResponse(
+            const Stream.empty(),
+            200,
+            contentLength: accountBackendDefaultMaxResponseBytes + 1,
+          );
+        }
+        if (size == 100) {
+          return http.StreamedResponse(
+            Stream.value(
+              List.filled(accountBackendDefaultMaxResponseBytes + 1, 0),
+            ),
+            200,
+          );
+        }
+        return http.StreamedResponse(
+          Stream.value(
+            utf8.encode(
+              jsonEncode({
+                'records': [],
+                'next_revision': 7,
+                'has_more': false,
+              }),
+            ),
+          ),
+          200,
+        );
+      });
+      addTearDown(client.close);
+      final repo = CloudAccountRepository(
+        baseUrl: 'https://api.example',
+        client: client,
+        tokenStore: tokens,
+      );
+      final controller = SyncController(
+        uploadHistory: (_, _, _) async => false,
+        isContextCurrent: (_) => true,
+        cloudTransport: repo,
+        storage: _SyncTestStorage(),
+        readLocalSnapshot: () => const SyncLocalSnapshot(),
+        applyRecord: (_) async => fail('no record should be applied'),
+      );
+      addTearDown(controller.dispose);
+      controller.loadForAccount(
+        accountId: 'a',
+        contextVersion: 1,
+        services: const ExternalServiceSettings(),
+      );
+      await controller.settle();
+      expect(limits, [200, 100, 50]);
+      expect(controller.status.phase, SyncPhase.synced);
+    },
+  );
+
   test(
     'registration uses cloud API and stores only the returned token',
     () async {
@@ -532,6 +734,44 @@ void main() {
     expect(tokens.value, isNull);
   });
 
+  test(
+    'playback push uses strict v1 fields without local skip rules',
+    () async {
+      final tokens = _MemoryTokenStore()..value = 'session-token';
+      final mutation = CloudSyncMutation.playbackSettings(
+        mutationId: 'sync:v1:device-a:00000002',
+        settings: const PlaybackSettings(
+          autoSkipOp: true,
+          superResolutionTier: 'balance',
+        ),
+      );
+      final client = MockClient((request) async {
+        final payload =
+            jsonDecode(request.body)['mutations'][0]['payload'] as Map;
+        expect(payload['superResolutionProfile'], 'balance');
+        expect(payload.containsKey('superResolutionTier'), isFalse);
+        expect(payload.containsKey('superResolutionMode'), isFalse);
+        expect(
+          payload.keys.where(
+            (key) => key.toString().toLowerCase().contains('skip'),
+          ),
+          isEmpty,
+        );
+        return http.Response(
+          jsonEncode({'acknowledged': [], 'next_revision': 0}),
+          200,
+        );
+      });
+      addTearDown(client.close);
+      final repository = CloudAccountRepository(
+        baseUrl: 'https://api.example',
+        client: client,
+        tokenStore: tokens,
+      );
+      await repository.push([mutation]);
+    },
+  );
+
   test('cloud sync push reuses secure account authentication', () async {
     final tokens = _MemoryTokenStore()..value = 'session-token';
     final mutation = CloudSyncMutation.appearance(
@@ -792,5 +1032,24 @@ class _MemoryCredentialStore
   @override
   Future<void> writeCredentials(CloudAccountCredentials value) async {
     credentials = value;
+  }
+}
+
+class _SyncTestStorage implements SyncStorage {
+  final values = <String, Object?>{
+    'account.a.syncState.v1': {
+      'schemaVersion': 1,
+      'cursor': 7,
+      'counter': 0,
+      'migrated': true,
+      'queue': [],
+      'receipts': [],
+    },
+  };
+  @override
+  Object? get(String key) => values[key];
+  @override
+  Future<void> put(String key, Object? value) async {
+    values[key] = value;
   }
 }

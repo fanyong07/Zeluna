@@ -13,13 +13,17 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
     AnimeEpisode episode, {
     required bool verifyPlayable,
   }) async {
-    final detailUrl = await _findAikanbotDetailUrl(client, rule, subject);
-    if (detailUrl == null) {
+    final page = await _findAikanbotDetail(
+      client,
+      rule,
+      _TitleQuery(subject, episode.seasonNumber),
+    );
+    if (page == null) {
       return [_unavailableLine(rule, subject, episode, '没有匹配到当前条目。')];
     }
     final detailHtml = await _get(
       client,
-      detailUrl,
+      page.url,
       _headers(rule: rule, referer: rule.baseUrl),
     );
     final root = _documentRoot(detailHtml);
@@ -32,7 +36,7 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
     if (videoId.isEmpty || mediaType.isEmpty || token.isEmpty) {
       return [_unavailableLine(rule, subject, episode, '播放清单参数无效。')];
     }
-    final inventoryUrl = detailUrl.replace(
+    final inventoryUrl = page.url.replace(
       path: '/api/getResN',
       queryParameters: {'videoId': videoId, 'mtype': mediaType, 'token': token},
     );
@@ -40,7 +44,7 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
       await _get(
         client,
         inventoryUrl,
-        _headers(rule: rule, referer: detailUrl.toString()),
+        _headers(rule: rule, referer: page.url.toString()),
       ),
     );
     if (decoded is! Map || decoded['state'] != 1) {
@@ -53,7 +57,7 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
     final candidates = <String>[];
     for (final rawLine in rawLines) {
       if (rawLine is! Map) continue;
-      final url = _aikanbotEpisodeUrl(rawLine['resData'], episode.number);
+      final url = _aikanbotEpisodeUrl(rawLine['resData'], episode, page: page);
       if (url != null) candidates.add(url);
       // The quick collector already bounds its first wave. Keep the complete
       // inventory here so expanded lookup can visit every upstream group.
@@ -61,7 +65,7 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
     if (candidates.isEmpty) {
       return [_unavailableLine(rule, subject, episode, '没有找到当前集的 HLS 线路。')];
     }
-    final headers = _headers(rule: rule, referer: detailUrl.toString());
+    final headers = _headers(rule: rule, referer: page.url.toString());
     final lines = await _collectPlaybackCandidates(
       [
         for (var index = 0; index < candidates.length; index++)
@@ -75,27 +79,16 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
                 headers,
                 verifyPlayable: verifyPlayable,
               );
-              return probe.available
-                  ? _availableLine(
-                      rule,
-                      episode,
-                      url: url,
-                      title: title,
-                      probe: probe,
-                      referer: detailUrl.toString(),
-                      headers: headers,
-                      routeKey: '$index',
-                    )
-                  : _deadLine(
-                      rule,
-                      episode,
-                      url: url,
-                      title: title,
-                      latency: probe.latency,
-                      message: probe.message,
-                      headers: headers,
-                      routeKey: '$index',
-                    );
+              return _lineFromProbe(
+                rule,
+                episode,
+                probe,
+                url: url,
+                title: title,
+                referer: page.url.toString(),
+                headers: headers,
+                routeKey: '$index',
+              );
             } catch (error) {
               if (_activeRulePlaybackResolveContext
                       ?.cancellationToken
@@ -134,12 +127,12 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
         : lines;
   }
 
-  Future<Uri?> _findAikanbotDetailUrl(
+  Future<_ChapterPage?> _findAikanbotDetail(
     http.Client client,
     RulePlugin rule,
-    AnimeSubject subject,
+    _TitleQuery query,
   ) async {
-    for (final keyword in _searchKeywords(subject)) {
+    for (final keyword in _searchKeywords(query.subject)) {
       final searchUrl = Uri.parse(
         '${rule.baseUrl.replaceFirst(RegExp(r'/+$'), '')}/search',
       ).replace(queryParameters: {'q': keyword});
@@ -150,15 +143,15 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
           _headers(rule: rule, referer: rule.baseUrl),
         ),
       );
-      final hits = [
-        for (final node in root.querySelectorAll('a.title-text'))
-          _SearchHit(
-            title: _cleanText(node.text),
-            url: _absoluteUrl(node.attributes['href'] ?? '', rule.baseUrl),
-          ),
-      ].where((hit) => hit.title.isNotEmpty && hit.url.isNotEmpty).toList();
-      final best = _rankBestHit(hits, subject, 0);
-      if (best != null) return Uri.tryParse(best.value.url);
+      final best = _rankBestHit(
+        root.querySelectorAll('a.title-text'),
+        query,
+        0,
+        base: rule.baseUrl,
+        titleOf: (node) => _cleanText(node.text),
+        linkOf: (node) => node.attributes['href'] ?? '',
+      );
+      if (best != null) return best.value;
     }
     return null;
   }
@@ -173,19 +166,23 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
     AnimeEpisode episode, {
     required bool verifyPlayable,
   }) async {
-    final detailUrl = await _findSoraniDetailUrl(client, rule, subject);
-    if (detailUrl == null) {
+    final page = await _findSoraniDetail(
+      client,
+      rule,
+      _TitleQuery(subject, episode.seasonNumber),
+    );
+    if (page == null) {
       return [_unavailableLine(rule, subject, episode, '没有匹配到当前条目。')];
     }
 
     final apiHeaders = _soraniHeaders(rule);
-    final decoded = jsonDecode(await _get(client, detailUrl, apiHeaders));
+    final decoded = jsonDecode(await _get(client, page.url, apiHeaders));
     final detail = _soraniData(decoded);
     final episodes = detail?['episodes'];
     if (episodes is! List) {
       return [_unavailableLine(rule, subject, episode, '详情页没有返回剧集列表。')];
     }
-    final selected = _pickSoraniEpisode(episodes, episode.number);
+    final selected = _pickSoraniEpisode(episodes, episode, page: page);
     final episodeId = _soraniInt(selected?['episodeId']);
     if (episodeId == null) {
       return [_unavailableLine(rule, subject, episode, '没有匹配到当前集。')];
@@ -219,35 +216,25 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
     );
     final title = '${episode.displayTitle} · 青空线路';
     return [
-      probe.available
-          ? _availableLine(
-              rule,
-              episode,
-              url: mediaUrl,
-              title: title,
-              probe: probe,
-              referer: apiHeaders['Referer'] ?? rule.baseUrl,
-              headers: apiHeaders,
-            )
-          : _deadLine(
-              rule,
-              episode,
-              url: mediaUrl,
-              title: title,
-              latency: probe.latency,
-              message: probe.message,
-              headers: apiHeaders,
-            ),
+      _lineFromProbe(
+        rule,
+        episode,
+        probe,
+        url: mediaUrl,
+        title: title,
+        referer: apiHeaders['Referer'] ?? rule.baseUrl,
+        headers: apiHeaders,
+      ),
     ];
   }
 
-  Future<Uri?> _findSoraniDetailUrl(
+  Future<_ChapterPage?> _findSoraniDetail(
     http.Client client,
     RulePlugin rule,
-    AnimeSubject subject,
+    _TitleQuery query,
   ) async {
     final root = Uri.parse(rule.baseUrl.replaceFirst(RegExp(r'/+$'), ''));
-    for (final keyword in _searchKeywords(subject)) {
+    for (final keyword in _searchKeywords(query.subject)) {
       final searchUrl = root.replace(
         path: '${root.path}/api/video',
         queryParameters: {
@@ -265,25 +252,35 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
       final data = _soraniData(decoded);
       final records = data?['records'];
       if (records is! List) continue;
-      final hits = <_SearchHit>[
-        for (final record in records)
-          if (record is Map)
-            (() {
-              final title = record['title']?.toString().trim() ?? '';
-              final alias = record['alias']?.toString().trim() ?? '';
-              final id = _soraniInt(record['id']);
-              return _SearchHit(
-                title: [
-                  title,
-                  alias,
-                ].where((part) => part.isNotEmpty).join(' '),
-                url: id == null ? '' : id.toString(),
-              );
-            })(),
-      ].where((hit) => hit.title.isNotEmpty && hit.url.isNotEmpty).toList();
-      final best = _rankBestHit(hits, subject, 0);
-      if (best == null) continue;
-      return root.replace(path: '${root.path}/api/video/${best.value.url}');
+      final best = _rankBestHit(
+        records.whereType<Map>(),
+        query,
+        0,
+        titleOf: (record) {
+          final title = record['title']?.toString().trim() ?? '';
+          final alias = record['alias']?.toString().trim() ?? '';
+          if (title.isEmpty) return alias;
+          if (alias.isEmpty) return title;
+          // A repeated bare alias must not hide the primary title's part.
+          if (query.type == SubjectContentType.anime &&
+              query._split.isNotEmpty) {
+            final part = animeBroadcastPart(title);
+            if (part != null &&
+                part.title == alias &&
+                query._split.contains(part)) {
+              return title;
+            }
+          }
+          return '$title / $alias';
+        },
+        linkOf: (record) {
+          final id = _soraniInt(record['id']);
+          return id == null
+              ? ''
+              : root.replace(path: '${root.path}/api/video/$id').toString();
+        },
+      );
+      if (best != null) return best.value;
     }
     return null;
   }
@@ -294,25 +291,39 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
     return data is Map ? data.cast<String, dynamic>() : null;
   }
 
-  Map<String, dynamic>? _pickSoraniEpisode(List<dynamic> episodes, int number) {
-    for (final raw in episodes) {
-      if (raw is! Map) continue;
-      final order = raw['episodeOrder'];
-      if (order is num && order.round() == number) {
-        return raw.cast<String, dynamic>();
-      }
-    }
-    final index = number - 1;
-    if (index >= 0 && index < episodes.length && episodes[index] is Map) {
-      return (episodes[index] as Map).cast<String, dynamic>();
-    }
-    return null;
+  Map<dynamic, dynamic>? _pickSoraniEpisode(
+    List<dynamic> episodes,
+    AnimeEpisode episode, {
+    required _ChapterPage page,
+  }) {
+    final entries = episodes.whereType<Map>().toList(growable: false);
+    final ordered = entries.any((row) => row['episodeOrder'] != null);
+    // A provider order is authoritative. Fractional specials and missing
+    // slots must not turn into an ordinary episode by rounding or indexing.
+    final season = page.movie ? null : episode.seasonNumber;
+    return matchingEpisodes(
+      entries,
+      episode,
+      (row) {
+        final name = (row['episodeName'] ?? row['title'] ?? '').toString();
+        if (!ordered) return name;
+        if (season != null) {
+          final named = seasonNumberInLabel(name);
+          if (named != null && named != season) return '';
+        }
+        return _soraniInt(row['episodeOrder'])?.toString() ?? '';
+      },
+      ordered: !ordered && entries.length == episodes.length,
+      movie: page.movie && !ordered,
+      broadcast: page.broadcast,
+    ).singleOrNull;
   }
 
   int? _soraniInt(Object? value) {
-    if (value is int) return value;
-    if (value is num) return value.toInt();
-    return int.tryParse(value?.toString() ?? '');
+    final n = value is num ? value : num.tryParse(value?.toString() ?? '');
+    return n != null && n.isFinite && n > 0 && n == n.truncate()
+        ? n.toInt()
+        : null;
   }
 
   Map<String, String> _soraniHeaders(RulePlugin rule) {
@@ -353,19 +364,19 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
       return [_unavailableLine(rule, subject, episode, '站点接口配置不完整。')];
     }
 
-    final detailUrl = await _findXgCartoonDetailUrl(
+    final page = await _findXgCartoonDetail(
       client,
       rule,
       baseRoot,
-      subject,
+      _TitleQuery(subject, episode.seasonNumber),
     );
-    if (detailUrl == null) {
+    if (page == null) {
       return [_unavailableLine(rule, subject, episode, '没有匹配到当前条目。')];
     }
 
     final detailHtml = await _get(
       client,
-      detailUrl,
+      page.url,
       _headers(rule: rule, referer: '$baseRoot/'),
     );
     final root = _documentRoot(detailHtml);
@@ -402,7 +413,8 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
       chapters,
       episode,
       (item) => item.label,
-      movie: subjectContentTypeOf(subject) == SubjectContentType.movie,
+      movie: page.movie,
+      broadcast: page.broadcast,
     );
     if (matched.isEmpty) {
       return [_unavailableLine(rule, subject, episode, '没有找到当前集。')];
@@ -486,29 +498,17 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
             final title = chapter.label.isEmpty
                 ? episode.displayTitle
                 : '${episode.displayTitle} · ${chapter.label}';
-            return probe.available
-                ? _availableLine(
-                    rule,
-                    episode,
-                    url: mediaUrl,
-                    title: title,
-                    probe: probe,
-                    referer: '$videoOrigin/',
-                    headers: mediaHeaders,
-                    routeKey: chapter.chapterId,
-                  )
-                : _deadLine(
-                    rule,
-                    episode,
-                    url: mediaUrl,
-                    title: title,
-                    latency: probe.latency,
-                    message: probe.message,
-                    headers: mediaHeaders,
-                    routeKey: chapter.chapterId,
-                    errorCategory: probe.errorCategory,
-                    requiresClientProbe: true,
-                  );
+            return _lineFromProbe(
+              rule,
+              episode,
+              probe,
+              url: mediaUrl,
+              title: title,
+              referer: '$videoOrigin/',
+              headers: mediaHeaders,
+              routeKey: chapter.chapterId,
+              requiresClientProbe: true,
+            );
           },
       ],
       verifyPlayable: verifyPlayable,
@@ -519,13 +519,13 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
         : lines;
   }
 
-  Future<Uri?> _findXgCartoonDetailUrl(
+  Future<_ChapterPage?> _findXgCartoonDetail(
     http.Client client,
     RulePlugin rule,
     String baseRoot,
-    AnimeSubject subject,
+    _TitleQuery query,
   ) async {
-    for (final keyword in _searchKeywords(subject)) {
+    for (final keyword in _searchKeywords(query.subject)) {
       final searchUrl = Uri.parse(
         '$baseRoot/search',
       ).replace(queryParameters: {'q': keyword});
@@ -536,25 +536,28 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
           _headers(rule: rule, referer: '$baseRoot/'),
         ),
       );
-      final hits = <_SearchHit>[];
-      for (final box in root.querySelectorAll('.topic-list-box')) {
-        final link = box.querySelector('a[href*="/detail/"]');
-        if (link == null) continue;
-        final href = link.attributes['href']?.trim() ?? '';
-        if (href.isEmpty) continue;
-        final titleNode = box.querySelector('.topic-list-item__info .h3');
-        final title = _cleanText(
-          titleNode != null && titleNode.text.trim().isNotEmpty
-              ? titleNode.text
-              : link.text,
-        );
-        final resolvedUrl = _absoluteUrl(href, '$baseRoot/');
-        if (title.isNotEmpty && resolvedUrl.isNotEmpty) {
-          hits.add(_SearchHit(title: title, url: resolvedUrl));
-        }
-      }
-      final best = _rankBestHit(hits, subject, 0);
-      if (best != null) return Uri.tryParse(best.value.url);
+      final best = _rankBestHit(
+        root.querySelectorAll('.topic-list-box'),
+        query,
+        0,
+        base: '$baseRoot/',
+        titleOf: (box) {
+          final title = box.querySelector('.topic-list-item__info .h3')?.text;
+          final fallback = title == null || title.trim().isEmpty;
+          return _cleanText(
+            fallback
+                ? box.querySelector('a[href*="/detail/"]')?.text ?? ''
+                : title,
+          );
+        },
+        linkOf: (box) =>
+            box
+                .querySelector('a[href*="/detail/"]')
+                ?.attributes['href']
+                ?.trim() ??
+            '',
+      );
+      if (best != null) return best.value;
     }
     return null;
   }
@@ -574,8 +577,12 @@ String _aikanbotToken(String videoId, String encryptedToken) {
   return chunks.join();
 }
 
-String? _aikanbotEpisodeUrl(Object? raw, int episodeNumber) {
-  if (raw is! String || raw.trim().isEmpty || episodeNumber < 1) return null;
+String? _aikanbotEpisodeUrl(
+  Object? raw,
+  AnimeEpisode episode, {
+  required _ChapterPage page,
+}) {
+  if (raw is! String || raw.trim().isEmpty) return null;
   Object? decoded;
   try {
     decoded = jsonDecode(raw);
@@ -586,11 +593,19 @@ String? _aikanbotEpisodeUrl(Object? raw, int episodeNumber) {
   for (final group in decoded) {
     if (group is! Map) continue;
     final entries = group['url']?.toString().split('#') ?? const <String>[];
-    if (episodeNumber > entries.length) continue;
-    final pair = entries[episodeNumber - 1].split(r'$');
-    if (pair.length < 2) continue;
-    final url = pair.sublist(1).join(r'$').trim();
-    if (_looksPlayable(url)) return url;
+    final matched = matchingEpisodes(
+      entries,
+      episode,
+      (entry) => entry.split(r'$').first,
+      movie: page.movie,
+      broadcast: page.broadcast,
+    );
+    for (final entry in matched) {
+      final separator = entry.indexOf(r'$');
+      if (separator < 0) continue;
+      final url = entry.substring(separator + 1).trim();
+      if (_looksPlayable(url)) return url;
+    }
   }
   return null;
 }

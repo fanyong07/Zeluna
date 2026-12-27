@@ -28,6 +28,82 @@ const _seriesSubject = AnimeSubject(
 );
 
 void main() {
+  test('invalid ratings never discard valid TMDB or TVMaze records', () async {
+    final repository = ExternalServiceRepository(
+      tmdbAccessTokenProvider: () async => _testToken,
+      client: MockClient((request) async {
+        if (request.url.host == 'api.tvmaze.com') {
+          return _jsonResponse([
+            {
+              'id': 1,
+              'name': '节目',
+              'rating': {'average': 'Infinity'},
+            },
+            {
+              'show': {
+                'id': 2,
+                'name': '节目二',
+                'rating': {'average': 8.2},
+              },
+            },
+          ]);
+        }
+        if (request.url.path.endsWith('/movie')) return _resultsResponse([]);
+        return _resultsResponse([
+          {'id': 3, 'name': '剧集', 'vote_average': 'NaN'},
+        ]);
+      }),
+    );
+    final items = await repository.tmdbSearch('剧集');
+    expect(items.single.ratingScore, isNull);
+    final shows = await repository.tvMazeShows(page: -7);
+    expect(shows.map((item) => item.ratingScore), [null, 8.2]);
+    expect(jsonDecode(jsonEncode([...items, ...shows])), hasLength(3));
+  });
+
+  test(
+    'TVMaze retains caller order, limits after title filtering and tolerates failed pages',
+    () async {
+      final queries = <Uri>[];
+      final repository = ExternalServiceRepository(
+        client: MockClient((request) async {
+          final url = request.url;
+          queries.add(url);
+          final page = int.tryParse(url.queryParameters['page'] ?? '0') ?? 0;
+          if (page == 1) return http.Response('', 503);
+          return _jsonResponse([
+            null,
+            {'name': '   '},
+            {
+              'show': {'id': page + 1, 'name': '节目$page'},
+            },
+            {'id': 90, 'name': '其他'},
+          ]);
+        }),
+      );
+      expect(await repository.tvMazeSearch(' '), isEmpty);
+      expect(queries, isEmpty);
+      expect((await repository.tvMazeSearch(' 节目 ')).map((e) => e.id), [1, 90]);
+      expect(queries.single.queryParameters, {'q': '节目'});
+      expect(
+        (await repository.tvMazeShowsFeed(
+          pages: 3,
+          limitPerPage: 1,
+        )).map((e) => e.id),
+        [1, 3],
+      );
+      final scheduled = await repository.tvMazeSchedule(
+        country: 'JP',
+        date: DateTime(2027, 1, 2),
+      );
+      expect(queries.last.queryParameters, {
+        'country': 'JP',
+        'date': '2027-01-02',
+      });
+      expect(scheduled.first.title, '节目0');
+    },
+  );
+
   test('validates a TMDB v4 read token with bearer authentication', () async {
     final repository = ExternalServiceRepository(
       client: MockClient((request) async {
@@ -401,7 +477,7 @@ void main() {
   );
 }
 
-http.Response _jsonResponse(Map<String, dynamic> body) {
+http.Response _jsonResponse(Object body) {
   return http.Response(
     jsonEncode(body),
     200,

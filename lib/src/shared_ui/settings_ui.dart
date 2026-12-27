@@ -174,6 +174,45 @@ class _SettingsDisclosureState extends State<SettingsDisclosure> {
   }
 }
 
+Widget _rowLabels(
+  BuildContext context,
+  String title,
+  String? subtitle, {
+  bool action = false,
+}) {
+  final theme = Theme.of(context);
+  final colors = theme.colorScheme;
+  final style = action ? theme.textTheme.bodyLarge : theme.textTheme.bodyMedium;
+  return Expanded(
+    child: Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          title,
+          maxLines: action ? 1 : null,
+          overflow: action ? TextOverflow.ellipsis : null,
+          style: style?.copyWith(
+            color: colors.onSurface,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        if (subtitle != null) ...[
+          SizedBox(height: action ? 3 : 2),
+          Text(
+            subtitle,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: colors.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ],
+    ),
+  );
+}
+
 class SettingsActionRow extends StatelessWidget {
   const SettingsActionRow({
     super.key,
@@ -203,34 +242,7 @@ class SettingsActionRow extends StatelessWidget {
                 Icon(icon, color: scheme.onSurfaceVariant, size: 22),
                 const SizedBox(width: 14),
               ],
-              Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                        color: scheme.onSurface,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    if (subtitle != null) ...[
-                      const SizedBox(height: 3),
-                      Text(
-                        subtitle!,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
+              _rowLabels(context, title, subtitle, action: true),
               if (onTap != null)
                 Icon(Icons.chevron_right, color: scheme.onSurfaceVariant),
             ],
@@ -344,32 +356,7 @@ class _SettingsChoiceRowState<T> extends State<SettingsChoiceRow<T>> {
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
               child: Row(
                 children: [
-                  Expanded(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          widget.title,
-                          style: Theme.of(context).textTheme.bodyMedium
-                              ?.copyWith(
-                                color: scheme.onSurface,
-                                fontWeight: FontWeight.w600,
-                              ),
-                        ),
-                        if (widget.subtitle != null) ...[
-                          const SizedBox(height: 2),
-                          Text(
-                            widget.subtitle!,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.bodySmall
-                                ?.copyWith(color: scheme.onSurfaceVariant),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
+                  _rowLabels(context, widget.title, widget.subtitle),
                   const SizedBox(width: 10),
                   DecoratedBox(
                     decoration: BoxDecoration(
@@ -414,126 +401,100 @@ class _SettingsChoiceRowState<T> extends State<SettingsChoiceRow<T>> {
             child: _expanded
                 ? Padding(
                     padding: const EdgeInsets.fromLTRB(10, 2, 10, 10),
-                    child: widget.descriptionOf == null
-                        ? SizedBox(
-                            width: double.infinity,
-                            child: Wrap(
-                              spacing: 6,
-                              runSpacing: 6,
-                              children: [
-                                for (final option in widget.options)
-                                  _InlineChoicePill(
-                                    label: widget.labelOf(option),
-                                    selected: option == widget.value,
-                                    onTap: () {
-                                      widget.onChanged(option);
-                                      setState(() => _expanded = false);
-                                    },
-                                  ),
-                              ],
-                            ),
-                          )
-                        : DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: scheme.surfaceContainerHigh.withValues(
-                                alpha: 0.7,
-                              ),
-                              borderRadius: BorderRadius.circular(AppRadius.sm),
-                            ),
-                            child: Column(
-                              children: [
-                                for (
-                                  var index = 0;
-                                  index < widget.options.length;
-                                  index++
-                                ) ...[
-                                  InkWell(
-                                    onTap: () {
-                                      widget.onChanged(widget.options[index]);
-                                      setState(() => _expanded = false);
-                                    },
-                                    borderRadius: BorderRadius.circular(
-                                      AppRadius.sm,
-                                    ),
-                                    child: Padding(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 12,
-                                        vertical: 10,
-                                      ),
-                                      child: Row(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.center,
-                                        children: [
-                                          Expanded(
-                                            child: Column(
-                                              crossAxisAlignment:
-                                                  CrossAxisAlignment.start,
-                                              children: [
-                                                Text(
-                                                  widget.labelOf(
-                                                    widget.options[index],
-                                                  ),
-                                                  style: Theme.of(context)
-                                                      .textTheme
-                                                      .bodyMedium
-                                                      ?.copyWith(
-                                                        color:
-                                                            widget.options[index] ==
-                                                                widget.value
-                                                            ? scheme.primary
-                                                            : scheme.onSurface,
-                                                        fontWeight:
-                                                            widget.options[index] ==
-                                                                widget.value
-                                                            ? FontWeight.w700
-                                                            : FontWeight.w500,
-                                                      ),
-                                                ),
-                                                const SizedBox(height: 2),
-                                                Text(
-                                                  widget.descriptionOf!(
-                                                    widget.options[index],
-                                                  ),
-                                                  style: Theme.of(context)
-                                                      .textTheme
-                                                      .bodySmall
-                                                      ?.copyWith(
-                                                        color: scheme
-                                                            .onSurfaceVariant,
-                                                        height: 1.4,
-                                                      ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                          const SizedBox(width: 8),
-                                          if (widget.options[index] ==
-                                              widget.value)
-                                            Icon(
-                                              Icons.check_rounded,
-                                              size: 18,
-                                              color: scheme.primary,
-                                            ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                  if (index != widget.options.length - 1)
-                                    Divider(
-                                      height: 1,
-                                      thickness: 0.6,
-                                      color: scheme.outlineVariant.withValues(
-                                        alpha: 0.5,
-                                      ),
-                                    ),
-                                ],
-                              ],
-                            ),
-                          ),
+                    child: _inlineOptions(scheme),
                   )
                 : const SizedBox.shrink(),
           ),
       ],
+    );
+  }
+
+  void _selectInline(T option) {
+    widget.onChanged(option);
+    setState(() => _expanded = false);
+  }
+
+  Widget _inlineOptions(ColorScheme scheme) {
+    final describe = widget.descriptionOf;
+    if (describe == null) {
+      return SizedBox(
+        width: double.infinity,
+        child: Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            for (final option in widget.options)
+              _InlineChoicePill(
+                label: widget.labelOf(option),
+                selected: option == widget.value,
+                onTap: () => _selectInline(option),
+              ),
+          ],
+        ),
+      );
+    }
+    final text = Theme.of(context).textTheme;
+    final radius = BorderRadius.circular(AppRadius.sm);
+    Widget detail(T option) {
+      final selected = option == widget.value;
+      return InkWell(
+        onTap: () => _selectInline(option),
+        borderRadius: radius,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      widget.labelOf(option),
+                      style: text.bodyMedium?.copyWith(
+                        color: selected ? scheme.primary : scheme.onSurface,
+                        fontWeight: selected
+                            ? FontWeight.w700
+                            : FontWeight.w500,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      describe(option),
+                      style: text.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        height: 1.4,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (selected)
+                Icon(Icons.check_rounded, size: 18, color: scheme.primary),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHigh.withValues(alpha: 0.7),
+        borderRadius: radius,
+      ),
+      child: Column(
+        children: [
+          for (final (index, option) in widget.options.indexed) ...[
+            if (index > 0)
+              Divider(
+                height: 1,
+                thickness: 0.6,
+                color: scheme.outlineVariant.withValues(alpha: 0.5),
+              ),
+            detail(option),
+          ],
+        ],
+      ),
     );
   }
 
@@ -642,7 +603,6 @@ class SettingsSwitchRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     final enabled = onChanged != null;
     return Opacity(
       opacity: enabled ? 1 : 0.48,
@@ -655,31 +615,7 @@ class SettingsSwitchRow extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             child: Row(
               children: [
-                Expanded(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        title,
-                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          color: scheme.onSurface,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      if (subtitle != null) ...[
-                        const SizedBox(height: 2),
-                        Text(
-                          subtitle!,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(color: scheme.onSurfaceVariant),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
+                _rowLabels(context, title, subtitle),
                 const SizedBox(width: 10),
                 Switch(
                   key: ValueKey('setting_switch_$title'),

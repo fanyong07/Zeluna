@@ -2,11 +2,49 @@ part of '../rule_playback_resolver.dart';
 
 // Shared candidate scheduling and title matching.
 
-class _SearchHit {
-  const _SearchHit({required this.title, required this.url});
+class _EpisodeLink {
+  const _EpisodeLink({required this.title, required this.url});
 
   final String title;
   final String url;
+}
+
+extension _CandidateLines on RulePlaybackResolver {
+  PlaybackLine _lineFromProbe(
+    RulePlugin rule,
+    AnimeEpisode episode,
+    _PlayableProbeResult probe, {
+    required String url,
+    required String title,
+    required String referer,
+    required Map<String, String> headers,
+    String? routeKey,
+    String? quality,
+    bool requiresClientProbe = false,
+  }) => probe.available
+      ? _availableLine(
+          rule,
+          episode,
+          url: url,
+          title: title,
+          probe: probe,
+          referer: referer,
+          quality: quality,
+          headers: headers,
+          routeKey: routeKey,
+        )
+      : _deadLine(
+          rule,
+          episode,
+          url: url,
+          title: title,
+          latency: probe.latency,
+          message: probe.message,
+          headers: headers,
+          routeKey: routeKey,
+          errorCategory: requiresClientProbe ? probe.errorCategory : '',
+          requiresClientProbe: requiresClientProbe,
+        );
 }
 
 class _RankedResult<T> {
@@ -260,57 +298,88 @@ String _searchUrl(String template, String keyword) {
 }
 
 String _searchBody(String template, String keyword) {
+  final encoded = Uri.encodeQueryComponent(keyword);
   return template
-      .replaceAll('{wd}', Uri.encodeQueryComponent(keyword))
-      .replaceAll('@keyword', Uri.encodeQueryComponent(keyword))
+      .replaceAll('{wd}', encoded)
+      .replaceAll('@keyword', encoded)
       .replaceAll('{pg}', '1');
 }
 
-List<String> _searchKeywords(AnimeSubject subject) {
-  final values = <String>[subject.title, subject.originalTitle];
+List<String> _searchKeywords(AnimeSubject subject) =>
+    _distinctTitles([subject.title, subject.originalTitle]);
+
+List<String> _distinctTitles(Iterable<String> values) {
   final seen = <String>{};
-  return values
-      .where((item) {
-        final normalized = _normalizeTitle(item);
-        return normalized.isNotEmpty && seen.add(normalized);
-      })
-      .map((item) => item.trim())
-      .toList(growable: false);
+  final titles = <String>[];
+  for (final value in values) {
+    final key = _normalizeTitle(value);
+    if (key.isNotEmpty && seen.add(key)) titles.add(value.trim());
+  }
+  return titles;
 }
 
-_RankedResult<_SearchHit>? _rankBestHit(
-  List<_SearchHit> hits,
-  AnimeSubject subject,
-  int preference,
-) {
-  if (hits.isEmpty) return null;
-  var best = hits.first;
-  var bestScore = -1;
-  final isMovie = subjectContentTypeOf(subject) == SubjectContentType.movie;
+// Keep the winning row and its numbering together across concurrent searches
+// and the Animeko parser isolate. The search keyword cannot prove the part.
+typedef _ChapterPage = ({Uri url, bool movie, BroadcastNumbering? broadcast});
+// A malformed winning URI still ranks as a miss, as before.
+typedef _RankedPage = _RankedResult<_ChapterPage?>;
+
+Future<_ChapterPage?> _findDetail(
+  List<String> keywords,
+  Future<_RankedPage?> Function(String, int) search,
+) => _firstConfidentResult<_ChapterPage?>([
+  for (final (index, word) in keywords.indexed) search(word, index),
+]);
+
+// Preserve the first winner on a tie. Extract and resolve a link only if it
+// can improve the match. API chapter identifiers are opaque when base is null.
+_RankedPage? _rankBestHit<T>(
+  Iterable<T> hits,
+  _TitleQuery query,
+  int preference, {
+  required String Function(T) titleOf,
+  required String Function(T) linkOf,
+  String? base,
+}) {
+  _RankedPage? best;
   for (final hit in hits) {
-    final score = _matchScore(hit.title, subject);
-    if (score == 0 ||
-        (isMovie &&
-            !_matchesFilmTitle(
-              hit.title,
-              subject,
-              _catalogYear(subject.date),
-            ))) {
+    final title = titleOf(hit);
+    if (title.length > 512) continue;
+    final key = _normalizeTitle(title);
+    final score = query.score(title, key);
+    if (score <= (best?.score ?? 0)) continue;
+    if (query.type == SubjectContentType.movie
+        ? !query.matchesFilm(key, query.year)
+        : query.hasSeasonConflict(title) ||
+              (score < 100 && query.hasSplitAliasConflict(title))) {
       continue;
     }
-    if (score > bestScore) {
-      best = hit;
-      bestScore = score;
-    }
+    final raw = linkOf(hit);
+    final url = base == null ? raw : _pageHref(raw, base);
+    if (url == null || url.isEmpty) continue;
+    final uri = Uri.tryParse(url);
+    best = _RankedPage(
+      value: uri == null
+          ? null
+          : (
+              url: uri,
+              movie: query.type == SubjectContentType.movie,
+              broadcast: query.type == SubjectContentType.anime
+                  ? broadcastNumbering(query.subject, title)
+                  : null,
+            ),
+      score: score,
+      preference: preference,
+    );
+    if (score == 100) break;
   }
-  return bestScore <= 0
-      ? null
-      : _RankedResult(value: best, score: bestScore, preference: preference);
+  return best;
 }
 
-int? _catalogYear(Object? value) => int.tryParse(
-  RegExp(r'(?:19|20)\d{2}').firstMatch(value?.toString() ?? '')?.group(0) ?? '',
-);
+final _yearPattern = RegExp(r'(?:19|20)\d{2}');
+int? _catalogYear(Object? value) => value == null
+    ? null
+    : int.tryParse(_yearPattern.firstMatch(value.toString())?[0] ?? '');
 
 // A catalogue substring search can return a different film, a sequel or a
 // compilation. Allow a year or a conventional language/edition suffix, never
@@ -321,48 +390,145 @@ final _movieEditionSuffix = RegExp(
 );
 final _titleYearSuffix = RegExp(r'[\[【（(]?((?:19|20)\d{2})[\]】）)]?$');
 
-bool _matchesFilmTitle(String title, AnimeSubject subject, int? year) {
-  final names = {
+// Search rank alone cannot prove identity. A series can have the same words
+// as an unrelated longer title, even with year and category both matching.
+// Qualifiers and complete alternative names are allowed at a boundary.
+final _seriesVersion = RegExp(
+  r'[\[【（(]?(?:中文|普通话|国配|国语|原声|日语|韩语|粤语|双语|英语|中英双字|中文字幕|中字|简中|繁中|配音|字幕|未删减|无删减|高清|超清|4k|1080p|720p|hd|bd)(?:版)?[\]】）)]?$',
+);
+final _animeSeason = RegExp(
+  r'(?:第[0-9０-９一二三四五六七八九十两兩]+期|シーズン[0-9０-９一二三四五六七八九十两兩]+)$',
+);
+final _aliasBoundary = RegExp(r'[/／|｜、]');
+final _alternateTitle = RegExp(r'[（(【\[《「]([^()（）【】\[\]《》「」]+)[）)】\]》」]$');
+
+class _TitleQuery {
+  _TitleQuery(this.subject, [this.episodeSeason]);
+
+  final int? episodeSeason;
+
+  final AnimeSubject subject;
+  late final type = subjectContentTypeOf(subject);
+  late final year = _catalogYear(subject.date);
+  late final names = {
     _normalizeTitle(subject.title),
     _normalizeTitle(subject.originalTitle),
   }..remove('');
-  var key = _normalizeTitle(title);
-  if (names.contains(key)) return true;
-  for (var i = 0; i < 2; i++) {
-    final date = _titleYearSuffix.firstMatch(key);
-    if (date != null) {
-      if (year == null || int.tryParse(date[1]!) != year) return false;
-      key = key.substring(0, date.start);
-    } else {
-      final edition = _movieEditionSuffix.firstMatch(key);
-      if (edition == null) return false;
-      key = key.substring(0, edition.start);
-    }
-    if (names.contains(key)) return true;
-  }
-  return false;
-}
 
-int _matchScore(String title, AnimeSubject subject) {
-  if (title.length > 512) return 0;
-  final candidate = _normalizeTitle(title);
-  // A missing selector value or punctuation-only title matched every search
-  // via contains(''). Sharing two unrelated characters was also enough to
-  // open a different work when no exact result existed.
-  if (candidate.isEmpty) return 0;
-  final targets = [
-    _normalizeTitle(subject.title),
-    _normalizeTitle(subject.originalTitle),
-  ].where((item) => item.isNotEmpty);
-  var score = 0;
-  for (final target in targets) {
-    if (candidate == target) return 100;
-    if (candidate.contains(target) ||
-        (candidate.runes.length > 1 && target.contains(candidate))) {
-      score = 80;
-    }
+  late final namedSeason = catalogSeason(subject, type);
+
+  int? _season(String title) =>
+      seasonNumberInLabel(title, animeTitle: type == SubjectContentType.anime);
+
+  bool hasSeasonConflict(String title) {
+    final requested = (episodeSeason ?? 0) > 0 ? episodeSeason : namedSeason;
+    if (requested == null) return false;
+    final candidate = _season(title);
+    return candidate != null && candidate != requested;
   }
-  return score;
+
+  late final _split = [
+    for (final name in [subject.title, subject.originalTitle])
+      ?animeBroadcastPart(name),
+  ];
+  late final _parts = _split.map((p) => p.part).toSet();
+
+  bool _matchesSplitTitle(String title) {
+    final base = _normalizeTitle(title);
+    return names.contains(base) ||
+        _split.any((p) => _normalizeTitle(p.title) == base);
+  }
+
+  // A match on one alias cannot borrow a part suffix from an unrelated one.
+  bool hasSplitAliasConflict(String title) {
+    if (type != SubjectContentType.anime ||
+        _parts.isEmpty ||
+        !_aliasBoundary.hasMatch(title)) {
+      return false;
+    }
+    final parts = [
+      for (final alias in title.split(_aliasBoundary))
+        ?animeBroadcastPart(alias),
+    ];
+    return parts.isNotEmpty &&
+        (parts.any((p) => !_parts.contains(p.part)) ||
+            !parts.any((p) => _matchesSplitTitle(p.title)));
+  }
+
+  int score(String title, String key) {
+    if (type == SubjectContentType.anime) {
+      final split = animeBroadcastPart(title);
+      if (_parts.length > 1) return 0;
+      if (split != null) {
+        if (!_parts.contains(split.part)) return 0;
+        if (_matchesSplitTitle(split.title)) return 100;
+      } else if (_parts.isNotEmpty) {
+        if (_season(title) != namedSeason) return 0;
+        // Retain a bare series alias for absolute numbering, but let the
+        // requested part beat it regardless of endpoint order.
+        return _titleScore(key) == 100 ? 80 : 0;
+      }
+    }
+    return _titleScore(key);
+  }
+
+  int _titleScore(String key) {
+    if (key.isEmpty) return 0;
+    if (names.contains(key)) return 100;
+    for (final target in names) {
+      if (key.contains(target)) {
+        if (type == SubjectContentType.movie || _containsTitle(key, target)) {
+          return 80;
+        }
+      } else if (target.contains(key) &&
+          key.runes.length > 1 &&
+          _containsTitle(target, key)) {
+        return 80;
+      }
+    }
+    return 0;
+  }
+
+  bool _containsTitle(String text, String wanted) {
+    for (var part in text.split(_aliasBoundary)) {
+      for (var i = 0; i < 5; i++) {
+        if (part == wanted) return true;
+        final suffix =
+            _seriesVersion.firstMatch(part) ??
+            _titleYearSuffix.firstMatch(part) ??
+            _seasonSuffix.firstMatch(part) ??
+            (type == SubjectContentType.anime
+                ? _animeSeason.firstMatch(part)
+                : null);
+        if (suffix != null && suffix.start > 0) {
+          part = part.substring(0, suffix.start);
+          continue;
+        }
+        final alias = _alternateTitle.firstMatch(part);
+        if (alias == null) break;
+        if (alias[1] == wanted) return true;
+        part = part.substring(0, alias.start);
+      }
+    }
+    return false;
+  }
+
+  bool matchesFilm(String key, int? year) {
+    if (names.contains(key)) return true;
+    for (var i = 0; i < 2; i++) {
+      final date = _titleYearSuffix.firstMatch(key);
+      if (date != null) {
+        if (year == null || int.tryParse(date[1]!) != year) return false;
+        key = key.substring(0, date.start);
+      } else {
+        final edition = _movieEditionSuffix.firstMatch(key);
+        if (edition == null) return false;
+        key = key.substring(0, edition.start);
+      }
+      if (names.contains(key)) return true;
+    }
+    return false;
+  }
 }
 
 final RegExp _titleSeparatorPattern = RegExp(r'[\s·・:：!！?？,，.。_\-—]+');
@@ -439,7 +605,6 @@ const Map<String, String> _tradToSimpTitleChars = {
   '麥': '麦',
   '導': '导',
   '動': '动',
-  '漫': '漫',
   '網': '网',
   '俠': '侠',
   '義': '义',
@@ -484,26 +649,20 @@ const Map<String, String> _tradToSimpTitleChars = {
   '貓': '猫',
   '獸': '兽',
   '惡': '恶',
-  '魔': '魔',
-  '鬼': '鬼',
-  '神': '神',
-  '王': '王',
 };
 
-String _toSimplifiedTitle(String value) {
-  final buffer = StringBuffer();
-  for (final rune in value.runes) {
-    final ch = String.fromCharCode(rune);
-    buffer.write(_tradToSimpTitleChars[ch] ?? ch);
-  }
-  return buffer.toString();
-}
+final _tradTitlePattern = RegExp(
+  '[${RegExp.escape(_tradToSimpTitleChars.keys.join())}]',
+);
 
-String _normalizeTitle(String value) {
-  return _toSimplifiedTitle(
-    value,
-  ).toLowerCase().replaceAll(_titleSeparatorPattern, '').trim();
-}
+String _normalizeTitle(String value) => value
+    .replaceAllMapped(
+      _tradTitlePattern,
+      (match) => _tradToSimpTitleChars[match[0]]!,
+    )
+    .toLowerCase()
+    .replaceAll(_titleSeparatorPattern, '')
+    .trim();
 
 String _cleanText(String value) {
   // Only spin up the HTML parser when the string actually contains markup or

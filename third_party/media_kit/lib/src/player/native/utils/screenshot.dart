@@ -1,7 +1,9 @@
 // Local media_kit 1.2.6 screenshot patch. See PATCHES.md.
 // Upstream media_kit is distributed under the MIT license in LICENSE.
 import 'dart:ffi';
+import 'dart:typed_data';
 
+import 'package:image/image.dart';
 import 'package:media_kit/ffi/ffi.dart';
 import 'package:media_kit/generated/libmpv/bindings.dart' as generated;
 
@@ -62,24 +64,63 @@ T? withScreenshotResult<T>({
   }
 }
 
-/// Checks an actual screenshot-raw result, not playback clocks or metadata.
-///
-/// Reads only the result's shape and byte-array extent. No pixel allocation,
-/// copy or encoding is needed, and no native pointer escapes this callback.
-bool hasDecodedScreenshotFrame(Pointer<generated.mpv_node> result) {
+typedef DecodedScreenshot = ({
+  Uint8List bytes,
+  int width,
+  int height,
+  int stride,
+});
+
+/// The worker copies exactly once when the caller needs pixels. The probe
+/// reads only layout metadata and never sends the native pointer.
+bool hasDecodedScreenshotFrame(Pointer<generated.mpv_node> result) =>
+    _layout(result) != null;
+
+DecodedScreenshot? copyDecodedScreenshot(Pointer<generated.mpv_node> result) {
+  final frame = _layout(result);
+  if (frame == null) return null;
+  return (
+    width: frame.width,
+    height: frame.height,
+    stride: frame.stride,
+    bytes: frame.data.asTypedList(frame.length).sublist(0)
+  );
+}
+
+/// Convert from the borrowed BGRA buffer before freeing the native result.
+Uint8List? encodeDecodedScreenshot(
+    Pointer<generated.mpv_node> result, String format) {
+  final frame = _layout(result);
+  if (frame == null) return null;
+  final bytes = frame.data.asTypedList(frame.length);
+  final pixels =
+      Image(width: frame.width, height: frame.height, numChannels: 3);
+  for (final pixel in pixels) {
+    final i = pixel.y * frame.stride + pixel.x * 4;
+    pixel.b = bytes[i];
+    pixel.g = bytes[i + 1];
+    pixel.r = bytes[i + 2];
+  }
+  return format == 'image/jpeg' ? encodeJpg(pixels) : encodePng(pixels);
+}
+
+// Private borrowed view. It is valid only during withScreenshotResult.
+({int width, int height, int stride, Pointer<Uint8> data, int length})? _layout(
+  Pointer<generated.mpv_node> result,
+) {
   if (result.ref.format != generated.mpv_format.MPV_FORMAT_NODE_MAP) {
-    return false;
+    return null;
   }
   final map = result.ref.u.list;
   if (map == nullptr ||
       map.ref.num <= 0 ||
       map.ref.keys == nullptr ||
       map.ref.values == nullptr) {
-    return false;
+    return null;
   }
   int? width, height, stride;
   var byteCount = 0;
-  var hasData = false;
+  Pointer<Uint8>? pixels;
   for (var i = 0; i < map.ref.num; i++) {
     if (map.ref.keys[i] == nullptr) continue;
     final key = map.ref.keys[i].cast<Utf8>().toDartString();
@@ -100,16 +141,29 @@ bool hasDecodedScreenshotFrame(Pointer<generated.mpv_node> result) {
         value.format == generated.mpv_format.MPV_FORMAT_BYTE_ARRAY &&
         value.u.ba != nullptr) {
       byteCount = value.u.ba.ref.size;
-      hasData = value.u.ba.ref.data != nullptr;
+      pixels = value.u.ba.ref.data.cast<Uint8>();
     }
   }
-  return width != null &&
-      height != null &&
-      stride != null &&
-      width > 0 &&
-      height > 0 &&
-      stride >= width * 4 &&
-      hasData &&
-      // The final row need not include trailing alignment padding.
-      byteCount >= (height - 1) * stride + width * 4;
+  // libmpv may omit the last row's alignment padding. Do not derive stride
+  // from byteCount / height or trust a separately observed decoder size.
+  if (width == null ||
+      height == null ||
+      stride == null ||
+      pixels == null ||
+      pixels == nullptr ||
+      width <= 0 ||
+      height <= 0 ||
+      stride <= 0 ||
+      width > stride ~/ 4 ||
+      byteCount < width * 4 ||
+      height - 1 > (byteCount - width * 4) ~/ stride) {
+    return null;
+  }
+  return (
+    width: width,
+    height: height,
+    stride: stride,
+    data: pixels,
+    length: byteCount,
+  );
 }

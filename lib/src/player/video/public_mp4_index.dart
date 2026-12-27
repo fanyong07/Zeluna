@@ -122,7 +122,9 @@ final class _Mp4Index {
   bool get expired => !DateTime.now().isBefore(_until);
   static const maxLength = 2 * 1024 * 1024;
 
-  static int? trailerOffset(Uint8List prefix, int total) {
+  static int? trailerOffset(Uint8List prefix, int total) =>
+      layout(prefix, total)?.trailer;
+  static ({int payload, int trailer})? layout(Uint8List prefix, int total) {
     final data = ByteData.sublistView(prefix);
     var offset = 0;
     while (offset + 8 <= prefix.length) {
@@ -132,7 +134,9 @@ final class _Mp4Index {
       offset += length;
       if (type == 'mdat') {
         final rest = total - offset;
-        return rest >= 116 && rest <= maxLength ? offset : null;
+        return rest >= 116 && rest <= maxLength
+            ? (payload: offset - length + 8, trailer: offset)
+            : null;
       }
       if (type != 'ftyp' && type != 'free' && type != 'wide') return null;
     }
@@ -153,12 +157,182 @@ final class _Mp4Index {
         ).hasMatch(headers['cache-control'] ?? '');
   }
 
-  static bool isIndex(Uint8List bytes) =>
-      bytes.length >= 116 &&
-      bytes.length <= maxLength &&
-      ByteData.sublistView(bytes).getUint32(0) == bytes.length &&
-      String.fromCharCodes(bytes, 4, 8) == 'moov' &&
-      String.fromCharCodes(bytes, 12, 16) == 'mvhd';
+  static bool isIndex(Uint8List bytes, {int? length}) {
+    final size = length ?? bytes.length;
+    return bytes.length >= 16 &&
+        size >= 116 &&
+        size <= maxLength &&
+        ByteData.sublistView(bytes).getUint32(0) == size &&
+        String.fromCharCodes(bytes, 4, 8) == 'moov' &&
+        String.fromCharCodes(bytes, 12, 16) == 'mvhd';
+  }
+}
+
+// During an ordinary MP4 open libavformat leaves the first range to read the
+// trailer. Keep only its already-pulled prefix and the paused reader. Do not
+// start another request or stage speculative media on a competing socket.
+final class _Mp4Stream {
+  _Mp4Stream(
+    this.bridge,
+    this.transfer,
+    this.origin,
+    this.entity,
+    this.offsets,
+  ) {
+    expiry = Timer(VerifiedVodManifests.lifetime, discard);
+  }
+  final NativeMediaBridge bridge;
+  final _Transfer transfer;
+  final http.StreamedResponse origin;
+  final VerifiedMediaRange entity;
+  final ({int payload, int trailer}) offsets;
+  late final Timer expiry;
+  Uint8List get remainder =>
+      Uint8List.sublistView(_prefix.takeBytes(), offsets.payload);
+  final _prefix = BytesBuilder();
+  final _age = Stopwatch()..start();
+  bool requested = false;
+  bool verified = false;
+  bool detached = false;
+  bool ready = false;
+
+  void add(List<int> part) {
+    if (valid && _prefix.length + part.length > 384 * 1024) discard();
+    if (valid) _prefix.add(part);
+  }
+
+  Future<bool> take() async {
+    ready = false;
+    final reader = transfer.reader!;
+    final watch = Stopwatch()..start();
+    // Demand has arrived. Confirm that the parked connection is still
+    // useful. A slow socket can otherwise win on the strength of its first
+    // few packets alone, particularly when the index took seconds to arrive.
+    // Use the existing 224 KiB/s progressive file floor. The first 384
+    // KiB are the only bytes we retain before the matching request.
+    final required = (_age.elapsedMilliseconds * 224 * 1024 ~/ 1000).clamp(
+      512 * 1024,
+      1024 * 1024,
+    );
+    try {
+      while (valid && _prefix.length < required) {
+        final slack = const Duration(milliseconds: 70) - watch.elapsed;
+        if (slack <= Duration.zero || !await reader.moveNext().timeout(slack)) {
+          break;
+        }
+        if (_prefix.length + reader.current.length > 1152 * 1024) break;
+        _prefix.add(reader.current);
+      }
+      if (valid &&
+          !transfer.cancelled &&
+          !bridge._disposed &&
+          _age.elapsed < VerifiedVodManifests.lifetime &&
+          _prefix.length >= required) {
+        bridge._mp4Stream = null;
+        expiry.cancel();
+        return true;
+      }
+    } catch (_) {}
+    discard();
+    return false;
+  }
+
+  bool get valid => identical(bridge._mp4Stream, this);
+
+  static VerifiedMediaRange? _part(Uri target, http.StreamedResponse response) {
+    if (!_Mp4Index.eligible(response, target) ||
+        !VerifiedVodManifests.canStageBody(response)) {
+      return null;
+    }
+    final range = VerifiedMediaRange.parse(response);
+    return range != null && range.last + 1 == range.total ? range : null;
+  }
+
+  static _Mp4Stream? capture(
+    NativeMediaBridge bridge,
+    _Transfer transfer,
+    Uri target,
+    http.StreamedResponse response,
+    List<int> prefix,
+  ) {
+    final range = _part(target, response);
+    if (range == null || range.first != 0) return null;
+    final offsets = _Mp4Index.layout(
+      Uint8List.fromList(prefix.take(256).toList()),
+      range.total,
+    );
+    if (offsets == null ||
+        offsets.trailer <= offsets.payload ||
+        offsets.trailer < 512 * 1024) {
+      return null;
+    }
+    return _Mp4Stream(bridge, transfer, response, range, offsets);
+  }
+
+  void discard() {
+    if (!valid) return;
+    bridge._mp4Stream = null;
+    expiry.cancel();
+    _prefix.clear();
+    if (detached) {
+      unawaited(
+        transfer.cancel().whenComplete(
+          () => bridge._transfers.remove(transfer),
+        ),
+      );
+    }
+  }
+
+  bool park() {
+    if (detached) return true;
+    if (!valid ||
+        !requested ||
+        transfer.cancelled ||
+        _prefix.length <= offsets.payload) {
+      discard();
+      return false;
+    }
+    detached = true;
+    return true;
+  }
+
+  Stream<List<int>> watchIndex(
+    Stream<List<int>> media,
+    Uri target,
+    http.StreamedResponse response,
+    List<int> prefix,
+  ) async* {
+    final range = _part(target, response);
+    if (range == null ||
+        !range.sameRepresentation(entity) ||
+        range.first != offsets.trailer ||
+        prefix.length < 16 ||
+        !_Mp4Index.isIndex(
+          Uint8List.fromList(prefix.take(16).toList()),
+          length: response.contentLength,
+        )) {
+      discard();
+      yield* media;
+      return;
+    }
+    // An initial read ending inside an MP4 atom can make FFmpeg seek
+    // backwards before the trailer and request the same box a second time.
+    final start = BytesBuilder(copy: false);
+    var count = 0;
+    await for (final part in media) {
+      count += part.length;
+      if (count < 4096) {
+        start.add(part);
+      } else if (start.isNotEmpty) {
+        start.add(part);
+        yield start.takeBytes();
+      } else {
+        yield part;
+      }
+    }
+    if (start.isNotEmpty) yield start.takeBytes();
+    verified = count == response.contentLength;
+  }
 }
 
 /// One open gets a single chance to use the previously observed trailer.

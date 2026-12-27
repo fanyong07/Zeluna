@@ -59,6 +59,17 @@ void main() {
           expect(await native.hasDecodedVideoFrame(), isTrue);
           probes++;
         }
+        final raw = (await native.screenshotWithLayout())!;
+        expect((raw.width, raw.height), (64, 36));
+        expect(raw.stride, greaterThanOrEqualTo(raw.width * 4));
+        expect(
+          raw.bytes.length,
+          greaterThanOrEqualTo((raw.height - 1) * raw.stride + raw.width * 4),
+        );
+        if (round == 0) {
+          final png = await player.screenshot(format: 'image/png');
+          expect(png!.take(4), [137, 80, 78, 71]);
+        }
         // Public user screenshots still work through the corrected argv helper.
         final jpeg = await player.screenshot();
         expect(jpeg, isNotNull);

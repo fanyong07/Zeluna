@@ -116,6 +116,7 @@ class BangumiSyncService {
     if (!enabled ||
         subject.source != 'bangumi' ||
         subject.id <= 0 ||
+        subject.id != episode.subjectId ||
         episode.id <= 0) {
       return false;
     }
@@ -128,12 +129,28 @@ class BangumiSyncService {
       );
       // Server catalogues and offline fallbacks assign local IDs. Resolve those
       // by exact episode number instead of PUTting one into someone else's show.
-      if (episode.id == stableInt63(localKey) ||
+      final supplied = episode.stableKey?.trim();
+      final officialKey = 'bangumi:${subject.id}:episode:${episode.id}';
+      if ((supplied != null &&
+              supplied.isNotEmpty &&
+              supplied != officialKey) ||
+          episode.id == stableInt63(localKey) ||
           episode.id == subject.id * 1000 + number) {
         final controller = _ref.read(animeControllerProvider.notifier);
         final version = controller.accountContextVersion;
         final episodes = await _repository.episodesForSubject(subject);
-        final official = episodes.where((e) => e.number == number).firstOrNull;
+        final matches = episodes.where(
+          (e) =>
+              e.subjectId == subject.id &&
+              e.number == number &&
+              (e.seasonNumber == null ||
+                  episode.seasonNumber == null ||
+                  e.seasonNumber == episode.seasonNumber) &&
+              (e.seasonEpisodeNumber == null ||
+                  episode.seasonEpisodeNumber == null ||
+                  e.seasonEpisodeNumber == episode.seasonEpisodeNumber),
+        );
+        final official = matches.singleOrNull;
         if (!_ref.mounted ||
             !controller.isAccountContextCurrent(version) ||
             official == null ||

@@ -14,13 +14,9 @@ class _ProbeMediaMetadata {
     this.codecs,
     this.isLive = false,
     this.adaptive = false,
-    this.variantUri,
     this.variants = const <_HlsProbeVariant>[],
     this.durationSeconds,
-    this.sampleSegmentUri,
-    this.sampleSegmentUris = const <Uri>[],
     this.segmentCandidates = const <_HlsProbeSegment>[],
-    this.sampleSegmentDurationSeconds,
     this.dashResources = const <_DashProbeResource>[],
   });
 
@@ -34,25 +30,15 @@ class _ProbeMediaMetadata {
   final String? codecs;
   final bool isLive;
   final bool adaptive;
-  final Uri? variantUri;
   final List<_HlsProbeVariant> variants;
   final double? durationSeconds;
-  final Uri? sampleSegmentUri;
-  final List<Uri> sampleSegmentUris;
   final List<_HlsProbeSegment> segmentCandidates;
-  final double? sampleSegmentDurationSeconds;
   final List<_DashProbeResource> dashResources;
 
   _ProbeMediaMetadata copyWith({
     String? startupProfile,
     int? sizeBytes,
     bool? sizeEstimated,
-    bool? isLive,
-    double? durationSeconds,
-    Uri? sampleSegmentUri,
-    List<Uri>? sampleSegmentUris,
-    List<_HlsProbeSegment>? segmentCandidates,
-    double? sampleSegmentDurationSeconds,
   }) {
     return _ProbeMediaMetadata(
       format: format,
@@ -63,17 +49,41 @@ class _ProbeMediaMetadata {
       videoHeight: videoHeight,
       bitrate: bitrate,
       codecs: codecs,
-      isLive: isLive ?? this.isLive,
+      isLive: isLive,
       adaptive: adaptive,
-      variantUri: variantUri,
       variants: variants,
-      durationSeconds: durationSeconds ?? this.durationSeconds,
-      sampleSegmentUri: sampleSegmentUri ?? this.sampleSegmentUri,
-      sampleSegmentUris: sampleSegmentUris ?? this.sampleSegmentUris,
-      segmentCandidates: segmentCandidates ?? this.segmentCandidates,
-      sampleSegmentDurationSeconds:
-          sampleSegmentDurationSeconds ?? this.sampleSegmentDurationSeconds,
+      durationSeconds: durationSeconds,
+      segmentCandidates: segmentCandidates,
       dashResources: dashResources,
+    );
+  }
+
+  /// Only a verified child can contribute live status, duration and size.
+  /// Never inherit metadata from a different rendition of the same work.
+  _ProbeMediaMetadata forRendition(
+    _HlsProbeVariant stream, {
+    required bool estimate,
+  }) {
+    final bitrate = stream.bitrate;
+    final seconds = durationSeconds;
+    final bytes =
+        estimate && !isLive && seconds != null && bitrate != null && bitrate > 0
+        ? bitrate * seconds / 8
+        : null;
+    final approximate = bytes != null && bytes.isFinite ? bytes.round() : null;
+    return _ProbeMediaMetadata(
+      format: format,
+      startupProfile: startupProfile,
+      adaptive: true,
+      isLive: isLive,
+      durationSeconds: durationSeconds,
+      videoWidth: stream.width,
+      videoHeight: stream.height,
+      bitrate: bitrate,
+      codecs: stream.codecs,
+      sizeBytes: estimate ? sizeBytes ?? approximate : null,
+      sizeEstimated: estimate && (sizeEstimated || approximate != null),
+      segmentCandidates: segmentCandidates,
     );
   }
 }
@@ -82,7 +92,7 @@ _ProbeMediaMetadata _mediaMetadataFromSample(
   Uri sourceUri,
   _PlayableProbeResponse sample,
 ) {
-  final text = utf8.decode(sample.sample, allowMalformed: true);
+  final text = sample.text;
   final format = _detectedMediaFormat(
     sourceUri,
     sample.response.headers['content-type'],
@@ -91,8 +101,7 @@ _ProbeMediaMetadata _mediaMetadataFromSample(
   if (format == 'HLS') {
     return _hlsProbeMetadata(
       sourceUri,
-      text,
-      sampleComplete: sample.sampleComplete,
+      sample,
     ).copyWith(startupProfile: PlaybackStartupProfile.hls);
   }
   if (format == 'DASH') return _dashProbeMetadata(sourceUri, text);
@@ -128,7 +137,6 @@ String? _detectedMediaFormat(
   String sampleText,
 ) {
   final contentType = (rawContentType ?? '').toLowerCase();
-  final lowerUrl = sourceUri.toString().toLowerCase();
   final trimmed = sampleText.trimLeft();
   if (trimmed.startsWith('#EXTM3U')) {
     return 'HLS';
@@ -150,6 +158,7 @@ String? _detectedMediaFormat(
   if (contentType.contains('matroska')) {
     return 'MKV';
   }
+  final lowerUrl = sourceUri.toString().toLowerCase();
   if (_hlsExtensionPattern.hasMatch(lowerUrl)) return 'HLS';
   if (_dashExtensionPattern.hasMatch(lowerUrl)) return 'DASH';
   if (_mp4ExtensionPattern.hasMatch(lowerUrl)) return 'MP4';
@@ -198,45 +207,41 @@ Uri? _safeHttpPlaylistReference(Uri playlistUri, String rawReference) {
 
 _ProbeMediaMetadata _hlsProbeMetadata(
   Uri sourceUri,
-  String manifest, {
-  required bool sampleComplete,
-}) {
-  final lines = manifest
-      .replaceAll('\r\n', '\n')
-      .replaceAll('\r', '\n')
-      .split('\n')
-      .map((line) => line.trim())
-      .toList(growable: false);
+  _PlayableProbeResponse sample,
+) {
+  final lines = sample.lines;
   final variants = <_HlsProbeVariant>[];
-  for (var index = 0; index < lines.length; index++) {
+  int? tag;
+  final count = sample.text.contains('#EXT-X-STREAM-INF:') ? lines.length : 0;
+  for (var index = 0; index < count; index++) {
     final line = lines[index];
-    if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
-    final attributes = _parseHlsAttributes(
-      line.substring(line.indexOf(':') + 1),
-    );
-    String? uriText;
-    for (var uriIndex = index + 1; uriIndex < lines.length; uriIndex++) {
-      final candidate = lines[uriIndex];
-      if (candidate.isEmpty || candidate.startsWith('#')) continue;
-      uriText = candidate;
-      break;
+    if (line.startsWith('#EXT-X-STREAM-INF:')) {
+      if (tag != null) throw const FormatException('Missing rendition URI.');
+      tag = index;
+      continue;
     }
-    if (uriText == null) continue;
+    if (tag == null || line.isEmpty || line.startsWith('#')) continue;
+    final info = lines[tag];
+    final attributes = _parseHlsAttributes(
+      info.substring(info.indexOf(':') + 1),
+    );
     final dimensions = _resolutionDimensions(attributes['RESOLUTION'] ?? '');
-    final variantUri = _safeHttpPlaylistReference(sourceUri, uriText);
+    final variantUri = _safeHttpPlaylistReference(sourceUri, line);
     if (variantUri != null) {
+      final peak = int.tryParse(attributes['BANDWIDTH'] ?? '');
       variants.add(
         _HlsProbeVariant(
           uri: variantUri,
+          lines: (tag, index),
           width: dimensions?.width,
           height: dimensions?.height,
-          bitrate:
-              int.tryParse(attributes['AVERAGE-BANDWIDTH'] ?? '') ??
-              int.tryParse(attributes['BANDWIDTH'] ?? ''),
+          peak: peak ?? 0,
+          bitrate: int.tryParse(attributes['AVERAGE-BANDWIDTH'] ?? '') ?? peak,
           codecs: attributes['CODECS'],
         ),
       );
     }
+    tag = null;
   }
   if (variants.isNotEmpty) {
     variants.sort((left, right) {
@@ -244,45 +249,52 @@ _ProbeMediaMetadata _hlsProbeMetadata(
       if (pixels != 0) return pixels;
       return (right.bitrate ?? 0).compareTo(left.bitrate ?? 0);
     });
-    final selected = variants.first;
     return _ProbeMediaMetadata(
       format: 'HLS',
-      videoWidth: selected.width,
-      videoHeight: selected.height,
-      bitrate: selected.bitrate,
-      codecs: selected.codecs,
       adaptive: true,
-      variantUri: selected.uri,
       variants: List<_HlsProbeVariant>.unmodifiable(variants),
     );
   }
 
   final hasEndList = lines.contains('#EXT-X-ENDLIST');
-  final durationSeconds = lines
-      .where((line) => line.startsWith('#EXTINF:'))
-      .map((line) => line.substring('#EXTINF:'.length).split(',').first)
-      .map(double.tryParse)
-      .whereType<double>()
-      .fold<double>(0, (total, duration) => total + duration);
+  final isLive = sample.sampleComplete && !hasEndList;
+  var durationSeconds = 0.0;
   var byteRangeBytes = 0;
   var mediaSegmentCount = 0;
   var rangedMediaSegmentCount = 0;
-  Uri? sampleSegmentUri;
-  final sampleSegmentUris = <Uri>[];
   final segmentCandidates = <_HlsProbeSegment>[];
-  double? sampleSegmentDurationSeconds;
   double? pendingDuration;
-  int? pendingByteRangeBytes;
+  final ranges = HlsByteRanges();
+  String? pendingRange;
   String? encryptionMethod;
   Uri? encryptionKeyUri;
+  _HlsProbeResource? initialization;
   for (final line in lines) {
     if (line.startsWith('#EXTINF:')) {
+      final comma = line.indexOf(',');
       pendingDuration = double.tryParse(
-        line.substring('#EXTINF:'.length).split(',').first,
+        line.substring('#EXTINF:'.length, comma < 0 ? null : comma),
       );
+      if (pendingDuration != null &&
+          pendingDuration.isFinite &&
+          pendingDuration > 0) {
+        durationSeconds += pendingDuration;
+      }
       continue;
     }
-    if (line.startsWith('#EXT-X-KEY:')) {
+    if (line.startsWith('#EXT-X-MAP:') && (isLive || mediaSegmentCount == 0)) {
+      final attrs = _parseHlsAttributes(line.substring('#EXT-X-MAP:'.length));
+      final raw = attrs['URI'];
+      final uri = raw == null || raw.trim().isEmpty
+          ? null
+          : _safeHttpPlaylistReference(sourceUri, raw);
+      if (uri == null) {
+        throw const FormatException('Invalid initialization URI.');
+      }
+      initialization = (uri: uri, range: ranges.read(attrs['BYTERANGE'], uri));
+      continue;
+    }
+    if (line.startsWith('#EXT-X-KEY:') && (isLive || mediaSegmentCount == 0)) {
       final attributes = _parseHlsAttributes(
         line.substring(line.indexOf(':') + 1),
       );
@@ -300,61 +312,53 @@ _ProbeMediaMetadata _hlsProbeMetadata(
       continue;
     }
     if (line.startsWith('#EXT-X-BYTERANGE:')) {
-      pendingByteRangeBytes = int.tryParse(
-        line.substring('#EXT-X-BYTERANGE:'.length).split('@').first.trim(),
-      );
+      pendingRange = line.substring('#EXT-X-BYTERANGE:'.length);
       continue;
     }
     if (line.isEmpty || line.startsWith('#') || pendingDuration == null) {
       continue;
     }
     mediaSegmentCount++;
+    final pendingByteRangeBytes = HlsByteRanges.lengthOf(pendingRange);
     if (pendingByteRangeBytes != null && pendingByteRangeBytes > 0) {
       rangedMediaSegmentCount++;
       byteRangeBytes += pendingByteRangeBytes;
     }
-    final segmentUri = _safeHttpPlaylistReference(sourceUri, line);
-    if (segmentUri != null) {
-      sampleSegmentUris.add(segmentUri);
-      segmentCandidates.add(
-        _HlsProbeSegment(
-          uri: segmentUri,
-          duration: hasEndList && pendingByteRangeBytes == null
-              ? pendingDuration
-              : null,
-          encryptionMethod: encryptionMethod,
-          keyUri: encryptionKeyUri,
-        ),
-      );
+    // A VOD probe must validate the opening segment. Counting the full
+    // timeline does not require resolving thousands of later resource URLs.
+    if (isLive || mediaSegmentCount == 1) {
+      final uri = _safeHttpPlaylistReference(sourceUri, line);
+      if (uri != null) {
+        if (segmentCandidates.length == 3) segmentCandidates.removeAt(0);
+        segmentCandidates.add(
+          _HlsProbeSegment(
+            uri: uri,
+            range: ranges.read(pendingRange, uri),
+            duration: hasEndList && pendingByteRangeBytes == null
+                ? pendingDuration
+                : null,
+            encryptionMethod: encryptionMethod,
+            keyUri: encryptionKeyUri,
+            initialization: initialization,
+          ),
+        );
+      }
     }
-    sampleSegmentDurationSeconds ??= pendingDuration;
     pendingDuration = null;
-    pendingByteRangeBytes = null;
+    pendingRange = null;
   }
   final hasExactByteRangeTotal =
       mediaSegmentCount > 0 &&
       rangedMediaSegmentCount == mediaSegmentCount &&
       byteRangeBytes > 0;
-  final orderedSegmentUris = hasEndList
-      ? sampleSegmentUris
-      : sampleSegmentUris.reversed.toList(growable: false);
-  final orderedSegmentCandidates = hasEndList
-      ? segmentCandidates
-      : segmentCandidates.reversed.toList(growable: false);
-  sampleSegmentUri = _firstOrNull(orderedSegmentUris);
   return _ProbeMediaMetadata(
     format: 'HLS',
     sizeBytes: hasEndList && hasExactByteRangeTotal ? byteRangeBytes : null,
     // Declared segment ranges omit initialization/container overhead.
     sizeEstimated: hasEndList && hasExactByteRangeTotal,
-    isLive: sampleComplete && !hasEndList,
+    isLive: isLive,
     durationSeconds: hasEndList && durationSeconds > 0 ? durationSeconds : null,
-    sampleSegmentUri: sampleSegmentUri,
-    sampleSegmentUris: List<Uri>.unmodifiable(orderedSegmentUris),
-    segmentCandidates: List<_HlsProbeSegment>.unmodifiable(
-      orderedSegmentCandidates,
-    ),
-    sampleSegmentDurationSeconds: sampleSegmentDurationSeconds,
+    segmentCandidates: List.unmodifiable(segmentCandidates.reversed),
   );
 }
 
@@ -677,6 +681,8 @@ Map<String, String> _parseHlsAttributes(String value) {
 class _HlsProbeVariant {
   const _HlsProbeVariant({
     required this.uri,
+    required this.lines,
+    required this.peak,
     this.width,
     this.height,
     this.bitrate,
@@ -684,13 +690,21 @@ class _HlsProbeVariant {
   });
 
   final Uri uri;
+  final (int, int) lines;
+  final int peak;
   final int? width;
   final int? height;
   final int? bitrate;
   final String? codecs;
 
   int get pixelCount => (width ?? 0) * (height ?? 0);
+
+  // mpv's max compares peak bandwidth, breaking ties by manifest order.
+  bool winsPeakOver(_HlsProbeVariant other) =>
+      peak > other.peak || peak == other.peak && lines.$1 < other.lines.$1;
 }
+
+typedef _HlsProbeResource = ({Uri uri, HlsByteRange? range});
 
 class _HlsProbeSegment {
   const _HlsProbeSegment({
@@ -698,12 +712,16 @@ class _HlsProbeSegment {
     this.duration,
     this.encryptionMethod,
     this.keyUri,
+    this.initialization,
+    this.range,
   });
 
   final Uri uri;
   final double? duration;
   final String? encryptionMethod;
   final Uri? keyUri;
+  final _HlsProbeResource? initialization;
+  final HlsByteRange? range;
 
   bool get usesAes128 => encryptionMethod?.toUpperCase() == 'AES-128';
 }
@@ -869,13 +887,14 @@ double? _parseIsoDurationSeconds(String? value) {
 
 _PlayableProbeResult _validatePlayableSample(
   Uri sourceUri,
-  _PlayableProbeResponse sample,
-) {
+  _PlayableProbeResponse sample, {
+  bool requireBinary = false,
+}) {
   final bytes = sample.sample;
   final rawContentType =
       sample.response.headers['content-type']?.toLowerCase() ?? '';
   final contentType = rawContentType.split(';').first.trim();
-  final text = utf8.decode(bytes, allowMalformed: true);
+  final text = sample.text;
   final trimmed = text.trimLeft();
   if (bytes.isEmpty) {
     return const _PlayableProbeResult(false, '视频地址返回了空内容。');
@@ -892,15 +911,14 @@ _PlayableProbeResult _validatePlayableSample(
   }
 
   final format = _detectedMediaFormat(sourceUri, rawContentType, text);
+  if (requireBinary && (format == 'HLS' || format == 'DASH')) {
+    return const _PlayableProbeResult(false, '分片地址返回了清单。');
+  }
   if (format == 'HLS') {
-    final manifestLines = trimmed
-        .replaceAll('\r\n', '\n')
-        .replaceAll('\r', '\n')
-        .split('\n')
-        .map((line) => line.trim())
-        .toList(growable: false);
+    final manifestLines = sample.lines;
     final hasHeader =
-        manifestLines.isNotEmpty && manifestLines.first == '#EXTM3U';
+        manifestLines.firstWhere((line) => line.isNotEmpty, orElse: () => '') ==
+        '#EXTM3U';
     final hasMediaReference = manifestLines.any(
       (line) => line.isNotEmpty && !line.startsWith('#'),
     );

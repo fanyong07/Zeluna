@@ -13,6 +13,8 @@ import 'local_account_repository.dart';
 
 enum _AccountPageMode { manage, login, register, resetPassword, password }
 
+enum _RemovalTarget { device, cloud }
+
 class AccountSettingsPage extends ConsumerStatefulWidget {
   const AccountSettingsPage({super.key});
 
@@ -30,13 +32,11 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
   final _currentPassword = TextEditingController();
   final _newPassword = TextEditingController();
   final _confirmNewPassword = TextEditingController();
-  final _deletePassword = TextEditingController();
   final _scrollController = ScrollController();
 
   _AccountPageMode _mode = _AccountPageMode.login;
   String? _boundAccountId;
-  String? _message;
-  String? _error;
+  ({String text, bool failed})? _notice;
   bool _busy = false;
   bool _showPassword = false;
 
@@ -50,7 +50,6 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
     _currentPassword.dispose();
     _newPassword.dispose();
     _confirmNewPassword.dispose();
-    _deletePassword.dispose();
     _scrollController.dispose();
     super.dispose();
   }
@@ -58,6 +57,7 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
   @override
   Widget build(BuildContext context) {
     return AsyncAnimeGate(
+      select: (state) => (state.accountSession, state.profile),
       builder: (context, state) {
         _bindAccount(state.accountSession.current);
         return AppChrome(
@@ -85,10 +85,7 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
                       120,
                     ),
                     children: [
-                      _AccountStatusCard(
-                        session: state.accountSession,
-                        syncStatus: state.syncStatus,
-                      ),
+                      _AccountStatusCard(session: state.accountSession),
                       if (state.accountSession.hasPendingCleanup) ...[
                         const SizedBox(height: 14),
                         _PendingCleanupNotice(
@@ -97,20 +94,16 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
                         ),
                       ],
                       const SizedBox(height: 14),
-                      if (_error != null)
+                      if (_notice case final notice?) ...[
                         _MessageBanner(
-                          message: _error!,
-                          icon: Icons.error_outline_rounded,
+                          message: notice.text,
+                          icon: notice.failed
+                              ? Icons.error_outline_rounded
+                              : Icons.check_circle_outline_rounded,
                           color: context.ink,
                         ),
-                      if (_message != null)
-                        _MessageBanner(
-                          message: _message!,
-                          icon: Icons.check_circle_outline_rounded,
-                          color: context.ink,
-                        ),
-                      if (_error != null || _message != null)
                         const SizedBox(height: 14),
+                      ],
                       if (state.accountSession.isSignedIn &&
                           _mode == _AccountPageMode.manage)
                         _buildManage(state)
@@ -181,67 +174,53 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
                 icon: Icons.shield_outlined,
               ),
               const SizedBox(height: 12),
-              _AccountAction(
-                icon: Icons.password_rounded,
-                title: '修改密码',
-                subtitle: '需要先验证当前密码',
-                onTap: _busy
-                    ? null
-                    : () => _selectMode(_AccountPageMode.password),
+              _manageAction(
+                Icons.password_rounded,
+                '修改密码',
+                '需要先验证当前密码',
+                () => _selectMode(_AccountPageMode.password),
               ),
-              _AccountAction(
-                icon: Icons.switch_account_outlined,
-                title: '切换账号',
-                subtitle: state.accountSession.available.length > 1
+              _manageAction(
+                Icons.switch_account_outlined,
+                '切换账号',
+                state.accountSession.available.length > 1
                     ? '本机还有 ${state.accountSession.available.length - 1} 个其他账号'
                     : '使用另一个已注册邮箱登录',
-                onTap: _busy
-                    ? null
-                    : () {
-                        _email.clear();
-                        _password.clear();
-                        _selectMode(_AccountPageMode.login);
-                      },
+                () {
+                  _email.clear();
+                  _password.clear();
+                  _selectMode(_AccountPageMode.login);
+                },
               ),
-              _AccountAction(
-                icon: Icons.person_add_alt_1_outlined,
-                title: '创建新账号',
-                subtitle: '新账号拥有独立的收藏、追番、历史和偏好',
-                onTap: _busy
-                    ? null
-                    : () {
-                        _clearCredentialFields();
-                        _selectMode(_AccountPageMode.register);
-                      },
+              _manageAction(
+                Icons.person_add_alt_1_outlined,
+                '创建新账号',
+                '新账号拥有独立的收藏、追番、历史和偏好',
+                _startRegistration,
               ),
-              _AccountAction(
-                icon: Icons.download_outlined,
-                title: '导出我的账号数据',
-                subtitle: '保存为 JSON，包含云端资料、收藏、历史与本人发布内容',
-                onTap: _busy ? null : _exportAccountData,
+              _manageAction(
+                Icons.download_outlined,
+                '导出我的账号数据',
+                '保存为 JSON，包含云端资料、收藏、历史与本人发布内容',
+                _exportAccountData,
               ),
-              _AccountAction(
-                icon: Icons.logout_rounded,
-                title: '退出登录',
-                subtitle: '账号数据会保留，下次登录可继续使用',
-                color: context.ink,
-                onTap: _busy ? null : _signOut,
+              _manageAction(
+                Icons.logout_rounded,
+                '退出登录',
+                '账号数据会保留，下次登录可继续使用',
+                _signOut,
               ),
-              _AccountAction(
-                icon: Icons.delete_forever_outlined,
-                title: '清除此设备的账号数据',
-                subtitle: '云端账号会保留，本机收藏与历史将被删除',
-                color: context.ink,
-                onTap: _busy ? null : () => _confirmDeleteAccount(account),
+              _manageAction(
+                Icons.delete_forever_outlined,
+                '清除此设备的账号数据',
+                '云端账号会保留，本机收藏与历史将被删除',
+                () => _confirmRemoval(account, _RemovalTarget.device),
               ),
-              _AccountAction(
-                icon: Icons.person_off_outlined,
-                title: '永久删除云端账号',
-                subtitle: '7 天内可撤销；私有数据删除，公开内容匿名保留',
-                color: context.ink,
-                onTap: _busy
-                    ? null
-                    : () => _confirmCloudAccountDeletion(account),
+              _manageAction(
+                Icons.person_off_outlined,
+                '永久删除云端账号',
+                '7 天内可撤销；私有数据删除，公开内容匿名保留',
+                () => _confirmRemoval(account, _RemovalTarget.cloud),
               ),
             ],
           ),
@@ -258,7 +237,57 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
     );
   }
 
-  Widget _buildLogin(AnimeState state) {
+  Widget _manageAction(
+    IconData icon,
+    String title,
+    String subtitle,
+    VoidCallback action,
+  ) {
+    return InkWell(
+      onTap: _busy ? null : action,
+      borderRadius: BorderRadius.circular(8),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        child: Row(
+          children: [
+            Icon(icon, color: context.ink),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                      color: context.ink,
+                      fontWeight: FontWeight.w900,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    subtitle,
+                    style: Theme.of(
+                      context,
+                    ).textTheme.bodySmall?.copyWith(color: context.inkMuted),
+                  ),
+                ],
+              ),
+            ),
+            Icon(Icons.chevron_right_rounded, color: context.inkMuted),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _accountForm({
+    required SectionTitle heading,
+    required List<Widget> fields,
+    required List<Widget> actions,
+    String? notice,
+    WrapCrossAlignment actionAlignment = WrapCrossAlignment.start,
+    List<Widget> below = const [_CloudAccountNotice()],
+  }) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -266,93 +295,200 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              SectionTitle(
-                title: state.accountSession.isSignedIn ? '切换账号' : '登录',
-                subtitle: '使用邮箱和密码登录云端账号',
-                icon: Icons.login_rounded,
-              ),
+              heading,
               const SizedBox(height: 18),
-              _AccountTextField(
-                controller: _email,
-                label: '邮箱',
-                hint: 'name@example.com',
-                enabled: !_busy,
-                keyboardType: TextInputType.emailAddress,
-                autofillHints: const [
-                  AutofillHints.username,
-                  AutofillHints.email,
-                ],
-                textInputAction: TextInputAction.next,
-              ),
-              const SizedBox(height: 12),
-              _AccountTextField(
-                controller: _password,
-                label: '密码',
-                enabled: !_busy,
-                obscureText: !_showPassword,
-                autofillHints: const [AutofillHints.password],
-                textInputAction: TextInputAction.done,
-                onSubmitted: (_) => _login(),
-                suffixIcon: _passwordVisibilityButton(),
-              ),
+              for (final (index, field) in fields.indexed) ...[
+                if (index != 0) const SizedBox(height: 12),
+                field,
+              ],
+              if (notice != null) ...[
+                const SizedBox(height: 14),
+                Text(
+                  notice,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: context.inkMuted,
+                    height: 1.45,
+                  ),
+                ),
+              ],
               const SizedBox(height: 18),
               Wrap(
                 spacing: 10,
                 runSpacing: 10,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  FilledButton.icon(
-                    onPressed: _busy ? null : _login,
-                    icon: _busy
-                        ? const SizedBox.square(
-                            dimension: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.login_rounded),
-                    label: Text(_busy ? '正在验证' : '登录'),
-                  ),
-                  TextButton(
-                    onPressed: _busy
-                        ? null
-                        : () {
-                            _clearCredentialFields();
-                            _selectMode(_AccountPageMode.register);
-                          },
-                    child: const Text('创建新账号'),
-                  ),
-                  TextButton(
-                    onPressed: _busy
-                        ? null
-                        : () {
-                            _verificationCode.clear();
-                            _newPassword.clear();
-                            _confirmNewPassword.clear();
-                            _selectMode(_AccountPageMode.resetPassword);
-                          },
-                    child: const Text('忘记密码'),
-                  ),
-                  if (state.accountSession.isSignedIn)
-                    TextButton(
-                      onPressed: _busy
-                          ? null
-                          : () =>
-                                _returnToManage(state.accountSession.current!),
-                      child: const Text('返回当前账号'),
-                    ),
-                ],
+                crossAxisAlignment: actionAlignment,
+                children: actions,
               ),
             ],
           ),
         ),
-        if (state.accountSession.available.isNotEmpty) ...[
-          const SizedBox(height: 14),
+        for (final child in below) ...[const SizedBox(height: 14), child],
+      ],
+    );
+  }
+
+  Widget _emailField({bool registering = false}) {
+    return _AccountTextField(
+      controller: _email,
+      label: '邮箱',
+      hint: 'name@example.com',
+      enabled: !_busy,
+      keyboardType: TextInputType.emailAddress,
+      autofillHints: registering
+          ? const [AutofillHints.newUsername, AutofillHints.email]
+          : const [AutofillHints.username, AutofillHints.email],
+      textInputAction: TextInputAction.next,
+    );
+  }
+
+  Widget _codeField(VoidCallback requestCode) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: [
+        Expanded(
+          child: _AccountTextField(
+            controller: _verificationCode,
+            label: '邮箱验证码',
+            hint: '6 位数字',
+            enabled: !_busy,
+            keyboardType: TextInputType.number,
+            autofillHints: const [AutofillHints.oneTimeCode],
+            textInputAction: TextInputAction.next,
+          ),
+        ),
+        const SizedBox(width: 10),
+        Padding(
+          padding: const EdgeInsets.only(bottom: 1),
+          child: OutlinedButton(
+            onPressed: _busy ? null : requestCode,
+            child: const Text('发送验证码'),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _passwordField(
+    TextEditingController controller,
+    String label, {
+    bool newPassword = false,
+    String? hint,
+    bool toggle = true,
+    VoidCallback? submit,
+  }) {
+    return _AccountTextField(
+      controller: controller,
+      label: label,
+      hint: hint,
+      enabled: !_busy,
+      obscureText: !_showPassword,
+      autofillHints: newPassword
+          ? const [AutofillHints.newPassword]
+          : const [AutofillHints.password],
+      textInputAction: submit == null
+          ? TextInputAction.next
+          : TextInputAction.done,
+      suffixIcon: toggle ? _passwordVisibilityButton() : null,
+      onSubmitted: submit == null ? null : (_) => submit(),
+    );
+  }
+
+  List<Widget> _passwordPair(
+    VoidCallback submit, {
+    bool registering = false,
+    bool showToggle = true,
+  }) {
+    final label = registering ? '密码' : '新密码';
+    return [
+      _passwordField(
+        registering ? _password : _newPassword,
+        label,
+        newPassword: true,
+        hint: '至少 8 个字符',
+        toggle: showToggle,
+      ),
+      _passwordField(
+        registering ? _confirmPassword : _confirmNewPassword,
+        '确认$label',
+        newPassword: true,
+        toggle: false,
+        submit: submit,
+      ),
+    ];
+  }
+
+  Widget _submitButton(
+    IconData icon,
+    String label,
+    String pending,
+    VoidCallback submit,
+  ) {
+    return FilledButton.icon(
+      onPressed: _busy ? null : submit,
+      icon: _busy
+          ? const SizedBox.square(
+              dimension: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Icon(icon),
+      label: Text(_busy ? pending : label),
+    );
+  }
+
+  Widget _cancelButton(AnimeState state, String loginLabel) {
+    return TextButton(
+      onPressed: _busy
+          ? null
+          : () => state.accountSession.isSignedIn
+                ? _returnToManage(state.accountSession.current!)
+                : _selectMode(_AccountPageMode.login),
+      child: Text(state.accountSession.isSignedIn ? '取消' : loginLabel),
+    );
+  }
+
+  Widget _buildLogin(AnimeState state) {
+    return _accountForm(
+      heading: SectionTitle(
+        title: state.accountSession.isSignedIn ? '切换账号' : '登录',
+        subtitle: '使用邮箱和密码登录云端账号',
+        icon: Icons.login_rounded,
+      ),
+      fields: [
+        _emailField(),
+        _passwordField(_password, '密码', submit: _login),
+      ],
+      actionAlignment: WrapCrossAlignment.center,
+      actions: [
+        _submitButton(Icons.login_rounded, '登录', '正在验证', _login),
+        TextButton(
+          onPressed: _busy ? null : _startRegistration,
+          child: const Text('创建新账号'),
+        ),
+        TextButton(
+          onPressed: _busy
+              ? null
+              : () {
+                  _verificationCode.clear();
+                  _newPassword.clear();
+                  _confirmNewPassword.clear();
+                  _selectMode(_AccountPageMode.resetPassword);
+                },
+          child: const Text('忘记密码'),
+        ),
+        if (state.accountSession.isSignedIn)
+          TextButton(
+            onPressed: _busy
+                ? null
+                : () => _returnToManage(state.accountSession.current!),
+            child: const Text('返回当前账号'),
+          ),
+      ],
+      below: [
+        if (state.accountSession.available.isNotEmpty)
           _KnownAccountsCard(
             accounts: state.accountSession.available,
             currentId: state.accountSession.current?.id,
             onSelected: _prepareLogin,
           ),
-        ],
-        const SizedBox(height: 14),
         const _CloudAccountNotice(),
       ],
     );
@@ -360,320 +496,92 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
 
   Widget _buildRegister(AnimeState state) {
     final firstAccount = state.accountSession.available.isEmpty;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        AppPanel(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SectionTitle(
-                title: '创建账号',
-                subtitle: '通过邮箱验证码创建云端账号',
-                icon: Icons.person_add_alt_1_rounded,
-              ),
-              const SizedBox(height: 18),
-              _AccountTextField(
-                controller: _nickname,
-                label: '昵称',
-                hint: '2 到 24 个字符',
-                enabled: !_busy,
-                autofillHints: const [AutofillHints.name],
-                textInputAction: TextInputAction.next,
-              ),
-              const SizedBox(height: 12),
-              _AccountTextField(
-                controller: _email,
-                label: '邮箱',
-                hint: 'name@example.com',
-                enabled: !_busy,
-                keyboardType: TextInputType.emailAddress,
-                autofillHints: const [
-                  AutofillHints.newUsername,
-                  AutofillHints.email,
-                ],
-                textInputAction: TextInputAction.next,
-              ),
-              const SizedBox(height: 12),
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  Expanded(
-                    child: _AccountTextField(
-                      controller: _verificationCode,
-                      label: '邮箱验证码',
-                      hint: '6 位数字',
-                      enabled: !_busy,
-                      keyboardType: TextInputType.number,
-                      autofillHints: const [AutofillHints.oneTimeCode],
-                      textInputAction: TextInputAction.next,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 1),
-                    child: OutlinedButton(
-                      onPressed: _busy ? null : _requestRegistrationCode,
-                      child: const Text('发送验证码'),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              _AccountTextField(
-                controller: _password,
-                label: '密码',
-                hint: '至少 8 个字符',
-                enabled: !_busy,
-                obscureText: !_showPassword,
-                autofillHints: const [AutofillHints.newPassword],
-                textInputAction: TextInputAction.next,
-                suffixIcon: _passwordVisibilityButton(),
-              ),
-              const SizedBox(height: 12),
-              _AccountTextField(
-                controller: _confirmPassword,
-                label: '确认密码',
-                enabled: !_busy,
-                obscureText: !_showPassword,
-                autofillHints: const [AutofillHints.newPassword],
-                textInputAction: TextInputAction.done,
-                onSubmitted: (_) => _register(),
-              ),
-              const SizedBox(height: 14),
-              Text(
-                firstAccount
-                    ? '创建账号后，你现在的收藏、追番、历史和下载会转入新账号，游客空间会被清空。'
-                    : '新账号会从空白资料开始，不会看到其他账号的收藏、历史和个人偏好。',
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: context.inkMuted,
-                  height: 1.45,
-                ),
-              ),
-              const SizedBox(height: 18),
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                children: [
-                  FilledButton.icon(
-                    onPressed: _busy ? null : _register,
-                    icon: _busy
-                        ? const SizedBox.square(
-                            dimension: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.person_add_alt_1_rounded),
-                    label: Text(_busy ? '正在创建' : '创建并登录'),
-                  ),
-                  TextButton(
-                    onPressed: _busy
-                        ? null
-                        : () => state.accountSession.isSignedIn
-                              ? _returnToManage(state.accountSession.current!)
-                              : _selectMode(_AccountPageMode.login),
-                    child: Text(
-                      state.accountSession.isSignedIn ? '取消' : '已有账号，去登录',
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
+    return _accountForm(
+      heading: const SectionTitle(
+        title: '创建账号',
+        subtitle: '通过邮箱验证码创建云端账号',
+        icon: Icons.person_add_alt_1_rounded,
+      ),
+      fields: [
+        _AccountTextField(
+          controller: _nickname,
+          label: '昵称',
+          hint: '2 到 24 个字符',
+          enabled: !_busy,
+          autofillHints: const [AutofillHints.name],
+          textInputAction: TextInputAction.next,
         ),
-        const SizedBox(height: 14),
-        const _CloudAccountNotice(),
+        _emailField(registering: true),
+        _codeField(() => _requestCode(_AccountPageMode.register)),
+        ..._passwordPair(_register, registering: true),
+      ],
+      notice: firstAccount
+          ? '创建账号后，你现在的收藏、追番、历史和下载会转入新账号，游客空间会被清空。'
+          : '新账号会从空白资料开始，不会看到其他账号的收藏、历史和个人偏好。',
+      actions: [
+        _submitButton(
+          Icons.person_add_alt_1_rounded,
+          '创建并登录',
+          '正在创建',
+          _register,
+        ),
+        _cancelButton(state, '已有账号，去登录'),
       ],
     );
   }
 
   Widget _buildResetPassword(AnimeState state) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        AppPanel(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SectionTitle(
-                title: '重置密码',
-                subtitle: '通过注册邮箱验证身份并设置新密码',
-                icon: Icons.lock_reset_rounded,
-              ),
-              const SizedBox(height: 18),
-              _AccountTextField(
-                controller: _email,
-                label: '邮箱',
-                hint: 'name@example.com',
-                enabled: !_busy,
-                keyboardType: TextInputType.emailAddress,
-                autofillHints: const [
-                  AutofillHints.username,
-                  AutofillHints.email,
-                ],
-                textInputAction: TextInputAction.next,
-              ),
-              const SizedBox(height: 12),
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  Expanded(
-                    child: _AccountTextField(
-                      controller: _verificationCode,
-                      label: '邮箱验证码',
-                      hint: '6 位数字',
-                      enabled: !_busy,
-                      keyboardType: TextInputType.number,
-                      autofillHints: const [AutofillHints.oneTimeCode],
-                      textInputAction: TextInputAction.next,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 1),
-                    child: OutlinedButton(
-                      onPressed: _busy ? null : _requestPasswordResetCode,
-                      child: const Text('发送验证码'),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              _AccountTextField(
-                controller: _newPassword,
-                label: '新密码',
-                hint: '至少 8 个字符',
-                enabled: !_busy,
-                obscureText: !_showPassword,
-                autofillHints: const [AutofillHints.newPassword],
-                textInputAction: TextInputAction.next,
-                suffixIcon: _passwordVisibilityButton(),
-              ),
-              const SizedBox(height: 12),
-              _AccountTextField(
-                controller: _confirmNewPassword,
-                label: '确认新密码',
-                enabled: !_busy,
-                obscureText: !_showPassword,
-                autofillHints: const [AutofillHints.newPassword],
-                textInputAction: TextInputAction.done,
-                onSubmitted: (_) => _resetPassword(),
-              ),
-              const SizedBox(height: 14),
-              Text(
-                '重置成功后，该账号在其他设备上的登录状态会全部失效，需要使用新密码重新登录。',
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: context.inkMuted,
-                  height: 1.45,
-                ),
-              ),
-              const SizedBox(height: 18),
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                children: [
-                  FilledButton.icon(
-                    onPressed: _busy ? null : _resetPassword,
-                    icon: _busy
-                        ? const SizedBox.square(
-                            dimension: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.lock_reset_rounded),
-                    label: Text(_busy ? '正在重置' : '确认重置'),
-                  ),
-                  TextButton(
-                    onPressed: _busy
-                        ? null
-                        : () => state.accountSession.isSignedIn
-                              ? _returnToManage(state.accountSession.current!)
-                              : _selectMode(_AccountPageMode.login),
-                    child: Text(
-                      state.accountSession.isSignedIn ? '取消' : '返回登录',
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 14),
-        const _CloudAccountNotice(),
+    return _accountForm(
+      heading: const SectionTitle(
+        title: '重置密码',
+        subtitle: '通过注册邮箱验证身份并设置新密码',
+        icon: Icons.lock_reset_rounded,
+      ),
+      fields: [
+        _emailField(),
+        _codeField(() => _requestCode(_AccountPageMode.resetPassword)),
+        ..._passwordPair(_resetPassword),
+      ],
+      notice: '重置成功后，该账号在其他设备上的登录状态会全部失效，需要使用新密码重新登录。',
+      actions: [
+        _submitButton(Icons.lock_reset_rounded, '确认重置', '正在重置', _resetPassword),
+        _cancelButton(state, '返回登录'),
       ],
     );
   }
 
   Widget _buildChangePassword() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        AppPanel(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SectionTitle(
-                title: '修改密码',
-                subtitle: '修改成功后，下次登录请使用新密码',
-                icon: Icons.password_rounded,
-              ),
-              const SizedBox(height: 18),
-              _AccountTextField(
-                controller: _currentPassword,
-                label: '当前密码',
-                enabled: !_busy,
-                obscureText: !_showPassword,
-                autofillHints: const [AutofillHints.password],
-                textInputAction: TextInputAction.next,
-                suffixIcon: _passwordVisibilityButton(),
-              ),
-              const SizedBox(height: 12),
-              _AccountTextField(
-                controller: _newPassword,
-                label: '新密码',
-                hint: '至少 8 个字符',
-                enabled: !_busy,
-                obscureText: !_showPassword,
-                autofillHints: const [AutofillHints.newPassword],
-                textInputAction: TextInputAction.next,
-              ),
-              const SizedBox(height: 12),
-              _AccountTextField(
-                controller: _confirmNewPassword,
-                label: '确认新密码',
-                enabled: !_busy,
-                obscureText: !_showPassword,
-                autofillHints: const [AutofillHints.newPassword],
-                textInputAction: TextInputAction.done,
-                onSubmitted: (_) => _changePassword(),
-              ),
-              const SizedBox(height: 18),
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                children: [
-                  FilledButton.icon(
-                    onPressed: _busy ? null : _changePassword,
-                    icon: const Icon(Icons.check_rounded),
-                    label: Text(_busy ? '正在修改' : '确认修改'),
-                  ),
-                  TextButton(
-                    onPressed: _busy
-                        ? null
-                        : () {
-                            final account = ref
-                                .read(animeControllerProvider)
-                                .value
-                                ?.accountSession
-                                .current;
-                            if (account != null) _returnToManage(account);
-                          },
-                    child: const Text('取消'),
-                  ),
-                ],
-              ),
-            ],
-          ),
+    return _accountForm(
+      heading: const SectionTitle(
+        title: '修改密码',
+        subtitle: '修改成功后，下次登录请使用新密码',
+        icon: Icons.password_rounded,
+      ),
+      fields: [
+        _passwordField(_currentPassword, '当前密码'),
+        ..._passwordPair(_changePassword, showToggle: false),
+      ],
+      actions: [
+        FilledButton.icon(
+          onPressed: _busy ? null : _changePassword,
+          icon: const Icon(Icons.check_rounded),
+          label: Text(_busy ? '正在修改' : '确认修改'),
+        ),
+        TextButton(
+          onPressed: _busy
+              ? null
+              : () {
+                  final account = ref
+                      .read(animeControllerProvider)
+                      .value
+                      ?.accountSession
+                      .current;
+                  if (account != null) _returnToManage(account);
+                },
+          child: const Text('取消'),
         ),
       ],
+      below: const [],
     );
   }
 
@@ -693,6 +601,8 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
     final nextId = account?.id;
     if (_boundAccountId == nextId) return;
     _boundAccountId = nextId;
+    _clearPasswords();
+    _showPassword = false;
     if (account != null) {
       _nickname.text = account.nickname;
       _email.text = account.email;
@@ -707,18 +617,17 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
   void _selectMode(_AccountPageMode mode) {
     setState(() {
       _mode = mode;
-      _error = null;
-      _message = null;
+      _notice = null;
     });
   }
 
   void _prepareLogin(LocalAccount account) {
+    if (_busy) return;
     setState(() {
       _email.text = account.email;
       _password.clear();
       _mode = _AccountPageMode.login;
-      _error = null;
-      _message = null;
+      _notice = null;
     });
   }
 
@@ -728,470 +637,310 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
       _nickname.text = account.nickname;
       _email.text = account.email;
       _mode = _AccountPageMode.manage;
-      _error = null;
-      _message = null;
+      _notice = null;
     });
   }
 
-  Future<void> _login() async {
-    if (_busy) return;
+  Future<void> _login() {
     final email = _email.text;
     final password = _password.text;
-    setState(() {
-      _busy = true;
-      _error = null;
-      _message = null;
-    });
-    try {
-      await ref
-          .read(animeControllerProvider.notifier)
-          .loginAccount(email: email, password: password);
-      if (!mounted) return;
-      _clearPasswords();
-      setState(() {
-        _busy = false;
-        _mode = _AccountPageMode.manage;
-        _message = '登录成功，已切换到该账号';
-      });
-      _revealMessage();
-    } on AccountDeletionPendingException catch (error) {
-      if (!mounted) return;
-      setState(() => _busy = false);
-      if (!error.canCancel) {
-        setState(() => _error = error.message);
-        _revealMessage();
-        return;
-      }
-      final shouldCancel = await showDialog<bool>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          title: const Text('账号正在删除冷静期'),
-          content: Text(
-            '账号计划于 ${_formatDeletionDeadline(error.dueAt)} 永久删除。'
-            '截止前可以撤销，撤销后会立即恢复登录。',
+    return _runAccountAction(
+      (controller) async {
+        await controller.loginAccount(email: email, password: password);
+        return '登录成功，已切换到该账号';
+      },
+      successMode: _AccountPageMode.manage,
+      clearPasswords: true,
+      onPending: (error) async {
+        final shouldCancel = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('账号正在删除冷静期'),
+            content: Text(
+              '账号计划于 ${_formatDeletionDeadline(error.dueAt)} 永久删除。'
+              '截止前可以撤销，撤销后会立即恢复登录。',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('暂不撤销'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                child: const Text('撤销删除并登录'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('暂不撤销'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('撤销删除并登录'),
-            ),
-          ],
-        ),
-      );
-      if (!mounted) return;
-      if (shouldCancel != true) {
-        setState(() => _message = '账号仍处于删除冷静期');
-        _revealMessage();
-        return;
-      }
-      setState(() => _busy = true);
-      try {
-        await ref
-            .read(animeControllerProvider.notifier)
-            .cancelCloudAccountDeletionAndLogin(
+        );
+        if (!mounted) return;
+        if (shouldCancel != true) {
+          setState(() => _notice = (text: '账号仍处于删除冷静期', failed: false));
+          _revealMessage();
+          return;
+        }
+        await _runAccountAction(
+          (controller) async {
+            await controller.cancelCloudAccountDeletionAndLogin(
               email: email,
               password: password,
             );
-        if (!mounted) return;
-        _clearPasswords();
-        setState(() {
-          _busy = false;
-          _mode = _AccountPageMode.manage;
-          _message = '账号删除已撤销，登录已恢复';
-        });
-        _revealMessage();
-      } on AccountException catch (cancelError) {
-        if (!mounted) return;
-        setState(() {
-          _busy = false;
-          _error = cancelError.message;
-        });
-        _revealMessage();
-      } catch (_) {
-        if (!mounted) return;
-        setState(() {
-          _busy = false;
-          _error = '撤销没有完成，请稍后重试';
-        });
-        _revealMessage();
-      }
-    } on AccountException catch (error) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _error = error.message;
-      });
-      _revealMessage();
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _error = '操作没有完成，请稍后重试';
-      });
-      _revealMessage();
-    }
+            return '账号删除已撤销，登录已恢复';
+          },
+          successMode: _AccountPageMode.manage,
+          clearPasswords: true,
+          failure: '撤销没有完成，请稍后重试',
+        );
+      },
+    );
+  }
+
+  bool _passwordsMatch({bool registering = false}) {
+    final password = registering ? _password : _newPassword;
+    final repeat = registering ? _confirmPassword : _confirmNewPassword;
+    if (password.text == repeat.text) return true;
+    setState(
+      () => _notice = (
+        text: registering ? '两次输入的密码不一致' : '两次输入的新密码不一致',
+        failed: true,
+      ),
+    );
+    return false;
   }
 
   Future<void> _register() async {
-    if (_password.text != _confirmPassword.text) {
-      setState(() {
-        _error = '两次输入的密码不一致';
-        _message = null;
-      });
-      return;
-    }
+    if (!_passwordsMatch(registering: true)) return;
     await _runAccountAction(
-      action: () => ref
-          .read(animeControllerProvider.notifier)
-          .registerAccount(
-            email: _email.text,
-            nickname: _nickname.text,
-            password: _password.text,
-            verificationCode: _verificationCode.text,
-          ),
-      success: '账号已创建并登录',
+      (controller) async {
+        await controller.registerAccount(
+          email: _email.text,
+          nickname: _nickname.text,
+          password: _password.text,
+          verificationCode: _verificationCode.text,
+        );
+        return '账号已创建并登录';
+      },
       successMode: _AccountPageMode.manage,
       clearPasswords: true,
     );
   }
 
-  Future<void> _requestRegistrationCode() async {
-    await _runAccountAction(
-      action: () => ref
-          .read(animeControllerProvider.notifier)
-          .requestRegistrationCode(_email.text),
-      success: '验证码已发送，请检查邮箱（10 分钟内有效）',
-      successMode: _AccountPageMode.register,
-    );
-  }
-
-  Future<void> _requestPasswordResetCode() async {
-    await _runAccountAction(
-      action: () => ref
-          .read(animeControllerProvider.notifier)
-          .requestPasswordResetCode(_email.text),
-      success: '验证码已发送，请检查邮箱（10 分钟内有效）',
-      successMode: _AccountPageMode.resetPassword,
-    );
-  }
+  Future<void> _requestCode(_AccountPageMode mode) =>
+      _runAccountAction((controller) async {
+        if (mode == _AccountPageMode.register) {
+          await controller.requestRegistrationCode(_email.text);
+        } else {
+          await controller.requestPasswordResetCode(_email.text);
+        }
+        return '验证码已发送，请检查邮箱（10 分钟内有效）';
+      }, successMode: mode);
 
   Future<void> _resetPassword() async {
-    if (_newPassword.text != _confirmNewPassword.text) {
-      setState(() {
-        _error = '两次输入的新密码不一致';
-        _message = null;
-      });
-      return;
-    }
+    if (!_passwordsMatch()) return;
     await _runAccountAction(
-      action: () => ref
-          .read(animeControllerProvider.notifier)
-          .resetAccountPassword(
-            email: _email.text,
-            verificationCode: _verificationCode.text,
-            newPassword: _newPassword.text,
-          ),
-      success: '密码已重置，请使用新密码登录',
+      (controller) async {
+        await controller.resetAccountPassword(
+          email: _email.text,
+          verificationCode: _verificationCode.text,
+          newPassword: _newPassword.text,
+        );
+        return '密码已重置，请使用新密码登录';
+      },
       successMode: _AccountPageMode.login,
       clearPasswords: true,
     );
   }
 
-  Future<void> _saveNickname(AnimeState state) async {
-    await _runAccountAction(
-      action: () => ref
-          .read(animeControllerProvider.notifier)
-          .updateProfile(state.profile.copyWith(nickname: _nickname.text)),
-      success: '昵称已更新',
-      successMode: _AccountPageMode.manage,
-    );
-  }
+  Future<void> _saveNickname(AnimeState state) =>
+      _runAccountAction((controller) async {
+        await controller.updateProfile(
+          state.profile.copyWith(nickname: _nickname.text),
+        );
+        return '昵称已更新';
+      }, successMode: _AccountPageMode.manage);
 
   Future<void> _changePassword() async {
-    if (_newPassword.text != _confirmNewPassword.text) {
-      setState(() {
-        _error = '两次输入的新密码不一致';
-        _message = null;
-      });
-      return;
-    }
+    if (!_passwordsMatch()) return;
     await _runAccountAction(
-      action: () => ref
-          .read(animeControllerProvider.notifier)
-          .changeAccountPassword(
-            currentPassword: _currentPassword.text,
-            newPassword: _newPassword.text,
-          ),
-      success: '密码已修改',
+      (controller) async {
+        await controller.changeAccountPassword(
+          currentPassword: _currentPassword.text,
+          newPassword: _newPassword.text,
+        );
+        return '密码已修改';
+      },
       successMode: _AccountPageMode.manage,
       clearPasswords: true,
     );
   }
 
-  Future<void> _signOut() async {
-    await _runAccountAction(
-      action: () => ref.read(animeControllerProvider.notifier).signOutAccount(),
-      success: '已退出登录，当前进入游客空间',
-      successMode: _AccountPageMode.login,
-      clearPasswords: true,
-    );
-  }
+  Future<void> _signOut() => _runAccountAction(
+    (controller) async {
+      await controller.signOutAccount();
+      return '已退出登录，当前进入游客空间';
+    },
+    successMode: _AccountPageMode.login,
+    clearPasswords: true,
+  );
 
-  Future<void> _retryPendingCleanup() async {
+  Future<void> _retryPendingCleanup() {
     final signedIn = ref
         .read(animeControllerProvider)
         .value
         ?.accountSession
         .isSignedIn;
-    await _runAccountAction(
-      action: () => ref
-          .read(animeControllerProvider.notifier)
-          .retryPendingAccountCleanup(),
-      success: '上次删除的账号数据已清理完成',
+    return _runAccountAction(
+      (controller) async {
+        await controller.retryPendingAccountCleanup();
+        return '上次删除的账号数据已清理完成';
+      },
       successMode: signedIn == true
           ? _AccountPageMode.manage
           : _AccountPageMode.login,
     );
   }
 
-  Future<void> _confirmDeleteAccount(LocalAccount account) async {
-    _deletePassword.clear();
-    final confirmedPassword = await showDialog<String>(
+  Future<void> _confirmRemoval(
+    LocalAccount account,
+    _RemovalTarget target,
+  ) async {
+    final cloud = target == _RemovalTarget.cloud;
+    final owner = ref.read(animeControllerProvider.notifier);
+    final version = owner.accountContextVersion;
+    var input = '';
+    final confirmed = await showDialog<String>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('清除此设备的账号数据？'),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '将删除“${account.nickname}”保存在此设备上的收藏、历史、偏好、下载记录和私密源配置，并退出登录。云端账号不会被删除。',
-              ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: _deletePassword,
-                autofocus: true,
-                obscureText: true,
-                autocorrect: false,
-                enableSuggestions: false,
-                autofillHints: const [AutofillHints.password],
-                textInputAction: TextInputAction.done,
-                onSubmitted: (value) {
-                  if (value.isNotEmpty) Navigator.of(dialogContext).pop(value);
-                },
-                decoration: const InputDecoration(labelText: '输入当前密码确认'),
-              ),
-            ],
+      builder: (dialogContext) {
+        void submit(String value) {
+          if (value.isNotEmpty) Navigator.of(dialogContext).pop(value);
+        }
+
+        return AlertDialog(
+          scrollable: cloud,
+          title: Text(cloud ? '永久删除云端账号？' : '清除此设备的账号数据？'),
+          content: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: cloud ? 440 : 420),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (cloud) ...[
+                  Text('“${account.nickname}”会立即冻结并退出所有设备。'),
+                  const SizedBox(height: 10),
+                  const Text(
+                    '• 7 天内可使用邮箱和密码登录并撤销\n'
+                    '• 期满删除云端收藏、历史、互动和账号资料\n'
+                    '• 帖子、评论、弹幕及其图片会匿名保留\n'
+                    '• 此设备上的本地数据不会自动删除',
+                  ),
+                ] else
+                  Text(
+                    '将删除“${account.nickname}”保存在此设备上的收藏、历史、偏好、下载记录和私密源配置，并退出登录。云端账号不会被删除。',
+                  ),
+                const SizedBox(height: 16),
+                TextField(
+                  onChanged: (value) => input = value,
+                  autofocus: true,
+                  obscureText: true,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  autofillHints: const [AutofillHints.password],
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: submit,
+                  decoration: const InputDecoration(labelText: '输入当前密码确认'),
+                ),
+              ],
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () {
-              if (_deletePassword.text.isNotEmpty) {
-                Navigator.of(dialogContext).pop(_deletePassword.text);
-              }
-            },
-            child: const Text('确认清除'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => submit(input),
+              child: Text(cloud ? '进入 7 天冷静期' : '确认清除'),
+            ),
+          ],
+        );
+      },
     );
-    _deletePassword.clear();
-    if (confirmedPassword == null || confirmedPassword.isEmpty || !mounted) {
+    if (confirmed == null || confirmed.isEmpty || !mounted) return;
+    // A confirmation belongs to the account and session that opened it.
+    if (!identical(owner, ref.read(animeControllerProvider.notifier)) ||
+        !owner.isAccountContextCurrent(version) ||
+        ref.read(animeControllerProvider).value?.accountSession.current?.id !=
+            account.id) {
       return;
     }
     await _runAccountAction(
-      action: () => ref
-          .read(animeControllerProvider.notifier)
-          .deleteCurrentAccount(password: confirmedPassword),
-      success: '此设备上的账号数据已清除，云端账号仍然保留',
+      (controller) async {
+        if (!cloud) {
+          await controller.deleteCurrentAccount(password: confirmed);
+          return '此设备上的账号数据已清除，云端账号仍然保留';
+        }
+        final schedule = await controller.requestCloudAccountDeletion(
+          password: confirmed,
+        );
+        return '删除申请已提交，计划于 ${_formatDeletionDeadline(schedule.dueAt)} 完成；截止前可登录撤销';
+      },
       successMode: _AccountPageMode.login,
       clearPasswords: true,
+      failure: cloud ? '删除申请没有完成，请稍后重试' : '操作没有完成，请稍后重试',
     );
   }
 
-  Future<void> _confirmCloudAccountDeletion(LocalAccount account) async {
-    _deletePassword.clear();
-    final confirmedPassword = await showDialog<String>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        scrollable: true,
-        title: const Text('永久删除云端账号？'),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 440),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('“${account.nickname}”会立即冻结并退出所有设备。'),
-              const SizedBox(height: 10),
-              const Text(
-                '• 7 天内可使用邮箱和密码登录并撤销\n'
-                '• 期满删除云端收藏、历史、互动和账号资料\n'
-                '• 帖子、评论、弹幕及其图片会匿名保留\n'
-                '• 此设备上的本地数据不会自动删除',
-              ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: _deletePassword,
-                autofocus: true,
-                obscureText: true,
-                autocorrect: false,
-                enableSuggestions: false,
-                autofillHints: const [AutofillHints.password],
-                textInputAction: TextInputAction.done,
-                onSubmitted: (value) {
-                  if (value.isNotEmpty) Navigator.of(dialogContext).pop(value);
-                },
-                decoration: const InputDecoration(labelText: '输入当前密码确认'),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () {
-              if (_deletePassword.text.isNotEmpty) {
-                Navigator.of(dialogContext).pop(_deletePassword.text);
-              }
-            },
-            child: const Text('进入 7 天冷静期'),
-          ),
-        ],
-      ),
+  Future<void> _exportAccountData() => _runAccountAction((controller) async {
+    final bytes = await controller.exportCurrentAccountData();
+    final day = DateTime.now().toUtc().toIso8601String().substring(0, 10);
+    final savedPath = await FilePicker.saveFile(
+      dialogTitle: '导出 Zeluna 账号数据',
+      fileName: 'zeluna-account-data-$day.json',
+      type: FileType.custom,
+      allowedExtensions: const ['json'],
+      bytes: bytes,
     );
-    _deletePassword.clear();
-    if (confirmedPassword == null || confirmedPassword.isEmpty || !mounted) {
-      return;
-    }
-    setState(() {
-      _busy = true;
-      _error = null;
-      _message = null;
-    });
-    try {
-      final schedule = await ref
-          .read(animeControllerProvider.notifier)
-          .requestCloudAccountDeletion(password: confirmedPassword);
-      if (!mounted) return;
-      _clearPasswords();
-      setState(() {
-        _busy = false;
-        _mode = _AccountPageMode.login;
-        _message =
-            '删除申请已提交，计划于 ${_formatDeletionDeadline(schedule.dueAt)} 完成；截止前可登录撤销';
-      });
-      _revealMessage();
-    } on AccountException catch (error) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _error = error.message;
-      });
-      _revealMessage();
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _error = '删除申请没有完成，请稍后重试';
-      });
-      _revealMessage();
-    }
-  }
+    return kIsWeb || savedPath != null ? '账号数据已导出' : '已取消导出';
+  }, failure: '无法保存账号数据，请检查存储权限后重试');
 
-  Future<void> _exportAccountData() async {
-    if (_busy) return;
-    setState(() {
-      _busy = true;
-      _error = null;
-      _message = null;
-    });
-    try {
-      final bytes = await ref
-          .read(animeControllerProvider.notifier)
-          .exportCurrentAccountData();
-      final day = DateTime.now().toUtc().toIso8601String().substring(0, 10);
-      final savedPath = await FilePicker.saveFile(
-        dialogTitle: '导出 Zeluna 账号数据',
-        fileName: 'zeluna-account-data-$day.json',
-        type: FileType.custom,
-        allowedExtensions: const ['json'],
-        bytes: bytes,
-      );
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _message = kIsWeb || savedPath != null ? '账号数据已导出' : '已取消导出';
-      });
-      _revealMessage();
-    } on AccountException catch (error) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _error = error.message;
-      });
-      _revealMessage();
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _error = '无法保存账号数据，请检查存储权限后重试';
-      });
-      _revealMessage();
-    }
-  }
-
-  Future<void> _runAccountAction({
-    required Future<void> Function() action,
-    required String success,
-    required _AccountPageMode successMode,
+  Future<void> _runAccountAction(
+    Future<String> Function(AnimeController) action, {
+    _AccountPageMode? successMode,
     bool clearPasswords = false,
+    String failure = '操作没有完成，请稍后重试',
+    Future<void> Function(AccountDeletionPendingException)? onPending,
   }) async {
     if (_busy) return;
     setState(() {
       _busy = true;
-      _error = null;
-      _message = null;
+      _notice = null;
     });
     try {
-      await action();
+      final message = await action(ref.read(animeControllerProvider.notifier));
       if (!mounted) return;
       if (clearPasswords) _clearPasswords();
       setState(() {
         _busy = false;
-        _mode = successMode;
-        _message = success;
+        if (successMode != null) _mode = successMode;
+        _notice = (text: message, failed: false);
       });
-      _revealMessage();
-    } on AccountException catch (error) {
+    } catch (error) {
       if (!mounted) return;
+      if (error is AccountDeletionPendingException &&
+          error.canCancel &&
+          onPending != null) {
+        setState(() => _busy = false);
+        await onPending(error);
+        return;
+      }
       setState(() {
         _busy = false;
-        _error = error.message;
+        _notice = (
+          text: error is AccountException ? error.message : failure,
+          failed: true,
+        );
       });
-      _revealMessage();
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _error = '操作没有完成，请稍后重试';
-      });
-      _revealMessage();
     }
+    _revealMessage();
   }
 
   void _revealMessage() {
@@ -1212,13 +961,13 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
     _currentPassword.clear();
     _newPassword.clear();
     _confirmNewPassword.clear();
-    _deletePassword.clear();
   }
 
-  void _clearCredentialFields() {
+  void _startRegistration() {
     _email.clear();
     _nickname.clear();
     _clearPasswords();
+    _selectMode(_AccountPageMode.register);
   }
 }
 
@@ -1243,14 +992,14 @@ String _syncStatusLabel(SyncStatus status) => switch (status.phase) {
   SyncPhase.error => '同步需要重试',
 };
 
-class _AccountStatusCard extends StatelessWidget {
-  const _AccountStatusCard({required this.session, required this.syncStatus});
-
+class _AccountStatusCard extends ConsumerWidget {
+  const _AccountStatusCard({required this.session});
   final LocalAccountSession session;
-  final SyncStatus syncStatus;
-
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final syncStatus =
+        ref.watch(animeControllerProvider.select((s) => s.value?.syncStatus)) ??
+        const SyncStatus.localOnly();
     final account = session.current;
     final veryCompact = MediaQuery.sizeOf(context).width < 380;
     return AppPanel(
@@ -1523,61 +1272,6 @@ class _AccountTextField extends StatelessWidget {
         labelText: label,
         hintText: hint,
         suffixIcon: suffixIcon,
-      ),
-    );
-  }
-}
-
-class _AccountAction extends StatelessWidget {
-  const _AccountAction({
-    required this.icon,
-    required this.title,
-    required this.subtitle,
-    required this.onTap,
-    this.color,
-  });
-
-  final IconData icon;
-  final String title;
-  final String subtitle;
-  final VoidCallback? onTap;
-  final Color? color;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(8),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 12),
-        child: Row(
-          children: [
-            Icon(icon, color: color ?? context.ink),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                      color: color ?? context.ink,
-                      fontWeight: FontWeight.w900,
-                    ),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    subtitle,
-                    style: Theme.of(
-                      context,
-                    ).textTheme.bodySmall?.copyWith(color: context.inkMuted),
-                  ),
-                ],
-              ),
-            ),
-            Icon(Icons.chevron_right_rounded, color: context.inkMuted),
-          ],
-        ),
       ),
     );
   }

@@ -1,16 +1,18 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
 import '../core/identity/stable_identity.dart';
+import '../catalog/catalog_detail.dart';
 import '../catalog/catalog_query.dart';
+import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
 import '../domain/subject_content_type.dart';
 import '../recommendations/recommendation_models.dart';
 import 'zeluna_backend_playback_repository.dart';
 import 'bangumi_metadata_repository.dart';
+import 'catalog_json.dart';
 
 class ZelunaBackendCatalogRepository {
   ZelunaBackendCatalogRepository({
@@ -18,29 +20,74 @@ class ZelunaBackendCatalogRepository {
     required http.Client client,
     NetworkServiceKind service = NetworkServiceKind.officialPlaybackBackend,
     bool allowInsecureSelfHosted = false,
-    this.requestTimeout = const Duration(seconds: 8),
+    Duration? requestTimeout,
+    Duration? detailTimeout,
   }) : _baseUri = ZelunaBackendPlaybackRepository.normalizeBaseUrl(
          baseUrl,
          service: service,
          allowInsecureSelfHosted: allowInsecureSelfHosted,
        ),
-       _client = client;
+       _client = client,
+       requestTimeout = requestTimeout ?? const Duration(seconds: 8),
+       // Episode resolution has a separate 20-second upstream budget.
+       detailTimeout =
+           detailTimeout ?? requestTimeout ?? const Duration(seconds: 22);
 
   final Uri? _baseUri;
   final http.Client _client;
   final Duration requestTimeout;
+  final Duration detailTimeout;
 
   bool get isConfigured => _baseUri != null;
 
-  Future<List<AnimeSubject>> search(String query) async {
+  Future<List<AnimeSubject>> search(
+    String query, {
+    SubjectContentType? scope,
+  }) async {
     final value = query.trim();
-    if (_baseUri == null || value.isEmpty) return const [];
+    if (value.isEmpty) return const [];
+    if (_baseUri == null) throw StateError('片库服务未连接');
     final response = await _get(
       const ['api', 'v3', 'catalog', 'search'],
-      query: {'query': value, 'content_type': 'anime,tv,movie', 'limit': '60'},
+      query: {
+        'query': value,
+        // Provider buckets overlap UI categories. Legacy servers ignore
+        // category, so also filter their mixed results after conversion.
+        'content_type': switch (scope) {
+          null => 'anime,tv,movie',
+          SubjectContentType.anime => 'anime,tv',
+          SubjectContentType.series => 'tv',
+          SubjectContentType.movie => 'anime,movie',
+        },
+        if (scope != null) 'category': _typeName(scope),
+        'limit': '60',
+      },
     );
-    return _subjects(response);
+    if (response == null) throw StateError('搜索服务暂不可用');
+    final decoded = decodeCatalogJson(response);
+    if (decoded is! List) {
+      throw const FormatException('Invalid search response');
+    }
+    final items = decoded
+        .whereType<Map>()
+        .map(_CatalogDecoder(search: true).subject)
+        .whereType<AnimeSubject>()
+        .toList(growable: false);
+    if (items.isEmpty && decoded.isNotEmpty) {
+      throw const FormatException('Invalid search items');
+    }
+    return List.unmodifiable(
+      scope == null
+          ? items
+          : items.where((item) => subjectMatchesContentType(item, scope)),
+    );
   }
+
+  static String _typeName(SubjectContentType type) => switch (type) {
+    SubjectContentType.anime => 'anime',
+    SubjectContentType.series => 'tv',
+    SubjectContentType.movie => 'movie',
+  };
 
   Future<List<AnimeSubject>> home(SubjectContentType type) async {
     final candidates = await homeCandidates(type);
@@ -51,13 +98,8 @@ class ZelunaBackendCatalogRepository {
 
   Future<List<CatalogCandidate>> homeCandidates(SubjectContentType type) async {
     if (_baseUri == null) return const [];
-    final value = switch (type) {
-      SubjectContentType.anime => 'anime',
-      SubjectContentType.series => 'tv',
-      SubjectContentType.movie => 'movie',
-    };
     final response = await _get(
-      ['api', 'v3', 'catalog', 'home', value],
+      ['api', 'v3', 'catalog', 'home', _typeName(type)],
       query: const {'limit': '240'},
     );
     return _candidates(response, type);
@@ -70,17 +112,12 @@ class ZelunaBackendCatalogRepository {
     // attached: only the calendar and public filter endpoints use this base.
     return BangumiMetadataRepository(
       client: _client,
-      publicCatalogBaseUrl: base
-          .replace(
-            pathSegments: [
-              ...base.pathSegments.where((part) => part.isNotEmpty),
-              'api',
-              'v3',
-              'catalog',
-              'bangumi',
-            ],
-          )
-          .toString(),
+      publicCatalogBaseUrl: _endpoint(const [
+        'api',
+        'v3',
+        'catalog',
+        'bangumi',
+      ]).toString(),
     );
   }
 
@@ -106,13 +143,13 @@ class ZelunaBackendCatalogRepository {
       query: {...query.parameters, 'page': cursor ?? '1'},
     );
     if (response == null) throw StateError('片库查询暂不可用');
-    final json = jsonDecode(utf8.decode(response.bodyBytes));
+    final json = decodeCatalogJson(response);
     if (json is! Map || json['subjects'] is! List) {
       throw const FormatException('Invalid catalogue page');
     }
     final subjects = (json['subjects'] as List)
         .whereType<Map>()
-        .map((raw) => _subject(raw.cast<Object?, Object?>()))
+        .map(_CatalogDecoder().subject)
         .whereType<AnimeSubject>()
         .where((item) => subjectMatchesContentType(item, query.contentType))
         .toList(growable: false);
@@ -125,44 +162,129 @@ class ZelunaBackendCatalogRepository {
   Future<AnimeDetailBundle?> detail(AnimeSubject subject) async {
     final stableId = stableSubjectId(subject);
     if (_baseUri == null || stableId == null) return null;
-    final response = await _get(['api', 'v3', 'catalog', 'subject', stableId]);
-    if (response == null || response.statusCode != 200) return null;
-    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-    if (decoded is! Map) return null;
+    final http.Response response;
+    try {
+      response = await getPublicMetadata(
+        _client,
+        _endpoint(['api', 'v3', 'catalog', 'subject', stableId]),
+        detailTimeout,
+      );
+    } on http.ClientException {
+      return null;
+    } on TimeoutException {
+      return CatalogDetailPending(subject);
+    }
+    if (response.statusCode != 200) return CatalogDetailPending(subject);
+    final Object? decoded;
+    try {
+      decoded = decodeCatalogJson(response);
+    } on FormatException {
+      throw const CatalogDetailFormatException();
+    }
+    if (decoded is! Map ||
+        decoded['stable_id']?.toString().trim() != stableId) {
+      throw const CatalogDetailFormatException();
+    }
     final json = decoded.cast<Object?, Object?>();
+    final owner = stableId.split(':').last;
+    final rowOwner = stableId.startsWith('bangumi:')
+        ? 'subject_id'
+        : stableId.startsWith('tmdb:tv:')
+        ? 'show_id'
+        : null;
+    bool mismatched(Object? value) =>
+        value != null && value.toString().trim() != owner;
+    if (mismatched(json['provider_id']) ||
+        rowOwner != null && mismatched(json[rowOwner])) {
+      throw const CatalogDetailFormatException();
+    }
     final rawEpisodes = json['episodes'];
+    if (rawEpisodes != null && rawEpisodes is! List) {
+      throw const CatalogDetailFormatException();
+    }
     final hasEpisodeRows = rawEpisodes is List && rawEpisodes.isNotEmpty;
     final detailComplete = json['detail_complete'] == true;
-    if (!detailComplete && !hasEpisodeRows) return null;
-    final detailed = _subject(json);
-    if (detailed == null) return null;
+    // A sparse same-ID Bangumi detail must not turn a theatrical release
+    // back into a series merely because the decoder defaults to TV.
+    final decodedSubject = _CatalogDecoder().subject(
+      stableId.startsWith('bangumi:') && _nullIfBlank(json['platform']) == null
+          ? {...json, 'platform': subject.platform}
+          : json,
+    );
+    if (decodedSubject == null) throw const CatalogDetailFormatException();
+    final detailed = decodedSubject.copyWith(
+      animation: mergedAnimation(decodedSubject, subject),
+    );
     final episodes = <AnimeEpisode>[];
     final seenEpisodeKeys = <String>{};
     final isMovie = subjectContentTypeOf(detailed) == SubjectContentType.movie;
+    final bangumiFilm = isMovie && detailed.source == 'bangumi';
+    if (!isMovie && !hasEpisodeRows) {
+      final total = detailed.totalEpisodes > 0
+          ? detailed.totalEpisodes
+          : subject.totalEpisodes;
+      if (!detailComplete && total == 0 && rawEpisodes == null) return null;
+      if (total > 0 || !detailComplete) {
+        // The declared size of a split cour does not prove the source
+        // starts at 1. Keep the public metadata and await explicit rows.
+        return CatalogDetailPending(
+          subject.copyWith(
+            animation: detailed.animation,
+            totalEpisodes: total,
+            summary: detailed.summary.trim().isEmpty ? null : detailed.summary,
+            categories: detailed.categories.isEmpty
+                ? null
+                : detailed.categories,
+            tags: detailed.tags.isEmpty ? null : detailed.tags,
+            status: detailed.status.trim().isEmpty ? null : detailed.status,
+          ),
+        );
+      }
+    }
     if (rawEpisodes is List) {
-      for (var index = 0; index < rawEpisodes.length; index++) {
-        final raw = rawEpisodes[index];
+      for (final raw in rawEpisodes) {
         if (raw is! Map) continue;
         final item = raw.cast<Object?, Object?>();
-        final number = _int(item['number'], fallback: index + 1);
-        if (number <= 0) continue;
+        // Bangumi episode IDs refer to specific slots. TMDB films, by
+        // contrast, have one synthetic programme row in legacy responses.
+        if (bangumiFilm && !_isFilmSlot(item)) continue;
+        final number = isMovie ? 1 : _positiveInt(item['number']);
+        if (number == null) continue;
         final seasonNumber = _positiveInt(item['season_number']);
         final seasonEpisodeNumber = _positiveInt(
           item['episode_number'] ?? item['season_episode_number'],
         );
-        final effectiveNumber = isMovie ? 1 : number;
+
         final effectiveSeasonNumber = isMovie ? null : seasonNumber;
         final effectiveSeasonEpisodeNumber = isMovie
             ? null
             : seasonEpisodeNumber;
-        final sourceEpisodeId = _positiveInt(item['source_episode_id']);
+        if (rowOwner != null && mismatched(item[rowOwner]) ||
+            rowOwner == 'show_id' &&
+                item['episode_number'] != null &&
+                item['season_episode_number'] != null &&
+                seasonEpisodeNumber !=
+                    _positiveInt(item['season_episode_number'])) {
+          throw const CatalogDetailFormatException();
+        }
+        final providerKey = item['source_episode_id'];
+        if (providerKey is String &&
+            !_belongsToTitle(
+              providerKey.trim(),
+              stableId,
+              seasonNumber,
+              seasonEpisodeNumber,
+            )) {
+          throw const CatalogDetailFormatException();
+        }
+        final sourceEpisodeId = _positiveInt(providerKey);
         final hasBangumiEpisodeId =
             detailed.source == 'bangumi' && sourceEpisodeId != null;
         final episodeKey = hasBangumiEpisodeId
             ? 'bangumi:${detailed.id}:episode:$sourceEpisodeId'
             : _stableEpisodeKey(
                 detailed,
-                effectiveNumber,
+                number,
                 seasonNumber: effectiveSeasonNumber,
                 seasonEpisodeNumber: effectiveSeasonEpisodeNumber,
               );
@@ -171,7 +293,7 @@ class ZelunaBackendCatalogRepository {
           AnimeEpisode(
             id: hasBangumiEpisodeId ? sourceEpisodeId : stableInt63(episodeKey),
             subjectId: detailed.id,
-            number: effectiveNumber,
+            number: number,
             stableKey: episodeKey,
             seasonNumber: effectiveSeasonNumber,
             seasonEpisodeNumber: effectiveSeasonEpisodeNumber,
@@ -181,25 +303,25 @@ class ZelunaBackendCatalogRepository {
             description: item['summary']?.toString() ?? '',
           ),
         );
-        if (isMovie) break;
+        if (isMovie && !bangumiFilm) break;
       }
     }
-    final hasRealEpisodes = episodes.isNotEmpty;
-    if (!hasRealEpisodes && (isMovie || detailed.totalEpisodes > 0)) {
-      final placeholderCount = isMovie ? 1 : detailed.totalEpisodes;
-      for (var number = 1; number <= placeholderCount; number++) {
-        episodes.add(
-          AnimeEpisode(
-            id: _stableEpisodeId(detailed, number),
-            subjectId: detailed.id,
-            number: number,
-            title: '',
-            airdate: null,
-            duration: '',
-            description: '',
-          ),
-        );
-      }
+    if (hasEpisodeRows && episodes.isEmpty ||
+        bangumiFilm && episodes.length > 1) {
+      throw const CatalogDetailFormatException();
+    }
+    if (isMovie && episodes.isEmpty) {
+      episodes.add(
+        AnimeEpisode(
+          id: _stableEpisodeId(detailed, 1),
+          subjectId: detailed.id,
+          number: 1,
+          title: '',
+          airdate: null,
+          duration: '',
+          description: '',
+        ),
+      );
     }
     final declaredTotal = detailed.totalEpisodes;
     final observedTotal = episodes.fold<int>(
@@ -244,9 +366,11 @@ class ZelunaBackendCatalogRepository {
     Map<String, String>? query,
   }) async {
     try {
-      final response = await _client
-          .get(_endpoint(segments, query: query))
-          .timeout(requestTimeout);
+      final response = await getPublicMetadata(
+        _client,
+        _endpoint(segments, query: query),
+        requestTimeout,
+      );
       return response.statusCode == 200 ? response : null;
     } on TimeoutException {
       return null;
@@ -257,36 +381,20 @@ class ZelunaBackendCatalogRepository {
     }
   }
 
-  List<AnimeSubject> _subjects(http.Response? response) {
-    if (response == null) return const [];
-    try {
-      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-      if (decoded is! List) return const [];
-      final subjects = <AnimeSubject>[];
-      for (final raw in decoded) {
-        if (raw is! Map) continue;
-        final subject = _subject(raw.cast<Object?, Object?>());
-        if (subject != null) subjects.add(subject);
-      }
-      return List.unmodifiable(subjects);
-    } on FormatException {
-      return const [];
-    }
-  }
-
   List<CatalogCandidate> _candidates(
     http.Response? response,
     SubjectContentType type,
   ) {
     if (response == null) return const [];
     try {
-      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      final decoded = decodeCatalogJson(response);
       if (decoded is! List) return const [];
+      final decoder = _CatalogDecoder();
       final candidates = <CatalogCandidate>[];
       for (final raw in decoded) {
         if (raw is! Map) continue;
         final json = raw.cast<Object?, Object?>();
-        final subject = _subject(json);
+        final subject = decoder.subject(json);
         if (subject == null || !subjectMatchesContentType(subject, type)) {
           continue;
         }
@@ -294,7 +402,7 @@ class ZelunaBackendCatalogRepository {
           CatalogCandidate(
             subject: subject,
             contentType: type,
-            evidence: _rankingEvidence(json['ranking']),
+            evidence: decoder.evidence(json['ranking']),
             externalIds: _externalIds(
               json['external_ids'] ?? json['externalIds'],
             ),
@@ -305,61 +413,6 @@ class ZelunaBackendCatalogRepository {
     } on FormatException {
       return const [];
     }
-  }
-
-  AnimeSubject? _subject(Map<Object?, Object?> json) {
-    final stableId = json['stable_id']?.toString().trim() ?? '';
-    final identity = _parseStableId(stableId);
-    final title = json['title']?.toString().trim() ?? '';
-    if (identity == null || title.isEmpty) return null;
-    final originalTitle = json['original_title']?.toString() ?? '';
-    final aliases = json['aliases'] is List
-        ? (json['aliases'] as List)
-              .map((item) => item.toString().trim())
-              .where((item) => item.isNotEmpty)
-              .toList(growable: false)
-        : const <String>[];
-    final language = json['language']?.toString() ?? '';
-    final region = json['region']?.toString() ?? '';
-    final rawGenres = <String>[
-      if (json['genres'] is List)
-        for (final item in json['genres'] as List)
-          if (item.toString().trim().isNotEmpty) item.toString().trim(),
-    ];
-    final rawTags = <String>[
-      if (json['tags'] is List)
-        for (final item in json['tags'] as List)
-          if (item.toString().trim().isNotEmpty) item.toString().trim(),
-    ];
-    final split = _splitGenresAndTags(
-      rawGenres: rawGenres,
-      rawTags: rawTags,
-      title: title,
-      originalTitle: originalTitle,
-      aliases: aliases,
-      source: identity.$1,
-      region: region,
-      language: language,
-    );
-    return AnimeSubject(
-      id: identity.$2,
-      title: title,
-      originalTitle: originalTitle,
-      summary: json['summary']?.toString() ?? '',
-      coverUrl: _nullIfBlank(json['cover_url']),
-      bannerUrl: _nullIfBlank(json['banner_url']),
-      date: _nullIfBlank(json['date']),
-      platform: identity.$1 == 'tmdb:movie' ? '电影' : 'TV',
-      language: language,
-      region: region,
-      status: json['status']?.toString() ?? '',
-      categories: split.categories,
-      tags: split.tags,
-      totalEpisodes: _int(json['total_episodes']),
-      ratingScore: _doubleOrNull(json['rating']),
-      ratingTotal: _intOrNull(json['rating_count']),
-      source: identity.$1,
-    );
   }
 
   Uri _endpoint(List<String> segments, {Map<String, String>? query}) {
@@ -374,29 +427,126 @@ class ZelunaBackendCatalogRepository {
   }
 }
 
-CatalogRankingEvidence _rankingEvidence(Object? value) {
-  if (value is! Map) return const CatalogRankingEvidence();
-  final json = value.cast<Object?, Object?>();
-  final lists = <CatalogRankingListEntry>[];
-  final rawLists = json['lists'];
-  if (rawLists is List) {
-    for (final raw in rawLists) {
-      if (raw is! Map) continue;
-      final item = raw.cast<Object?, Object?>();
-      final entry = CatalogRankingListEntry(
-        provider: item['provider']?.toString().trim() ?? '',
-        kind: item['kind']?.toString().trim() ?? '',
-        rank: _int(item['rank']),
-      );
-      if (entry.isValid) lists.add(entry);
+// Keep shared text and ranking conversions within this one decoded response.
+// A title or alias rejected for one subject can still be a valid tag elsewhere.
+class _CatalogDecoder {
+  _CatalogDecoder({this.search = false});
+
+  final bool search;
+  final _tagKeys = <String, String?>{};
+  final _rankingTimes = <Object?, DateTime?>{};
+
+  AnimeSubject? subject(Map<Object?, Object?> json) {
+    final identity = _parseStableId(json['stable_id']?.toString().trim() ?? '');
+    final title = json['title']?.toString().trim() ?? '';
+    if (identity == null || title.isEmpty) return null;
+    final originalTitle = json['original_title']?.toString() ?? '';
+    final language = json['language']?.toString() ?? '';
+    final region = json['region']?.toString() ?? '';
+    final aliases = json['aliases'];
+    final titles = <String>{
+      title.toLowerCase(),
+      originalTitle.trim().toLowerCase(),
+      if (aliases is List)
+        for (final a in aliases) a.toString().trim().toLowerCase(),
+    };
+
+    Map<String, String> labels(Object? values) {
+      final unique = <String, String>{};
+      if (values is List) {
+        for (final raw in values) {
+          final name = raw is Map ? raw['name'] : raw;
+          final text = name?.toString().trim() ?? '';
+          if (text.isEmpty || text.length > 24) continue;
+          final key = _tagKeys.putIfAbsent(text, () => _catalogTagKey(text));
+          if (key != null && !titles.contains(key)) unique[key] ??= text;
+        }
+      }
+      return unique;
     }
+
+    final type = _int(json['bangumi_type']);
+    final ids = json['genre_ids'];
+    final rawGenres = json['genres'];
+    final animated =
+        ids is List && ids.any((id) => id == 16 || id == '16') ||
+        rawGenres is List &&
+            rawGenres.whereType<Map>().any((g) => _int(g['id']) == 16);
+    // Decide from the catalogue before removing duplicate display labels.
+    // A genre may be identical to the work title or contradicted by a tag.
+    final animation = identity.$1 == 'bangumi' && type > 0
+        ? type == 2
+        : animated
+        ? true
+        : (rawGenres is List ? animationLabelEvidence(rawGenres) : null) ??
+              (ids is List && ids.isNotEmpty ? false : null);
+    final genres = labels(rawGenres);
+    if (animated) genres.putIfAbsent('动画', () => '动画');
+    final main = genres.values.where(_coreCategoryGenres.contains).toList();
+    final categories = main.isEmpty ? genres.values.take(4) : main;
+    final tags = labels(json['tags']);
+    for (final entry in genres.entries) {
+      tags[entry.key] ??= entry.value;
+    }
+    final derived = _derivedRegionalTag(identity.$1, region, language);
+    if (derived != null && !titles.contains(derived)) tags[derived] ??= derived;
+    return AnimeSubject(
+      id: identity.$2,
+      title: title,
+      originalTitle: originalTitle,
+      animation: animation,
+      searchAliases: search && aliases is List
+          ? List.unmodifiable(aliases.whereType<String>())
+          : const [],
+      summary: json['summary']?.toString() ?? '',
+      coverUrl: _nullIfBlank(json['cover_url']),
+      bannerUrl: _nullIfBlank(json['banner_url']),
+      date: _nullIfBlank(json['date']),
+      platform: identity.$1 == 'bangumi'
+          ? _nullIfBlank(json['platform']) ?? 'TV'
+          : identity.$1.startsWith('tmdb:movie:')
+          ? '电影'
+          : 'TV',
+      language: language,
+      region: region,
+      status: json['status']?.toString() ?? '',
+      categories: [for (final name in categories) AnimeCategory(name: name)],
+      tags: [for (final name in tags.values) AnimeTag(name: name)],
+      totalEpisodes: _int(json['total_episodes']),
+      ratingScore: finiteCatalogScore(json['rating']),
+      ratingTotal: _intOrNull(json['rating_count']),
+      source: identity.$1,
+    );
   }
-  return CatalogRankingEvidence(
-    batchId: _nullIfBlank(json['batchId']),
-    rankedAt: _rankingDateTime(json['rankedAt']),
-    globalScore: _finiteDoubleOrNull(json['globalScore']),
-    lists: List<CatalogRankingListEntry>.unmodifiable(lists),
-  );
+
+  CatalogRankingEvidence evidence(Object? value) {
+    if (value is! Map) return const CatalogRankingEvidence();
+    final json = value.cast<Object?, Object?>();
+    final lists = <CatalogRankingListEntry>[];
+    final rawLists = json['lists'];
+    if (rawLists is List) {
+      for (final raw in rawLists) {
+        if (raw is! Map) continue;
+        final item = raw.cast<Object?, Object?>();
+        final entry = CatalogRankingListEntry(
+          provider: item['provider']?.toString().trim() ?? '',
+          kind: item['kind']?.toString().trim() ?? '',
+          rank: _int(item['rank']),
+        );
+        if (entry.isValid) lists.add(entry);
+      }
+    }
+    final timestamp = json['rankedAt'];
+    return CatalogRankingEvidence(
+      batchId: _nullIfBlank(json['batchId']),
+      rankedAt: _rankingTimes.putIfAbsent(
+        timestamp,
+        () => _rankingDateTime(timestamp),
+      ),
+      globalScore: finiteCatalogScore(json['globalScore']),
+      lists: List<CatalogRankingListEntry>.unmodifiable(lists),
+    );
+  }
 }
 
 Map<String, String> _externalIds(Object? value) {
@@ -466,31 +616,31 @@ int? _splitPartEpisodeTotal(
   required int declaredTotal,
   required bool detailComplete,
 }) {
-  if (detailComplete || subject.source != 'bangumi' || declaredTotal <= 0) {
+  if (subject.source != 'bangumi' || declaredTotal <= 0 || episodes.isEmpty) {
     return null;
   }
-  final localNumbers = episodes
-      .map((episode) => episode.seasonEpisodeNumber)
-      .whereType<int>()
-      .where((number) => number > 0)
-      .toSet();
-  if (localNumbers.isEmpty || localNumbers.length != episodes.length) {
+  // A declared global total ending at our last episode (old endpoint) or
+  // a complete local count (new endpoint) proves the window covers the part.
+  final count = episodes.length;
+  final offset =
+      episodes.first.number - (episodes.first.seasonEpisodeNumber ?? 0);
+  if (offset <= 0 ||
+      (declaredTotal != offset + count &&
+          !(detailComplete && declaredTotal == count))) {
     return null;
   }
-  final sourceNumbers = episodes.map((episode) => episode.number).toList();
-  final minSourceNumber = sourceNumbers.reduce((a, b) => a < b ? a : b);
-  final maxLocal = localNumbers.reduce((a, b) => a > b ? a : b);
-  if (maxLocal <= 0 ||
-      localNumbers.length != maxLocal ||
-      !localNumbers.contains(1) ||
-      declaredTotal <= maxLocal ||
-      minSourceNumber <= maxLocal) {
-    return null;
+  final seen = <int>{};
+  for (final episode in episodes) {
+    final local = episode.seasonEpisodeNumber;
+    if (local == null ||
+        local < 1 ||
+        local > count ||
+        episode.number != offset + local ||
+        !seen.add(local)) {
+      return null;
+    }
   }
-  for (var number = 1; number <= maxLocal; number++) {
-    if (!localNumbers.contains(number)) return null;
-  }
-  return maxLocal;
+  return count;
 }
 
 int _stableEpisodeId(AnimeSubject subject, int number) {
@@ -517,27 +667,47 @@ String _stableEpisodeKey(
   );
 }
 
+bool _isFilmSlot(Map<Object?, Object?> row) => const [
+  'number',
+  'source_number',
+  'sort',
+  'ep',
+  'episode_number',
+  'season_episode_number',
+].every((key) => row[key] == null || _positiveInt(row[key]) == 1);
+
+final _seriesId = RegExp(r'^(tmdb:tv:\d+):s(\d+)e(\d+)$');
+
+bool _belongsToTitle(String sourceId, String title, int? season, int? episode) {
+  // Legacy rows can contain a plain episode ID, just the parent key, or
+  // an opaque episode reference within the same show.
+  if (sourceId == title) return true;
+  if (!sourceId.startsWith('tmdb:')) {
+    return !sourceId.startsWith('bangumi:') ||
+        title.startsWith('bangumi:') && sourceId.startsWith('$title:');
+  }
+  if (!title.startsWith('tmdb:tv:') || !sourceId.startsWith('$title:')) {
+    return false;
+  }
+  final key = _seriesId.firstMatch(sourceId);
+  return key == null ||
+      ((season == null || key[2] == '$season') &&
+          (episode == null || key[3] == '$episode'));
+}
+
 int? _positiveInt(Object? value) {
+  if (value is num && (!value.isFinite || value != value.toInt())) return null;
   final parsed = _int(value);
   return parsed > 0 ? parsed : null;
 }
 
-int _int(Object? value, {int fallback = 0}) =>
-    value is num ? value.toInt() : int.tryParse('$value') ?? fallback;
+int _int(Object? value) => value is num && value.isFinite
+    ? value.toInt()
+    : int.tryParse('$value') ?? 0;
 
 int? _intOrNull(Object? value) {
   if (value == null) return null;
   return _int(value);
-}
-
-double? _doubleOrNull(Object? value) {
-  if (value == null) return null;
-  return value is num ? value.toDouble() : double.tryParse('$value');
-}
-
-double? _finiteDoubleOrNull(Object? value) {
-  final parsed = _doubleOrNull(value);
-  return parsed?.isFinite == true ? parsed : null;
 }
 
 String? _nullIfBlank(Object? value) {
@@ -610,136 +780,47 @@ final _pureYearOrDateTagPattern = RegExp(
   r'^(?:19|20)\d{2}(?:年(?:\d{1,2}月?)?)?$',
 );
 
-bool _isNoisyCatalogTag(String token, {required Set<String> normalizedTitles}) {
-  final trimmed = token.trim();
-  if (trimmed.isEmpty || trimmed.length > 24) return true;
-  if (_pureYearOrDateTagPattern.hasMatch(trimmed)) return true;
-  if (RegExp(r'^[~～\-_.!！?？/\\]+').hasMatch(trimmed)) return true;
-  final lower = trimmed.toLowerCase();
-  if (normalizedTitles.contains(lower)) return true;
-  if (RegExp(r'^[a-z0-9]+$').hasMatch(lower) &&
-      trimmed.length <= 2 &&
-      !_allowedShortAsciiTags.contains(trimmed.toUpperCase())) {
-    return true;
+final _punctuationTag = RegExp(r'^[~～\-_.!！?？/\\]+');
+final _asciiTag = RegExp(r'^[a-z0-9]+$');
+
+String? _catalogTagKey(String text) {
+  if (_pureYearOrDateTagPattern.hasMatch(text) ||
+      _punctuationTag.hasMatch(text)) {
+    return null;
   }
-  return false;
+  final lower = text.toLowerCase();
+  if (text.length <= 2 &&
+      _asciiTag.hasMatch(lower) &&
+      !_allowedShortAsciiTags.contains(text.toUpperCase())) {
+    return null;
+  }
+  return lower;
 }
 
-List<String> _derivedRegionalTags({
-  required String source,
-  required String region,
-  required String language,
-}) {
-  final normalizedRegion = region.trim().toUpperCase();
-  final normalizedLang = language.trim().toLowerCase();
-  final derived = <String>[];
+String? _derivedRegionalTag(String source, String region, String language) {
+  final country = region.trim().toUpperCase();
+  final lang = language.trim().toLowerCase();
+  final japanese = country == 'JP' || lang == 'ja';
   if (source == 'bangumi') {
-    if (normalizedRegion == '日本' ||
-        normalizedRegion == 'JP' ||
-        normalizedLang == 'ja') {
-      derived.add('日漫');
-    } else if (normalizedRegion.contains('中国') ||
-        normalizedRegion == 'CN' ||
-        normalizedLang.startsWith('zh')) {
-      derived.add('国漫');
-    }
-  } else if (source.startsWith('tmdb:series')) {
-    if (normalizedRegion == 'US') {
-      derived.add('美剧');
-    } else if (normalizedRegion == 'KR' || normalizedLang == 'ko') {
-      derived.add('韩剧');
-    } else if (normalizedRegion == 'JP' || normalizedLang == 'ja') {
-      derived.add('日剧');
-    } else if (normalizedRegion == 'GB' || normalizedRegion == 'UK') {
-      derived.add('英剧');
-    } else if (normalizedRegion == 'CN' ||
-        normalizedRegion == 'TW' ||
-        normalizedRegion == 'HK' ||
-        normalizedLang.startsWith('zh')) {
-      derived.add('华语剧');
-    }
+    if (country == '日本' || japanese) return '日漫';
+    return country.contains('中国') || country == 'CN' || lang.startsWith('zh')
+        ? '国漫'
+        : null;
+  }
+  final korean = country == 'KR' || lang == 'ko';
+  final chinese =
+      const {'CN', 'TW', 'HK'}.contains(country) || lang.startsWith('zh');
+  if (source.startsWith('tmdb:series')) {
+    if (country == 'US') return '美剧';
+    if (korean) return '韩剧';
+    if (japanese) return '日剧';
+    if (country == 'GB' || country == 'UK') return '英剧';
+    if (chinese) return '华语剧';
   } else if (source.startsWith('tmdb:movie')) {
-    if (normalizedRegion == 'JP' || normalizedLang == 'ja') {
-      derived.add('日本电影');
-    } else if (normalizedRegion == 'KR' || normalizedLang == 'ko') {
-      derived.add('韩国电影');
-    } else if (normalizedRegion == 'CN' ||
-        normalizedRegion == 'TW' ||
-        normalizedRegion == 'HK' ||
-        normalizedLang.startsWith('zh')) {
-      derived.add('华语电影');
-    } else if (normalizedRegion == 'US' ||
-        normalizedRegion == 'GB' ||
-        normalizedLang == 'en') {
-      derived.add('欧美电影');
-    }
+    if (japanese) return '日本电影';
+    if (korean) return '韩国电影';
+    if (chinese) return '华语电影';
+    if (country == 'US' || country == 'GB' || lang == 'en') return '欧美电影';
   }
-  return derived;
-}
-
-({List<AnimeCategory> categories, List<AnimeTag> tags}) _splitGenresAndTags({
-  required List<String> rawGenres,
-  required List<String> rawTags,
-  required String title,
-  required String originalTitle,
-  required List<String> aliases,
-  required String source,
-  required String region,
-  required String language,
-}) {
-  final normalizedTitles = <String>{
-    title.trim().toLowerCase(),
-    originalTitle.trim().toLowerCase(),
-    for (final alias in aliases) alias.trim().toLowerCase(),
-  }..remove('');
-
-  final cleanGenres = <String>[];
-  final seenGenres = <String>{};
-  for (final token in rawGenres) {
-    final trimmed = token.trim();
-    if (_isNoisyCatalogTag(trimmed, normalizedTitles: normalizedTitles)) {
-      continue;
-    }
-    if (seenGenres.add(trimmed.toLowerCase())) {
-      cleanGenres.add(trimmed);
-    }
-  }
-
-  final coreCategories = cleanGenres
-      .where(_coreCategoryGenres.contains)
-      .toList(growable: false);
-  final selectedCategoryNames = coreCategories.isNotEmpty
-      ? coreCategories
-      : cleanGenres.take(4).toList(growable: false);
-
-  final seenTags = <String>{};
-  final tagNames = <String>[];
-  void addTag(String token) {
-    final trimmed = token.trim();
-    if (_isNoisyCatalogTag(trimmed, normalizedTitles: normalizedTitles)) return;
-    if (seenTags.add(trimmed.toLowerCase())) {
-      tagNames.add(trimmed);
-    }
-  }
-
-  for (final token in rawTags) {
-    addTag(token);
-  }
-  for (final token in cleanGenres) {
-    addTag(token);
-  }
-  for (final derived in _derivedRegionalTags(
-    source: source,
-    region: region,
-    language: language,
-  )) {
-    addTag(derived);
-  }
-
-  return (
-    categories: [
-      for (final name in selectedCategoryNames) AnimeCategory(name: name),
-    ],
-    tags: [for (final name in tagNames) AnimeTag(name: name)],
-  );
+  return null;
 }

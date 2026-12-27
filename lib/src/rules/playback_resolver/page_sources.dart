@@ -7,8 +7,7 @@ extension _PageSourceResolution on RulePlaybackResolver {
     http.Client client,
     RulePlugin rule,
     AnimeSubject subject,
-    AnimeEpisode episode,
-    Stopwatch started, {
+    AnimeEpisode episode, {
     required bool verifyPlayable,
   }) async {
     final config = rule.kazumi;
@@ -16,8 +15,13 @@ extension _PageSourceResolution on RulePlaybackResolver {
       return [_unavailableLine(rule, subject, episode, '这个来源的解析设置不全，用不了。')];
     }
 
-    final detailUrl = await _findKazumiDetailUrl(client, rule, config, subject);
-    if (detailUrl == null) {
+    final query = _TitleQuery(subject, episode.seasonNumber);
+    final page = await _findDetail(
+      _searchKeywords(subject),
+      (word, index) =>
+          _searchKazumiKeyword(client, rule, config, query, word, index),
+    );
+    if (page == null) {
       return [_unavailableLine(rule, subject, episode, '没有匹配到当前条目的详情页。')];
     }
 
@@ -27,15 +31,14 @@ extension _PageSourceResolution on RulePlaybackResolver {
         rule,
         config,
         episode,
-        detailUrl.toString(),
-        movie: subjectContentTypeOf(subject) == SubjectContentType.movie,
+        page,
         verifyPlayable: verifyPlayable,
       );
     }
 
     final detailHtml = await _get(
       client,
-      detailUrl,
+      page.url,
       _headers(rule: rule, referer: rule.baseUrl, userAgent: config.userAgent),
     );
     final detailRoot = _documentRoot(detailHtml);
@@ -43,36 +46,29 @@ extension _PageSourceResolution on RulePlaybackResolver {
     if (roadNodes.isEmpty) {
       return [_unavailableLine(rule, subject, episode, '详情页没有解析到播放线路。')];
     }
-    final verifyQuickCandidates = !verifyPlayable && roadNodes.length > 1;
-
-    final lines = await _collectPlaybackCandidates(
-      [
-        for (var roadIndex = 0; roadIndex < roadNodes.length; roadIndex++)
-          () => _resolveKazumiLine(
-            client,
-            rule,
-            config,
-            episode,
-            detailUrl,
-            roadNodes[roadIndex],
-            roadIndex,
-            started,
-            movie: subjectContentTypeOf(subject) == SubjectContentType.movie,
-            verifyPlayable: verifyPlayable,
-            verifyExplicitMedia: verifyQuickCandidates,
-          ),
-      ],
+    return _resolvePageLines(
+      client,
+      rule,
+      subject,
+      episode,
+      page.url,
+      roadNodes,
+      (road) {
+        final node = matchingEpisodes(
+          _xpathNodes(road, config.chapterResult),
+          episode,
+          (node) => node.text ?? '',
+          movie: page.movie,
+          broadcast: page.broadcast,
+        ).firstOrNull;
+        return node == null
+            ? null
+            : _EpisodeLink(title: '', url: _nodeHref(node));
+      },
+      userAgent: config.userAgent,
       verifyPlayable: verifyPlayable,
-      candidateTimeout: timeout,
-      preferredQuickCandidate: verifyQuickCandidates
-          ? _isHlsPlaybackLine
-          : null,
+      verifyQuickCandidates: !verifyPlayable && roadNodes.length > 1,
     );
-
-    if (lines.isEmpty) {
-      return [_unavailableLine(rule, subject, episode, '找到详情页，但当前集没有解析到直链。')];
-    }
-    return lines;
   }
 
   Future<List<PlaybackLine>> _resolveKazumiApiChapters(
@@ -80,10 +76,10 @@ extension _PageSourceResolution on RulePlaybackResolver {
     RulePlugin rule,
     KazumiParserConfig config,
     AnimeEpisode episode,
-    String source, {
-    bool movie = false,
+    _ChapterPage page, {
     required bool verifyPlayable,
   }) async {
+    final source = page.url.toString();
     final api = config.chapterApiConfig;
     final uri = kazumiApiUri(api, {'source': source});
     final decoded = jsonDecode(
@@ -118,12 +114,12 @@ extension _PageSourceResolution on RulePlaybackResolver {
         api['roadEpisodesPath'],
       ).split(roadSeparator);
       for (var i = 0; i < roads.length && i < 100; i++) {
-        final episodes = <_TvBoxEpisode>[];
+        final episodes = <_EpisodeLink>[];
         for (final text in roads[i].split(episodeSeparator).take(2000)) {
           final split = text.indexOf(fieldSeparator);
           if (split < 1) continue;
           episodes.add(
-            _TvBoxEpisode(
+            _EpisodeLink(
               title: text.substring(0, split),
               url: text.substring(split + fieldSeparator.length),
             ),
@@ -142,7 +138,7 @@ extension _PageSourceResolution on RulePlaybackResolver {
         decoded,
         api['roadsPath']?.toString() ?? '',
       ).take(100)) {
-        final episodes = <_TvBoxEpisode>[];
+        final episodes = <_EpisodeLink>[];
         for (final item in kazumiJsonNodes(
           road,
           api['episodesPath']?.toString() ?? '',
@@ -158,7 +154,7 @@ extension _PageSourceResolution on RulePlaybackResolver {
                 })
               : id;
           if (url.isNotEmpty) {
-            episodes.add(_TvBoxEpisode(title: name, url: url));
+            episodes.add(_EpisodeLink(title: name, url: url));
           }
         }
         groups.add(
@@ -177,7 +173,8 @@ extension _PageSourceResolution on RulePlaybackResolver {
             final selected = _pickTvBoxEpisode(
               group.episodes,
               episode,
-              movie: movie,
+              movie: page.movie,
+              broadcast: page.broadcast,
             );
             if (selected == null) return null;
             final target = Uri.parse(_absoluteUrl(selected.url, rule.baseUrl));
@@ -276,103 +273,81 @@ extension _PageSourceResolution on RulePlaybackResolver {
         budget: timeout,
       );
 
-  Future<PlaybackLine?> _resolveKazumiLine(
+  Future<List<PlaybackLine>> _resolvePageLines<T>(
     http.Client client,
     RulePlugin rule,
-    KazumiParserConfig config,
+    AnimeSubject subject,
     AnimeEpisode episode,
     Uri detailUrl,
-    dom.Node road,
-    int roadIndex,
-    Stopwatch started, {
-    required bool movie,
+    List<T> groups,
+    _EpisodeLink? Function(T) select, {
     required bool verifyPlayable,
-    bool verifyExplicitMedia = false,
+    bool verifyQuickCandidates = false,
+    String userAgent = '',
+    String? jumpPlayLink,
   }) async {
-    try {
-      final episodeNodes = _xpathNodes(road, config.chapterResult);
-      final episodeNode = _pickEpisodeNode(episodeNodes, episode, movie);
-      if (episodeNode == null) return null;
-
-      final playHref = _nodeHref(episodeNode);
-      if (playHref.isEmpty) return null;
-
-      final playPageUrl = _absoluteUrl(playHref, detailUrl.toString());
-      final playHtml = await _get(
+    // Keep selection inside the scheduler. A quick winner avoids parsing
+    // unneeded groups, and a malformed group cannot discard its siblings.
+    Future<PlaybackLine?> resolve(int index) async {
+      final link = select(groups[index]);
+      if (link == null || link.url.isEmpty) return null;
+      final page = _absoluteUrl(link.url, detailUrl.toString());
+      final html = await _get(
         client,
-        Uri.parse(playPageUrl),
+        Uri.parse(page),
         _headers(rule: rule, referer: detailUrl.toString()),
       );
-      final resolved = await _resolveRuleMedia(
+      final media = await _resolveRuleMedia(
         client,
         rule,
-        playHtml,
-        playPageUrl,
-        userAgent: config.userAgent,
+        html,
+        page,
+        userAgent: userAgent,
+        initialCandidate: jumpPlayLink == null
+            ? null
+            : _extractByWildcardRule(html, jumpPlayLink),
       );
-      if (resolved == null) return null;
-      final playableUrl = resolved.url;
-      final headers = resolved.headers;
+      if (media == null) return null;
       final probe = await _playableCandidateStatus(
         client,
-        playableUrl,
-        headers,
+        media.url,
+        media.headers,
         verifyPlayable: verifyPlayable,
-        verifyExplicitMedia: verifyExplicitMedia,
+        verifyExplicitMedia: verifyQuickCandidates,
       );
-      final title = '${episode.displayTitle} · 线路${roadIndex + 1}';
-      return probe.available
-          ? _availableLine(
-              rule,
-              episode,
-              url: playableUrl,
-              title: title,
-              probe: probe,
-              referer: resolved.referer.toString(),
-              headers: headers,
-              routeKey: '$roadIndex',
-            )
-          : _deadLine(
-              rule,
-              episode,
-              url: playableUrl,
-              title: title,
-              latency: probe.latency,
-              message: probe.message,
-              headers: headers,
-              routeKey: '$roadIndex',
-            );
-    } catch (_) {
-      return null;
+      return _lineFromProbe(
+        rule,
+        episode,
+        probe,
+        url: media.url,
+        title:
+            '${link.title.isEmpty ? episode.displayTitle : link.title} · 线路${index + 1}',
+        referer: media.referer.toString(),
+        headers: media.headers,
+        routeKey: '$index',
+      );
     }
+
+    final lines = await _collectPlaybackCandidates(
+      [for (var i = 0; i < groups.length; i++) () => resolve(i)],
+      verifyPlayable: verifyPlayable,
+      candidateTimeout: timeout,
+      preferredQuickCandidate: verifyQuickCandidates
+          ? _isHlsPlaybackLine
+          : null,
+    );
+
+    if (lines.isEmpty) {
+      return [_unavailableLine(rule, subject, episode, '找到详情页，但当前集没有解析到直链。')];
+    }
+    return lines;
   }
 
-  Future<Uri?> _findKazumiDetailUrl(
+  Future<_RankedPage?> _searchKazumiKeyword(
     http.Client client,
     RulePlugin rule,
     KazumiParserConfig config,
-    AnimeSubject subject,
-  ) async {
-    final keywords = _searchKeywords(subject);
-    final best = await _firstConfidentResult([
-      for (var index = 0; index < keywords.length; index++)
-        _searchKazumiKeyword(
-          client,
-          rule,
-          config,
-          subject,
-          keywords[index],
-          index,
-        ),
-    ]);
-    return best == null ? null : Uri.tryParse(best.url);
-  }
-
-  Future<_RankedResult<_SearchHit>?> _searchKazumiKeyword(
-    http.Client client,
-    RulePlugin rule,
-    KazumiParserConfig config,
-    AnimeSubject subject,
+    _TitleQuery query,
     String keyword,
     int preference,
   ) async {
@@ -390,28 +365,20 @@ extension _PageSourceResolution on RulePlaybackResolver {
           ),
         ),
       );
-      final hits = <_SearchHit>[];
-      for (final item in kazumiJsonNodes(
-        decoded,
-        api['listPath']?.toString() ?? '',
-      )) {
-        final name = kazumiJsonValue(item, api['namePath']);
-        final source = kazumiJsonValue(item, api['sourcePath']);
-        if (name.isEmpty || source.isEmpty) continue;
-        final template = api['sourceTemplate']?.toString().trim() ?? '';
-        final detail = template.isEmpty
-            ? source
-            : kazumiApiTemplate(template, {'source': source});
-        hits.add(
-          _SearchHit(
-            title: name,
-            url: config.chapterMode.toLowerCase() == 'api'
-                ? source
-                : _absoluteUrl(detail, rule.baseUrl),
-          ),
-        );
-      }
-      return _rankBestHit(hits, subject, preference);
+      final template = api['sourceTemplate']?.toString().trim() ?? '';
+      final chapterApi = config.chapterMode.toLowerCase() == 'api';
+      return _rankBestHit(
+        kazumiJsonNodes(decoded, api['listPath']?.toString() ?? ''),
+        query,
+        preference,
+        base: chapterApi ? null : rule.baseUrl,
+        titleOf: (item) => kazumiJsonValue(item, api['namePath']),
+        linkOf: (item) {
+          final source = kazumiJsonValue(item, api['sourcePath']);
+          if (source.isEmpty || chapterApi || template.isEmpty) return source;
+          return kazumiApiTemplate(template, {'source': source});
+        },
+      );
     }
     final searchUrl = _searchUrl(rule.searchUrl, keyword);
     final searchHtml = await _get(
@@ -420,25 +387,21 @@ extension _PageSourceResolution on RulePlaybackResolver {
       _headers(rule: rule, referer: rule.baseUrl, userAgent: config.userAgent),
     );
     final root = _documentRoot(searchHtml);
-    final hits = [
-      for (final item in _xpathNodes(root, config.searchList))
-        _SearchHit(
-          title: _xpathText(item, config.searchName),
-          url: _absoluteUrl(
-            _xpathHref(item, config.searchResult),
-            rule.baseUrl,
-          ),
-        ),
-    ].where((item) => item.title.isNotEmpty && item.url.isNotEmpty).toList();
-    return _rankBestHit(hits, subject, preference);
+    return _rankBestHit(
+      _xpathNodes(root, config.searchList),
+      query,
+      preference,
+      base: rule.baseUrl,
+      titleOf: (item) => _xpathText(item, config.searchName),
+      linkOf: (item) => _xpathHref(item, config.searchResult),
+    );
   }
 
   Future<List<PlaybackLine>> _resolveXbpq(
     http.Client client,
     RulePlugin rule,
     AnimeSubject subject,
-    AnimeEpisode episode,
-    Stopwatch started, {
+    AnimeEpisode episode, {
     required bool verifyPlayable,
   }) async {
     final config = rule.xbpq;
@@ -446,153 +409,55 @@ extension _PageSourceResolution on RulePlaybackResolver {
       return [_unavailableLine(rule, subject, episode, '这个来源的解析设置不全，用不了。')];
     }
 
-    final detailUrl = await _findXbpqDetailUrl(client, rule, config, subject);
-    if (detailUrl == null) {
+    final query = _TitleQuery(subject, episode.seasonNumber);
+    final page = await _findDetail(
+      _searchKeywords(subject),
+      (word, index) =>
+          _searchXbpqKeyword(client, rule, config, query, word, index),
+    );
+    if (page == null) {
       return [_unavailableLine(rule, subject, episode, '没有匹配到当前条目的详情页。')];
     }
 
     final detailHtml = await _get(
       client,
-      detailUrl,
+      page.url,
       _headers(rule: rule, referer: rule.baseUrl),
     );
-    var playGroups = _segmentsByRule(detailHtml, config.playArray);
-    if (playGroups.isEmpty) playGroups = [detailHtml];
-
-    final lines = await _collectPlaybackCandidates(
-      [
-        for (var groupIndex = 0; groupIndex < playGroups.length; groupIndex++)
-          () => _resolveXbpqLine(
-            client,
-            rule,
-            config,
-            episode,
-            detailUrl,
-            playGroups[groupIndex],
-            groupIndex,
-            started,
-            movie: subjectContentTypeOf(subject) == SubjectContentType.movie,
-            verifyPlayable: verifyPlayable,
-          ),
-      ],
+    final groups = _segmentsByRule(detailHtml, config.playArray).toList();
+    if (groups.isEmpty) groups.add(detailHtml);
+    final titleOf = _fieldReader(config.playTitle);
+    final linkOf = _fieldReader(config.playLink);
+    return _resolvePageLines(
+      client,
+      rule,
+      subject,
+      episode,
+      page.url,
+      groups,
+      (group) {
+        final rows = _segmentsByRule(group, config.playList).toList();
+        final row = matchingEpisodes(
+          config.reverseEpisodes ? rows.reversed.toList() : rows,
+          episode,
+          config.playTitle.isEmpty ? _cleanText : titleOf,
+          movie: page.movie,
+          broadcast: page.broadcast,
+        ).firstOrNull;
+        return row == null
+            ? null
+            : _EpisodeLink(title: _cleanText(titleOf(row)), url: linkOf(row));
+      },
+      jumpPlayLink: config.jumpPlayLink,
       verifyPlayable: verifyPlayable,
-      candidateTimeout: timeout,
     );
-
-    if (lines.isEmpty) {
-      return [_unavailableLine(rule, subject, episode, '找到详情页，但当前集没有解析到直链。')];
-    }
-    return lines;
   }
 
-  Future<PlaybackLine?> _resolveXbpqLine(
+  Future<_RankedPage?> _searchXbpqKeyword(
     http.Client client,
     RulePlugin rule,
     XbpqParserConfig config,
-    AnimeEpisode episode,
-    Uri detailUrl,
-    String playGroup,
-    int groupIndex,
-    Stopwatch started, {
-    required bool movie,
-    required bool verifyPlayable,
-  }) async {
-    try {
-      var episodeSegments = _segmentsByRule(playGroup, config.playList);
-      if (config.reverseEpisodes) {
-        episodeSegments = episodeSegments.reversed.toList(growable: false);
-      }
-      final episodeSegment = _pickEpisodeSegment(
-        episodeSegments,
-        episode,
-        config.playTitle,
-        movie,
-      );
-      if (episodeSegment == null) return null;
-
-      final playHref = _cutByRule(episodeSegment, config.playLink);
-      if (playHref.isEmpty) return null;
-
-      final playPageUrl = _absoluteUrl(playHref, detailUrl.toString());
-      final playHtml = await _get(
-        client,
-        Uri.parse(playPageUrl),
-        _headers(rule: rule, referer: detailUrl.toString()),
-      );
-      final resolved = await _resolveRuleMedia(
-        client,
-        rule,
-        playHtml,
-        playPageUrl,
-        initialCandidate: _extractByWildcardRule(playHtml, config.jumpPlayLink),
-      );
-      if (resolved == null) return null;
-
-      final lineTitle = _cleanText(
-        _cutByRule(episodeSegment, config.playTitle),
-      );
-      final normalizedPlayableUrl = resolved.url;
-      final headers = resolved.headers;
-      final probe = await _playableCandidateStatus(
-        client,
-        normalizedPlayableUrl,
-        headers,
-        verifyPlayable: verifyPlayable,
-      );
-      final title =
-          '${lineTitle.isEmpty ? episode.displayTitle : lineTitle} · 线路${groupIndex + 1}';
-      return probe.available
-          ? _availableLine(
-              rule,
-              episode,
-              url: normalizedPlayableUrl,
-              title: title,
-              probe: probe,
-              referer: resolved.referer.toString(),
-              headers: headers,
-              routeKey: '$groupIndex',
-            )
-          : _deadLine(
-              rule,
-              episode,
-              url: normalizedPlayableUrl,
-              title: title,
-              latency: probe.latency,
-              message: probe.message,
-              headers: headers,
-              routeKey: '$groupIndex',
-            );
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<Uri?> _findXbpqDetailUrl(
-    http.Client client,
-    RulePlugin rule,
-    XbpqParserConfig config,
-    AnimeSubject subject,
-  ) async {
-    final keywords = _searchKeywords(subject);
-    final best = await _firstConfidentResult([
-      for (var index = 0; index < keywords.length; index++)
-        _searchXbpqKeyword(
-          client,
-          rule,
-          config,
-          subject,
-          keywords[index],
-          index,
-        ),
-    ]);
-    return best == null ? null : Uri.tryParse(best.url);
-  }
-
-  Future<_RankedResult<_SearchHit>?> _searchXbpqKeyword(
-    http.Client client,
-    RulePlugin rule,
-    XbpqParserConfig config,
-    AnimeSubject subject,
+    _TitleQuery query,
     String keyword,
     int preference,
   ) async {
@@ -609,17 +474,15 @@ extension _PageSourceResolution on RulePlaybackResolver {
             _searchBody(config.searchPostBody, keyword),
             _headers(rule: rule, referer: rule.baseUrl),
           );
-    final hits = [
-      for (final segment in _segmentsByRule(searchHtml, config.searchArray))
-        _SearchHit(
-          title: _cleanText(_cutByRule(segment, config.searchTitle)),
-          url: _absoluteUrl(
-            _cutByRule(segment, config.searchLink),
-            rule.baseUrl,
-          ),
-        ),
-    ].where((item) => item.title.isNotEmpty && item.url.isNotEmpty).toList();
-    return _rankBestHit(hits, subject, preference);
+    final titleOf = _fieldReader(config.searchTitle);
+    return _rankBestHit(
+      _segmentsByRule(searchHtml, config.searchArray),
+      query,
+      preference,
+      base: rule.baseUrl,
+      titleOf: (segment) => _cleanText(titleOf(segment)),
+      linkOf: _fieldReader(config.searchLink),
+    );
   }
 }
 
@@ -629,8 +492,38 @@ dom.Element _documentRoot(String html) {
   return root;
 }
 
+final _simpleDescendant = RegExp(
+  r'''^//([a-z][a-z0-9]*)(?:\[@(class|id)=(['"])([A-Za-z0-9_-]+)\3\])?$''',
+);
+
 List<dom.Node> _xpathNodes(dom.Node root, String xpath) {
   if (xpath.trim().isEmpty) return const [];
+  final simple = _simpleDescendant.firstMatch(xpath);
+  if (simple != null) {
+    // The generic XPath engine deduplicates every visited node by a linear
+    // scan. A single descendant step in a tree cannot visit a node twice.
+    // Match each parent's children before descending, as the engine does.
+    final tag = simple[1];
+    final attribute = simple[2];
+    final value = simple[4];
+    final pending = [root];
+    final result = <dom.Node>[];
+    while (pending.isNotEmpty) {
+      final children = pending.removeLast().nodes;
+      for (final child in children) {
+        if (child is dom.Element &&
+            child.localName == tag &&
+            (attribute == null || child.attributes[attribute] == value)) {
+          result.add(child);
+        }
+      }
+      for (var i = children.length - 1; i >= 0; i--) {
+        final child = children[i];
+        if (child is dom.Element && child.nodes.isNotEmpty) pending.add(child);
+      }
+    }
+    return result;
+  }
   try {
     return HtmlXPath.node(
       root,
@@ -673,64 +566,38 @@ String _nodeHref(dom.Node node) {
       .trim();
 }
 
-dom.Node? _pickEpisodeNode(
-  List<dom.Node> nodes,
-  AnimeEpisode episode,
-  bool movie,
-) => matchingEpisodes(
-  nodes,
-  episode,
-  (node) => node.text ?? '',
-  movie: movie,
-).firstOrNull;
-
-String? _pickEpisodeSegment(
-  List<String> segments,
-  AnimeEpisode episode,
-  String titleRule,
-  bool movie,
-) => matchingEpisodes(
-  segments,
-  episode,
-  (segment) =>
-      titleRule.isEmpty ? _cleanText(segment) : _cutByRule(segment, titleRule),
-  movie: movie,
-).firstOrNull;
-
-List<String> _segmentsByRule(String source, String rule) {
+Iterable<String> _segmentsByRule(String source, String rule) sync* {
   final parts = rule.split('&&');
-  if (parts.length != 2) return const [];
+  if (parts.length != 2) return;
   final start = parts.first;
   final end = parts.last;
-  if (start.isEmpty || end.isEmpty) return const [];
-
-  final result = <String>[];
+  if (start.isEmpty || end.isEmpty) return;
   var offset = 0;
   while (offset < source.length) {
     final startIndex = source.indexOf(start, offset);
     if (startIndex < 0) break;
     final endIndex = source.indexOf(end, startIndex + start.length);
     if (endIndex < 0) break;
-    result.add(source.substring(startIndex, endIndex + end.length));
+    yield source.substring(startIndex, endIndex + end.length);
     offset = endIndex + end.length;
   }
-  return result;
 }
 
-String _cutByRule(String source, String rule) {
-  if (rule.trim().isEmpty) return '';
+String Function(String) _fieldReader(String rule) {
   final parts = rule.split('&&');
-  if (parts.length != 2) return '';
+  if (parts.length != 2) return (_) => '';
   final start = parts.first;
   final end = parts.last;
-  final startIndex = start.isEmpty ? 0 : source.indexOf(start);
-  if (startIndex < 0) return '';
-  final valueStart = startIndex + start.length;
-  final endIndex = end.isEmpty
-      ? source.length
-      : source.indexOf(end, valueStart);
-  if (endIndex < 0) return '';
-  return source.substring(valueStart, endIndex).trim();
+  return (source) {
+    final startIndex = start.isEmpty ? 0 : source.indexOf(start);
+    if (startIndex < 0) return '';
+    final valueStart = startIndex + start.length;
+    final endIndex = end.isEmpty
+        ? source.length
+        : source.indexOf(end, valueStart);
+    if (endIndex < 0) return '';
+    return source.substring(valueStart, endIndex).trim();
+  };
 }
 
 String? _extractByWildcardRule(String source, String rule) {
@@ -1001,6 +868,16 @@ bool _isExplicitPlayableUrl(String url) {
       ).hasMatch(lower) ||
       lower.contains('/m3u8') ||
       lower.contains('type=m3u8');
+}
+
+String? _pageHref(String raw, String base) {
+  try {
+    final url = _absoluteUrl(raw, base);
+    return url.isEmpty || Uri.tryParse(url) == null ? null : url;
+  } on FormatException {
+    // A malformed link cannot invalidate every other row on the page.
+    return null;
+  }
 }
 
 String _absoluteUrl(String value, String baseUrl) {

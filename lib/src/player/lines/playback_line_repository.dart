@@ -2,6 +2,7 @@ import 'dart:async';
 
 import '../../data/playback_source_repository.dart';
 import '../../domain/anime_models.dart';
+import '../../playback/playback_request_identity.dart';
 import '../../rules/rule_playback_resolver.dart';
 import '../playback_line_display.dart';
 import 'playback_route_selector.dart';
@@ -12,6 +13,9 @@ typedef QuickPlaybackLineLoader =
       AnimeEpisode episode,
       RulePlaybackCancellationToken cancellationToken,
     );
+
+typedef PlaybackInventoryReview =
+    List<PlaybackLine> Function(List<PlaybackLine>);
 
 typedef PlaybackLineVerifier =
     Future<PlaybackLine> Function(
@@ -69,22 +73,26 @@ final class PlaybackLineRepository {
     required ExpandedPlaybackLineLoader loadExpandedLines,
     required BackupPlaybackLineLoader loadSingleBackup,
     required int initialEpisodeId,
+    PlaybackInventoryReview? review,
     Iterable<PlaybackLine> initialLines = const <PlaybackLine>[],
     bool lookupInProgress = false,
   }) : _loadQuickLines = loadQuickLines,
        _verifyLine = verifyLine,
        _loadExpandedLines = loadExpandedLines,
        _loadSingleBackup = loadSingleBackup,
-       _lines = List<PlaybackLine>.unmodifiable(initialLines),
+       _review = review,
        _activeEpisodeId = initialEpisodeId,
-       _lookupInProgress = lookupInProgress;
+       _lookupInProgress = lookupInProgress {
+    replaceLines(initialLines);
+  }
 
   final QuickPlaybackLineLoader _loadQuickLines;
   final PlaybackLineVerifier _verifyLine;
   final ExpandedPlaybackLineLoader _loadExpandedLines;
   final BackupPlaybackLineLoader _loadSingleBackup;
 
-  List<PlaybackLine> _lines;
+  final PlaybackInventoryReview? _review;
+  late List<PlaybackLine> _lines;
   int? _activeEpisodeId;
   StreamSubscription<PlaybackLineLookupUpdate>? _lookupSubscription;
   RulePlaybackCancellationToken? _lookupCancellationToken;
@@ -113,7 +121,11 @@ final class PlaybackLineRepository {
 
   void replaceLines(Iterable<PlaybackLine> lines) {
     if (_disposed) return;
-    _lines = List<PlaybackLine>.unmodifiable(lines);
+    // Review the whole generation once, before any player filters out
+    // unready rows or narrows the list to reserves or a preferred supplier.
+    final rows = List<PlaybackLine>.unmodifiable(lines);
+    final view = _review?.call(rows) ?? rows;
+    _lines = identical(view, rows) ? rows : List.unmodifiable(view);
   }
 
   void resetForEpisode({
@@ -215,7 +227,12 @@ final class PlaybackLineRepository {
           return;
         }
         var merged = mergePlaybackLineSnapshot(
-          currentLines: _lines,
+          currentLines: update.withdrawn.isEmpty
+              ? _lines
+              : _lines.where(
+                  (l) =>
+                      !update.withdrawn.any((old) => samePlaybackRoute(l, old)),
+                ),
           snapshotLines: update.lines,
           replacedProviderId:
               update.phase == PlaybackLineLookupPhase.verification

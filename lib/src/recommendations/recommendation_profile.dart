@@ -296,15 +296,11 @@ class RecommendationProfile {
   bool isBlocked(String workKey, DateTime at) =>
       blockedUntil[workKey]?.isAfter(at) == true;
 
-  double personalizationScore(
-    CatalogCandidate candidate, {
-    Map<String, double>? featureIdf,
-  }) {
-    if (featureWeights.isEmpty &&
-        contentTypeWeights.isEmpty &&
-        negativeFeatureWeights.isEmpty) {
-      return 0;
-    }
+  // The weight maps belong to this immutable profile. Compute their scales
+  // once, keeping per-catalogue feature frequencies out of the snapshot.
+  late final _normalizers = _computeNormalizers();
+
+  (double, double, double) _computeNormalizers() {
     var discriminativeMax = 0.0;
     var overallMax = 0.0;
     for (final entry in featureWeights.entries) {
@@ -317,7 +313,20 @@ class RecommendationProfile {
     final positiveNormalizer = discriminativeMax > 0
         ? discriminativeMax
         : overallMax;
+    final maxType = contentTypeWeights.values.fold<double>(0, max);
+    return (overallMax, positiveNormalizer, maxType);
+  }
 
+  double personalizationScore(
+    CatalogCandidate candidate, {
+    Map<String, double>? featureIdf,
+  }) {
+    if (featureWeights.isEmpty &&
+        contentTypeWeights.isEmpty &&
+        negativeFeatureWeights.isEmpty) {
+      return 0;
+    }
+    final (overallMax, positiveNormalizer, maxType) = _normalizers;
     var discriminativeScore = 0.0;
     var discriminativeMatches = 0;
     var genericScore = 0.0;
@@ -347,7 +356,6 @@ class RecommendationProfile {
     final featureScore = (discriminativeScore + genericScore.clamp(0.0, 0.18))
         .clamp(0.0, 1.0);
 
-    final maxType = contentTypeWeights.values.fold<double>(0, max);
     final typeScore = maxType <= 0
         ? 0.0
         : ((contentTypeWeights[candidate.contentType] ?? 0) / maxType).clamp(

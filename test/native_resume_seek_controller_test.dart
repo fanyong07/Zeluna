@@ -4,6 +4,181 @@ import 'package:anime/src/player/video/native_video_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  const wanted = Duration(milliseconds: 2955003);
+  const landing = Duration(milliseconds: 2995125);
+  const origin = Duration(seconds: 1113);
+  testWidgets('public HLS corrects the observed 1189 ms late landing once', (
+    tester,
+  ) async {
+    const target = Duration(milliseconds: 128478);
+    final offsets = <Duration>[];
+    final seeks = <Duration>[];
+    final control = NativeResumeSeekController(
+      readOpenSerial: () => 1,
+      seek: (p) async => seeks.add(p),
+      setPreroll: offsets.add,
+    );
+    addTearDown(control.dispose);
+    control.arm(
+      openSerial: 1,
+      position: target,
+      startRequested: true,
+      segmented: true,
+      scrubFrom: const Duration(seconds: 15),
+    );
+    control.handleProgress(target);
+    control.handleProgress(const Duration(milliseconds: 129667));
+    await tester.pump(const Duration(milliseconds: 25));
+    expect(seeks, [target]);
+    expect(offsets, [const Duration(milliseconds: 8189)]);
+    control.handleProgress(target);
+    control.handleProgress(target + const Duration(milliseconds: 42));
+    expect(offsets.last, Duration.zero);
+    expect(control.isPending, isFalse);
+  });
+
+  testWidgets(
+    'a private segmented resume never inherits public demux options',
+    (tester) async {
+      final offsets = <Duration>[];
+      final seeks = <Duration>[];
+      final control = NativeResumeSeekController(
+        readOpenSerial: () => 1,
+        seek: (p) async => seeks.add(p),
+        setPreroll: offsets.add,
+      );
+      addTearDown(control.dispose);
+      control.arm(
+        openSerial: 1,
+        position: wanted,
+        segmented: true,
+        startRequested: true,
+      );
+      control.handleProgress(landing);
+      await tester.pump(const Duration(milliseconds: 25));
+      expect(seeks, [wanted]);
+      expect(offsets, isEmpty);
+      expect(control.correctingOvershoot, isFalse);
+      control.cancel();
+    },
+  );
+
+  for (final manual in [true, false]) {
+    testWidgets(
+      'overshoot keeps the same target and reads earlier once, scrub=$manual',
+      (tester) async {
+        final offsets = <Duration>[];
+        final seeks = <Duration>[];
+        final c = NativeResumeSeekController(
+          readOpenSerial: () => 1,
+          seek: (time) async => seeks.add(time),
+          setPreroll: offsets.add,
+        );
+        addTearDown(c.dispose);
+        c.arm(
+          openSerial: 1,
+          position: wanted,
+          startRequested: true,
+          segmented: true,
+          publicVod: true,
+          scrubFrom: manual ? origin : null,
+        );
+        if (manual) c.handleProgress(origin + const Duration(milliseconds: 50));
+        c.handleProgress(wanted);
+        c.handleProgress(landing);
+        await tester.pump(const Duration(milliseconds: 10));
+        expect(seeks, [wanted]);
+        expect(offsets.single, greaterThan(landing - wanted));
+        expect(
+          offsets.single,
+          lessThan(landing - wanted + const Duration(seconds: 16)),
+        );
+        expect(c.recoveryPosition(landing), wanted);
+        c.handleProgress(wanted);
+        expect(
+          offsets,
+          hasLength(1),
+          reason: 'seek commands echo even before demuxing',
+        );
+        c.handleProgress(wanted + const Duration(milliseconds: 65));
+        expect(offsets.last, Duration.zero);
+        expect(c.isPending, isFalse);
+        await tester.pump(const Duration(seconds: 12));
+        expect(seeks, [wanted]);
+      },
+    );
+  }
+  for (final action in [
+    'normal',
+    'late old value',
+    'far',
+    'superseded',
+    'expired',
+    'undershoot',
+    'reopen',
+    'repeat gap',
+    'hang',
+  ]) {
+    testWidgets('public seek correction is scoped and bounded: $action', (
+      tester,
+    ) async {
+      final offsets = <Duration>[];
+      final seeks = <Duration>[];
+      final hold = Completer<void>();
+      var serial = 2;
+      final c = NativeResumeSeekController(
+        readOpenSerial: () => serial,
+        seek: (time) async {
+          seeks.add(time);
+          if (action == 'hang') await hold.future;
+        },
+        setPreroll: offsets.add,
+      );
+      addTearDown(c.dispose);
+      c.arm(
+        openSerial: 2,
+        position: wanted,
+        startRequested: true,
+        segmented: true,
+        scrubFrom: landing,
+      );
+      c.handleProgress(landing + const Duration(milliseconds: 120));
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(seeks, isEmpty);
+      if (action == 'expired') await tester.pump(const Duration(seconds: 12));
+      if (action == 'reopen') serial++;
+      if (action != 'late old value') c.handleProgress(wanted);
+      switch (action) {
+        case 'normal':
+          c.handleProgress(wanted + const Duration(milliseconds: 65));
+        case 'late old value':
+          c.handleProgress(landing + const Duration(milliseconds: 350));
+        case 'far':
+          c.handleProgress(wanted + const Duration(minutes: 6));
+        case 'undershoot':
+          c.handleProgress(origin);
+        default:
+          c.handleProgress(landing);
+      }
+      if (action == 'superseded') c.cancel();
+      await tester.pump(const Duration(milliseconds: 15));
+      if (action == 'repeat gap') {
+        c.handleProgress(landing);
+        c.handleProgress(landing + const Duration(milliseconds: 850));
+        expect(c.blocksStallRecovery || c.isPending, isFalse);
+      }
+      await tester.pump(const Duration(seconds: 15));
+      hold.complete();
+      await tester.pump();
+      expect(
+        seeks,
+        ['repeat gap', 'hang'].contains(action) ? [wanted] : isEmpty,
+      );
+      if (offsets.isNotEmpty) expect(offsets.last, Duration.zero);
+      if (action != 'reopen') expect(c.blocksStallRecovery, isFalse);
+    });
+  }
+
   testWidgets('an echoed native position cannot block stall recovery forever', (
     tester,
   ) async {

@@ -25,6 +25,7 @@ class BangumiSyncPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => AsyncAnimeGate(
+    select: (state) => (state.accountSession, state.misc),
     builder: (context, state) {
       final account = state.accountSession.current?.id;
       return AppChrome(

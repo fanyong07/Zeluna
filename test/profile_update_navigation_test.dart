@@ -81,7 +81,7 @@ void main() {
         expect(router.canPop(), isFalse);
         final originalProfile = tester.element(profile);
         final profileList = find
-            .descendant(of: profile, matching: find.byType(ListView))
+            .descendant(of: profile, matching: find.bySubtype<ScrollView>())
             .first;
         // Target the page list, not the nested non-scrollable shortcuts grid.
         final profileScrollable = find

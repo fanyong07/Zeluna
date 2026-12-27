@@ -183,7 +183,7 @@ void main() {
       final controller = CatalogController(
         storage: storage,
         publishSnapshot: (_) {},
-        search: (_, _) async => const [],
+        search: (_, _, _) async => const [],
         loadHome: (type, _) async => switch (type) {
           SubjectContentType.anime => animeList,
           SubjectContentType.series => seriesList,

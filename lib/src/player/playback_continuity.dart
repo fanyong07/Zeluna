@@ -3,6 +3,74 @@ import 'dart:ui' show AppLifecycleState;
 
 import '../data/playback_prefetch_cache.dart';
 import '../domain/anime_models.dart';
+import '../playback/playback_request_identity.dart';
+import 'playback_budget.dart';
+
+/// Keep the first tap and a quick double tap immediate. On key repeat the
+/// selection still changes on every tap, but only the final one needs a scan
+/// or a decoder. Stopping the old media can overlap this settling interval.
+final class EpisodeSelectionGate {
+  Timer? _window;
+  Completer<bool>? _pending;
+  int _count = 0;
+
+  Future<bool> select() {
+    _window?.cancel();
+    _pending?.complete(false);
+    _pending = ++_count > 2 ? Completer<bool>() : null;
+    _window = Timer(const Duration(milliseconds: 220), () => _finish(true));
+    return _pending?.future ?? Future.value(true);
+  }
+
+  void _finish(bool open) {
+    _count = 0;
+    _pending?.complete(open);
+    _pending = null;
+  }
+
+  void dispose() {
+    _window?.cancel();
+    _finish(false);
+  }
+}
+
+const _lastFrameDrift = Duration(milliseconds: 100);
+
+// Native players can raise buffering just before EOF, while the last
+// frames are still in the decoder. Retain only the already bounded live
+// request. This never starts a request or authorizes an episode change.
+bool retainOpeningAtBufferBoundary({
+  required Duration position,
+  required Duration duration,
+  required Duration buffer,
+  required double rate,
+}) =>
+    position > Duration.zero &&
+    duration >= position &&
+    buffer >= position &&
+    duration - buffer <= _lastFrameDrift &&
+    playbackWallTime(duration - position, rate) <=
+        const Duration(milliseconds: 250);
+
+/// EOF alone is not a completion certificate. Allow bounded duration and
+/// trailing-credit drift, tightening the bound after a known demux failure.
+bool prematurePlaybackEnd({
+  required Duration duration,
+  required Duration position,
+  required Duration buffer,
+  required bool readError,
+  required bool timelineReset,
+}) {
+  if (duration <= Duration.zero || position >= duration) return false;
+  final left = duration - position;
+  if (timelineReset && left > const Duration(seconds: 15)) return true;
+  if (duration - buffer <= const Duration(seconds: 5)) return false;
+  final tolerance = (duration.inMilliseconds ~/ 6).clamp(
+    2000,
+    readError || timelineReset ? 15000 : 30000,
+  );
+  return left > Duration(milliseconds: tolerance);
+}
 
 /// A visible Windows player loses keyboard focus when the viewer uses a
 /// second window. Keep its recovery and next-episode work alive until the
@@ -19,13 +87,16 @@ bool playbackWindowIsVisible(
 bool canSpendBandwidthOnNextEpisode({
   required Duration position,
   required Duration buffer,
+  double rate = 1,
+  bool bufferedToEnd = false,
 }) {
-  final ahead = buffer - position;
+  final ahead = playbackWallTime(buffer - position, rate);
+  final played = playbackWallTime(position, rate);
   // A fast connection can prepare the next lookup earlier once it has
   // twice the normal reserve. Leave a slow start its full head start.
-  return (position >= const Duration(seconds: 6) &&
-          ahead >= const Duration(seconds: 24)) ||
-      (position >= const Duration(seconds: 12) &&
+  return (played >= const Duration(seconds: 6) &&
+          (ahead >= const Duration(seconds: 24) || bufferedToEnd)) ||
+      (played >= const Duration(seconds: 12) &&
           ahead >= const Duration(seconds: 12));
 }
 
@@ -38,13 +109,20 @@ typedef NextEpisodeWarmupTimerFactory =
 /// only coalesces the delayed initial trigger and guarantees that the
 /// near-transition force refresh is requested at most once before [reset].
 final class NextEpisodeWarmupCoordinator {
-  NextEpisodeWarmupCoordinator({NextEpisodeWarmupTimerFactory? timerFactory})
-    : _timerFactory = timerFactory ?? Timer.new;
+  NextEpisodeWarmupCoordinator({
+    NextEpisodeWarmupTimerFactory? timerFactory,
+    DateTime Function()? now,
+  }) : _timerFactory = timerFactory ?? Timer.new,
+       _now = now ?? DateTime.now;
 
   static const stablePlaybackDelay = Duration(seconds: 3);
   static const nearTransitionRefreshWindow = Duration(minutes: 3);
 
   final NextEpisodeWarmupTimerFactory _timerFactory;
+  final DateTime Function() _now;
+  DateTime? _lastValidityCheck;
+  bool _pendingIndex = false;
+  bool _pendingOpening = false;
   Timer? _initialDelayTimer;
   var _lookupStarted = false;
   var _refreshRequested = false;
@@ -73,24 +151,94 @@ final class NextEpisodeWarmupCoordinator {
 
   bool markLookupStarted({bool forceRefresh = false}) {
     if (_lookupStarted && !forceRefresh) return false;
+    _pendingOpening = _pendingIndex = false;
     _lookupStarted = true;
+    return true;
+  }
+
+  void routeReady() => _pendingOpening = _pendingIndex = _lookupStarted;
+  bool get awaitingOpening => _pendingOpening;
+
+  bool get awaitingReserve => _pendingIndex;
+
+  bool takeIndexOpportunity({
+    required Duration ahead,
+    required double rate,
+    required bool bufferedToEnd,
+  }) {
+    if (!_pendingIndex ||
+        ahead <= Duration.zero ||
+        (!bufferedToEnd &&
+            playbackWallTime(ahead, rate) < healthyPlaybackReserve)) {
+      return false;
+    }
+    _pendingIndex = false;
+    return true;
+  }
+
+  // One speculative read per verified route. Compute the window in wall
+  // time so a changed playback rate or terminal credits cannot strand it.
+  bool takeOpeningOpportunity({
+    required Duration remaining,
+    required Duration untilEnd,
+    required Duration ahead,
+    required double rate,
+  }) {
+    // Audio and video end timestamps can differ by a frame. Windows HLS
+    // reported the final buffered time 27 ms short of the container. This
+    // tolerance is only for spending bandwidth, never proof of completion.
+    if (!_pendingOpening ||
+        remaining <= Duration.zero ||
+        remaining > untilEnd ||
+        ahead <= Duration.zero) {
+      return false;
+    }
+    final wall = playbackWallTime(remaining, rate);
+    if (wall > const Duration(seconds: 5) ||
+        wall < const Duration(seconds: 1)) {
+      return false;
+    }
+    if (untilEnd - ahead > _lastFrameDrift &&
+        playbackWallTime(ahead, rate) < healthyPlaybackReserve) {
+      return false;
+    }
+    _pendingOpening = false;
     return true;
   }
 
   bool requestNearTransitionRefresh({
     required Duration duration,
     required Duration position,
+    double rate = 1,
+    bool busy = false,
+    bool Function()? isReady,
   }) {
-    if (!_lookupStarted || _refreshRequested || duration <= Duration.zero) {
+    if (!_lookupStarted ||
+        _refreshRequested ||
+        busy ||
+        duration <= Duration.zero) {
       return false;
     }
-    final normalizedPosition = position < Duration.zero
-        ? Duration.zero
-        : position > duration
-        ? duration
-        : position;
-    final remaining = duration - normalizedPosition;
+    final remaining = calculateRequiredWarmupValidity(
+      duration: duration,
+      position: position,
+      safetyMargin: Duration.zero,
+      rate: rate,
+    )!;
     if (remaining > nearTransitionRefreshWindow) return false;
+    if (isReady != null) {
+      // A long pause can consume a signed URL's lifetime. Recheck after
+      // resuming without rebuilding the cache key on every position event.
+      final now = _now();
+      final last = _lastValidityCheck;
+      if (last != null &&
+          !now.isBefore(last) &&
+          now.difference(last) < const Duration(seconds: 15)) {
+        return false;
+      }
+      _lastValidityCheck = now;
+      if (isReady()) return false;
+    }
     _refreshRequested = true;
     return true;
   }
@@ -104,6 +252,8 @@ final class NextEpisodeWarmupCoordinator {
     cancelInitialDelay();
     _lookupStarted = false;
     _refreshRequested = false;
+    _lastValidityCheck = null;
+    _pendingOpening = _pendingIndex = false;
   }
 }
 
@@ -118,6 +268,7 @@ Duration? calculateRequiredWarmupValidity({
   required Duration? duration,
   required Duration position,
   required Duration safetyMargin,
+  double rate = 1,
 }) {
   _requireNonNegative(safetyMargin, 'safetyMargin');
   if (duration == null || duration <= Duration.zero) return null;
@@ -127,7 +278,7 @@ Duration? calculateRequiredWarmupValidity({
       : position > duration
       ? duration
       : position;
-  return duration - normalizedPosition + safetyMargin;
+  return playbackWallTime(duration - normalizedPosition, rate) + safetyMargin;
 }
 
 /// Whether [bundle] can safely cover the expected episode transition.
@@ -184,15 +335,14 @@ List<PlaybackLine> buildWarmupTransitionInventory(
 /// unverified cached line from delaying cold discovery.
 bool warmupFallbackReadyForImmediateRecovery(
   PlaybackLine? line, {
-  required String? expectedLineId,
+  required PlaybackLine? expected,
   required DateTime now,
   Duration minValidity = Duration.zero,
 }) {
   _requireNonNegative(minValidity, 'minValidity');
-  final expected = expectedLineId?.trim() ?? '';
-  return expected.isNotEmpty &&
-      line?.id == expected &&
-      _isVerifiedRouteValidBeyond(line!, now, minValidity);
+  return samePlaybackRoute(line, expected) &&
+      line!.id.trim().isNotEmpty &&
+      _isVerifiedRouteValidBeyond(line, now, minValidity);
 }
 
 bool _matchesEpisodeIdentity(

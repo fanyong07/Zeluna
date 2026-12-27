@@ -22,6 +22,7 @@ class MediaDownloadTask {
     required this.createdAt,
     required this.updatedAt,
     this.status = MediaDownloadTaskStatus.queued,
+    this.verificationPending = false,
     this.lineId,
     this.providerName,
     this.format,
@@ -47,6 +48,9 @@ class MediaDownloadTask {
   final DateTime createdAt;
   final DateTime updatedAt;
   final MediaDownloadTaskStatus status;
+
+  /// In-memory only. Every restore must check the files on this device.
+  final bool verificationPending;
   final String? lineId;
   final String? providerName;
   final String? format;
@@ -73,9 +77,11 @@ class MediaDownloadTask {
       status == MediaDownloadTaskStatus.downloading ||
       status == MediaDownloadTaskStatus.verifying;
 
-  bool get isPlayable =>
+  bool get hasLocalDownload =>
       status == MediaDownloadTaskStatus.completed &&
       (localPath?.trim().isNotEmpty ?? false);
+
+  bool get isPlayable => hasLocalDownload && !verificationPending;
 
   double? get progress {
     if (totalBytes > 0) {
@@ -92,7 +98,7 @@ class MediaDownloadTask {
     MediaDownloadTaskStatus.downloading => '正在下载',
     MediaDownloadTaskStatus.verifying => '正在校验文件',
     MediaDownloadTaskStatus.paused => '已暂停',
-    MediaDownloadTaskStatus.completed => '已完成',
+    MediaDownloadTaskStatus.completed => verificationPending ? '待校验' : '已完成',
     MediaDownloadTaskStatus.failed => '下载失败',
     MediaDownloadTaskStatus.cancelled => '已取消',
     MediaDownloadTaskStatus.missing => '本地文件缺失',
@@ -126,6 +132,7 @@ class MediaDownloadTask {
     DateTime? createdAt,
     DateTime? updatedAt,
     MediaDownloadTaskStatus? status,
+    bool? verificationPending,
     Object? lineId = _unset,
     Object? providerName = _unset,
     Object? format = _unset,
@@ -151,6 +158,10 @@ class MediaDownloadTask {
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
       status: status ?? this.status,
+      verificationPending:
+          verificationPending ??
+          (this.verificationPending &&
+              (status == null || status == this.status)),
       lineId: identical(lineId, _unset) ? this.lineId : lineId as String?,
       providerName: identical(providerName, _unset)
           ? this.providerName

@@ -1,6 +1,41 @@
 import '../domain/anime_models.dart';
 import '../domain/subject_content_type.dart';
 
+/// A preview uses the active account's home rows only. Never represent
+/// fuzzy matches, live channels or a different scope as a local hit.
+List<AnimeSubject> previewSearchSubjects(
+  String keyword,
+  AnimeHomeFeed? feed, {
+  SubjectContentType? scope,
+}) {
+  final query = _fold(keyword);
+  if (feed == null || query.isEmpty) return const [];
+  final matches = <String, AnimeSubject>{};
+  for (final subject in [
+    feed.hero,
+    ...feed.recommended,
+    ...feed.recent,
+    ...feed.index,
+    ...feed.seriesHighlights,
+    ...feed.movieHighlights,
+  ]) {
+    if (subject.title.trim().isEmpty ||
+        subject.source.startsWith('m3u-channel:')) {
+      continue;
+    }
+    if (!_fold(subject.title).startsWith(query) &&
+        !_fold(subject.originalTitle).startsWith(query)) {
+      continue;
+    }
+    if (scope != null && !subjectMatchesContentType(subject, scope)) continue;
+    matches.putIfAbsent(subject.identityKey, () => subject);
+  }
+  return rankSearchSubjects(
+    keyword,
+    matches.values,
+  ).take(6).toList(growable: false);
+}
+
 /// Orders search results by how precisely they match the query and optionally
 /// restricts them to one content type. Exact title hits come first, then
 /// prefix hits, substring hits (earlier is better), and finally loose
@@ -13,33 +48,80 @@ List<AnimeSubject> rankSearchSubjects(
 }) {
   final query = _fold(keyword);
   final filtered = scope == null
-      ? subjects.toList(growable: false)
-      : subjects
-            .where((subject) => subjectContentTypeOf(subject) == scope)
-            .toList(growable: false);
+      ? subjects
+      : subjects.where((subject) => subjectContentTypeOf(subject) == scope);
   if (query.isEmpty) return List.unmodifiable(filtered);
 
-  final indexed = filtered.indexed.toList(growable: false)
-    ..sort((left, right) {
-      final score = _score(query, right.$2).compareTo(_score(query, left.$2));
-      if (score != 0) return score;
+  // Score once per row rather than folding both titles at every comparison.
+  final runes = query.runes.toList(growable: false);
+  final variants = _titleVariants(query);
+  final indexed = [
+    for (final (index, subject) in filtered.indexed)
+      (index, subject, _score(query, runes, variants, subject)),
+  ];
+  // A pair of scattered Han characters is weak evidence when there is
+  // no title, alias or prefix. Keep provider order among these loose hits.
+  final weakPair =
+      _hanPair.hasMatch(query) && !indexed.any((row) => row.$3 >= 700);
+  indexed.sort((left, right) {
+    if (weakPair && left.$3 <= 180 && right.$3 <= 180) {
       return left.$1.compareTo(right.$1);
-    });
+    }
+    final score = right.$3.compareTo(left.$3);
+    return score == 0 ? left.$1.compareTo(right.$1) : score;
+  });
   return List.unmodifiable(indexed.map((item) => item.$2));
 }
 
 int searchMatchScore(String keyword, AnimeSubject subject) {
-  return _score(_fold(keyword), subject);
+  final query = _fold(keyword);
+  return _score(
+    query,
+    query.runes.toList(growable: false),
+    _titleVariants(query),
+    subject,
+  );
 }
 
-int _score(String query, AnimeSubject subject) {
+// These are search hints only. Keep IDs, explicit names, seasons and
+// interior punctuation intact, and never persist an inferred alias.
+Set<String> _titleVariants(String query) {
+  final names = {'$query!', '$query?'};
+  final match = _numberedLabel.firstMatch(query);
+  if (match != null) {
+    const han = '零一二三四五六七八九';
+    final digit = match[0]!;
+    final value = int.tryParse(digit);
+    final other = value == null ? han.indexOf(digit).toString() : han[value];
+    names.add(query.replaceRange(match.start, match.end, other));
+  }
+  return names;
+}
+
+final _hanPair = RegExp(r'^[一-鿿]{2}$');
+final _numberedLabel = RegExp(r'(?:^|(?<=第))[0-9零一二三四五六七八九](?=[号號部季卷章集期话話])');
+
+int _score(
+  String query,
+  List<int> runes,
+  Set<String> variants,
+  AnimeSubject subject,
+) {
   if (query.isEmpty) return 0;
   final title = _fold(subject.title);
-  final original = _fold(subject.originalTitle);
-
   if (title == query) return 1000;
+  final original = _fold(subject.originalTitle);
+  if (original == query) return 950;
+  for (final alias in subject.searchAliases) {
+    if (alias != subject.title &&
+        alias != subject.originalTitle &&
+        _fold(alias) == query) {
+      return 900;
+    }
+  }
+  if (variants.contains(title)) return 880;
+  if (variants.contains(original)) return 870;
   if (title.startsWith(query)) return 850;
-  if (original == query) return 800;
   if (original.startsWith(query)) return 700;
 
   final titleAt = title.indexOf(query);
@@ -47,33 +129,23 @@ int _score(String query, AnimeSubject subject) {
   final originalAt = original.indexOf(query);
   if (originalAt >= 0) return 450 - originalAt.clamp(0, 80);
 
-  if (_containsInOrder(title, query)) return 180;
-  if (_containsInOrder(original, query)) return 150;
+  if (_containsInOrder(title, runes)) return 180;
+  if (_containsInOrder(original, runes)) return 150;
   return 0;
 }
 
 /// Case folding plus full-width to half-width so "ＦＡＴＥ" matches "fate"
 /// and spacing differences never break a hit.
-String _fold(String value) {
-  final buffer = StringBuffer();
-  for (final rune in value.trim().toLowerCase().runes) {
-    if (rune == 0x3000) {
-      continue;
-    }
-    if (rune >= 0xFF01 && rune <= 0xFF5E) {
-      buffer.writeCharCode(rune - 0xFEE0);
-      continue;
-    }
-    if (rune == 0x20 || rune == 0x09) continue;
-    buffer.writeCharCode(rune);
-  }
-  return buffer.toString().toLowerCase();
-}
+String _fold(String value) =>
+    value.trim().replaceAllMapped(_widthOrSpace, (match) {
+      final code = match.input.codeUnitAt(match.start);
+      return code < 0xFF01 ? '' : String.fromCharCode(code - 0xFEE0);
+    }).toLowerCase();
 
-bool _containsInOrder(String haystack, String needle) {
-  if (needle.isEmpty || haystack.isEmpty) return false;
+final _widthOrSpace = RegExp(r'[ \t\u3000\uFF01-\uFF5E]');
+
+bool _containsInOrder(String haystack, List<int> targets) {
   var index = 0;
-  final targets = needle.runes.toList(growable: false);
   for (final rune in haystack.runes) {
     if (rune == targets[index]) {
       index += 1;

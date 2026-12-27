@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/foundation.dart';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
@@ -11,9 +12,14 @@ import 'package:xpath_selector_html_parser/xpath_selector_html_parser.dart';
 import '../core/identity/stable_identity.dart';
 import '../core/network/media_request_headers.dart';
 import '../core/network/network_http_client.dart';
+import '../core/network/network_security.dart'
+    show NetworkSecurityException, headersForNetworkRedirect;
 import '../domain/episode_matching.dart';
 import '../domain/anime_models.dart';
+import '../domain/reviewed_hls.dart';
+import '../playback/catalog_entry_match.dart';
 import '../playback/catalog_short_clip.dart';
+import '../playback/hls_byte_range.dart';
 import '../playback/local_route_ranker.dart';
 import '../playback/verified_vod_manifests.dart';
 import '../domain/subject_content_type.dart';
@@ -55,6 +61,8 @@ RulePageRequestScope? get _activeRulePlaybackResolveContext =>
 bool get _requiresDrpyPublicMediaProbe =>
     Zone.current[_drpyPublicMediaProbeKey] == true;
 
+typedef _VodIdentity = ({int generation, VerifiedVodRoot identity});
+
 class RulePlaybackResolver {
   RulePlaybackResolver({
     http.Client? client,
@@ -84,18 +92,18 @@ class RulePlaybackResolver {
   final AnimekoWebViewSniffer _animekoWebViewSniffer;
   final Duration timeout;
   late final _pages = RulePageClient(timeout: timeout);
-  final Map<String, _TimedCacheEntry<_PlayableProbeResult>> _probeCache = {};
-  final Map<String, Future<_PlayableProbeResult>> _probeRequests = {};
-  // Never key these by URL. Even identical URLs in a different search, client
-  // or account must not be able to consume another line's response.
-  final _verifiedVod = Map<PlaybackLine, VerifiedVodManifests>.identity();
-  // Only a line qualified by this resolver's own public TVBox probe may
-  // repeat the optimization on an explicit recheck. Do not retain the line.
-  final _publicVod = Expando<({int generation, VerifiedVodRoot identity})>();
+  final _probeCache = <(String, bool), _TimedProbe>{};
+  final _probeRequests = <String, _PendingProbes>{};
+  // Display copies of one measurement share its single-use receipt. No
+  // independent resolution, resolver or account can obtain it by URL.
+  final _verifiedVod = Map<Object, VerifiedVodManifests>.identity();
+  // Weak line ownership for public TVBox response reuse or a digest-only
+  // fallback choice. The latter never grants permission to cache a response.
+  final _publicVod = Expando<_VodIdentity>();
   Timer? _vodExpiry;
 
   VerifiedVodManifests? takeVerifiedVod(PlaybackLine line) {
-    final start = _verifiedVod.remove(line);
+    final start = _verifiedVod.remove(line.probeReceipt);
     if (_verifiedVod.isEmpty) {
       _vodExpiry?.cancel();
       _vodExpiry = null;
@@ -103,24 +111,61 @@ class RulePlaybackResolver {
     return start == null || start.expired ? null : start;
   }
 
-  VerifiedVodManifests? vodForNativeOpen(PlaybackLine line) {
-    final verified = takeVerifiedVod(line);
+  VerifiedVodManifests? vodForNativeOpen(
+    PlaybackLine line, {
+    bool allowBody = true,
+    bool openingOnly = false,
+  }) {
+    final previous = _publicVod[line.probeReceipt];
+    if (openingOnly) {
+      final staged = _verifiedVod[line.probeReceipt];
+      if (staged != null &&
+          !staged.expired &&
+          (!staged.supportsOpening ||
+              !identical(previous?.identity, staged.identity))) {
+        return null;
+      }
+    }
+    final verified = allowBody ? takeVerifiedVod(line) : null;
     if (verified != null) return verified;
-    final previous = _publicVod[line];
-    if (previous == null || previous.generation != _cacheGeneration) {
+    if (previous == null ||
+        previous.generation != _cacheGeneration ||
+        !allowBody && !previous.identity.selectionOnly) {
       return null;
     }
     return previous.identity.recheck(
       Uri.parse(line.url!),
-      effectiveMediaRequestHeaders(line.headers),
+      effectiveMediaRequestHeaders(
+        line.headers,
+        catalogHls: previous.identity.publicHttpOnly,
+      ),
     );
   }
 
+  PlaybackLine _rememberVariant(PlaybackLine line, _PlayableProbeResult probe) {
+    final identity = probe.variantIdentity;
+    if (identity != null &&
+        identity.generation == _cacheGeneration &&
+        line.available &&
+        !line.publicHttpOnly &&
+        line.clientVerified &&
+        !line.isLive &&
+        line.url != null) {
+      _publicVod[line.probeReceipt] = identity;
+    }
+    return line;
+  }
+
   void _rememberVod(PlaybackLine line, VerifiedVodManifests start) {
-    _publicVod[line] = (generation: _cacheGeneration, identity: start.identity);
+    // After the one-shot body is consumed, use only the short-lived
+    // failed-rendition decision on a freshly downloaded master.
+    _publicVod[line.probeReceipt] ??= (
+      generation: _cacheGeneration,
+      identity: start.identity,
+    );
     _verifiedVod.removeWhere((_, old) => old.expired);
     if (_verifiedVod.length >= 4) _verifiedVod.remove(_verifiedVod.keys.first);
-    _verifiedVod[line] = start;
+    _verifiedVod[line.probeReceipt] = start;
     _vodExpiry?.cancel();
     _vodExpiry = Timer(VerifiedVodManifests.lifetime, _verifiedVod.clear);
   }
@@ -164,7 +209,9 @@ class RulePlaybackResolver {
     bool forceRefresh = false,
     RulePlaybackCancellationToken? cancellationToken,
   }) async {
-    if (cancellationToken?.isCancelled ?? false) return line;
+    if (!line.acceptsPublicProbe || cancellationToken?.isCancelled == true) {
+      return line;
+    }
     if (line.clientResolver != null) {
       return _resolveBackendChapter(
         line,
@@ -187,6 +234,11 @@ class RulePlaybackResolver {
       );
     }
 
+    // A caller can reuse its input map while verification is in flight.
+    // Bind evidence and the returned request to the same immutable values.
+    final request = line.hasFrozenHeaders
+        ? line
+        : line.withEvidence(freezeHeaders: true);
     final resolveContext = RulePageRequestScope(
       cancellationToken,
       rule: _activeRulePlaybackResolveContext?.rule,
@@ -202,16 +254,29 @@ class RulePlaybackResolver {
               ? _drpyRuntime.createPublicHttpClient()
               : createTrustedMediaProbeHttpClient());
       try {
-        final headers = effectiveMediaRequestHeaders(line.headers);
+        final catalogHls =
+            !kIsWeb &&
+            defaultTargetPlatform == TargetPlatform.windows &&
+            line.publicHttpOnly &&
+            line.sourceInventoryId.isNotEmpty &&
+            !line.isLive &&
+            VerifiedVodManifests.isPlainPlaylist(target, request.headers);
+        final headers = effectiveMediaRequestHeaders(
+          request.headers,
+          catalogHls: catalogHls,
+        );
         if (line.publicHttpOnly) {
           await _drpyRuntime.ensurePublicUri(target);
         }
         final generation = _cacheGeneration;
         final handoff =
-            forceRefresh &&
-                !line.isLive &&
-                !line.publicHttpOnly &&
-                _publicVod[line]?.generation == generation
+            catalogHls ||
+                forceRefresh &&
+                    !line.isLive &&
+                    !line.publicHttpOnly &&
+                    _publicVod[line.probeReceipt]?.identity.selectionOnly ==
+                        false &&
+                    _publicVod[line.probeReceipt]?.generation == generation
             ? _HlsProbeSamples()
             : null;
         final probe = await runZoned(
@@ -229,9 +294,15 @@ class RulePlaybackResolver {
               ? {_drpyPublicMediaProbeKey: true}
               : const <Object, Object?>{},
         );
-        final result = _copyPlaybackLineWithProbe(line, probe);
+        final result = _copyPlaybackLineWithProbe(request, probe);
         if (generation == _cacheGeneration &&
             cancellationToken?.isCancelled != true) {
+          if (forceRefresh &&
+              result.available &&
+              _publicVod[line.probeReceipt]?.identity.selectionOnly == true) {
+            _publicVod[line.probeReceipt] = probe.variantIdentity;
+          }
+          _rememberVariant(result, probe);
           final start = handoff?.forOpen(result, headers);
           if (start != null) _rememberVod(result, start);
         }
@@ -239,7 +310,7 @@ class RulePlaybackResolver {
       } catch (error) {
         if (cancellationToken?.isCancelled ?? false) return line;
         return _copyPlaybackLineWithProbe(
-          line,
+          request,
           _PlayableProbeResult(
             false,
             _friendlyError(error),
@@ -356,6 +427,7 @@ class RulePlaybackResolver {
         requiresClientProbe: true,
         cacheState: line.cacheState,
         sourceName: line.sourceName,
+        animeMirror: line.animeMirror,
         sourceInventoryId: line.sourceInventoryId,
         clientQuerySupported: line.clientQuerySupported,
         queryLocation: line.queryLocation == 'hybrid' ? 'hybrid' : 'local',
@@ -447,84 +519,39 @@ class RulePlaybackResolver {
               : createUntrustedSourceHttpClient());
       final started = resolveContext.lookupTimer;
       try {
-        return switch (rule.engine.toLowerCase()) {
-          'native' => await _resolveKazumi(
+        final engine = rule.engine.toLowerCase();
+        if (engine == 'tvbox-json-api' || engine == 'tvbox-xml-api') {
+          return await _resolveTvBoxApi(
             client,
             rule,
             subject,
             episode,
             started,
+            xml: engine == 'tvbox-xml-api',
             verifyPlayable: verifyPlayable,
-          ),
-          'xbpq' => await _resolveXbpq(
-            client,
-            rule,
-            subject,
-            episode,
-            started,
-            verifyPlayable: verifyPlayable,
-          ),
-          'drpy-js' => await _resolveDrpy(
-            client,
-            rule,
-            subject,
-            episode,
-            verifyPlayable: verifyPlayable,
-          ),
-          'android-csp' => await _resolveAndroidCsp(
-            client,
-            rule,
-            subject,
-            episode,
-            verifyPlayable: verifyPlayable,
-          ),
-          'tvbox-json-api' => await _resolveTvBoxJsonApi(
-            client,
-            rule,
-            subject,
-            episode,
-            started,
-            verifyPlayable: verifyPlayable,
-          ),
-          'tvbox-xml-api' => await _resolveTvBoxXmlApi(
-            client,
-            rule,
-            subject,
-            episode,
-            started,
-            verifyPlayable: verifyPlayable,
-          ),
-          'animeko-web-selector' => await _resolveAnimekoWebSelector(
-            client,
-            rule,
-            subject,
-            episode,
-            started,
-            verifyPlayable: verifyPlayable,
-          ),
-          'aikanbot-api' => await _resolveAikanbotApi(
-            client,
-            rule,
-            subject,
-            episode,
-            verifyPlayable: verifyPlayable,
-          ),
-          'sorani-api' => await _resolveSoraniApi(
-            client,
-            rule,
-            subject,
-            episode,
-            verifyPlayable: verifyPlayable,
-          ),
-          'xgcartoon-api' => await _resolveXgCartoonApi(
-            client,
-            rule,
-            subject,
-            episode,
-            verifyPlayable: verifyPlayable,
-          ),
-          _ => [_unavailableLine(rule, subject, episode, '这类来源暂时不支持。')],
+          );
+        }
+        final resolve = switch (engine) {
+          'native' => _resolveKazumi,
+          'xbpq' => _resolveXbpq,
+          'drpy-js' => _resolveDrpy,
+          'android-csp' => _resolveAndroidCsp,
+          'animeko-web-selector' => _resolveAnimekoWebSelector,
+          'aikanbot-api' => _resolveAikanbotApi,
+          'sorani-api' => _resolveSoraniApi,
+          'xgcartoon-api' => _resolveXgCartoonApi,
+          _ => null,
         };
+        if (resolve == null) {
+          return [_unavailableLine(rule, subject, episode, '这类来源暂时不支持。')];
+        }
+        return await resolve(
+          client,
+          rule,
+          subject,
+          playbackChapterTarget(subject, episode),
+          verifyPlayable: verifyPlayable,
+        );
       } catch (error) {
         if (cancellationToken?.isCancelled ?? false) return const [];
         return [
@@ -584,11 +611,6 @@ class RulePlaybackResolver {
     }
   }
 
-  String _resolveScopedInFlightKey(String key) {
-    final context = _activeRulePlaybackResolveContext;
-    return context == null ? key : '$key|resolve:${identityHashCode(context)}';
-  }
-
   void _throwIfLookupCancelled([Uri? uri]) {
     if (_activeRulePlaybackResolveContext?.cancellationToken?.isCancelled ??
         false) {
@@ -614,14 +636,14 @@ class RulePlaybackResolver {
     // A complete response can still contain a truncated episode. Compare
     // here, outside the URL probe cache, before the candidate wins a race.
     final incomplete = incompleteCatalogEpisode(
-      episode.duration,
+      episode.catalogRuntime,
       probe.vodSeconds,
     );
     final detectedQuality = _probeResolutionLabel(
       probe.videoWidth,
       probe.videoHeight,
     );
-    return PlaybackLine(
+    final line = PlaybackLine(
       id: stablePlaybackLineKey(
         providerId: routeKey == null ? rule.id : '${rule.id}|route:$routeKey',
         episodeKey: episodeKey,
@@ -634,12 +656,12 @@ class RulePlaybackResolver {
       title: title,
       quality:
           detectedQuality ??
-          quality ??
+          (probe.adaptive && probe.format == 'HLS' ? '分辨率未知' : quality) ??
           _resolutionLabelForUrl(normalizedUrl) ??
           (rule.tags.contains('4K') ? '4K/HD' : '分辨率未知'),
       format: probe.format ?? _formatForUrl(normalizedUrl, rule.engine),
       url: incomplete ? null : normalizedUrl,
-      catalogRuntime: episode.duration,
+      catalogRuntime: episode.catalogRuntime,
       headers: lineHeaders,
       latency: probe.latency,
       sizeLabel: _probeSizeLabel(probe),
@@ -653,7 +675,8 @@ class RulePlaybackResolver {
       adaptive: probe.adaptive,
       publicHttpOnly: publicHttpOnly,
       clientVerified: !incomplete && probe.available,
-      captionAdRisk: probe.captionAdRisk,
+      reviewedHls: probe.reviewedHls,
+      captionEvidence: probe.captionEvidence,
       adFallback: rule.adFallback,
       vodSeconds: probe.vodSeconds,
       startupProfile: probe.startupProfile,
@@ -663,6 +686,7 @@ class RulePlaybackResolver {
       sourceErrorCategory: incomplete ? 'incomplete_episode' : '',
       message: incomplete ? incompleteEpisodeMessage : '可以播放。',
     );
+    return _rememberVariant(line, probe);
   }
 
   PlaybackLine _deadLine(
@@ -802,53 +826,45 @@ PlaybackLine _copyPlaybackLineWithProbe(
       !terminalFailure &&
       line.clientResolver == null &&
       (line.url?.trim().isNotEmpty ?? false);
-  return PlaybackLine(
-    id: line.id,
-    episodeId: line.episodeId,
-    catalogRuntime: line.catalogRuntime,
-    providerId: line.providerId,
-    providerName: line.providerName,
-    title: line.title,
-    quality: line.quality,
-    format: detectedFormat.isEmpty ? line.format : detectedFormat,
-    url: terminalFailure ? null : line.url,
-    clientResolver: terminalFailure ? null : line.clientResolver,
-    headers: line.headers,
-    latency: probe.latency ?? line.latency,
-    sizeLabel: line.sizeLabel,
-    sizeBytes: probe.sizeBytes ?? line.sizeBytes,
-    sizeEstimated: probe.sizeBytes == null
-        ? line.sizeEstimated
-        : probe.sizeEstimated,
-    videoWidth: probe.videoWidth ?? line.videoWidth,
-    videoHeight: probe.videoHeight ?? line.videoHeight,
-    bitrate: probe.bitrate ?? line.bitrate,
-    codecs: probe.codecs ?? line.codecs,
-    isLive: probe.available ? probe.isLive || line.isLive : line.isLive,
-    adaptive: probe.available ? probe.adaptive || line.adaptive : line.adaptive,
-    publicHttpOnly: line.publicHttpOnly,
-    serverVerified: !terminalFailure && line.serverVerified,
-    requiresClientProbe: retryableProbeFailure,
-    clientVerified: probe.available,
-    captionAdRisk: probe.captionAdRisk || line.captionAdRisk,
-    adFallback: line.adFallback,
-    vodSeconds: probe.vodSeconds ?? line.vodSeconds,
+  final selected = probe.available && probe.adaptive && detectedFormat == 'HLS';
+  return line.withEvidence(
+    outcome: probe.available
+        ? ClientProbeOutcome.passed
+        : terminalFailure
+        ? ClientProbeOutcome.rejected
+        : retryableProbeFailure
+        ? ClientProbeOutcome.retryable
+        : ClientProbeOutcome.unavailable,
+    quality: selected
+        ? _probeResolutionLabel(probe.videoWidth, probe.videoHeight) ?? '分辨率未知'
+        : null,
+    format: detectedFormat.isEmpty ? null : detectedFormat,
+    latency: probe.latency,
+    replaceRendition: selected,
+    sizeLabel: selected ? _probeSizeLabel(probe) : null,
+    sizeBytes: probe.sizeBytes,
+    sizeEstimated: selected || probe.sizeBytes != null
+        ? probe.sizeEstimated
+        : null,
+    videoWidth: probe.videoWidth,
+    videoHeight: probe.videoHeight,
+    bitrate: probe.bitrate,
+    codecs: probe.codecs,
+    isLive: probe.available && probe.isLive,
+    adaptive: probe.available && probe.adaptive,
+    captionEvidence: probe.captionEvidence,
+    reviewedHls: probe.reviewedHls,
+    vodSeconds: probe.vodSeconds,
     startupProfile:
         probe.available &&
             probe.startupProfile != PlaybackStartupProfile.unknown
         ? probe.startupProfile
-        : line.startupProfile,
-    cacheState: line.cacheState,
+        : null,
     sourceErrorCategory: probe.available
-        ? line.sourceErrorCategory
+        ? null
         : (probe.errorCategory.isEmpty
               ? 'media_unreachable'
               : probe.errorCategory),
-    sourceName: line.sourceName,
-    sourceInventoryId: line.sourceInventoryId,
-    clientQuerySupported: line.clientQuerySupported,
-    queryLocation: line.queryLocation,
-    sourceAddress: line.sourceAddress,
     diagnosticStatus:
         terminalFailure || (line.clientResolver != null && !probe.available)
         ? PlaybackDiscoveryStatus.routeUnavailable
@@ -859,15 +875,7 @@ PlaybackLine _copyPlaybackLineWithProbe(
                   PlaybackDiscoveryStatus.clientProbeRequired
         ? PlaybackDiscoveryStatus.matched
         : line.diagnosticStatus,
-    queried: line.queried,
-    aliasesAttempted: line.aliasesAttempted,
-    searchHitCount: line.searchHitCount,
-    bestMatchScore: line.bestMatchScore,
-    matched: line.matched,
-    episodeFound: line.episodeFound,
-    discoveryElapsed: line.discoveryElapsed,
-    expiresAt: line.expiresAt,
-    available: probe.available,
+
     message: probe.available
         ? (const {'local', 'hybrid'}.contains(line.queryLocation)
               ? '本机媒体探测通过；实际播放以播放器为准'
@@ -877,6 +885,7 @@ PlaybackLine _copyPlaybackLineWithProbe(
 }
 
 String _friendlyError(Object error) {
+  if (error is NetworkSecurityException) return '网络策略不允许访问这条线路。';
   if (error is StateError) return error.message;
   final text = error.toString();
   if (text.contains('TimeoutException')) return '解析超时，当前来源响应太慢。';

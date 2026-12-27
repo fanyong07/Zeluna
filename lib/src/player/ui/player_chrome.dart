@@ -1,37 +1,9 @@
 part of '../player_page.dart';
 
 class _PlayerHeader extends StatelessWidget {
-  const _PlayerHeader({
-    required this.subject,
-    required this.episode,
-    required this.line,
-    required this.onBack,
-    required this.onReload,
-    required this.onScreenshot,
-    required this.onTheaterMode,
-    required this.theaterMode,
-    required this.onCast,
-    required this.onSettings,
-    required this.onSubtitles,
-    required this.onPip,
-    required this.miniWindowActive,
-    required this.sleepTimer,
-  });
+  const _PlayerHeader(this.canvas);
 
-  final AnimeSubject subject;
-  final AnimeEpisode episode;
-  final PlaybackLine? line;
-  final Future<void> Function() onBack;
-  final Future<void> Function() onReload;
-  final Future<void> Function() onScreenshot;
-  final VoidCallback onTheaterMode;
-  final bool theaterMode;
-  final Future<void> Function() onCast;
-  final VoidCallback onSettings;
-  final VoidCallback onSubtitles;
-  final VoidCallback? onPip;
-  final bool miniWindowActive;
-  final SleepTimerController sleepTimer;
+  final _PlayerCanvas canvas;
 
   @override
   Widget build(BuildContext context) {
@@ -40,8 +12,8 @@ class _PlayerHeader extends StatelessWidget {
       defaultTargetPlatform,
     );
     final sleepBadge = ListenableBuilder(
-      listenable: sleepTimer,
-      builder: (context, _) => sleepTimer.isActive
+      listenable: canvas.sleepTimer,
+      builder: (context, _) => canvas.sleepTimer.isActive
           ? Padding(
               padding: const EdgeInsets.only(right: 4),
               child: Material(
@@ -54,7 +26,7 @@ class _PlayerHeader extends StatelessWidget {
                 ),
                 clipBehavior: Clip.antiAlias,
                 child: InkWell(
-                  onTap: onSettings,
+                  onTap: canvas.onSettingsPanel,
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 8,
@@ -70,7 +42,7 @@ class _PlayerHeader extends StatelessWidget {
                         ),
                         const SizedBox(width: 4),
                         Text(
-                          sleepTimer.badgeLabel,
+                          canvas.sleepTimer.badgeLabel,
                           style: const TextStyle(
                             color: AppColors.theaterInk,
                             fontSize: 11,
@@ -89,10 +61,10 @@ class _PlayerHeader extends StatelessWidget {
     Widget pipButton([ButtonStyle? style]) => IconButton(
       key: const ValueKey('playerPipButton'),
       tooltip: defaultTargetPlatform == TargetPlatform.windows
-          ? (miniWindowActive ? '退出置顶小窗' : '置顶小窗')
+          ? (canvas.miniWindowActive ? '退出置顶小窗' : '置顶小窗')
           : '画中画',
-      onPressed: onPip,
-      style: miniWindowActive
+      onPressed: canvas.onPip,
+      style: canvas.miniWindowActive
           ? (style ?? const ButtonStyle()).copyWith(
               backgroundColor: WidgetStatePropertyAll(
                 AppColors.primary.withValues(alpha: 0.18),
@@ -101,8 +73,10 @@ class _PlayerHeader extends StatelessWidget {
           : style,
       icon: Icon(
         Icons.picture_in_picture_alt_rounded,
-        size: compact ? 22 : 22,
-        color: miniWindowActive ? AppColors.primary2 : AppColors.theaterInk,
+        size: 22,
+        color: canvas.miniWindowActive
+            ? AppColors.primary2
+            : AppColors.theaterInk,
       ),
     );
     if (compact) {
@@ -122,7 +96,7 @@ class _PlayerHeader extends StatelessWidget {
           children: [
             IconButton(
               tooltip: '返回',
-              onPressed: onBack,
+              onPressed: canvas.onBack,
               style: iconButtonStyle,
               icon: const Icon(
                 Icons.arrow_back_rounded,
@@ -137,7 +111,7 @@ class _PlayerHeader extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    subject.title,
+                    canvas.subject.title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.titleMedium?.copyWith(
@@ -149,9 +123,8 @@ class _PlayerHeader extends StatelessWidget {
                   const SizedBox(height: 1),
                   Text(
                     [
-                      episode.displayTitle,
-                      if (playbackQualityChipLabel(line) != null)
-                        playbackQualityChipLabel(line)!,
+                      canvas.episode.displayTitle,
+                      ?PlaybackMetricScope.qualityChip(context, canvas.line),
                     ].join(' · '),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -164,10 +137,10 @@ class _PlayerHeader extends StatelessWidget {
               ),
             ),
             sleepBadge,
-            if (onPip != null) pipButton(iconButtonStyle),
+            if (canvas.onPip != null) pipButton(iconButtonStyle),
             IconButton(
               tooltip: '刷新线路',
-              onPressed: onReload,
+              onPressed: canvas.onReload,
               style: iconButtonStyle,
               icon: const Icon(
                 Icons.refresh_rounded,
@@ -177,7 +150,7 @@ class _PlayerHeader extends StatelessWidget {
             ),
             IconButton(
               tooltip: '截图',
-              onPressed: onScreenshot,
+              onPressed: canvas.onScreenshot,
               style: iconButtonStyle,
               icon: const Icon(
                 Icons.camera_alt_outlined,
@@ -188,7 +161,7 @@ class _PlayerHeader extends StatelessWidget {
             IconButton(
               key: const ValueKey('playerSubtitles'),
               tooltip: '字幕',
-              onPressed: onSubtitles,
+              onPressed: canvas.onSubtitlePanel,
               style: iconButtonStyle,
               icon: const Icon(
                 Icons.subtitles_outlined,
@@ -198,7 +171,7 @@ class _PlayerHeader extends StatelessWidget {
             ),
             IconButton(
               tooltip: '播放设置',
-              onPressed: onSettings,
+              onPressed: canvas.onSettingsPanel,
               style: iconButtonStyle,
               icon: const Icon(
                 Icons.more_vert_rounded,
@@ -215,7 +188,7 @@ class _PlayerHeader extends StatelessWidget {
       child: Row(
         children: [
           IconButton(
-            onPressed: onBack,
+            onPressed: canvas.onBack,
             icon: const Icon(
               Icons.arrow_back_rounded,
               color: AppColors.theaterInk,
@@ -226,7 +199,7 @@ class _PlayerHeader extends StatelessWidget {
               children: [
                 Flexible(
                   child: Text(
-                    subject.title,
+                    canvas.subject.title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.titleMedium?.copyWith(
@@ -238,7 +211,7 @@ class _PlayerHeader extends StatelessWidget {
                 const SizedBox(width: 12),
                 Flexible(
                   child: Text(
-                    episode.displayTitle,
+                    canvas.episode.displayTitle,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.bodyMedium?.copyWith(
@@ -250,16 +223,18 @@ class _PlayerHeader extends StatelessWidget {
             ),
           ),
           sleepBadge,
-          if (onPip != null) pipButton(),
+          if (canvas.onPip != null) pipButton(),
           _HeaderIcon(
-            theaterMode ? Icons.close_fullscreen : Icons.crop_16_9_rounded,
-            tooltip: theaterMode ? '退出影院模式' : '影院模式',
-            onPressed: onTheaterMode,
+            canvas.theaterMode
+                ? Icons.close_fullscreen
+                : Icons.crop_16_9_rounded,
+            tooltip: canvas.theaterMode ? '退出影院模式' : '影院模式',
+            onPressed: canvas.onTheaterMode,
           ),
           IconButton(
             key: const ValueKey('playerSubtitles'),
             tooltip: '字幕',
-            onPressed: onSubtitles,
+            onPressed: canvas.onSubtitlePanel,
             icon: const Icon(
               Icons.subtitles_outlined,
               color: AppColors.theaterInk,
@@ -267,7 +242,7 @@ class _PlayerHeader extends StatelessWidget {
           ),
           IconButton(
             tooltip: '播放设置',
-            onPressed: onSettings,
+            onPressed: canvas.onSettingsPanel,
             icon: const Icon(Icons.tune_rounded, color: AppColors.theaterInk),
           ),
           PopupMenuButton<String>(
@@ -280,11 +255,11 @@ class _PlayerHeader extends StatelessWidget {
             onSelected: (value) async {
               switch (value) {
                 case 'reload':
-                  await onReload();
+                  await canvas.onReload();
                 case 'screenshot':
-                  await onScreenshot();
+                  await canvas.onScreenshot();
                 case 'cast':
-                  await onCast();
+                  await canvas.onCast();
               }
             },
             itemBuilder: (context) => [
@@ -436,15 +411,7 @@ class PlayerBottomBar extends StatelessWidget {
                 children: [
                   Expanded(
                     child: _MobilePlayerControls(
-                      playing: playing,
-                      buffering: buffering,
-                      loadingLine: loadingLine,
-                      fullscreen: fullscreen,
-                      onPlayPause: onPlayPause,
-                      onPreviousEpisode: onPreviousEpisode,
-                      onNextEpisode: onNextEpisode,
-                      onFullscreen: onFullscreen,
-                      landscape: false,
+                      this,
                       trailing: DanmakuQuickSwitch(
                         enabled: danmaku.enabled,
                         onChanged: onDanmakuEnabledChanged,
@@ -455,35 +422,7 @@ class PlayerBottomBar extends StatelessWidget {
               ),
             )
           else
-            _UnifiedPlayerControls(
-              line: line,
-              settings: settings,
-              services: services,
-              danmaku: danmaku,
-              danmakuInput: danmakuInput,
-              danmakuInputFocus: danmakuInputFocus,
-              onSendDanmaku: onSendDanmaku,
-              position: position,
-              duration: duration,
-              volume: volume,
-              playing: playing,
-              buffering: buffering,
-              loadingLine: loadingLine,
-              fullscreen: fullscreen,
-              muted: muted,
-              onPlayPause: onPlayPause,
-              onPreviousEpisode: onPreviousEpisode,
-              onNextEpisode: onNextEpisode,
-              onMute: onMute,
-              onVolumeChanged: onVolumeChanged,
-              onSpeedSelected: onSpeedSelected,
-              onControlMenuChanged: onControlMenuChanged,
-              onFullscreen: onFullscreen,
-              onDanmakuPanel: onDanmakuPanel,
-              onDanmakuEnabledChanged: onDanmakuEnabledChanged,
-              onEpisodePanel: onEpisodePanel,
-              onLinePanel: onLinePanel,
-            ),
+            _UnifiedPlayerControls(this),
         ],
       ),
     );
@@ -491,66 +430,13 @@ class PlayerBottomBar extends StatelessWidget {
 }
 
 class _UnifiedPlayerControls extends StatelessWidget {
-  const _UnifiedPlayerControls({
-    required this.danmaku,
-    required this.danmakuInput,
-    this.danmakuInputFocus,
-    required this.onSendDanmaku,
-    required this.line,
-    required this.settings,
-    required this.services,
-    required this.position,
-    required this.duration,
-    required this.volume,
-    required this.playing,
-    required this.buffering,
-    required this.loadingLine,
-    required this.fullscreen,
-    required this.muted,
-    required this.onPlayPause,
-    required this.onPreviousEpisode,
-    required this.onNextEpisode,
-    required this.onMute,
-    required this.onVolumeChanged,
-    required this.onSpeedSelected,
-    this.onControlMenuChanged,
-    required this.onFullscreen,
-    required this.onDanmakuPanel,
-    this.onDanmakuEnabledChanged,
-    required this.onEpisodePanel,
-    required this.onLinePanel,
-  });
+  const _UnifiedPlayerControls(this.bar);
 
-  final DanmakuSettings danmaku;
-  final TextEditingController danmakuInput;
-  final FocusNode? danmakuInputFocus;
-  final ValueChanged<String> onSendDanmaku;
-  final PlaybackLine? line;
-  final PlaybackSettings settings;
-  final ExternalServiceSettings services;
-  final Duration position;
-  final Duration duration;
-  final double volume;
-  final bool playing;
-  final bool buffering;
-  final bool loadingLine;
-  final bool fullscreen;
-  final bool muted;
-  final Future<void> Function() onPlayPause;
-  final Future<void> Function()? onPreviousEpisode;
-  final Future<void> Function()? onNextEpisode;
-  final Future<void> Function() onMute;
-  final ValueChanged<double> onVolumeChanged;
-  final ValueChanged<double> onSpeedSelected;
-  final ValueChanged<bool>? onControlMenuChanged;
-  final Future<void> Function() onFullscreen;
-  final VoidCallback onDanmakuPanel;
-  final ValueChanged<bool>? onDanmakuEnabledChanged;
-  final VoidCallback onEpisodePanel;
-  final VoidCallback onLinePanel;
+  final PlayerBottomBar bar;
 
   @override
   Widget build(BuildContext context) {
+    final line = bar.line;
     final touch =
         defaultTargetPlatform == TargetPlatform.android ||
         defaultTargetPlatform == TargetPlatform.iOS;
@@ -584,7 +470,7 @@ class _UnifiedPlayerControls extends StatelessWidget {
               message: '弹幕设置',
               child: IconButton(
                 key: const ValueKey('playerDanmakuSettings'),
-                onPressed: onDanmakuPanel,
+                onPressed: bar.onDanmakuPanel,
                 style: IconButton.styleFrom(
                   minimumSize: const Size(40, 40),
                   maximumSize: const Size(40, 40),
@@ -599,8 +485,8 @@ class _UnifiedPlayerControls extends StatelessWidget {
             ),
             SizedBox(width: gap),
             DanmakuQuickSwitch(
-              enabled: danmaku.enabled,
-              onChanged: onDanmakuEnabledChanged,
+              enabled: bar.danmaku.enabled,
+              onChanged: bar.onDanmakuEnabledChanged,
             ),
             SizedBox(width: gap),
             Expanded(
@@ -624,11 +510,11 @@ class _UnifiedPlayerControls extends StatelessWidget {
                       children: [
                         Expanded(
                           child: TextField(
-                            controller: danmakuInput,
-                            focusNode: danmakuInputFocus,
-                            enabled: danmaku.enabled,
+                            controller: bar.danmakuInput,
+                            focusNode: bar.danmakuInputFocus,
+                            enabled: bar.danmaku.enabled,
                             textInputAction: TextInputAction.send,
-                            onSubmitted: onSendDanmaku,
+                            onSubmitted: bar.onSendDanmaku,
                             style: TextStyle(
                               color: AppColors.theaterInk,
                               fontSize: dense ? 10.5 : 12,
@@ -640,7 +526,9 @@ class _UnifiedPlayerControls extends StatelessWidget {
                               border: InputBorder.none,
                               enabledBorder: InputBorder.none,
                               focusedBorder: InputBorder.none,
-                              hintText: danmaku.enabled ? '发条弹幕吧…' : '弹幕已关闭',
+                              hintText: bar.danmaku.enabled
+                                  ? '发条弹幕吧…'
+                                  : '弹幕已关闭',
                               hintStyle: TextStyle(
                                 color: AppColors.theaterMuted,
                                 fontSize: dense ? 10.5 : 12,
@@ -654,8 +542,8 @@ class _UnifiedPlayerControls extends StatelessWidget {
                           ),
                         ),
                         TextButton(
-                          onPressed: danmaku.enabled
-                              ? () => onSendDanmaku(danmakuInput.text)
+                          onPressed: bar.danmaku.enabled
+                              ? () => bar.onSendDanmaku(bar.danmakuInput.text)
                               : null,
                           style: TextButton.styleFrom(
                             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -684,22 +572,22 @@ class _UnifiedPlayerControls extends StatelessWidget {
           children: [
             action(
               Icons.skip_previous_rounded,
-              onPreviousEpisode == null ? '已经是第一集' : '上一集',
-              onPreviousEpisode,
+              bar.onPreviousEpisode == null ? '已经是第一集' : '上一集',
+              bar.onPreviousEpisode,
             ),
             SizedBox(width: gap),
             action(
-              playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-              playing ? '暂停' : '播放',
-              onPlayPause,
+              bar.playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+              bar.playing ? '暂停' : '播放',
+              bar.onPlayPause,
               size: 26,
-              busy: loadingLine || buffering,
+              busy: bar.loadingLine || bar.buffering,
             ),
             SizedBox(width: gap),
             action(
               Icons.skip_next_rounded,
-              onNextEpisode == null ? '已经是最后一集' : '下一集',
-              onNextEpisode,
+              bar.onNextEpisode == null ? '已经是最后一集' : '下一集',
+              bar.onNextEpisode,
             ),
           ],
         );
@@ -709,7 +597,7 @@ class _UnifiedPlayerControls extends StatelessWidget {
             Tooltip(
               message: '选集',
               child: TextButton(
-                onPressed: onEpisodePanel,
+                onPressed: bar.onEpisodePanel,
                 style: TextButton.styleFrom(
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   minimumSize: const Size(40, 40),
@@ -721,18 +609,18 @@ class _UnifiedPlayerControls extends StatelessWidget {
             ),
             SizedBox(width: gap),
             _SpeedMenuButton(
-              current: settings.speed,
-              onSelected: onSpeedSelected,
+              current: bar.settings.speed,
+              onSelected: bar.onSpeedSelected,
               compact: true,
-              onOpenChanged: onControlMenuChanged,
+              onOpenChanged: bar.onControlMenuChanged,
             ),
             SizedBox(width: gap),
             Tooltip(
-              message: line == null ? '线路' : playbackLineProviderLabel(line!),
+              message: line == null ? '线路' : playbackLineProviderLabel(line),
               child: ConstrainedBox(
                 constraints: BoxConstraints(maxWidth: dense ? 44 : 110),
                 child: TextButton(
-                  onPressed: onLinePanel,
+                  onPressed: bar.onLinePanel,
                   style: TextButton.styleFrom(
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     minimumSize: Size(dense ? 40 : 48, 40),
@@ -742,7 +630,7 @@ class _UnifiedPlayerControls extends StatelessWidget {
                   child: Text(
                     dense || line == null
                         ? '线路'
-                        : playbackLineProviderLabel(line!),
+                        : playbackLineProviderLabel(line),
                     style: TextStyle(fontSize: dense ? 11 : 14),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -752,21 +640,21 @@ class _UnifiedPlayerControls extends StatelessWidget {
             ),
             SizedBox(width: gap),
             _VolumeButton(
-              volume: volume,
-              muted: muted,
-              onMute: onMute,
-              onVolumeChanged: onVolumeChanged,
+              volume: bar.volume,
+              muted: bar.muted,
+              onMute: bar.onMute,
+              onVolumeChanged: bar.onVolumeChanged,
               compact: touch,
               iconSize: 20,
-              onOpenChanged: onControlMenuChanged,
+              onOpenChanged: bar.onControlMenuChanged,
             ),
             SizedBox(width: gap),
             action(
-              fullscreen
+              bar.fullscreen
                   ? Icons.fullscreen_exit_rounded
                   : Icons.fullscreen_rounded,
-              fullscreen ? '退出全屏' : '全屏',
-              onFullscreen,
+              bar.fullscreen ? '退出全屏' : '全屏',
+              bar.onFullscreen,
             ),
           ],
         );
@@ -1010,29 +898,10 @@ class _VolumeButtonState extends State<_VolumeButton> {
 }
 
 class _MobilePlayerControls extends StatelessWidget {
-  const _MobilePlayerControls({
-    required this.playing,
-    required this.buffering,
-    required this.loadingLine,
-    required this.fullscreen,
-    required this.onPlayPause,
-    required this.onPreviousEpisode,
-    required this.onNextEpisode,
-    required this.onFullscreen,
-    required this.landscape,
-    this.trailing,
-  });
+  const _MobilePlayerControls(this.bar, {required this.trailing});
 
-  final bool playing;
-  final bool buffering;
-  final bool loadingLine;
-  final bool fullscreen;
-  final Future<void> Function() onPlayPause;
-  final Future<void> Function()? onPreviousEpisode;
-  final Future<void> Function()? onNextEpisode;
-  final Future<void> Function() onFullscreen;
-  final bool landscape;
-  final Widget? trailing;
+  final PlayerBottomBar bar;
+  final Widget trailing;
 
   @override
   Widget build(BuildContext context) {
@@ -1043,11 +912,11 @@ class _MobilePlayerControls extends StatelessWidget {
       height: controlSize,
       child: Row(
         children: [
-          if (onPreviousEpisode != null) ...[
+          if (bar.onPreviousEpisode != null) ...[
             _ControlIconButton(
               icon: Icons.skip_previous_rounded,
               tooltip: '上一集',
-              onPressed: onPreviousEpisode,
+              onPressed: bar.onPreviousEpisode,
               size: sideIconSize,
               compact: true,
               compactSize: controlSize,
@@ -1055,33 +924,34 @@ class _MobilePlayerControls extends StatelessWidget {
             const SizedBox(width: 6),
           ],
           _ControlIconButton(
-            icon: playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-            tooltip: playing ? '暂停' : '播放',
+            icon: bar.playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+            tooltip: bar.playing ? '暂停' : '播放',
             size: primaryIconSize,
-            busy: loadingLine || buffering,
-            onPressed: onPlayPause,
+            busy: bar.loadingLine || bar.buffering,
+            onPressed: bar.onPlayPause,
             compact: true,
             compactSize: controlSize,
           ),
-          if (onNextEpisode != null) ...[
+          if (bar.onNextEpisode != null) ...[
             const SizedBox(width: 6),
             _ControlIconButton(
               icon: Icons.skip_next_rounded,
               tooltip: '下一集',
-              onPressed: onNextEpisode,
+              onPressed: bar.onNextEpisode,
               size: sideIconSize,
               compact: true,
               compactSize: controlSize,
             ),
           ],
           const Spacer(),
-          if (trailing != null) ...[trailing!, const SizedBox(width: 12)],
+          trailing,
+          const SizedBox(width: 12),
           _ControlIconButton(
-            icon: fullscreen
+            icon: bar.fullscreen
                 ? Icons.fullscreen_exit_rounded
                 : Icons.fullscreen_rounded,
-            tooltip: fullscreen ? '退出全屏' : '全屏',
-            onPressed: onFullscreen,
+            tooltip: bar.fullscreen ? '退出全屏' : '全屏',
+            onPressed: bar.onFullscreen,
             size: 22,
             compact: true,
             compactSize: controlSize,

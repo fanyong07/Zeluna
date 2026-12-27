@@ -9,3 +9,11 @@ Future<void> playNativeIfCurrent(
 }) async {
   if (isCurrent()) await player.play();
 }
+
+Future<void> seekNativeIfCurrent(
+  Player player,
+  Duration position, {
+  required bool Function() beginSeek,
+}) async {
+  if (beginSeek()) await player.seek(position);
+}

@@ -7,12 +7,30 @@ import '../core/identity/stable_identity.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
+import '../domain/reviewed_hls.dart';
+import '../domain/episode_matching.dart';
 import '../playback/catalog_short_clip.dart';
 import '../domain/client_media_resolver.dart';
 import '../domain/subject_content_type.dart';
 import '../rules/rule_playback_resolver.dart';
 import '../rules/rule_plugin_repository.dart';
 import 'playback_source_repository.dart';
+
+/// One cursor per logical expanded scan. A late subscriber starts at zero
+/// even if a different viewer has already received the current snapshot.
+final class PlaybackScanProgress {
+  PlaybackScanProgress([this.revision = 0]) : earlyProbe = false;
+  PlaybackScanProgress.early([this.revision = 0]) : earlyProbe = true;
+
+  final bool earlyProbe;
+
+  // null means no authoritative statement about provisional results. An
+  // empty snapshot, in contrast, can retire the last in-flight candidate.
+  Set<PlaybackLine>? provisional;
+
+  int revision;
+  bool pending = false;
+}
 
 class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
   ZelunaBackendPlaybackRepository({
@@ -103,32 +121,25 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
     AnimeSubject subject,
     AnimeEpisode episode, {
     bool expandAll = false,
+    PlaybackScanProgress? progress,
     RulePlaybackCancellationToken? cancellationToken,
   }) async {
     if (_baseUri == null || cancellationToken?.isCancelled == true) {
       return const [];
     }
-    try {
-      final stableId = _stableSubjectId(subject);
-      if (stableId == null || cancellationToken?.isCancelled == true) {
-        return const [];
-      }
-      return _loadLines(
-        stableId,
-        subject,
-        episode,
-        cancellationToken,
-        expandAll: expandAll,
-      );
-    } on TimeoutException {
-      return const [];
-    } on http.ClientException {
-      return const [];
-    } on NetworkSecurityException {
-      return const [];
-    } on FormatException {
-      return const [];
-    }
+    final stableId = _stableSubjectId(subject);
+    if (stableId == null) return const [];
+    return _loadLines(
+      stableId,
+      subject,
+      episode,
+      cancellationToken,
+      expandAll: expandAll,
+      progress:
+          expandAll && service == NetworkServiceKind.officialPlaybackBackend
+          ? progress
+          : null,
+    );
   }
 
   @override
@@ -158,24 +169,29 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
     AnimeEpisode episode,
     RulePlaybackCancellationToken? cancellationToken, {
     required bool expandAll,
+    required PlaybackScanProgress? progress,
   }) async {
     if (cancellationToken?.isCancelled == true) return const [];
+    final contentType = subjectContentTypeOf(subject);
+    final season = playbackEpisodeSeason(subject, episode, type: contentType);
     final relative = episode.seasonEpisodeNumber;
     final hasRelative =
         relative != null &&
         relative > 0 &&
         relative != episode.number &&
-        subjectContentTypeOf(subject) != SubjectContentType.movie;
+        contentType != SubjectContentType.movie;
+    final animation = usesAnimationSources(subject);
+    final askEarly = progress?.earlyProbe == true && animation;
+    progress?.provisional = null;
     final query = {
+      if (askEarly) 'early_probe': '1',
+      if (progress != null) 'progress_since': '${progress.revision}',
       if (hasRelative) 'season_episode': '$relative',
-      if (subjectContentTypeOf(subject) != SubjectContentType.movie &&
-          episode.seasonNumber != null &&
-          episode.seasonNumber! > 0)
-        'season_number': '${episode.seasonNumber}',
+      if (season != null) 'season_number': '$season',
       'episode': '${episode.number}',
       'title': subject.title,
       'original_title': subject.originalTitle,
-      'content_type': switch (subjectContentTypeOf(subject)) {
+      'content_type': switch (contentType) {
         SubjectContentType.anime => 'anime',
         SubjectContentType.series => 'tv',
         SubjectContentType.movie => 'movie',
@@ -203,27 +219,71 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
           cancellationToken?.isCancelled == true) {
         return const [];
       }
-      var items = _responseItems(response);
+      bool wrongSeason(http.Response result) {
+        final receipt = result.headers['x-zeluna-season-number'];
+        return query['season_number'] != null &&
+            receipt != null &&
+            receipt.trim() != query['season_number'];
+      }
+
+      if (wrongSeason(response)) return const [];
+      // Filter even legacy caches before the episode-miss decision. A CDN
+      // host or a displayed tag alone cannot identify a provider.
+      List<dynamic> eligibleRows(http.Response response) {
+        final rows = _responseItems(response);
+        if (animation && season == null) return rows;
+        return rows.where((row) {
+          if (row is! Map) return true;
+          if (!animation && _animeMirror(row)) return false;
+          if (season == null) return true;
+          final value = row['season_number'];
+          if (value != null && value != '') {
+            final declared = _nonNegativeInt(value);
+            if (declared != 0 && declared != season) return false;
+          }
+          final label = row['title'];
+          if (label is! String) return true;
+          final named = seasonNumberInLabel(label);
+          return named == null || named == season;
+        }).toList();
+      }
+
+      var items = eligibleRows(response);
+      final pendingScan = response.headers['x-zeluna-discovery'] == 'pending';
+      final snapshot =
+          askEarly && response.headers['x-zeluna-early-probe'] == 'snapshot'
+          ? <PlaybackLine>{}
+          : null;
+      if (progress != null) {
+        final revision = int.tryParse(
+          response.headers['x-zeluna-progress'] ?? '',
+        );
+        if (revision != null && revision > 0) progress.revision = revision;
+        progress.pending = pendingScan;
+      }
       // Legacy servers ignore season_episode. Retry only confirmed episode-miss
       // sources (source-scoped), never during a pending scan, and never delay
       // quick first-play when an absolute-episode route is already playable.
       final legacyMissSources =
           hasRelative &&
+              response.headers['x-zeluna-season-number'] == null &&
               response.headers['x-zeluna-season-episode'] == null &&
-              response.headers['x-zeluna-discovery'] != 'pending' &&
+              !pendingScan &&
               cancellationToken?.isCancelled != true
           ? _legacyEpisodeMissSources(items, expandAll: expandAll)
           : const <String>{};
       if (legacyMissSources.isNotEmpty) {
         final next = uri.replace(
           queryParameters: {...query, 'episode': '$relative'}
-            ..remove('season_episode'),
+            ..remove('season_episode')
+            ..remove('early_probe')
+            ..remove('progress_since'),
         );
         try {
           final fallback = await _getPlayback(next, cancellationToken);
           if (cancellationToken?.isCancelled == true) return const [];
-          if (fallback.statusCode == 200) {
-            final recovered = _responseItems(fallback);
+          if (fallback.statusCode == 200 && !wrongSeason(fallback)) {
+            final recovered = eligibleRows(fallback);
             final hits = recovered
                 .whereType<Map>()
                 .where(
@@ -314,7 +374,8 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
         final estimated =
             _nullableBool(json['size_estimated'] ?? json['sizeEstimated']) ??
             false;
-        final live = _nullableBool(json['is_live'] ?? json['isLive']) ?? false;
+        final isLive = _nullableBool(json['is_live'] ?? json['isLive']);
+        final live = isLive ?? false;
         final catalog = !{
           'direct',
           'peertube',
@@ -332,10 +393,11 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
             catalog &&
             !live &&
             validMediaUrl &&
-            (format.toLowerCase() == 'mp4' ||
+            (isLive == false ||
+                format.toLowerCase() == 'mp4' ||
                 format == 'auto' &&
                     mediaUri.path.toLowerCase().endsWith('.mp4')) &&
-            incompleteCatalogEpisode(episode.duration, measuredSeconds);
+            incompleteCatalogEpisode(episode.catalogRuntime, measuredSeconds);
         final shortClip =
             catalog &&
             validMediaUrl &&
@@ -373,6 +435,7 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
         }
         final source = json['source']?.toString().trim() ?? '';
         final tag = _trustedServerText(json['tag'], maxLength: 80);
+        final animeMirror = _animeMirror(json);
         final sourceHost = _trustedServerText(
           json['source_host'] ?? json['origin_host'] ?? json['delivery_host'],
           maxLength: 253,
@@ -390,12 +453,48 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
             if (name.isNotEmpty && value.isNotEmpty) headers[name] = value;
           }
         }
+        final early = json['early_probe'] == true;
+        if (json['early_probe'] != null && json['early_probe'] is! bool) {
+          continue;
+        }
+        if (early &&
+            (snapshot == null ||
+                !pendingScan ||
+                !animeMirror ||
+                !hasPlayableUrl ||
+                live ||
+                (json['expires_at'] != null && expiresAt == null) ||
+                (rawHeaders != null &&
+                    (rawHeaders is! Map || rawHeaders.isNotEmpty)) ||
+                inventoryEntry ||
+                !requiresClientProbe ||
+                json['quick'] != true ||
+                json['available'] != false ||
+                json['discovery_pending'] != true ||
+                json['client_resolver'] != null)) {
+          continue;
+        }
         final cached = json['cached'] == true;
         final stale = json['stale'] == true;
         final rawCacheState = json['cache_state']?.toString().trim() ?? '';
+        // A legacy cached playlist has no paired fingerprint. Only recheck
+        // the relevant clock, never mark the clock or the provider as bad.
+        final needsIdentity =
+            available &&
+            catalog &&
+            !live &&
+            clientResolver == null &&
+            ReviewedHls.needsCheck(measuredSeconds) &&
+            ReviewedHls.hasConflictFor(stableId) &&
+            const {'hls', 'm3u8'}.contains(format.toLowerCase());
+        final digest = needsIdentity && !stale && rawCacheState != 'stale'
+            ? json['hls_content_sha256']
+            : null;
+        final reviewed = ReviewedHls.byContent(digest);
+        final recheckMedia = needsIdentity && reviewed == null;
         // The scan is incomplete and its cached media can be stale at the
         // same time. Keep polling without losing the device recheck.
-        final pending = json['discovery_pending'] == true;
+        final pending = pendingScan || json['discovery_pending'] == true;
         final recheckStale =
             pending && serverVerified && (stale || rawCacheState == 'stale');
         final cacheState = pending
@@ -500,9 +599,11 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
                 ? 'registered-route:${stableDigest('$sourceInventoryId|$lineId')}'
                 : lineId,
             episodeId: episode.id,
-            catalogRuntime: catalog ? episode.duration : '',
+            catalogRuntime: catalog ? episode.catalogRuntime : '',
             providerId: providerId,
-            providerName: serverProviderName.isNotEmpty
+            providerName: animeMirror && PlaybackLine.isPublicRouteTag(tag)
+                ? tag
+                : serverProviderName.isNotEmpty
                 ? serverProviderName
                 : tag.isNotEmpty
                 ? tag
@@ -531,8 +632,10 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
             // Server-verified lines crossed the trusted backend boundary.
             // Candidate-only lines must repeat public-address, manifest and
             // first-segment validation from the user's own network.
-            publicHttpOnly: requiresClientProbe || clientResolver != null,
-            serverVerified: serverVerified,
+            publicHttpOnly:
+                requiresClientProbe || clientResolver != null || recheckMedia,
+            serverVerified: serverVerified && !recheckMedia,
+            reviewedHls: reviewed,
             vodSeconds:
                 serverVerified &&
                     !live &&
@@ -541,7 +644,8 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
                     measuredSeconds > 0
                 ? measuredSeconds.toDouble()
                 : null,
-            requiresClientProbe: requiresClientProbe || recheckStale,
+            requiresClientProbe:
+                requiresClientProbe || recheckStale || recheckMedia,
             startupProfile: startupProfile,
             cacheState: cacheState,
             sourceErrorCategory: shortClip
@@ -558,6 +662,7 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
                 : _sourceName(source),
             sourceAddress: sourceAddress,
             sourceInventoryId: sourceInventoryId,
+            animeMirror: animeMirror,
             clientQuerySupported: json['client_query_supported'] == true,
             queryLocation:
                 const {
@@ -580,12 +685,12 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
                 ? null
                 : Duration(milliseconds: discoveryElapsedMs),
             expiresAt: expiresAt,
-            available: available,
+            available: available && !recheckMedia,
             message: shortClip
                 ? catalogShortClipMessage
                 : incomplete
                 ? incompleteEpisodeMessage
-                : available
+                : available && !recheckMedia
                 ? _playableLineMessage(
                     stale: stale,
                     cached: cached,
@@ -595,14 +700,16 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
                   )
                 : clientResolver != null
                 ? '已找到本集章节，正在本机解析媒体'
-                : requiresClientProbe
+                : requiresClientProbe || recheckMedia
                 ? '正在用你的网络确认是否可播'
                 : (json['message']?.toString().trim().isNotEmpty == true
                       ? json['message'].toString().trim()
                       : '暂时没有可播放的线路'),
           ),
         );
+        if (early) snapshot!.add(lines.last);
       }
+      progress?.provisional = snapshot;
       return lines;
     } on TimeoutException {
       return const [];
@@ -679,17 +786,13 @@ class ZelunaBackendPlaybackRepository implements PlaybackSourceRepository {
   }
 }
 
-List<dynamic> _responseItems(http.Response response) {
-  final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-  final rawItems = decoded is List
-      ? decoded
-      : decoded is Map && decoded['lines'] is List
-      ? decoded['lines']
-      : decoded is Map && decoded['data'] is List
-      ? decoded['data']
-      : const <Object?>[];
-  return rawItems is List ? rawItems : const <Object?>[];
-}
+List<dynamic> _responseItems(http.Response response) =>
+    switch (jsonDecode(utf8.decode(response.bodyBytes))) {
+      final List rows ||
+      {'lines': final List rows} ||
+      {'data': final List rows} => rows,
+      _ => throw const FormatException('Expected a playback inventory.'),
+    };
 
 String _routeSource(Map item) =>
     (item['inventory_source_id'] ?? item['source'] ?? item['provider_id'] ?? '')
@@ -703,6 +806,22 @@ bool _isConfirmedEpisodeMissRow(Map item) {
     'matched_no_episode',
     'missing_episode',
   }.contains(item['diagnostic_status'] ?? item['status']);
+}
+
+bool _animeMirror(Map<Object?, Object?> row) {
+  for (final field in const ['catalog_source', 'provider_id', 'source']) {
+    final id = row[field]?.toString().trim().toLowerCase() ?? '';
+    if (id == '聚合线路' ||
+        id == 'anich' ||
+        id == 'crawler.anich' ||
+        id == 'crawler:anich' ||
+        id == 'zeluna:anich' ||
+        id.startsWith('crawler:anich:') ||
+        id.startsWith('crawler.anich:')) {
+      return true;
+    }
+  }
+  return false;
 }
 
 Set<String> _legacyEpisodeMissSources(

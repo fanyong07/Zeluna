@@ -1,8 +1,5 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:ffi';
 import 'dart:io';
-import 'dart:isolate';
 
 import 'package:anime/src/accounts/account_controller.dart';
 import 'package:anime/src/data/anime_controller.dart';
@@ -21,12 +18,11 @@ import 'package:http/testing.dart';
 
 import 'support/fake_cloud_account_service.dart';
 
+import 'support/windows_jsf.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  setUpAll(() async {
-    if (!Platform.isWindows) return;
-    DynamicLibrary.open(File.fromUri(await _resolveJsfDllUri()).path);
-  });
+  setUpAll(preloadJsfForWindowsTests);
 
   test(
     'CORE-003 real activation retires DRPY before source loading awaits',
@@ -303,27 +299,3 @@ var rule = {
   })
 };
 ''';
-
-Future<Uri> _resolveJsfDllUri() async {
-  try {
-    final packageUri = await Isolate.resolvePackageUri(
-      Uri.parse('package:jsf/jsf.dart'),
-    );
-    if (packageUri != null) return packageUri.resolve('../windows/jsf.dll');
-  } on UnsupportedError {
-    // The Flutter test runner does not expose package URI resolution on every
-    // host, so fall back to the same package configuration it compiled with.
-  }
-  final configFile = File('.dart_tool/package_config.json').absolute;
-  final config = jsonDecode(await configFile.readAsString()) as Map;
-  final packages = config['packages'] as List? ?? const [];
-  final jsf = packages.whereType<Map>().firstWhere(
-    (entry) => entry['name'] == 'jsf',
-    orElse: () => throw StateError('Unable to locate jsf in package_config.'),
-  );
-  final rootUri = configFile.uri.resolve(jsf['rootUri'].toString());
-  final directoryUri = rootUri.path.endsWith('/')
-      ? rootUri
-      : rootUri.replace(path: '${rootUri.path}/');
-  return directoryUri.resolve('windows/jsf.dll');
-}

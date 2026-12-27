@@ -9,7 +9,10 @@ import '../core/network/media_request_headers.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
 import '../domain/subject_content_type.dart';
+import '../domain/route_ad_risk.dart';
 import '../sources/media_library_adapter.dart';
+
+export '../domain/route_ad_risk.dart';
 
 /// Cleanliness tier for automatic route selection.
 ///
@@ -20,9 +23,9 @@ import '../sources/media_library_adapter.dart';
 ///   (7-day TTL) or known uncleaned burned-in ad collection sources.
 enum RouteCleanlinessTier { clean, cleanable, adHeavy }
 
-/// Lower risk first. A removable interstitial or site promotion should never
-/// push a player onto a mirror carrying recurring gambling captions.
-enum RouteAdRisk { unknown, promotion, fallbackOnly, burnedIn, reported }
+typedef _MirrorTarget = ({int episode, String resource});
+typedef _Interruption = ({DateTime until, _MirrorTarget? target});
+typedef _RouteTraits = ({int network, RouteCleanlinessTier cleanliness});
 
 /// Tracks on-device CDN host speed (EMA) and user-reported ad sources, and
 /// races top candidates directly from the user's real network.
@@ -48,12 +51,17 @@ final class LocalRouteRanker {
 
   final Map<String, double> _hostLatencyMs = <String, double>{};
   final Map<String, DateTime> _adReportedKeys = <String, DateTime>{};
-  // Probe results may arrive after a different provider has already published
-  // the same gateway URL. Remember only its digest for the probe lifetime.
-  final Map<String, DateTime> _captionedRequests = <String, DateTime>{};
+  // Only digests survive a probe. A URL can serve different editions by
+  // request header, even across aliases for the same public gateway.
+  final _requestUrls = Expando<String>();
+  final _headerDigests = Expando<String>();
+  final _captionedRequests =
+      <(String, bool, String), ({DateTime until, RouteAdRisk risk})>{};
+  Set<String>? _captionAddresses;
+  static final _defaultHeaderDigest = _digestHeaders(const {});
   // A failed transfer on the current network is a short-lived hint. Never
   // persist this as a user report or attach an ad badge to the route.
-  final Map<String, DateTime> _interrupted = <String, DateTime>{};
+  final _interrupted = <String, _Interruption>{};
   Box<dynamic>? _settings;
 
   static const _cleanProviderTokens = <String>[
@@ -195,14 +203,17 @@ final class LocalRouteRanker {
     'muscdn.com',
   ];
 
-  static bool isDomesticDirectCdnLine(PlaybackLine line) {
-    if (line is MediaLibraryPlaybackLine) return false;
+  static String? domesticCdnFamily(PlaybackLine line) {
+    if (line is MediaLibraryPlaybackLine) return null;
     final host = hostOf(line.url);
-    if (host.isEmpty) return false;
-    return _domesticDirectCdnHosts.any(
-      (suffix) => host == suffix || host.endsWith('.$suffix'),
-    );
+    if (host.isEmpty) return null;
+    return _domesticDirectCdnHosts
+        .where((suffix) => host == suffix || host.endsWith('.$suffix'))
+        .firstOrNull;
   }
+
+  static bool isDomesticDirectCdnLine(PlaybackLine line) =>
+      domesticCdnFamily(line) != null;
 
   static bool isHighSpeedObjectStoreLine(PlaybackLine line) {
     if (line is MediaLibraryPlaybackLine) return false;
@@ -219,15 +230,88 @@ final class LocalRouteRanker {
   /// - 1: domestic China-direct major CDNs (no ad risk, not bulk resource)
   /// - 2: overseas high-speed object stores (no ad risk, not bulk resource)
   /// - 3: all other routes (or any route with ad risk)
-  int networkPriorityTierOf(PlaybackLine line) {
-    if (hasAdRisk(line)) return 3;
-    if (line is MediaLibraryPlaybackLine) return 0;
+  int networkPriorityTierOf(PlaybackLine line) =>
+      hasAdRisk(line) ? 3 : _traitsOf(line).network;
+
+  // The line owns these weakly attached scalar results. No URL, credentials,
+  // previous account state, interruption or timing data is retained here.
+  static final _baseTraits = Expando<_RouteTraits>();
+  static final _baseAdRisk = Expando<RouteAdRisk>();
+
+  static _RouteTraits _traitsOf(PlaybackLine line) =>
+      _baseTraits[line] ??= _classify(line);
+
+  static _RouteTraits _classify(PlaybackLine line) {
     final rawUrl = (line.url ?? '').trim().toLowerCase();
-    if (rawUrl.startsWith('file://')) return 0;
-    if (isResourceCollectionLine(line)) return 3;
-    if (isDomesticDirectCdnLine(line)) return 1;
-    if (isHighSpeedObjectStoreLine(line)) return 2;
-    return 3;
+    if (line is MediaLibraryPlaybackLine || rawUrl.startsWith('file://')) {
+      return (network: 0, cleanliness: RouteCleanlinessTier.clean);
+    }
+    if (isResourceCollectionLine(line)) {
+      return (network: 3, cleanliness: RouteCleanlinessTier.cleanable);
+    }
+    final idTokens =
+        '${line.providerId} ${line.providerName} ${line.sourceName} $rawUrl'
+            .toLowerCase();
+    final clean =
+        _cleanProviderTokens.any(idTokens.contains) ||
+        line.providerId.trim().toLowerCase() == 'crawler.age';
+    return (
+      network: isDomesticDirectCdnLine(line)
+          ? 1
+          : isHighSpeedObjectStoreLine(line)
+          ? 2
+          : 3,
+      cleanliness: clean
+          ? RouteCleanlinessTier.clean
+          : RouteCleanlinessTier.cleanable,
+    );
+  }
+
+  static bool _domesticAnimation(PlaybackLine line) =>
+      line.animeMirror && _traitsOf(line).network == 1;
+
+  bool isAnimationPrimary(PlaybackLine line) =>
+      _domesticAnimation(line) && !avoidForAutoplay(line);
+
+  /// The caller supplies verified, unexpired rows in freshness or startup
+  /// order. Remembered providers only break ties within their own group.
+  PlaybackLine? firstReady(
+    Iterable<PlaybackLine> lines, {
+    String? preferredProviderId,
+  }) {
+    final preferred = preferredProviderId?.trim();
+    PlaybackLine? best;
+    var bestOrder = 6;
+    for (final line in lines) {
+      if (avoidForAutoplay(line)) continue;
+      final tier = _traitsOf(line).network == 0
+          ? 0
+          : _domesticAnimation(line)
+          ? 1
+          : 2;
+      final remembered =
+          preferred != null &&
+          preferred.isNotEmpty &&
+          line.providerId == preferred;
+      final order = 2 * tier + (remembered ? 0 : 1);
+      if (order < bestOrder) {
+        best = line;
+        bestOrder = order;
+      }
+    }
+    return best;
+  }
+
+  /// Within the domestic tier, prefer a known anime mirror. Preserve
+  /// local/private priority and never promote a fallback into that tier.
+  int networkOrder(PlaybackLine line) {
+    final tier = networkPriorityTierOf(line);
+    if (tier == 0) return 0;
+    if (tier == 1 &&
+        (line.animeMirror || _isAniCh(line.providerId.trim().toLowerCase()))) {
+      return 1;
+    }
+    return tier + 1;
   }
 
   static const _resourceCollectionProviderTokens = <String>[
@@ -364,6 +448,7 @@ final class LocalRouteRanker {
     _hostLatencyMs.clear();
     _adReportedKeys.clear();
     _captionedRequests.clear();
+    _captionAddresses = null;
     _interrupted.clear();
     final saved = settings.get(_settingsKey);
     if (saved is! Map) return;
@@ -453,10 +538,19 @@ final class LocalRouteRanker {
       id.startsWith('aggregate.') ||
       id.startsWith('managed:');
 
-  static Iterable<String> _reportKeys(PlaybackLine line) sync* {
+  Iterable<String> _routeKeys(
+    PlaybackLine line, {
+    bool interruption = false,
+  }) sync* {
     final provider = line.providerId.trim().toLowerCase();
     // Multiple independent renditions share one delivery host. A report or
     // interruption follows the upstream tag across episodes, not the CDN.
+    if (line.animeMirror && !_isAniCh(provider) && provider.isNotEmpty) {
+      // Keep reports for the deployed, tag-based provider ID. A shared
+      // bucket is not evidence that another rendition has the same ads.
+      yield 'provider:$provider';
+      return;
+    }
     if (_isAniCh(provider)) {
       final key = mirrorTag(line) ?? line.id;
       yield 'site:${stableDigest('$provider|$key')}';
@@ -465,9 +559,17 @@ final class LocalRouteRanker {
     final uri = Uri.tryParse(line.url?.trim() ?? '');
     if (line is! MediaLibraryPlaybackLine &&
         uri != null &&
-        uri.host.isNotEmpty &&
-        !uri.path.toLowerCase().contains('/api/v3/playlist/')) {
-      yield 'host:${uri.host.toLowerCase()}';
+        uri.host.isNotEmpty) {
+      if (interruption) {
+        // A failed object cannot disqualify an independent verified spare on
+        // this host. Still demote the same request behind another label.
+        if (line.clientResolver == null) {
+          final url = _requestUrls[line] ??= stableDigest(uri.toString());
+          yield 'request:${line.episodeId}:${line.publicHttpOnly}:$url:${_requestHeaders(line)}';
+        }
+      } else if (!uri.path.toLowerCase().contains('/api/v3/playlist/')) {
+        yield 'host:${uri.host.toLowerCase()}';
+      }
     }
     if (provider.isEmpty) return;
     if (_isAggregator(provider)) {
@@ -486,7 +588,7 @@ final class LocalRouteRanker {
 
   void markLineAsAd(PlaybackLine line) {
     final expiry = _now().add(adDemotionTtl);
-    for (final key in _reportKeys(line)) {
+    for (final key in _routeKeys(line)) {
       _adReportedKeys[key] = expiry;
     }
     _persist();
@@ -502,16 +604,67 @@ final class LocalRouteRanker {
 
   bool isAdDemoted(PlaybackLine line) =>
       _adReportedKeys.isNotEmpty &&
-      _reportKeys(line).any((key) => _active(_adReportedKeys, key));
+      _routeKeys(line).any((key) => _active(_adReportedKeys, key));
+
+  _Interruption? _interruption(String key) {
+    final hit = _interrupted[key];
+    if (hit == null || hit.until.isAfter(_now())) return hit;
+    _interrupted.remove(key);
+    return null;
+  }
+
+  static _MirrorTarget? _mirrorTarget(PlaybackLine line, [Uri? uri]) {
+    if (line.episodeId == 0 ||
+        line.clientResolver != null ||
+        line.providerId.trim().isEmpty ||
+        !_domesticAnimation(line)) {
+      return null;
+    }
+    uri ??= Uri.tryParse(line.url?.trim() ?? '');
+    if (uri == null ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery && line.expiresAt == null ||
+        !uri.isScheme('https') && !uri.isScheme('http')) {
+      return null;
+    }
+    // A different signature alone cannot establish a different resource.
+    return (
+      episode: line.episodeId,
+      resource: stableDigest(uri.origin + uri.path),
+    );
+  }
+
+  // A previously decoded route can outlive an outage on another episode.
+  // Keep the cooldown for discovery, mixed failures and matching media.
+  bool canReplayDecodedMirror(PlaybackLine line) {
+    if (!line.clientVerified || line.isLive || hasAdRisk(line)) return false;
+    final old = _mirrorTarget(line);
+    if (old == null) return false;
+    final key = _routeKeys(line, interruption: true).first;
+    final failed = _interruption(key)?.target;
+    if (failed == null || failed.episode == old.episode) return false;
+    final now = _now();
+    return _interrupted.values.every(
+      (hit) =>
+          !hit.until.isAfter(now) ||
+          hit.target != null && hit.target!.resource != old.resource,
+    );
+  }
 
   void recordInterruption(PlaybackLine line) {
     if (line is MediaLibraryPlaybackLine || line.isLive) return;
     final uri = Uri.tryParse(line.url?.trim() ?? '');
     if (uri == null || !uri.isScheme('http') && !uri.isScheme('https')) return;
     final expiry = _now().add(const Duration(minutes: 5));
-    for (final key in _reportKeys(line)) {
+    final target = _mirrorTarget(line, uri);
+    for (final key in _routeKeys(line, interruption: true)) {
+      final previous = _interruption(key);
       _interrupted.remove(key);
-      _interrupted[key] = expiry;
+      _interrupted[key] = (
+        until: expiry,
+        target: previous == null || previous.target == target ? target : null,
+      );
     }
     while (_interrupted.length > 128) {
       _interrupted.remove(_interrupted.keys.first);
@@ -520,7 +673,10 @@ final class LocalRouteRanker {
 
   bool recentlyInterrupted(PlaybackLine line) =>
       _interrupted.isNotEmpty &&
-      _reportKeys(line).any((key) => _active(_interrupted, key));
+      _routeKeys(
+        line,
+        interruption: true,
+      ).any((key) => _interruption(key) != null);
 
   String? preferredProvider(String? providerId) {
     final id = providerId?.trim();
@@ -528,7 +684,7 @@ final class LocalRouteRanker {
     final lower = id.toLowerCase();
     if (!_isAggregator(lower) &&
         (_active(_adReportedKeys, 'provider:$lower') ||
-            _active(_interrupted, 'provider:$lower'))) {
+            _interruption('provider:$lower') != null)) {
       return null;
     }
     return id;
@@ -639,60 +795,135 @@ final class LocalRouteRanker {
     }
   }
 
-  static bool knownCaptionHost(Uri? uri) {
-    if (uri == null || uri.host.isEmpty) return false;
-    final label = _deliveryLabel(uri);
-    if (label != null &&
-        (_burnedInAdHosts.contains(label) ||
-            _burnedInAdHostPatterns.any(
-              (pattern) => pattern.hasMatch(label),
-            ))) {
-      return true;
-    }
-    // Exact delivery host observed with repeated gambling overlays in the
-    // Windows movie run. The QA log retains only a SHA-256 prefix.
+  static RouteAdRisk captionRisk(Uri? uri, {num? seconds}) =>
+      _captionRisk(uri, seconds) ?? RouteAdRisk.unknown;
+
+  static RouteAdRisk? _captionRisk(Uri? uri, num? seconds) {
+    if (uri == null || uri.host.isEmpty) return null;
     final host = uri.host.toLowerCase();
-    return stableDigest(
-      host.endsWith('.') ? host.substring(0, host.length - 1) : host,
-    ).startsWith('838e324deea7');
+    final observed = RouteAdRisk.observedHost(
+      stableDigest(
+        host.endsWith('.') ? host.substring(0, host.length - 1) : host,
+      ),
+      seconds: seconds,
+    );
+    if (observed != null) return observed;
+    final label = _deliveryLabel(uri);
+    return label != null &&
+            (_burnedInAdHosts.contains(label) ||
+                _burnedInAdHostPatterns.any(
+                  (pattern) => pattern.hasMatch(label),
+                ))
+        ? RouteAdRisk.burnedIn
+        : null;
   }
 
-  void recordCaptionProbe(Uri uri, {required bool captioned}) {
-    if (!captioned && _captionedRequests.isEmpty) return;
-    if (uri.host.isEmpty || uri.userInfo.isNotEmpty || knownCaptionHost(uri)) {
-      return;
-    }
-    final key = stableDigest(uri.toString());
-    _captionedRequests.remove(key);
-    // A gateway may serve a different rendition at the same address.
-    // Only a new segment probe may clear this transient hint. Permanent
-    // host rules and the viewer's own reports remain independent.
-    if (!captioned) return;
-    _captionedRequests[key] = _now().add(const Duration(minutes: 2));
-    while (_captionedRequests.length > 128) {
-      _captionedRequests.remove(_captionedRequests.keys.first);
-    }
+  void recordCaptionProbe(Uri uri, {required bool captioned}) =>
+      recordCaptionEvidence(
+        uri,
+        captioned ? RouteAdRisk.burnedIn : RouteAdRisk.unknown,
+      );
+
+  String _requestHeaders(PlaybackLine line) => line.headers.isEmpty
+      ? _defaultHeaderDigest
+      : line.hasFrozenHeaders
+      ? (_headerDigests[line.headers] ??= _digestHeaders(line.headers))
+      : _digestHeaders(line.headers);
+
+  static String _digestHeaders(Map<String, String> headers) {
+    final fields = effectiveMediaRequestHeaders(headers, catalogHls: true);
+    final values = {
+      for (final h in fields.entries) h.key.toLowerCase(): h.value,
+    };
+    // Duplicate spellings are order-sensitive. Otherwise aliases may differ
+    // in header spelling or order, but never in values.
+    return stableDigest(
+      jsonEncode(
+        fields.length != values.length
+            ? fields
+            : {
+                for (final name in values.keys.toList()..sort())
+                  name: values[name],
+              },
+      ),
+    );
+  }
+
+  void recordCaptionEvidence(Uri uri, RouteAdRisk risk) =>
+      captionObserver(uri)(risk);
+
+  void Function(RouteAdRisk) captionObserver(
+    Uri uri, {
+    Map<String, String> headers = const {},
+    bool publicHttpOnly = false,
+  }) {
+    if (uri.host.isEmpty || uri.userInfo.isNotEmpty) return (_) {};
+    final key = (
+      stableDigest(uri.toString()),
+      publicHttpOnly,
+      _digestHeaders(headers),
+    );
+    final permanent = captionRisk(uri);
+    return (risk) {
+      if (risk == RouteAdRisk.unknown && _captionedRequests.isEmpty) return;
+      _captionedRequests.remove(key);
+      _captionAddresses = null;
+      if (risk.index <= permanent.index) return;
+      _captionedRequests[key] = (
+        until: _now().add(const Duration(minutes: 2)),
+        risk: risk,
+      );
+      while (_captionedRequests.length > 128) {
+        _captionedRequests.remove(_captionedRequests.keys.first);
+      }
+    };
   }
 
   RouteAdRisk adRisk(PlaybackLine line) {
     if (isAdDemoted(line)) return RouteAdRisk.reported;
     if (line is MediaLibraryPlaybackLine) return RouteAdRisk.unknown;
-    if (line.captionAdRisk) return RouteAdRisk.burnedIn;
+    final base = _baseAdRisk[line] ??= _classifyAdRisk(line);
+    final risk = base.merge(line.captionEvidence);
+    if (_captionedRequests.isEmpty ||
+        line.isLive ||
+        risk == RouteAdRisk.recurringOverlay) {
+      return risk;
+    }
+    final address = line.url?.trim() ?? '';
+    if (address.isEmpty) return risk;
+    final url = _requestUrls[line] ??= stableDigest(
+      Uri.tryParse(address)?.toString() ?? address,
+    );
+    // A final line can still have a mutable header map. Only snapshot the
+    // current values when the URL has a pending observation.
+    final addresses = _captionAddresses ??= {
+      for (final k in _captionedRequests.keys) k.$1,
+    };
+    if (!addresses.contains(url)) return risk;
+    final key = (url, line.publicHttpOnly, _requestHeaders(line));
+    final probe = _captionedRequests[key];
+    if (probe == null) return risk;
+    if (probe.until.isAfter(_now())) return risk.merge(probe.risk);
+    _captionedRequests.remove(key);
+    _captionAddresses = null;
+    return risk;
+  }
+
+  static RouteAdRisk _classifyAdRisk(PlaybackLine line) {
     final uri = Uri.tryParse(line.url?.trim() ?? '');
     if (uri == null || uri.host.isEmpty) {
       return line.adFallback ? RouteAdRisk.fallbackOnly : RouteAdRisk.unknown;
     }
-    if (_captionedRequests.isNotEmpty &&
-        _active(_captionedRequests, stableDigest(uri.toString()))) {
-      return RouteAdRisk.burnedIn;
-    }
-    if (uri.path.toLowerCase().startsWith('/api/v3/playlist/') &&
-        _burnedInPlaylistFeeds.contains(line.providerId.trim().toLowerCase())) {
-      return RouteAdRisk.burnedIn;
-    }
     final token = _playlistToken(uri);
     final upstream = token == null ? null : _playlistUpstreamUri(token);
-    if (knownCaptionHost(uri) || knownCaptionHost(upstream)) {
+    final seconds = line.isLive ? null : line.vodSeconds;
+    final hostRisk = captionRisk(
+      uri,
+      seconds: seconds,
+    ).merge(captionRisk(upstream, seconds: seconds));
+    if (hostRisk != RouteAdRisk.unknown) return hostRisk;
+    if (uri.path.toLowerCase().startsWith('/api/v3/playlist/') &&
+        _burnedInPlaylistFeeds.contains(line.providerId.trim().toLowerCase())) {
       return RouteAdRisk.burnedIn;
     }
     if (line.adFallback || (token != null && upstream == null)) {
@@ -713,14 +944,12 @@ final class LocalRouteRanker {
 
   bool hasAdRisk(PlaybackLine line) => adRisk(line) != RouteAdRisk.unknown;
 
+  bool needsAlternative(PlaybackLine line) =>
+      hasAdRisk(line) || recentlyInterrupted(line);
+
   /// Keep looking for a regular sibling even when a film or series may
   /// eventually autoplay this mirror. The player decides final eligibility.
-  bool isLastResort(PlaybackLine line) => switch (adRisk(line)) {
-    RouteAdRisk.fallbackOnly ||
-    RouteAdRisk.burnedIn ||
-    RouteAdRisk.reported => true,
-    RouteAdRisk.unknown || RouteAdRisk.promotion => false,
-  };
+  bool isLastResort(PlaybackLine line) => manualOnly(line);
 
   /// Anime strictly keeps burned-in gambling/caption mirrors manual-only so
   /// clean anime playback is never polluted. Live-action TV series and movies
@@ -728,20 +957,14 @@ final class LocalRouteRanker {
   /// allow burned-in mirrors as a last-resort automatic fallback (still ranked
   /// strictly behind clean and lower-risk routes).
   static bool allowsBurnedInFallbackFor(AnimeSubject subject) {
-    return subjectContentTypeOf(subject) != SubjectContentType.anime;
+    return !usesAnimationSources(subject);
   }
 
-  /// Keep these rows visible for an explicit selection. User-reported lines
-  /// always stay manual-only; known burned-in mirrors stay manual-only for
-  /// anime and only open automatically as a fallback for TV series and movies
-  /// when [allowBurnedInFallback] is true.
+  /// A reported line or confirmed recurring overlay remains available by hand.
   bool manualOnly(PlaybackLine line, {bool allowBurnedInFallback = false}) =>
-      switch (adRisk(line)) {
-        RouteAdRisk.reported => true,
-        RouteAdRisk.fallbackOnly ||
-        RouteAdRisk.burnedIn => !allowBurnedInFallback,
-        RouteAdRisk.unknown || RouteAdRisk.promotion => false,
-      };
+      adRisk(
+        line,
+      ).requiresManualChoice(allowBurnedInFallback: allowBurnedInFallback);
 
   bool needsStartupReserve(PlaybackLine line) {
     if (line.isLive || line is MediaLibraryPlaybackLine) return false;
@@ -760,11 +983,12 @@ final class LocalRouteRanker {
         (line.latency ?? Duration.zero) >= const Duration(milliseconds: 1500);
   }
 
-  /// A demanding start or recent interruption is a weaker reason to avoid a
-  /// line than a known promotion. Keep recurring captions below both.
+  /// Prepare a reserve for expensive starts, but only a real interruption
+  /// or an ad signal displaces an eligible domestic animation source.
   int autoplayPenalty(PlaybackLine line) {
     final risk = adRisk(line);
     if (risk != RouteAdRisk.unknown) return risk.index + 1;
+    if (_domesticAnimation(line)) return recentlyInterrupted(line) ? 1 : 0;
     return needsStartupReserve(line) ? 1 : 0;
   }
 
@@ -796,26 +1020,13 @@ final class LocalRouteRanker {
     _hostLatencyMs.clear();
     _adReportedKeys.clear();
     _captionedRequests.clear();
+    _captionAddresses = null;
     _interrupted.clear();
   }
 
-  RouteCleanlinessTier cleanlinessTierOf(PlaybackLine line) {
-    if (hasAdRisk(line)) return RouteCleanlinessTier.adHeavy;
-    if (line is MediaLibraryPlaybackLine) return RouteCleanlinessTier.clean;
-    final rawUrl = (line.url ?? '').trim().toLowerCase();
-    if (rawUrl.startsWith('file://')) return RouteCleanlinessTier.clean;
-    if (isResourceCollectionLine(line)) return RouteCleanlinessTier.cleanable;
-    final idTokens =
-        '${line.providerId} ${line.providerName} ${line.sourceName} $rawUrl'
-            .toLowerCase();
-    if (_cleanProviderTokens.any(idTokens.contains)) {
-      return RouteCleanlinessTier.clean;
-    }
-    if (line.providerId.trim().toLowerCase() == 'crawler.age') {
-      return RouteCleanlinessTier.clean;
-    }
-    return RouteCleanlinessTier.cleanable;
-  }
+  RouteCleanlinessTier cleanlinessTierOf(PlaybackLine line) => hasAdRisk(line)
+      ? RouteCleanlinessTier.adHeavy
+      : _traitsOf(line).cleanliness;
 
   /// Compare time to first nonempty payload on already verified routes.
   /// The timing sample never changes a route's verification status.

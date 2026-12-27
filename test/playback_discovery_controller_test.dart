@@ -1,10 +1,18 @@
 import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
 
+import 'package:anime/src/data/media_download_line_selector.dart';
 import 'package:anime/src/data/playback_source_repository.dart';
+import 'package:anime/src/data/zeluna_backend_playback_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/domain/client_media_resolver.dart';
+import 'package:anime/src/domain/reviewed_hls.dart';
 import 'package:anime/src/playback/local_route_ranker.dart';
 import 'package:anime/src/playback/playback_discovery_controller.dart';
+import 'package:anime/src/player/lines/playback_line_controller.dart';
+import 'package:anime/src/player/playback_line_display.dart'
+    show mergePlaybackLineSnapshot, mergePlaybackLineMediaMetadata;
 import 'package:anime/src/rules/rule_models.dart';
 import 'package:anime/src/rules/rule_playback_resolver.dart';
 import 'package:anime/src/rules/rule_plugin_repository.dart';
@@ -13,6 +21,830 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  group('reviewed HLS requests', () {
+    final subject = AnimeSubject.fromJson({
+      'id': 615453,
+      'source': 'tmdb:movie',
+      'title': 'Test feature',
+      'platform': 'Movie',
+    });
+    final episode = AnimeEpisode.fromJson({
+      'id': 1,
+      'subjectId': subject.id,
+      'number': 1,
+    });
+    final known = ReviewedHls.byContent(
+      'c66a90f1e1539a98a486d65164156fd7dae6cedf3d79dfaec47c25bfd15ed199',
+    )!;
+    const url = 'https://media.invalid/cut.m3u8';
+    PlaybackLine row(
+      String id, {
+      String? provider,
+      String path = url,
+      Map<String, String> headers = const {},
+      bool limited = false,
+      int? slot,
+    }) => _line(
+      id,
+      provider: provider ?? id,
+      episodeId: slot ?? episode.id,
+      url: path,
+      headers: headers,
+      publicHttpOnly: limited,
+      clientVerified: true,
+    );
+    final wrong = row('first').withEvidence(reviewedHls: known);
+    final alias = row('alias');
+    final good = row('other', path: 'https://media.invalid/other.m3u8');
+    final active = row('current', path: 'https://media.invalid/current.m3u8');
+    PlaybackLineController policy([String? key]) {
+      final c = PlaybackLineController(
+        catalogMovie: true,
+        catalogKey: key ?? subject.identityKey,
+      )..preferredProviderId = alias.providerId;
+      addTearDown(c.dispose);
+      return c;
+    }
+
+    PlaybackDiscoveryController discover(
+      List<PlaybackLine> Function(bool full) list, {
+      PlaybackLineVerifier? verify,
+    }) {
+      final c = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async =>
+              list(expandAll),
+        ),
+        activeVersion: () => 1,
+        verify: verify,
+      );
+      addTearDown(c.dispose);
+      _load(c, accountId: 'fixture', contextVersion: 1);
+      return c;
+    }
+
+    test('relabeling a request cannot restore automatic access', () {
+      final decisions = policy();
+      for (final rows in [
+        [wrong, alias, good],
+        [alias, good, wrong],
+      ]) {
+        expect(decisions.preferredPlayableLine(rows), same(good));
+        expect(
+          decisions.nextPlayableLine(currentLine: active, lines: rows),
+          same(good),
+        );
+        expect(
+          decisions.preparedRoutes(rows, episode.id, recentlyDecoded: alias),
+          [good],
+        );
+        expect(
+          automaticDownloadCandidates(
+            rows.reversed,
+            subject: subject,
+            episode: episode,
+            now: DateTime.utc(2026),
+          ),
+          [good],
+        );
+      }
+      expect(alias.reviewedHls, isNull);
+      expect(decisions.preferredPlayableLine([alias]), same(alias));
+      final other = policy('tmdb:movie:568160');
+      expect(other.preferredPlayableLine([wrong]), same(wrong));
+      for (final different in [
+        row('query', path: '$url?cut=2'),
+        row('headers', headers: const {'Accept': 'video/*'}),
+        row('scope', limited: true),
+        row('episode', slot: episode.id + 1),
+      ]) {
+        expect(
+          decisions.preferredPlayableLine([wrong, different]),
+          same(different),
+        );
+      }
+    });
+
+    test('only new content can clear a finding', () {
+      final decisions = policy();
+      final duplicate = row('duplicate', provider: wrong.providerId);
+      final merged = mergePlaybackLines([duplicate, wrong]);
+      expect(merged.single.id, duplicate.id);
+      expect(decisions.preferredPlayableLine(merged), isNull);
+      PlaybackLine refresh(PlaybackLine row) => mergePlaybackLineSnapshot(
+        currentLines: [wrong],
+        snapshotLines: [row],
+        authoritative: true,
+      ).single;
+      expect(refresh(row('first')).reviewedHls, same(known));
+      final expired = wrong.withEvidence(
+        reviewedHls: known.until(DateTime.utc(2000)),
+      );
+      expect(decisions.preferredPlayableLine([expired, wrong]), isNull);
+      final listed = mergePlaybackLines([wrong, alias]);
+      final alternate = row(
+        'first',
+      ).withEvidence(reviewedHls: ReviewedHls.other);
+      expect(decisions.preferredPlayableLine([wrong, alternate]), isNull);
+      expect(
+        mergePlaybackLineSnapshot(
+          currentLines: listed,
+          snapshotLines: [alternate],
+          authoritative: true,
+        ).single.reviewedHls,
+        same(ReviewedHls.other),
+      );
+      final selected = wrong.withEvidence(
+        outcome: ClientProbeOutcome.passed,
+        adaptive: true,
+        replaceRendition: true,
+      );
+      expect(refresh(selected).reviewedHls, isNull);
+      for (final complete in [true, false]) {
+        final changed = mergePlaybackLineSnapshot(
+          currentLines: listed,
+          snapshotLines: [selected],
+          authoritative: complete,
+        );
+        expect(decisions.preferredPlayableLine(changed)?.id, selected.id);
+      }
+      final unconfirmed = _line(
+        'raw',
+        url: url,
+        episodeId: episode.id,
+        serverVerified: true,
+      ).withEvidence(adaptive: true);
+      expect(decisions.preferredPlayableLine([wrong, unconfirmed]), isNull);
+      final foreign = row('foreign', slot: 3).withEvidence(reviewedHls: known);
+      expect(
+        mergePlaybackLineMediaMetadata(
+          current: alias,
+          metadata: foreign,
+        ).reviewedHls,
+        isNull,
+      );
+      expect(
+        mergePlaybackLineMediaMetadata(
+          current: wrong,
+          metadata: foreign.withEvidence(isLive: true),
+        ).reviewedHls,
+        same(known),
+      );
+    });
+
+    test('duplicates cannot claim warmup and backup slots', () async {
+      final controller = discover((_) => [wrong, alias, good]);
+      final backup = await controller.prepareSingleBackupForEpisode(
+        subject,
+        episode,
+        currentLine: active,
+      );
+      final decisions = policy();
+      expect(
+        decisions.nextPlayableLine(currentLine: active, lines: backup),
+        same(good),
+      );
+      await controller.prefetchPlaybackForEpisode(subject, episode);
+      expect(controller.prefetchedLineForEpisode(subject, episode), same(good));
+      expect(
+        controller.prefetchedWarmupBundleForEpisode(subject, episode)?.allLines,
+        [good],
+      );
+    });
+    test('a wrong stream cannot win a probe race', () async {
+      for (final backup in [false, true]) {
+        final tried = <String>[];
+        final candidates = [
+          for (final row in [wrong, good])
+            _line(
+              row.id,
+              url: row.url,
+              episodeId: episode.id,
+              available: false,
+              requiresClientProbe: true,
+            ),
+        ];
+        final controller = discover(
+          (_) => candidates,
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) async {
+                tried.add(line.id);
+                if (line.id == good.id) {
+                  await Future<void>.delayed(Duration.zero);
+                }
+                return line.withEvidence(
+                  outcome: ClientProbeOutcome.passed,
+                  reviewedHls: line.id == wrong.id ? known : null,
+                );
+              },
+        );
+        final rows = backup
+            ? await controller.prepareSingleBackupForEpisode(
+                subject,
+                episode,
+                currentLine: active,
+              )
+            : await controller.linesForEpisode(subject, episode);
+        final decisions = policy();
+        expect(
+          decisions.nextPlayableLine(currentLine: active, lines: rows)?.id,
+          good.id,
+        );
+        expect(tried, [wrong.id, good.id]);
+      }
+    });
+    test('quick and full refresh work in either order', () async {
+      for (final firstFull in [true, false]) {
+        final controller = discover((full) => [full ? wrong : alias, good]);
+        if (!firstFull) {
+          await controller.prefetchPlaybackForEpisode(subject, episode);
+        }
+        await controller.linesForEpisodeMode(
+          subject,
+          episode,
+          expandAll: true,
+          forceRefresh: true,
+        );
+        if (firstFull) {
+          await controller.prefetchPlaybackForEpisode(subject, episode);
+        }
+        expect(
+          controller
+              .prefetchedWarmupBundleForEpisode(subject, episode)
+              ?.allLines,
+          [good],
+        );
+        expect(
+          controller.prefetchedLineForEpisode(subject, episode),
+          same(good),
+        );
+      }
+    });
+    test('live and VOD checks cannot authorize one another', () {
+      final live = row('first').withEvidence(isLive: true);
+      PlaybackLine merge(PlaybackLine before, PlaybackLine after) =>
+          mergePlaybackLineSnapshot(
+            currentLines: [before],
+            snapshotLines: [after],
+            authoritative: true,
+          ).single;
+      final pending = _line(
+        'first',
+        provider: 'first',
+        episodeId: episode.id,
+        url: url,
+        available: false,
+        requiresClientProbe: true,
+      );
+      final server = _line(
+        'first',
+        provider: 'first',
+        episodeId: episode.id,
+        url: url,
+        serverVerified: true,
+      ).withEvidence(reviewedHls: ReviewedHls.other);
+      for (final next in [
+        merge(live, pending.withEvidence(reviewedHls: ReviewedHls.other)),
+        merge(live, server),
+        merge(wrong, pending.withEvidence(isLive: true)),
+      ]) {
+        expect(next.clientVerified, isFalse);
+        expect(next.requiresClientProbe, isTrue);
+        expect(
+          automaticDownloadCandidates(
+            [next],
+            subject: subject,
+            episode: episode,
+            now: DateTime.utc(2026),
+          ),
+          isEmpty,
+        );
+      }
+      final measured = server.withEvidence(
+        outcome: ClientProbeOutcome.passed,
+        vodSeconds: 6500,
+      );
+      expect(merge(live, measured), same(measured));
+      expect(
+        mergePlaybackLineMediaMetadata(current: live, metadata: measured),
+        same(live),
+      );
+    });
+
+    test('only an actual device choice separates an adaptive child', () {
+      final decisions = policy();
+      final hint = _line(
+        'hint',
+        url: url,
+        episodeId: episode.id,
+        serverVerified: true,
+      ).withEvidence(adaptive: true);
+      PlaybackLine choose() => hint.withEvidence(
+        outcome: ClientProbeOutcome.passed,
+        replaceRendition: true,
+        adaptive: true,
+      );
+      final chosen = choose();
+      final receipt = chosen.probeReceipt;
+      final displayed = chosen.withEvidence(videoHeight: 720);
+      expect(displayed.probeReceipt, same(receipt));
+      expect(
+        decisions.preferredPlayableLine([wrong, displayed]),
+        same(displayed),
+      );
+      expect(choose().probeReceipt, isNot(same(receipt)));
+      for (final row in [
+        hint.withEvidence(outcome: ClientProbeOutcome.passed),
+        chosen.withEvidence(outcome: ClientProbeOutcome.passed),
+        chosen.withEvidence(replaceRendition: true),
+        chosen.withEvidence(cacheState: 'stale'),
+        chosen.withEvidence(format: 'MP4'),
+        chosen.withEvidence(expiresAt: DateTime.utc(2100)),
+      ]) {
+        expect(row.probeReceipt, isNot(same(receipt)));
+        expect(decisions.preferredPlayableLine([wrong, row]), isNull);
+      }
+    });
+
+    test('recent replay checks only current, scoped evidence', () async {
+      var calls = 0;
+      final controller = discover((_) {
+        calls++;
+        return [wrong];
+      });
+      await controller.linesForEpisode(subject, episode);
+      expect(controller.allowsRecentRoute(subject, episode, alias), isFalse);
+      expect(controller.allowsRecentRoute(subject, episode, good), isTrue);
+      expect(
+        controller.allowsRecentRoute(
+          subject,
+          episode,
+          row('signed', headers: const {'Accept': 'video/*'}),
+        ),
+        isTrue,
+      );
+      expect(
+        controller.allowsRecentRoute(subject, episode, row('other', slot: 2)),
+        isTrue,
+      );
+      expect(controller.allowsRecentRoute(_subject, episode, alias), isTrue);
+      _load(controller, accountId: 'changed', contextVersion: 1);
+      expect(controller.allowsRecentRoute(subject, episode, alias), isTrue);
+      expect(calls, 1);
+    });
+  });
+
+  test('two verified feature cuts cannot crowd out the next episode', () async {
+    final checked = <String>[];
+    final pending = Completer<List<PlaybackLine>>();
+    PlaybackLine cut(String id, double seconds) => _line(
+      id,
+      provider: id,
+      serverVerified: true,
+      animeMirror: true,
+      url: 'https://a.byteimg.com/$id.m3u8',
+    ).withEvidence(catalogRuntime: '00:20:26', vodSeconds: seconds);
+    final rows = [
+      cut('long-a', 6739),
+      cut('long-b', 6739),
+      cut('episode', 1227),
+    ];
+    final controller = _controller(
+      activeVersion: () => 1,
+      backend: _FakePlaybackRepository(
+        load: (_, _, {required expandAll, cancellationToken}) async => rows,
+      ),
+      rule: _FakePlaybackRepository(
+        load: (_, _, {required expandAll, cancellationToken}) => pending.future,
+      ),
+      verify:
+          (
+            line, {
+            enrichMetadata = true,
+            forceRefresh = false,
+            cancellationToken,
+          }) async {
+            checked.add(line.id);
+            return line.withEvidence(outcome: ClientProbeOutcome.passed);
+          },
+    );
+    addTearDown(controller.dispose);
+    addTearDown(() => pending.complete([]));
+    _load(
+      controller,
+      accountId: 'a',
+      contextVersion: 1,
+      ruleState: const RulePluginState(enabledIds: {'slow'}),
+    );
+    await controller
+        .prefetchPlaybackForEpisode(
+          _subject,
+          _episode,
+          preferredProviderId: 'long-a',
+        )
+        .timeout(const Duration(seconds: 2));
+    final warmup = controller.prefetchedWarmupBundleForEpisode(
+      _subject,
+      _episode,
+    );
+    expect(checked, ['episode']);
+    expect(warmup?.allLines.map((line) => line.id), ['episode']);
+    expect(
+      controller
+          .prefetchedLineForEpisode(
+            _subject,
+            _episode,
+            preferredProviderId: 'long-a',
+          )
+          ?.id,
+      'episode',
+    );
+    expect(rows.every((line) => line.available), isTrue);
+  });
+
+  group('a provisional cold-start route belongs to one confirmed snapshot', () {
+    const candidate = <String, Object>{
+      'provider_id': 'crawler.anich',
+      'source': 'anich',
+      'line_id': 'shared',
+      'tag': '源C-3',
+      'url': 'https://a.byteimg.com/early.mp4',
+      'format': 'mp4',
+      'status': 'client_probe_required',
+      'early_probe': true,
+      'quick': true,
+      'available': false,
+      'discovery_pending': true,
+    };
+    test(
+      'another reader filling the cache cannot confirm a pending route',
+      () async {
+        late final PlaybackDiscoveryController controller;
+        final cursors = <String?>[];
+        final backend = ZelunaBackendPlaybackRepository(
+          baseUrl: 'https://backend.example',
+          client: MockClient((request) async {
+            if (!request.url.path.contains('/playback/')) {
+              return http.Response('[]', 200);
+            }
+            final query = request.url.queryParameters;
+            if (query['early_probe'] == null) {
+              return http.Response(
+                jsonEncode([
+                  {
+                    'url': 'https://cdn.example/final.mp4',
+                    'source': 'other',
+                    'available': true,
+                    'status': 'server_verified',
+                    'format': 'mp4',
+                  },
+                ]),
+                200,
+              );
+            }
+            cursors.add(query['progress_since']);
+            if (cursors.length == 1) {
+              // A non-opted-in reader gets a terminal result before our first
+              // provisional snapshot arrives. It has no authority to revoke it.
+              final sibling = await controller.linesForEpisodeMode(
+                _subject,
+                _episode,
+                expandAll: true,
+              );
+              expect(sibling.single.url, endsWith('final.mp4'));
+            }
+            return http.Response.bytes(
+              utf8.encode(jsonEncode(cursors.length == 1 ? [candidate] : [])),
+              200,
+              headers: {
+                if (cursors.length == 1) 'x-zeluna-discovery': 'pending',
+                'x-zeluna-progress': '${cursors.length}',
+                'x-zeluna-early-probe': 'snapshot',
+              },
+            );
+          }),
+        );
+        addTearDown(backend.dispose);
+        controller = _controller(
+          backend: backend,
+          activeVersion: () => 1,
+          backendFullRefreshAttempts: 2,
+        );
+        addTearDown(controller.dispose);
+        _load(controller, accountId: 'account-a', contextVersion: 1);
+        final token = RulePlaybackCancellationToken();
+        await controller.linesForEpisodeMode(
+          _subject,
+          _episode,
+          cancellationToken: token,
+        );
+        final updates = await controller
+            .lineUpdatesForEpisode(_subject, _episode, cancellationToken: token)
+            .toList();
+        expect(cursors, ['0', '1']);
+        expect(
+          updates.expand((u) => u.withdrawn).single.url,
+          endsWith('early.mp4'),
+        );
+        expect(updates.last.lines, isEmpty);
+        expect(updates.last.timedOut, isFalse);
+      },
+    );
+
+    for (final change in [
+      'empty',
+      'late',
+      'server',
+      'device',
+      'replacement',
+      'unavailable',
+      'header',
+      'badbody',
+      'expired',
+    ]) {
+      test('device check and removal on $change', () async {
+        final second = Completer<void>();
+        final hold = Completer<void>();
+        var cancelled = false;
+        final polls = <String?>[];
+        final optIn = <String?>[];
+        final checks = <PlaybackLine>[];
+        final updates = <PlaybackLineLookupUpdate>[];
+        final backend = ZelunaBackendPlaybackRepository(
+          baseUrl: 'https://backend.example',
+          client: MockClient((request) async {
+            final q = request.url.queryParameters;
+            optIn.add(q['early_probe']);
+            if (!request.url.path.contains('/playback/')) {
+              return http.Response('[]', 200);
+            }
+            polls.add(q['progress_since']);
+            final first = polls.length == 1;
+            if (!first) await second.future;
+            final finalRow = Map.of(candidate)
+              ..remove('early_probe')
+              ..remove('quick')
+              ..remove('discovery_pending');
+            final promoted = {
+              ...finalRow,
+              'status': 'server_verified',
+              'available': true,
+            };
+            final rows = switch (change) {
+              'empty' || 'late' || 'header' => [],
+              'device' => [finalRow],
+              'server' => [promoted],
+              'replacement' => [
+                {...promoted, 'url': 'https://a.byteimg.com/final.mp4'},
+              ],
+              'expired' => [
+                {...promoted, 'expires_at': 1},
+              ],
+              _ => [
+                {...finalRow, 'status': 'unavailable'},
+              ],
+            };
+            return http.Response.bytes(
+              utf8.encode(
+                !first && change == 'badbody'
+                    ? '{}'
+                    : jsonEncode(first ? [candidate] : rows),
+              ),
+              200,
+              headers: {
+                if (first) 'x-zeluna-discovery': 'pending',
+                if (first || change != 'header')
+                  'x-zeluna-early-probe': 'snapshot',
+                'x-zeluna-progress': '${polls.length}',
+              },
+            );
+          }),
+        );
+        final controller = _controller(
+          backend: backend,
+          activeVersion: () => 1,
+          backendFullRefreshAttempts: 2,
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) async {
+                checks.add(line);
+                if (change == 'late') {
+                  cancellationToken?.register(() => cancelled = true);
+                  await hold.future;
+                }
+                return line.withEvidence(outcome: ClientProbeOutcome.passed);
+              },
+        );
+        addTearDown(backend.dispose);
+        addTearDown(controller.dispose);
+        _load(controller, accountId: 'account-a', contextVersion: 1);
+        final token = RulePlaybackCancellationToken();
+        await controller.linesForEpisodeMode(
+          _subject,
+          _episode,
+          cancellationToken: token,
+        );
+        final stream = controller.lineUpdatesForEpisode(
+          _subject,
+          _episode,
+          cancellationToken: token,
+        );
+        final done = stream.listen(updates.add).asFuture<void>();
+        await _waitUntil(
+          () =>
+              polls.length == 2 &&
+              checks.isNotEmpty &&
+              updates.isNotEmpty &&
+              (change == 'late' ||
+                  updates.last.lines.any((l) => l.clientVerified)),
+        );
+        final early = updates.last.lines;
+        second.complete();
+        await Future<void>.delayed(Duration.zero);
+        final released = cancelled;
+        hold.complete();
+        await done;
+        if (change == 'late') {
+          expect(
+            released,
+            isTrue,
+            reason: 'Retire a pending transfer before it completes',
+          );
+        }
+        expect(polls, ['0', '1']);
+        expect(early.single.available, change != 'late');
+        expect(checks.first.publicHttpOnly, isTrue);
+        expect(checks.first.serverVerified, isFalse);
+        expect(checks.first.available, isFalse);
+        expect(checks.first.animeMirror, isTrue);
+        expect(checks.first.providerName, '源C-3');
+        final end = updates.last.lines;
+        final withdrawn = updates.expand((u) => u.withdrawn);
+        if ([
+          'empty',
+          'late',
+          'replacement',
+          'unavailable',
+          'expired',
+        ].contains(change)) {
+          expect(withdrawn.single.url, endsWith('early.mp4'));
+        } else {
+          expect(withdrawn, isEmpty);
+        }
+        if (['empty', 'late', 'expired'].contains(change)) {
+          expect(end, isEmpty);
+        } else if (change == 'unavailable') {
+          expect(
+            end.where((l) => l.available || l.requiresClientProbe),
+            isEmpty,
+          );
+        } else if (change == 'replacement') {
+          expect(end.single.url, endsWith('final.mp4'));
+        } else {
+          expect(
+            end.single.clientVerified,
+            isTrue,
+            reason: 'do not discard local evidence',
+          );
+          expect(checks, hasLength(1));
+        }
+        expect(optIn, [null, '1', '1']);
+      });
+    }
+  });
+  test(
+    'progress cursors follow pending empty pages and restart with the account scope',
+    () async {
+      final cursors = <String?>[];
+      var version = 1;
+      final backend = ZelunaBackendPlaybackRepository(
+        baseUrl: 'https://backend.example',
+        client: MockClient((request) async {
+          if (!request.url.path.contains('/playback/')) {
+            expect(
+              request.url.queryParameters,
+              isNot(contains('progress_since')),
+            );
+            return http.Response('[]', 200);
+          }
+          cursors.add(request.url.queryParameters['progress_since']);
+          final step = (cursors.length - 1) % 3;
+          return http.Response(
+            jsonEncode([
+              if (step > 0)
+                {
+                  'url': 'https://cdn.example/episode.mp4',
+                  'source': 'one',
+                  'available': true,
+                  'status': 'server_verified',
+                  'format': 'mp4',
+                },
+            ]),
+            200,
+            headers: {
+              if (step != 2) 'x-zeluna-discovery': 'pending',
+              'x-zeluna-progress': ['4', '9', '11'][step],
+            },
+          );
+        }),
+      );
+      addTearDown(backend.dispose);
+      final controller = _controller(
+        backend: backend,
+        activeVersion: () => version,
+      );
+      addTearDown(controller.dispose);
+      for (version = 1; version <= 2; version++) {
+        _load(
+          controller,
+          accountId: 'account-$version',
+          contextVersion: version,
+        );
+        final updates = await controller
+            .lineUpdatesForEpisode(_subject, _episode)
+            .toList();
+        expect(updates.last.timedOut, isFalse);
+        expect(updates.last.lines.single.available, isTrue);
+      }
+      expect(cursors, ['0', '4', '9', '0', '4', '9']);
+    },
+  );
+  group('episode lookup identity', () {
+    final second = AnimeEpisode.fromJson({
+      ...(_episode.toJson()..remove('stableKey')),
+      'seasonNumber': 2,
+      'seasonEpisodeNumber': 1,
+    });
+    late PlaybackDiscoveryController controller;
+    late List<AnimeEpisode> calls;
+    setUp(() {
+      calls = [];
+      controller = _controller(
+        activeVersion: () => 1,
+        backend: _FakePlaybackRepository(
+          load: (_, episode, {required expandAll, cancellationToken}) async {
+            calls.add(episode);
+            return [
+              _line('candidate-${calls.length}', provider: 'aggregate.maccms'),
+            ];
+          },
+        ),
+      );
+      _load(controller, accountId: 'account-a', contextVersion: 1);
+    });
+    tearDown(() => controller.dispose());
+
+    void history(AnimeEpisode episode) => controller.updateHistory([
+      LibraryEntry(
+        subject: _subject,
+        episode: episode,
+        updatedAt: DateTime.utc(2026),
+      ),
+    ], contextVersion: 1);
+
+    test(
+      'same ID with new season metadata invalidates a cached route',
+      () async {
+        await controller.linesForEpisodeMode(_subject, _episode);
+        await controller.linesForEpisodeMode(_subject, second);
+        await controller.linesForEpisodeMode(_subject, second);
+        expect(calls, [_episode, second]);
+      },
+    );
+    test(
+      'prefetch uses the richer episode object from the current catalog',
+      () async {
+        history(_episode);
+        controller.prefetchPlayback(_subject, [second]);
+        await _waitUntil(() => calls.isNotEmpty);
+        expect(calls.single, same(second));
+      },
+    );
+    test(
+      'a gap in the catalog never redirects a history prefetch to episode one',
+      () async {
+        history(
+          AnimeEpisode.fromJson({
+            ...(_episode.toJson()..remove('stableKey')),
+            'id': 9,
+            'number': 9,
+          }),
+        );
+        controller.prefetchPlayback(_subject, [_episode]);
+        await Future<void>.delayed(Duration.zero);
+        expect(calls, isEmpty);
+      },
+    );
+  });
   for (final host in ['play.modujx16.test', 'cdn.ryplay9.test']) {
     test('quick video lookup checks rules before accepting $host', () async {
       final movie = AnimeSubject.fromJson({
@@ -168,6 +1000,147 @@ void main() {
       expect(lines.map((line) => line.id), containsAll(['one', 'two']));
     },
   );
+
+  for (final animated in [true, false]) {
+    for (final path in ['parallel', 'cached', 'warmup']) {
+      test(
+        'correcting film animation isolates $path routes (was $animated)',
+        () async {
+          final before = _subject.copyWith(
+            source: 'tmdb:movie:7',
+            animation: animated,
+          );
+          final after = before.copyWith(animation: !animated);
+          expect(after.identityKey, before.identityKey);
+          final first = Completer<void>();
+          var calls = 0;
+          final controller = _controller(
+            activeVersion: () => 1,
+            backend: _FakePlaybackRepository(
+              load:
+                  (subject, _, {required expandAll, cancellationToken}) async {
+                    if (++calls == 1 && path == 'parallel') await first.future;
+                    final primary = subject.animation!;
+                    return [
+                      _line(
+                        primary ? 'primary' : 'ordinary',
+                        clientVerified: true,
+                        animeMirror: primary,
+                        provider: primary ? '源C' : 'standard',
+                        url: primary
+                            ? 'https://a.byteimg.com/7.mp4'
+                            : 'https://example.org/7.mp4',
+                        format: 'mp4',
+                      ),
+                    ];
+                  },
+            ),
+          );
+          addTearDown(controller.dispose);
+          _load(controller, accountId: 'A', contextVersion: 1);
+          Future<List<PlaybackLine>> lookup(AnimeSubject s) =>
+              controller.linesForEpisode(s, _episode);
+          if (path == 'parallel') {
+            final a = lookup(before);
+            final b = lookup(after);
+            first.complete();
+            expect((await a).single.animeMirror, animated);
+            expect((await b).single.animeMirror, !animated);
+          } else {
+            if (path == 'warmup') {
+              await controller.prefetchPlaybackForEpisode(before, _episode);
+              expect(
+                controller.prefetchedWarmupBundleForEpisode(after, _episode),
+                isNull,
+              );
+            } else {
+              await lookup(before);
+            }
+            expect(
+              controller
+                  .prefetchedLineForEpisode(before, _episode)
+                  ?.animeMirror,
+              animated,
+            );
+            expect(
+              controller.prefetchedLineForEpisode(after, _episode),
+              isNull,
+            );
+            expect((await lookup(after)).single.animeMirror, !animated);
+          }
+          await lookup(after.copyWith(summary: 'Unrelated metadata'));
+          expect(calls, 2);
+        },
+      );
+    }
+  }
+
+  for (final movie in [false, true]) {
+    for (final path in ['cached', 'autonext', 'reopen', 'interrupted']) {
+      test(
+        'a saved fallback cannot bypass a ready animation source ($path, film=$movie)',
+        () async {
+          final subject = movie
+              ? _subject.copyWith(
+                  source: 'tmdb:movie:615453',
+                  categories: const [AnimeCategory(name: '动画')],
+                )
+              : _subject;
+          final saved = _line(
+            'ordinary',
+            provider: 'zeluna:saved',
+            clientVerified: true,
+          );
+          final primary = _line(
+            'domestic',
+            provider: '源D',
+            animeMirror: true,
+            format: 'mp4',
+            clientVerified: true,
+            url: 'https://a.byteimg.com/m.mp4',
+          );
+          final controller = _controller(
+            backend: _FakePlaybackRepository(
+              load: (_, _, {required expandAll, cancellationToken}) async => [
+                saved,
+                primary,
+              ],
+            ),
+            activeVersion: () => 1,
+          );
+          addTearDown(controller.dispose);
+          final ranker = LocalRouteRanker.instance;
+          addTearDown(ranker.resetForTesting);
+          _load(controller, accountId: 'account-a', contextVersion: 1);
+          if (path == 'cached') {
+            await controller.linesForEpisode(subject, _episode);
+          } else {
+            await controller.prefetchPlaybackForEpisode(
+              subject,
+              _episode,
+              preferredProviderId: saved.providerId,
+            );
+          }
+          if (path == 'autonext') {
+            final bundle = controller.prefetchedWarmupBundleForEpisode(
+              subject,
+              _episode,
+            );
+            expect(bundle?.primary.id, primary.id);
+            expect(bundle?.fallback?.id, saved.id);
+            return;
+          }
+          if (path == 'interrupted') ranker.recordInterruption(primary);
+          final row = controller.prefetchedLineForEpisode(
+            subject,
+            _episode,
+            preferredProviderId: saved.providerId,
+          );
+          expect(row?.id, path == 'interrupted' ? saved.id : primary.id);
+        },
+      );
+    }
+  }
 
   test(
     'feedback overrides provider memory during discovery and after warmup',
@@ -629,6 +1602,528 @@ void main() {
     expect(polls, 1);
   });
 
+  for (final mode in [
+    'empty',
+    'manual only',
+    'separate action',
+    'already open',
+    'ordinary',
+    'duplicate',
+    'single',
+    'cancelled',
+    'live action',
+  ]) {
+    test(
+      'expanded cold mirrors race exactly once for the waiting viewer ($mode)',
+      () async {
+        final subject = mode == 'live action'
+            ? _subject.copyWith(source: 'tmdb:tv:777')
+            : _subject;
+        final token = RulePlaybackCancellationToken();
+        PlaybackLine route(String id, {String? object}) => _line(
+          id,
+          provider: id,
+          serverVerified: true,
+          animeMirror: mode != 'ordinary',
+          format: 'mp4',
+          latency: const Duration(milliseconds: 3440),
+          url: 'https://same.byteimg.com/${object ?? id}.mp4',
+        );
+        final pending = Completer<PlaybackLine>();
+        final slow = route('silent');
+        final fast = route('ready');
+        final probes = <String>[];
+        var released = false;
+        final controller = _controller(
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async =>
+                expandAll
+                ? [
+                    slow,
+                    if (mode == 'duplicate') route('alias', object: 'silent'),
+                    if (mode != 'single') fast,
+                  ]
+                : [
+                    if (mode == 'already open') route('playing'),
+                    if (mode == 'manual only')
+                      _line(
+                        'ad',
+                        url: 'https://v.bfvvs.example/v.m3u8',
+                        serverVerified: true,
+                        latency: const Duration(milliseconds: 80),
+                      ),
+                  ],
+          ),
+          activeVersion: () => 1,
+          createStartupProbeClient: () =>
+              MockClient((_) async => throw StateError('not a transport race')),
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) async {
+                probes.add(line.id);
+                if (line.id == 'ready' && mode != 'cancelled') {
+                  return _verified(line);
+                }
+                cancellationToken!.register(() => released = true);
+                return pending.future;
+              },
+        );
+        addTearDown(controller.dispose);
+        addTearDown(() => pending.complete(slow));
+        _load(controller, accountId: 'account-a', contextVersion: 1);
+        await controller.linesForEpisode(
+          subject,
+          _episode,
+          cancellationToken: token,
+        );
+        final stream = controller.lineUpdatesForEpisode(
+          subject,
+          _episode,
+          cancellationToken: mode == 'separate action'
+              ? RulePlaybackCancellationToken()
+              : token,
+        );
+        final result = stream.toList();
+        if (mode == 'cancelled') {
+          await pumpEventQueue();
+          token.cancel();
+        }
+        final updates = await result.timeout(const Duration(seconds: 3));
+        final race = const {
+          'empty',
+          'manual only',
+          'duplicate',
+          'cancelled',
+        }.contains(mode);
+        expect(probes, race ? unorderedEquals(['silent', 'ready']) : isEmpty);
+        expect(released, race);
+        if (mode == 'cancelled') {
+          expect(
+            updates.expand((u) => u.lines).where((l) => l.animeMirror),
+            isEmpty,
+          );
+        } else if (race) {
+          final first = updates.firstWhere(
+            (u) => u.lines.any((l) => l.animeMirror),
+          );
+          expect(first.lines.first.id, fast.id);
+          expect(first.lines.first.clientVerified, isTrue);
+          expect(first.lines.any((l) => l.id == slow.id), isTrue);
+          expect(updates.last.lines.first.clientVerified, isTrue);
+        }
+      },
+    );
+  }
+
+  test(
+    'verified anime CDN payload wins over an unreachable server favourite',
+    () async {
+      PlaybackLine mirror(String id, {required int ms, bool checked = false}) =>
+          _line(
+            id,
+            provider: id,
+            serverVerified: true,
+            animeMirror: true,
+            format: 'mp4',
+            clientVerified: checked,
+            latency: Duration(milliseconds: ms),
+            url: 'https://same.byteimg.com/$id.mp4',
+          );
+      final slow = mirror('originA', ms: 1);
+      final fast = mirror('originC', ms: 450);
+      final verified = mirror('originC', ms: 60, checked: true);
+      final blocked = Completer<PlaybackLine>();
+      final probes = <String>[];
+      bool released = false;
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            slow,
+            fast,
+            _line('unrelated', serverVerified: true),
+          ],
+        ),
+        activeVersion: () => 1,
+        createStartupProbeClient: () => MockClient(
+          (_) async => http.Response(
+            'not media',
+            200,
+            headers: {'content-type': 'text/html'},
+          ),
+        ),
+        verify:
+            (
+              line, {
+              enrichMetadata = true,
+              forceRefresh = false,
+              cancellationToken,
+            }) async {
+              probes.add(line.id);
+              if (identical(line, slow)) {
+                cancellationToken!.register(() => released = true);
+                return blocked.future;
+              }
+              return verified;
+            },
+      );
+      addTearDown(controller.dispose);
+      addTearDown(() => blocked.complete(slow));
+      _load(controller, accountId: 'account-a', contextVersion: 1);
+      final result = await controller.linesForEpisode(_subject, _episode);
+      expect(probes, unorderedEquals([slow.id, fast.id]));
+      expect(result.first, same(verified));
+      expect(released, isTrue);
+      expect(
+        result.map((l) => l.id),
+        unorderedEquals([slow.id, fast.id, 'unrelated']),
+      );
+    },
+  );
+
+  for (final mode in [
+    'ready',
+    'late-server',
+    'hung',
+    'cancel',
+    'failed',
+    'film',
+    'peer',
+  ]) {
+    testWidgets(
+      'a ready ordinary server line does not race past a domestic device check ($mode)',
+      (tester) async {
+        final token = RulePlaybackCancellationToken();
+        final waiting = Completer<PlaybackLine>();
+        final backend = Completer<List<PlaybackLine>>();
+        final current = _line(
+          'fresh',
+          serverVerified: true,
+          animeMirror: mode == 'peer',
+          url: mode == 'peer' ? 'https://b.byteimg.com/live.mp4' : null,
+          latency: const Duration(milliseconds: 2950),
+        );
+        final domestic = _line(
+          'local',
+          provider: '源C',
+          serverVerified: true,
+          animeMirror: true,
+          url: 'https://a.byteimg.com/delivery',
+          format: 'mp4',
+          cacheState: 'stale',
+        );
+        final entries = [
+          current,
+          domestic,
+          _line('fresh2', serverVerified: true),
+        ];
+        final probes = <String>[];
+        var cancelled = false;
+        final controller = _controller(
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async =>
+                mode == 'late-server' ? backend.future : entries,
+          ),
+          activeVersion: () => 1,
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) async {
+                probes.add(line.id);
+                cancellationToken?.register(() => cancelled = true);
+                return waiting.future;
+              },
+        );
+        final valid = _verified(domestic);
+        addTearDown(() {
+          token.cancel();
+          if (!waiting.isCompleted) waiting.complete(valid);
+          controller.dispose();
+        });
+        _load(controller, accountId: 'account-a', contextVersion: 1);
+        List<PlaybackLine>? chosen;
+        final movie = _subject.copyWith(
+          source: 'tmdb:movie:615453',
+          categories: const [AnimeCategory(name: '动画')],
+        );
+        final result = controller
+            .linesForEpisodeMode(
+              mode == 'film' ? movie : _subject,
+              _episode,
+              cancellationToken: token,
+            )
+            .then((v) => chosen = v);
+        await tester.pump();
+        if (mode == 'late-server') {
+          await tester.pump(const Duration(milliseconds: 925));
+          backend.complete(entries);
+          await tester.pump();
+        }
+        if (mode == 'peer') {
+          expect(chosen, isNotEmpty);
+          return;
+        }
+        expect(probes, ['local']);
+        expect(chosen, isNull);
+        await tester.pump(const Duration(milliseconds: 120));
+        if (mode == 'film') {
+          await tester.pump(const Duration(milliseconds: 850));
+          expect(chosen, isNull);
+        }
+        if (mode == 'cancel') {
+          token.cancel();
+        } else if (mode == 'hung') {
+          await tester.pump(const Duration(milliseconds: 2279));
+          expect(chosen, isNull);
+          await tester.pump(const Duration(milliseconds: 1));
+        } else {
+          waiting.complete(
+            mode == 'failed' ? _line('local', available: false) : valid,
+          );
+        }
+        await tester.pump();
+        expect(chosen, isNotNull);
+        if (mode == 'cancel') {
+          expect(chosen, isEmpty);
+        } else if (mode == 'hung' || mode == 'failed') {
+          expect(chosen!.map((v) => v.id), contains(current.id));
+        } else {
+          expect(chosen!.where((v) => v.clientVerified).map((v) => v.id), [
+            domestic.id,
+          ]);
+        }
+        if (mode == 'hung' || mode == 'cancel') expect(cancelled, isTrue);
+        await result;
+      },
+    );
+  }
+
+  for (final outcome in ['healthy', 'interrupted', 'alone', 'stalled']) {
+    testWidgets(
+      'a recently interrupted primary leaves room for a rule ($outcome)',
+      (tester) async {
+        final primary = _line(
+          'domestic',
+          provider: '源B-5',
+          animeMirror: true,
+          clientVerified: true,
+          format: 'mp4',
+          url: 'https://a.byteimg.com/m.mp4',
+        );
+        final backup = _line(
+          'alternative',
+          provider: _rule.id,
+          clientVerified: true,
+        );
+        final ranker = LocalRouteRanker.instance;
+        addTearDown(ranker.resetForTesting);
+        if (outcome != 'healthy') ranker.recordInterruption(primary);
+        final hung = Completer<List<PlaybackLine>>();
+        var rules = 0;
+        final controller = _controller(
+          activeVersion: () => 1,
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async => [
+              primary,
+            ],
+          ),
+          rule: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async {
+              rules++;
+              if (outcome == 'stalled') return hung.future;
+              return outcome == 'alone' ? [] : [backup];
+            },
+          ),
+        );
+        _load(
+          controller,
+          accountId: 'A',
+          contextVersion: 1,
+          ruleState: _ruleState,
+        );
+        List<PlaybackLine>? selected;
+        final work = controller
+            .linesForEpisode(_subject, _episode)
+            .then((lines) => selected = lines);
+        try {
+          await tester.pump();
+          if (outcome == 'stalled') {
+            expect(selected, isNull);
+            await tester.pump(LocalRouteRanker.alternativeWait);
+          }
+          expect(rules, outcome == 'healthy' ? 0 : 1);
+          expect(
+            selected?.first.id,
+            outcome == 'interrupted' ? backup.id : primary.id,
+          );
+        } finally {
+          hung.complete([]);
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 25));
+          await work;
+          controller.dispose();
+        }
+      },
+    );
+  }
+
+  for (final outcome in ['ready', 'hung', 'cancel', 'invalid', 'remembered']) {
+    testWidgets('stale domestic probe keeps an independent exit ($outcome)', (
+      tester,
+    ) async {
+      final hold = Completer<PlaybackLine>();
+      final probes = <String>[];
+      final cancelled = <String>{};
+      final token = RulePlaybackCancellationToken();
+      final ordinary = _line(
+        'normal',
+        provider: 'usual',
+        serverVerified: true,
+        cacheState: 'stale',
+      );
+      final group = [
+        for (final code in ['A', 'B', 'C', 'D'])
+          _line(
+            code,
+            provider: '源$code',
+            animeMirror: true,
+            format: 'mp4',
+            url: 'https://$code.byteimg.com/$code.mp4',
+            serverVerified: true,
+            cacheState: 'stale',
+          ),
+      ];
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            if (outcome != 'hung') ordinary,
+            for (var i = 0; i < 4; i++)
+              if (outcome == 'ready')
+                _line('other$i', serverVerified: true, cacheState: 'stale'),
+            ...group,
+            if (outcome == 'hung') ordinary,
+          ],
+        ),
+        activeVersion: () => 1,
+        verify:
+            (
+              line, {
+              enrichMetadata = true,
+              forceRefresh = false,
+              cancellationToken,
+            }) async {
+              probes.add(line.id);
+              cancellationToken?.register(() => cancelled.add(line.id));
+              if (line == ordinary) return _verified(line);
+              if (outcome == 'invalid') return _line(line.id, available: false);
+              await hold.future;
+              return _verified(line);
+            },
+      );
+      addTearDown(() {
+        token.cancel();
+        if (!hold.isCompleted) hold.complete(group.first);
+        controller.dispose();
+      });
+      _load(controller, accountId: 'account-a', contextVersion: 1);
+      List<PlaybackLine>? snapshot;
+      final done = controller
+          .linesForEpisodeMode(
+            _subject,
+            _episode,
+            cancellationToken: token,
+            preferredProviderId: outcome == 'remembered' ? 'usual' : null,
+          )
+          .then((v) => snapshot = v);
+      await tester.pump();
+      expect(probes.take(4), contains('normal'));
+      if (outcome == 'ready' || outcome == 'cancel') {
+        expect(probes.take(4), containsAll(['A', 'B', 'C']));
+        expect(snapshot, isNull);
+        await tester.pump(const Duration(milliseconds: 100));
+        if (outcome == 'cancel') {
+          token.cancel();
+        } else {
+          hold.complete(_verified(group.first));
+        }
+      } else if (outcome == 'hung' || outcome == 'remembered') {
+        await tester.pump(const Duration(milliseconds: 2399));
+        expect(snapshot, isNull);
+        await tester.pump(const Duration(milliseconds: 1));
+      }
+      await tester.pump();
+      expect(snapshot, isNotNull);
+      final result = await done;
+      if (outcome == 'cancel') {
+        expect(result, isEmpty);
+        expect(cancelled, contains('A'));
+      } else {
+        final checked = rankPlaybackLinesForStartup(
+          result.where((l) => l.clientVerified),
+        );
+        expect(checked.first.id, outcome == 'ready' ? 'A' : 'normal');
+        if (outcome == 'ready') expect(checked.first.animeMirror, isTrue);
+      }
+    });
+  }
+
+  testWidgets('a stalled mirror race never spends the whole opening deadline', (
+    tester,
+  ) async {
+    final wait = Completer<PlaybackLine>();
+    final attempts = <String>{};
+    final cancelled = <String>{};
+    final lines = [
+      for (final id in ['a', 'b', 'c', 'd'])
+        _line(
+          id,
+          provider: id,
+          serverVerified: true,
+          animeMirror: true,
+          format: 'mp4',
+          url: 'https://$id.xhscdn.com/video.mp4',
+        ),
+    ];
+    final controller = _controller(
+      backend: _FakePlaybackRepository(
+        load: (_, _, {required expandAll, cancellationToken}) async => lines,
+      ),
+      activeVersion: () => 1,
+      createStartupProbeClient: () =>
+          MockClient((_) async => http.Response('', 404)),
+      verify:
+          (
+            line, {
+            enrichMetadata = true,
+            forceRefresh = false,
+            cancellationToken,
+          }) {
+            attempts.add(line.id);
+            cancellationToken!.register(() => cancelled.add(line.id));
+            return wait.future;
+          },
+    );
+    addTearDown(controller.dispose);
+    addTearDown(() => wait.complete(lines.first));
+    _load(controller, accountId: 'account-a', contextVersion: 1);
+    var settled = false;
+    final pending = controller
+        .linesForEpisode(_subject, _episode)
+        .whenComplete(() => settled = true);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 950));
+    expect(settled, isTrue);
+    expect(attempts, hasLength(3));
+    expect(cancelled, attempts);
+    expect(await pending, orderedEquals(lines));
+  });
+
   test(
     'quick playback races at most four verified peers, returning the winner without changing its evidence',
     () async {
@@ -1075,6 +2570,406 @@ void main() {
     },
   );
 
+  for (final category in [
+    'short_clip',
+    'incomplete_episode',
+    'http_404',
+    'http_410',
+    'policy',
+    'invalid_media',
+    'manifest_invalid',
+    'hls_segment_failed',
+  ]) {
+    test(
+      'a device rejection belongs to its submitted request: $category',
+      () async {
+        final retry = category == 'hls_segment_failed';
+        final stale = _line(
+          'same',
+          headers: const {'X-Fixture': 'stale'},
+          serverVerified: true,
+          requiresClientProbe: true,
+          cacheState: 'stale',
+        );
+        final other = _line(
+          stale.id,
+          headers: const {'X-Fixture': 'other'},
+          clientVerified: true,
+        );
+        final next = _line(
+          stale.id,
+          headers: stale.headers,
+          serverVerified: true,
+        );
+        final full = Completer<List<PlaybackLine>>();
+        var calls = 0;
+        final controller = _controller(
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async {
+              if (expandAll) return full.future;
+              return [stale, other];
+            },
+          ),
+          activeVersion: () => 1,
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) async {
+                calls++;
+                return line.withEvidence(
+                  outcome: retry
+                      ? ClientProbeOutcome.retryable
+                      : ClientProbeOutcome.rejected,
+                  sourceErrorCategory: category,
+                );
+              },
+        );
+        addTearDown(controller.dispose);
+        _load(controller, accountId: 'account-a', contextVersion: 1);
+        final results = await controller
+            .lineUpdatesForEpisode(_subject, _episode)
+            .map((update) {
+              if (!full.isCompleted &&
+                  update.phase == PlaybackLineLookupPhase.verification) {
+                full.complete([next, other]);
+              }
+              return update;
+            })
+            .toList()
+            .timeout(const Duration(seconds: 3));
+        expect(calls, 1);
+        final probe = results.firstWhere(
+          (u) => u.phase == PlaybackLineLookupPhase.verification,
+        );
+        final partial = mergePlaybackLineSnapshot(
+          currentLines: [stale, other],
+          snapshotLines: probe.lines,
+        );
+        for (final rows in [probe.lines, partial, results.last.lines]) {
+          expect(rows, hasLength(2));
+          final sibling = rows.singleWhere(
+            (l) => l.headers['X-Fixture'] == 'other',
+          );
+          expect(sibling.clientVerified, isTrue);
+          final own = rows.singleWhere(
+            (l) => l.headers['X-Fixture'] == 'stale',
+          );
+          expect(own.available, retry && identical(rows, results.last.lines));
+          expect(own.url, retry ? stale.url : isNull);
+        }
+      },
+    );
+  }
+
+  group('quick to expanded device evidence', () {
+    for (final fault in ['hls_segment_failed', 'probe_timeout', 'http_410']) {
+      test(
+        '$fault never exposes the old row while a manual backup exists',
+        () async {
+          PlaybackLine stale() =>
+              _line('stale', serverVerified: true, cacheState: 'stale');
+          final manual = _line(
+            'manual',
+            serverVerified: true,
+            cacheState: 'stale',
+          ).withEvidence(captionEvidence: RouteAdRisk.recurringOverlay);
+          final release = Completer<void>();
+          final calls = <bool>[];
+          final controller = _controller(
+            backend: _FakePlaybackRepository(
+              load: (_, _, {required expandAll, cancellationToken}) async => [
+                stale(),
+                if (!expandAll)
+                  manual
+                else
+                  _line('marker', available: false, url: ''),
+              ],
+            ),
+            activeVersion: () => 1,
+            verify:
+                (
+                  line, {
+                  enrichMetadata = true,
+                  forceRefresh = false,
+                  cancellationToken,
+                }) async {
+                  if (line.id == 'manual') {
+                    return line.withEvidence(
+                      outcome: ClientProbeOutcome.passed,
+                    );
+                  }
+                  calls.add(enrichMetadata);
+                  if (enrichMetadata) {
+                    await release.future;
+                    return line.withEvidence(
+                      outcome: ClientProbeOutcome.passed,
+                    );
+                  }
+                  if (fault == 'probe_timeout') {
+                    throw TimeoutException('fixture');
+                  }
+                  return line.withEvidence(
+                    outcome: fault == 'http_410'
+                        ? ClientProbeOutcome.rejected
+                        : ClientProbeOutcome.retryable,
+                    sourceErrorCategory: fault,
+                  );
+                },
+          );
+          addTearDown(controller.dispose);
+          _load(controller, accountId: 'a', contextVersion: 1);
+          final owner = RulePlaybackCancellationToken();
+          final quick = await controller.linesForEpisode(
+            _subject,
+            _episode,
+            cancellationToken: owner,
+          );
+          expect(quick.singleWhere((l) => l.id == 'stale').available, isFalse);
+          expect(
+            quick.singleWhere((l) => l.id == 'manual').clientVerified,
+            isTrue,
+          );
+          final updates = await controller
+              .lineUpdatesForEpisode(
+                _subject,
+                _episode,
+                cancellationToken: owner,
+              )
+              .map((u) {
+                if (!release.isCompleted &&
+                    u.lines.any((l) => l.id == 'marker')) {
+                  release.complete();
+                }
+                return u;
+              })
+              .toList()
+              .timeout(const Duration(seconds: 3));
+          final all = updates
+              .expand((u) => u.lines)
+              .where((l) => l.id == 'stale');
+          expect(all.any((l) => l.available && !l.clientVerified), isFalse);
+          final restored = updates.last.lines.singleWhere(
+            (l) => l.id == 'stale',
+          );
+          expect(restored.clientVerified, fault != 'http_410');
+          expect(calls, [false, if (fault != 'http_410') true]);
+        },
+      );
+    }
+    for (final change in [
+      'repeat',
+      'public',
+      'headers',
+      'signed',
+      'provider',
+      'renewed',
+      'device',
+      'server',
+      'owner',
+      'same response',
+      'disabled',
+      'runtime',
+      'live',
+      'risk',
+    ]) {
+      test('a rejected quick request stays scoped on $change', () async {
+        final first = _line(
+          'request',
+          serverVerified: true,
+          cacheState: 'stale',
+        );
+        var probes = 0, full = 0;
+        final controller = _controller(
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async {
+              if (!expandAll) {
+                return [first];
+              }
+              full++;
+              final confirm = [
+                'device',
+                'server',
+                'same response',
+              ].contains(change);
+              if (confirm && full == 1 && change != 'same response') {
+                return [
+                  first,
+                  _line(
+                    'marker',
+                    available: false,
+                    url: '',
+                    cacheState: 'partial',
+                  ),
+                ];
+              }
+              return [
+                if (change == 'same response') first,
+                _line(
+                  first.id,
+                  url: change == 'signed'
+                      ? 'https://request.example/video.m3u8?edition=2'
+                      : first.url,
+                  headers: change == 'headers'
+                      ? const {'X-Fixture': 'other'}
+                      : first.headers,
+                  provider: change == 'provider'
+                      ? 'zeluna:other'
+                      : first.providerId,
+                  expiresAt: change == 'renewed'
+                      ? DateTime.now().add(const Duration(minutes: 3))
+                      : null,
+                  available: change != 'public' && change != 'disabled',
+                  publicHttpOnly: change == 'public',
+                  requiresClientProbe: change == 'public',
+                  serverVerified: change != 'public' && change != 'disabled',
+                  clientVerified: change == 'device',
+                  cacheState: confirm ? 'fresh' : 'stale',
+                  latency: confirm ? const Duration(milliseconds: 12) : null,
+                ).withEvidence(
+                  isLive: change == 'live',
+                  catalogRuntime: change == 'runtime' ? '00:24:00' : null,
+                  adFallback: change == 'risk',
+                ),
+              ];
+            },
+          ),
+          activeVersion: () => 1,
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) async {
+                probes++;
+                if (!enrichMetadata) {
+                  return line.withEvidence(
+                    outcome: ClientProbeOutcome.rejected,
+                    sourceErrorCategory: 'http_404',
+                  );
+                }
+                return line.withEvidence(outcome: ClientProbeOutcome.passed);
+              },
+        );
+        addTearDown(controller.dispose);
+        _load(controller, accountId: 'a', contextVersion: 1);
+        final owner = RulePlaybackCancellationToken();
+        final quick = await controller.linesForEpisode(
+          _subject,
+          _episode,
+          cancellationToken: owner,
+        );
+        expect(quick.single.url, isNull);
+        Future<PlaybackLine> scan(RulePlaybackCancellationToken token) async {
+          final last = await controller
+              .lineUpdatesForEpisode(
+                _subject,
+                _episode,
+                cancellationToken: token,
+              )
+              .last;
+          return last.lines.singleWhere((l) => l.id == first.id);
+        }
+
+        final result = await scan(
+          change == 'owner' ? RulePlaybackCancellationToken() : owner,
+        );
+        expect(result.available, !['repeat', 'disabled'].contains(change));
+        expect(
+          result.clientVerified,
+          !['repeat', 'server', 'disabled', 'same response'].contains(change),
+        );
+        if (change == 'disabled') {
+          expect(result.url, first.url);
+        }
+        if (change == 'risk') {
+          expect(result.adFallback, isTrue);
+        }
+        expect(result.publicHttpOnly, change == 'public');
+        expect(
+          probes,
+          [
+                'repeat',
+                'device',
+                'server',
+                'same response',
+                'disabled',
+              ].contains(change)
+              ? 1
+              : 2,
+        );
+        if (change == 'repeat') {
+          expect((await scan(owner)).clientVerified, isTrue);
+          expect(probes, 2);
+        }
+      });
+    }
+  });
+
+  for (final refused in [true, false]) {
+    for (final refusedFirst in [true, false]) {
+      test(
+        'same URL probes keep their own policy, refusedPublic=$refused first=$refusedFirst',
+        () async {
+          final candidates = [
+            for (final policy in [
+              refusedFirst ? refused : !refused,
+              refusedFirst ? !refused : refused,
+            ])
+              _line(
+                'paired',
+                publicHttpOnly: policy,
+                available: !policy,
+                serverVerified: !policy,
+                cacheState: policy ? 'cold' : 'stale',
+                requiresClientProbe: policy,
+              ),
+          ];
+          final calls = <bool>[];
+          final controller = _controller(
+            backend: _FakePlaybackRepository(
+              load: (_, _, {required expandAll, cancellationToken}) async =>
+                  candidates,
+            ),
+            activeVersion: () => 1,
+            verify:
+                (
+                  line, {
+                  enrichMetadata = true,
+                  forceRefresh = false,
+                  cancellationToken,
+                }) async {
+                  calls.add(line.publicHttpOnly);
+                  return line.publicHttpOnly == refused
+                      ? line.withEvidence(
+                          outcome: ClientProbeOutcome.rejected,
+                          sourceErrorCategory: 'http_410',
+                        )
+                      : line.withEvidence(outcome: ClientProbeOutcome.passed);
+                },
+          );
+          addTearDown(controller.dispose);
+          _load(controller, accountId: 'account-a', contextVersion: 1);
+          final last = await controller
+              .lineUpdatesForEpisode(_subject, _episode)
+              .last
+              .timeout(const Duration(seconds: 3));
+          expect(calls, unorderedEquals([true, false]));
+          expect(last.lines, hasLength(2));
+          final live = last.lines.singleWhere((line) => line.clientVerified);
+          final dead = last.lines.singleWhere((line) => line.url == null);
+          expect(live.publicHttpOnly, !refused);
+          expect(live.url, candidates.first.url);
+          expect(dead.publicHttpOnly, refused);
+          expect(dead.available, isFalse);
+        },
+      );
+    }
+  }
+
   test(
     'a rejected clip replaces only the exact request whose URL was removed',
     () async {
@@ -1122,6 +3017,48 @@ void main() {
   );
 
   test(
+    'distinct rejected addresses must not collapse into a single empty row',
+    () async {
+      final first = _line('same');
+      final second = _line('same', url: 'https://other.example/video.m3u8');
+      final live = _line(
+        'same',
+        url: 'https://ready.example/video.m3u8',
+        clientVerified: true,
+      );
+      final controller = _controller(
+        backend: _FakePlaybackRepository.empty(),
+        activeVersion: () => 1,
+        verify:
+            (
+              line, {
+              enrichMetadata = true,
+              forceRefresh = false,
+              cancellationToken,
+            }) async => line.withEvidence(
+              outcome: ClientProbeOutcome.rejected,
+              sourceErrorCategory: 'http_404',
+            ),
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'account-a', contextVersion: 1);
+      final rows = [
+        await controller.verifyPlaybackLine(first),
+        await controller.verifyPlaybackLine(second),
+        live,
+      ];
+      final partial = mergePlaybackLineSnapshot(
+        currentLines: [first, second, live],
+        snapshotLines: rows,
+      );
+      for (final result in [mergePlaybackLines(rows), partial]) {
+        expect(result.where((l) => l.url == null), hasLength(2));
+        expect(result.where((l) => l.available).single.url, live.url);
+      }
+    },
+  );
+
+  test(
     'URL-less chapter task is probed and replaced in ordinary lookup and updates',
     () async {
       final descriptor = ClientMediaResolverDescriptor.fromJson({
@@ -1134,7 +3071,7 @@ void main() {
         'page_hosts': ['chapter.example'],
         'media_hosts': ['cdn.example'],
       })!;
-      for (final mode in ['ordinary', 'updates']) {
+      for (final mode in ['ordinary', 'updates', 'updates with sibling']) {
         final pending = PlaybackLine(
           id: 'client-resolver:one',
           episodeId: _episode.id,
@@ -1159,11 +3096,27 @@ void main() {
           available: true,
           clientVerified: true,
         );
+        final sibling = PlaybackLine(
+          id: pending.id,
+          episodeId: _episode.id,
+          providerId: pending.providerId,
+          providerName: pending.providerName,
+          title: pending.title,
+          quality: '',
+          format: 'MP4',
+          url: ready.url,
+          headers: const {'Origin': 'https://other.example'},
+          available: true,
+          clientVerified: true,
+          serverVerified: true,
+          latency: const Duration(milliseconds: 55),
+        );
         var probeCalls = 0;
         final controller = _controller(
           backend: _FakePlaybackRepository(
             load: (_, _, {required expandAll, cancellationToken}) async => [
               pending,
+              if (mode == 'updates with sibling') sibling,
             ],
           ),
           activeVersion: () => 1,
@@ -1192,9 +3145,14 @@ void main() {
                     .last
                     .lines;
           }
-          expect(result.where((l) => l.id == pending.id), [
-            same(ready),
-          ], reason: mode);
+          expect(
+            result.where((l) => l.id == pending.id),
+            unorderedEquals([
+              same(ready),
+              if (mode == 'updates with sibling') same(sibling),
+            ]),
+            reason: mode,
+          );
           expect(
             result.where((l) => l.clientResolver != null),
             isEmpty,
@@ -1871,6 +3829,80 @@ void main() {
       )!;
       expect(bundle.primary.providerId, 'rule:preferred');
       expect(bundle.fallback?.providerId, 'rule:other');
+    },
+  );
+
+  test('a retirement callback cannot overwrite a newer account restore', () {
+    late PlaybackDiscoveryController controller;
+    var nested = false;
+    controller = _controller(
+      backend: _FakePlaybackRepository.empty(),
+      activeVersion: () => 3,
+      clearRuleRuntimeCaches: () {
+        if (nested) {
+          nested = false;
+          _load(controller, accountId: 'C', contextVersion: 3);
+        }
+      },
+    );
+    addTearDown(controller.dispose);
+    _load(controller, accountId: 'A', contextVersion: 1);
+    nested = true;
+    expect(
+      () => _load(controller, accountId: 'B', contextVersion: 2),
+      throwsStateError,
+    );
+    expect(controller.accountId, 'C');
+    expect(controller.contextVersion, 3);
+    expect(controller.prefetchedLineForEpisode(_subject, _episode), isNull);
+  });
+
+  test(
+    'cache cancellation leaves a synchronously restarted prefetch alive',
+    () async {
+      final current = RulePlaybackCancellationToken();
+      final latest = RulePlaybackCancellationToken();
+      final first = Completer<List<PlaybackLine>>();
+      var calls = 0;
+      final controller = _controller(
+        activeVersion: () => 1,
+        backend: _FakePlaybackRepository(
+          load: (_, episode, {required expandAll, cancellationToken}) async {
+            if (++calls == 1) return first.future;
+            return [
+              _line('restart', episodeId: episode.id, clientVerified: true),
+            ];
+          },
+        ),
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'A', contextVersion: 1);
+      late Future<void> second;
+      current.register(() {
+        second = controller.prefetchPlaybackForEpisode(
+          _subject,
+          _episode,
+          cancellationToken: latest,
+        );
+      });
+      final pending = controller.prefetchPlaybackForEpisode(
+        _subject,
+        _episode,
+        cancellationToken: current,
+      );
+      await _waitUntil(() => calls == 1);
+      try {
+        controller.clearCaches();
+      } finally {
+        first.complete([]);
+      }
+      await Future.wait([pending, second]);
+      expect(current.isCancelled, isTrue);
+      expect(latest.isCancelled, isFalse);
+      expect(
+        controller.prefetchedLineForEpisode(_subject, _episode)?.id,
+        'restart',
+      );
     },
   );
 
@@ -2577,6 +4609,41 @@ void main() {
       });
     }
 
+    test('preserves source names, request bytes and episode boundaries', () {
+      final first = _line(
+        'slot',
+        provider: '源A',
+        url: url,
+        headers: const {'Range': 'bytes=0-99'},
+      );
+      final others = [
+        _line('slot', provider: '源C-3', url: url, headers: first.headers),
+        _line(
+          'slot',
+          provider: '源A',
+          url: url,
+          episodeId: first.episodeId + 1,
+          headers: first.headers,
+        ),
+        _line(
+          'slot',
+          provider: '源A',
+          url: url,
+          headers: const {'range': 'bytes=100-199'},
+        ),
+      ];
+      final result = mergePlaybackLines([first, ...others, first]);
+      expect(result, [same(first), ...others]);
+      final checked = _line(
+        'slot',
+        provider: '源A',
+        url: url,
+        headers: first.headers,
+        clientVerified: true,
+      );
+      expect(replacePlaybackLine(result, checked), [same(checked), ...others]);
+    });
+
     test('retains distinct trust constraints', () {
       final lines = [
         _line('unverified', url: url),
@@ -2631,6 +4698,67 @@ void main() {
       ]);
     });
   });
+
+  test(
+    'a batch of probes only revisits headers for matching route IDs',
+    () async {
+      Future<int> run(int count) async {
+        final observed = _ObservedHeaders();
+        final untouched = _line(
+          'peer',
+          serverVerified: true,
+          headers: observed,
+        );
+        final backend = _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            for (var i = 0; i < count; i++)
+              _line(
+                'shared',
+                headers: {'X-Slot': '$i'},
+                available: false,
+                requiresClientProbe: true,
+              ),
+            untouched,
+          ],
+        );
+        final controller = _controller(
+          backend: backend,
+          activeVersion: () => 1,
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) async {
+                final slot = line.headers['X-Slot']!;
+                return _line(
+                  line.id,
+                  headers: {'x-slot': slot},
+                  available: false,
+                  cacheState: 'checked-$slot',
+                );
+              },
+        );
+        addTearDown(controller.dispose);
+        _load(controller, accountId: 'fixture', contextVersion: 1);
+        final result = await controller.downloadLinesForEpisode(
+          _subject,
+          _episode,
+        );
+        expect(result.last, same(untouched));
+        expect(result.map((line) => line.cacheState), [
+          for (var i = 0; i < count; i++) 'checked-$i',
+          '',
+        ]);
+        return observed.scans;
+      }
+
+      final single = await run(1);
+      final batch = await run(12);
+      expect(batch, lessThanOrEqualTo(single + 1));
+    },
+  );
 
   test(
     'CORE-002 verification updates a route without duplicating its ID',
@@ -2896,6 +5024,66 @@ void main() {
 
   for (final remembered in [false, true]) {
     testWidgets(
+      'animation waits for a late primary with a verified backup (saved=$remembered)',
+      (tester) async {
+        final backend = Completer<List<PlaybackLine>>();
+        final ordinary = _line(
+          'rule',
+          provider: _rule.id,
+          clientVerified: true,
+        );
+        final primary = _line(
+          'domestic',
+          provider: '源C-1',
+          serverVerified: true,
+          animeMirror: true,
+          format: 'mp4',
+          url: 'https://a.byteimg.com/m.mp4',
+        );
+        final controller = _controller(
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) =>
+                backend.future,
+          ),
+          rule: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async => [
+              ordinary,
+            ],
+          ),
+          activeVersion: () => 1,
+        );
+        addTearDown(controller.dispose);
+        _load(
+          controller,
+          accountId: 'a',
+          contextVersion: 1,
+          ruleState: _ruleState,
+        );
+        List<PlaybackLine>? result;
+        final lookup = controller
+            .linesForEpisode(
+              _subject.copyWith(
+                source: 'tmdb:movie:7',
+                categories: const [AnimeCategory(name: '动画')],
+              ),
+              _episode,
+              preferredProviderId: remembered ? _rule.id : null,
+            )
+            .then((lines) => result = lines);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 1000));
+        await tester.pump(const Duration(milliseconds: 2400));
+        expect(result, isNull);
+        backend.complete([primary]);
+        await tester.pump();
+        expect(result, isNotNull);
+        expect(rankPlaybackLinesForStartup(await lookup).first.id, primary.id);
+      },
+    );
+  }
+
+  for (final remembered in [false, true]) {
+    testWidgets(
       'single verified route escapes a stalled peer (remembered=$remembered)',
       (tester) async {
         final backend = Completer<List<PlaybackLine>>();
@@ -2920,7 +5108,7 @@ void main() {
         List<PlaybackLine>? result;
         final lookup = controller
             .linesForEpisode(
-              _subject,
+              _subject.copyWith(source: 'tmdb:tv:7'),
               _episode,
               preferredProviderId: remembered ? 'zeluna:previous' : null,
             )
@@ -2946,6 +5134,60 @@ void main() {
           if (!rule.isCompleted) rule.complete([]);
           await tester.pump();
           await tester.pump(const Duration(seconds: 22));
+          await lookup;
+          controller.dispose();
+        }
+      },
+    );
+  }
+
+  for (final saved in [false, true]) {
+    testWidgets(
+      'a late ordinary rule cannot restart the primary clock (saved=$saved)',
+      (tester) async {
+        final backend = Completer<List<PlaybackLine>>();
+        final rule = Completer<List<PlaybackLine>>();
+        final controller = _controller(
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) =>
+                backend.future,
+          ),
+          rule: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) =>
+                rule.future,
+          ),
+          activeVersion: () => 1,
+        );
+        _load(
+          controller,
+          accountId: 'guest',
+          contextVersion: 1,
+          ruleState: _ruleState,
+        );
+        List<PlaybackLine>? result;
+        final lookup = controller
+            .linesForEpisode(
+              _subject,
+              _episode,
+              preferredProviderId: saved ? _rule.id : null,
+            )
+            .then((lines) => result = lines);
+        try {
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 1000));
+          await tester.pump(const Duration(milliseconds: 3800));
+          rule.complete([
+            _line('ordinary', provider: _rule.id, clientVerified: true),
+          ]);
+          await tester.pump();
+          expect(result, isNull);
+          await tester.pump(const Duration(milliseconds: 201));
+          expect(result?.first.id, 'ordinary');
+          expect(backend.isCompleted, isFalse);
+        } finally {
+          backend.complete([]);
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 21));
           await lookup;
           controller.dispose();
         }
@@ -4002,6 +6244,66 @@ void main() {
     }
   });
 
+  test(
+    'the prefetch fast path skips stale and other-episode inventory rows',
+    () async {
+      final stale = _line(
+        'slot',
+        provider: 'zeluna:preferred',
+        serverVerified: true,
+        cacheState: 'stale',
+      );
+      final other = _line(
+        'slot',
+        provider: 'zeluna:preferred',
+        episodeId: _episode.id + 1,
+        serverVerified: true,
+      );
+      final good = _line(
+        'slot',
+        provider: 'zeluna:available',
+        serverVerified: true,
+        url: 'https://media.example/this-episode',
+      );
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            good,
+            stale,
+            other,
+          ],
+        ),
+        verify:
+            (
+              line, {
+              enrichMetadata = true,
+              forceRefresh = false,
+              cancellationToken,
+            }) async => line,
+        activeVersion: () => 1,
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'account-a', contextVersion: 1);
+      await controller.linesForEpisode(_subject, _episode);
+      final cached = controller.prefetchedLineForEpisode(
+        _subject,
+        _episode,
+        preferredProviderId: 'zeluna:preferred',
+      );
+      expect(cached, same(good));
+      await controller.prefetchPlaybackForEpisode(
+        _subject,
+        _episode,
+        preferredProviderId: 'zeluna:preferred',
+      );
+      final bundle = controller.prefetchedWarmupBundleForEpisode(
+        _subject,
+        _episode,
+      );
+      expect(bundle?.allLines, [same(good)]);
+    },
+  );
+
   group('REVIEW-SPEC-003 prefetch controls', () {
     for (final succeeds in [false, true]) {
       test('single request real probe succeeds=$succeeds', () async {
@@ -4573,7 +6875,7 @@ void main() {
   );
 
   test(
-    'interactive lookup starts fast preferred work before slow backend hedge',
+    'live action starts fast preferred work before slow backend hedge',
     () async {
       final backendResult = Completer<List<PlaybackLine>>();
       var backendStarted = false;
@@ -4617,7 +6919,7 @@ void main() {
       );
 
       final lines = await controller.linesForEpisodeMode(
-        _subject,
+        _subject.copyWith(source: 'tmdb:tv:7'),
         _episode,
         preferredProviderId: 'rule:preferred',
       );
@@ -5193,7 +7495,7 @@ void main() {
 }
 
 PlaybackDiscoveryController _controller({
-  required _FakePlaybackRepository backend,
+  required PlaybackSourceRepository backend,
   required int Function() activeVersion,
   PlaybackSourceRepository? rule,
   PlaybackLineVerifier? verify,
@@ -5391,6 +7693,8 @@ final class _FakePreferredPlaybackRepository extends _FakePlaybackRepository
 PlaybackLine _line(
   String id, {
   String provider = 'zeluna:test',
+  bool animeMirror = false,
+  String format = 'hls',
   bool available = true,
   bool serverVerified = false,
   bool clientVerified = false,
@@ -5409,7 +7713,8 @@ PlaybackLine _line(
   providerName: provider,
   title: id,
   quality: '1080P',
-  format: 'hls',
+  format: format,
+  animeMirror: animeMirror,
   url: url ?? 'https://$id.example/video.m3u8',
   headers: headers,
   publicHttpOnly: publicHttpOnly,
@@ -5440,6 +7745,7 @@ PlaybackLine _verified(PlaybackLine line) => PlaybackLine(
   title: line.title,
   quality: line.quality,
   format: line.format,
+  animeMirror: line.animeMirror,
   url: line.url,
   headers: line.headers,
   publicHttpOnly: line.publicHttpOnly,
@@ -5544,4 +7850,15 @@ class _ReviewRuleResolver extends RulePlaybackResolver {
     bool verifyPlayable = true,
     RulePlaybackCancellationToken? cancellationToken,
   }) => load(rule, episode);
+}
+
+class _ObservedHeaders extends MapView<String, String> {
+  _ObservedHeaders() : super(const {'X-Test': 'untouched'});
+  int scans = 0;
+
+  @override
+  Iterable<MapEntry<String, String>> get entries {
+    scans++;
+    return super.entries;
+  }
 }

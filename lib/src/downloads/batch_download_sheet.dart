@@ -21,11 +21,8 @@ Future<void> showBatchDownloadSheet(
     isScrollControlled: true,
     useSafeArea: true,
     showDragHandle: true,
-    builder: (_) => _BatchSheet(
-      bundle: bundle,
-      lastWatched: historyEntry?.episode?.number ?? 0,
-      account: account,
-    ),
+    builder: (_) =>
+        _BatchSheet(bundle: bundle, history: historyEntry, account: account),
   );
   if (count != null && context.mounted) {
     ScaffoldMessenger.of(
@@ -37,11 +34,11 @@ Future<void> showBatchDownloadSheet(
 class _BatchSheet extends ConsumerStatefulWidget {
   const _BatchSheet({
     required this.bundle,
-    required this.lastWatched,
+    required this.history,
     required this.account,
   });
   final AnimeDetailBundle bundle;
-  final int lastWatched;
+  final LibraryEntry? history;
   final int account;
   @override
   ConsumerState<_BatchSheet> createState() => _BatchSheetState();
@@ -58,8 +55,12 @@ class _BatchSheetState extends ConsumerState<_BatchSheet> {
   Map<String, String> blocked(List<MediaDownloadTask> tasks) => {
     for (final task in tasks)
       if (sameSubjectIdentity(task.subject, widget.bundle.subject) &&
-          (task.isActive || task.isPlayable))
-        episodeKey(task.episode): task.isActive ? '下载中' : '已缓存',
+          (task.isActive || task.hasLocalDownload))
+        episodeKey(task.episode): task.isActive
+            ? '下载中'
+            : task.verificationPending
+            ? '待校验'
+            : '已缓存',
   };
 
   Future<void> submit(List<AnimeEpisode> picked) async {
@@ -68,18 +69,13 @@ class _BatchSheetState extends ConsumerState<_BatchSheet> {
     var count = 0;
     try {
       if (!await confirmDownloadNetwork(context, ref) || !mounted) return;
-      for (final episode in picked) {
-        if (!mounted || !controller.isAccountContextCurrent(widget.account)) {
-          return;
-        }
-        final tasks = ref
-            .read(animeControllerProvider)
-            .requireValue
-            .offlineTasks;
-        if (blocked(tasks).containsKey(episodeKey(episode))) continue;
-        await controller.queueOffline(widget.bundle.subject, episode);
-        count++;
-      }
+      if (!controller.isAccountContextCurrent(widget.account)) return;
+      count = await controller.queueOfflineBatch(
+        widget.bundle.subject,
+        picked,
+        expectedAccountContextVersion: widget.account,
+      );
+      if (!controller.isAccountContextCurrent(widget.account)) return;
       if (mounted) Navigator.pop(context, count);
     } catch (_) {
       if (mounted) {
@@ -165,7 +161,9 @@ class _BatchSheetState extends ConsumerState<_BatchSheet> {
                             ? null
                             : () => select(
                                 available.where(
-                                  (e) => e.number > widget.lastWatched,
+                                  (e) =>
+                                      widget.history?.hasWatchedEpisode(e) !=
+                                      true,
                                 ),
                               ),
                         child: const Text('缓存剩余未看'),
@@ -207,7 +205,7 @@ class _BatchSheetState extends ConsumerState<_BatchSheet> {
                   final e = episodes[index];
                   final key = episodeKey(e);
                   final label = labels[key];
-                  final watched = e.number <= widget.lastWatched;
+                  final watched = widget.history?.hasWatchedEpisode(e) == true;
                   final statusText = label ?? (watched ? '已看' : '未缓存');
                   final isSelected = label == null && selected.contains(key);
                   final statusColor = switch (label) {

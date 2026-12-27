@@ -7,6 +7,394 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   test(
+    'offline compaction keeps one latest point per season even with the same v1 key',
+    () async {
+      final storage = _MemorySyncStorage()
+        ..values[_stateKey('account-a')] = _state(migrated: true);
+      final offline = _FakeSyncTransport()..unavailable = true;
+      final controller = _controller(storage: storage, transport: offline);
+      addTearDown(controller.dispose);
+      _load(controller, 'account-a', 1);
+      await controller.settle();
+      for (final (season, offset) in [(1, 30), (2, 80), (1, 60)]) {
+        await controller.enqueuePlaybackPosition(
+          accountId: 'account-a',
+          contextVersion: 1,
+          entry: _entry.copyWith(
+            episode: AnimeEpisode.fromJson({
+              ..._entry.episode!.toJson(),
+              'seasonNumber': season,
+              'seasonEpisodeNumber': 1,
+            }),
+            positionSeconds: offset,
+          ),
+        );
+      }
+      await controller.settle();
+      final queue = _queue(storage, 'account-a');
+      expect(queue, hasLength(2));
+      expect(queue[0]['recordId'], queue[1]['recordId']);
+      expect(queue.map((row) => row['episodeContext']['seasonNumber']), [2, 1]);
+      expect(queue.map((row) => row['payload']['positionSeconds']), [80, 60]);
+    },
+  );
+
+  test(
+    'offline rewatch preserves an unacknowledged history clear before the new episode',
+    () async {
+      final storage = _MemorySyncStorage()
+        ..values[_stateKey('account-a')] = _state(migrated: true);
+      final offline = _FakeSyncTransport()..unavailable = true;
+      final controller = _controller(storage: storage, transport: offline);
+      addTearDown(controller.dispose);
+      _load(controller, 'account-a', 1);
+      await controller.settle();
+      await controller.enqueueHistoryClear(
+        accountId: 'account-a',
+        contextVersion: 1,
+        entries: [_entry],
+      );
+      await controller.enqueueLibrary(
+        accountId: 'account-a',
+        contextVersion: 1,
+        type: CloudSyncRecordType.history,
+        entry: _entry.copyWith(updatedAt: DateTime.utc(2027)),
+      );
+      await controller.settle();
+      expect(_queue(storage, 'account-a').map((row) => row['deleted']), [
+        true,
+        false,
+      ]);
+    },
+  );
+
+  test(
+    'a local delete queued ahead of a remote page wins at commit time',
+    () async {
+      final storage = _MemorySyncStorage()
+        ..values[_stateKey('account-a')] = _state(migrated: true);
+      final records = _remoteFavorites(2);
+      final transport = _FakeSyncTransport()..remoteRecords.addAll(records);
+      final gate = Completer<void>();
+      final committed = <CloudSyncRecord>[];
+      var batches = 0;
+      final controller = _controller(
+        storage: storage,
+        transport: transport,
+        applyRecord: (_) async => fail('Library records must be batched'),
+        applyLibraryRecords: (page) async {
+          batches++;
+          await gate.future;
+          committed.addAll(page);
+        },
+      );
+      addTearDown(() {
+        if (!gate.isCompleted) gate.complete();
+        controller.dispose();
+      });
+      _load(controller, 'account-a', 1);
+      await _waitUntil(() => batches == 1);
+      await controller.enqueueLibrary(
+        accountId: 'account-a',
+        contextVersion: 1,
+        type: CloudSyncRecordType.favorite,
+        entry: LibraryEntry.fromJson(records.first.payload),
+        deleted: true,
+      );
+      gate.complete();
+      await controller.settle();
+      expect(batches, 2);
+      expect(committed.where((item) => !item.deleted), [records.last]);
+      expect(committed.last.deleted, isTrue);
+      expect(committed.last.recordId, records.first.recordId);
+      expect(controller.status.phase, SyncPhase.synced);
+    },
+  );
+
+  test(
+    'a burst during a slow push schedules one trailing sync, not one per edit',
+    () async {
+      final storage = _MemorySyncStorage()
+        ..values[_stateKey('account-a')] = _state(migrated: true);
+      final gate = Completer<void>();
+      final transport = _FakeSyncTransport()..pushGate = gate;
+      final controller = _controller(storage: storage, transport: transport);
+      addTearDown(() {
+        if (!gate.isCompleted) gate.complete();
+        controller.dispose();
+      });
+      _load(controller, 'account-a', 1);
+      await controller.settle();
+      for (var index = 0; index < 40; index++) {
+        await controller.enqueuePlaybackPosition(
+          accountId: 'account-a',
+          contextVersion: 1,
+          entry: _entry.copyWith(positionSeconds: 100 + index),
+        );
+        if (index == 0) await _waitUntil(() => transport.pushCalls == 1);
+      }
+      gate.complete();
+      await controller.settle();
+      expect(transport.pushed.last.single.payload['positionSeconds'], 139);
+      expect(transport.pullCalls, lessThanOrEqualTo(3));
+      expect(controller.status.phase, SyncPhase.synced);
+    },
+  );
+
+  test(
+    'an oversized acknowledgement is retried with the same operation IDs',
+    () async {
+      final queue = List.generate(
+        4,
+        (i) => CloudSyncMutation.library(
+          mutationId: 'sync:v1:test-device:00000$i',
+          type: CloudSyncRecordType.favorite,
+          entry: _entry.copyWith(
+            subject: _entry.subject.copyWith(stableKey: 'bangumi:$i'),
+          ),
+        ),
+      );
+      final storage = _MemorySyncStorage()
+        ..values[_stateKey('account-a')] = _state(migrated: true, queue: queue);
+      final transport = _FakeSyncTransport()..maxBatch = 2;
+      final controller = _controller(storage: storage, transport: transport);
+      addTearDown(controller.dispose);
+      _load(controller, 'account-a', 1);
+      await controller.settle();
+      expect(controller.status.phase, SyncPhase.synced);
+      expect(transport.pushCalls, 3);
+      expect(
+        transport.pushed.expand((batch) => batch).map((m) => m.mutationId),
+        queue.map((m) => m.mutationId),
+      );
+      expect(_queue(storage, 'account-a'), isEmpty);
+    },
+  );
+
+  test('failed checkpoint write cannot advance the in-memory cursor', () async {
+    final storage = _MemorySyncStorage()
+      ..values[_stateKey('account-a')] = _state(migrated: true)
+      ..values['sync.device.v1'] = _deviceId;
+    final transport = _FakeSyncTransport()
+      ..remoteRecords.addAll(_remoteFavorites(1));
+    final controller = _controller(storage: storage, transport: transport);
+    addTearDown(controller.dispose);
+    storage.failWrites = true;
+    _load(controller, 'account-a', 1);
+    await controller.settle();
+    expect(controller.status.phase, SyncPhase.error);
+    storage.failWrites = false;
+    await controller.synchronize();
+    await controller.settle();
+    expect(transport.afterRevisions, [0, 0]);
+    expect(controller.status.phase, SyncPhase.synced);
+  });
+
+  test(
+    'explicit clear retires older pending positions and restores its cutoff per account',
+    () async {
+      final storage = _MemorySyncStorage()
+        ..values[_stateKey('account-a')] = _state(migrated: true);
+      final offline = _FakeSyncTransport()..unavailable = true;
+      final first = _controller(storage: storage, transport: offline);
+      _load(first, 'account-a', 1);
+      await first.settle();
+      await first.enqueuePlaybackPosition(
+        accountId: 'account-a',
+        contextVersion: 1,
+        entry: _entry,
+      );
+      await first.enqueueHistoryClear(
+        accountId: 'account-a',
+        contextVersion: 1,
+        entries: [_entry],
+      );
+      await first.settle();
+      final pending = _queue(storage, 'account-a');
+      expect(pending.single['deleted'], true);
+      expect(pending.single['type'], 'history');
+      first.dispose();
+      final cutoff = DateTime.parse(
+        _stateJson(storage, 'account-a')['historyClearedAt'] as String,
+      );
+      final before = _recordFromMutation(
+        CloudSyncMutation.playbackPosition(
+          mutationId: 'sync:v1:remote-device:before',
+          entry: _entry.copyWith(
+            updatedAt: cutoff.subtract(const Duration(seconds: 1)),
+          ),
+        ),
+        2,
+      );
+      final after = _recordFromMutation(
+        CloudSyncMutation.playbackPosition(
+          mutationId: 'sync:v1:remote-device:after',
+          entry: _entry.copyWith(
+            updatedAt: cutoff.add(const Duration(seconds: 1)),
+          ),
+        ),
+        3,
+      );
+      final online = _FakeSyncTransport()
+        ..remoteRecords.addAll([before, after]);
+      final seen = <CloudSyncRecord>[];
+      final restarted = _controller(
+        storage: storage,
+        transport: online,
+        applyRecord: (r) async => seen.add(r),
+      );
+      addTearDown(restarted.dispose);
+      _load(restarted, 'account-a', 1);
+      await restarted.settle();
+      expect(seen.where((r) => !r.deleted), [after]);
+      seen.clear();
+      storage.values[_stateKey('account-b')] = _state(migrated: true);
+      _load(restarted, 'account-b', 1);
+      await restarted.settle();
+      expect(seen, [before, after]);
+    },
+  );
+
+  test(
+    'a compact server page with has_more continues past the short page',
+    () async {
+      final storage = _MemorySyncStorage()
+        ..values[_stateKey('account-a')] = _state(migrated: true);
+      final records = _remoteFavorites(2);
+      final transport = _FakeSyncTransport()
+        ..pullResults.add(
+          CloudSyncPullResult(
+            records: [records.first],
+            nextRevision: 1,
+            hasMore: true,
+          ),
+        )
+        ..pullResults.add(
+          CloudSyncPullResult(
+            records: [records.last],
+            nextRevision: 2,
+            hasMore: false,
+          ),
+        );
+      final controller = _controller(storage: storage, transport: transport);
+      addTearDown(controller.dispose);
+      _load(controller, 'account-a', 1);
+      await controller.settle();
+      expect(transport.afterRevisions, [0, 1]);
+      expect(_stateJson(storage, 'account-a')['cursor'], 2);
+    },
+  );
+
+  test('v1 settings update preserves absent local-only options', () {
+    final record = _settingsRecord(
+      type: CloudSyncRecordType.playbackSettings,
+      revision: 1,
+      payload: {'speed': 1.5, 'superResolutionProfile': 'balance'},
+    );
+    final updated = record.playbackSettingsOver(
+      const PlaybackSettings(
+        autoSkipOp: true,
+        skipIntroSeconds: 70,
+        superResolutionMode: 'b',
+      ),
+    );
+    expect(updated.speed, 1.5);
+    expect(updated.superResolutionTier, 'balance');
+    expect(updated.autoSkipOp, isTrue);
+    expect(updated.skipIntroSeconds, 70);
+    expect(updated.superResolutionMode, 'b');
+  });
+
+  for (final count in [3999, 4000, 4001]) {
+    test(
+      'first sync consumes $count remote keys once, including full pages',
+      () async {
+        final storage = _MemorySyncStorage();
+        final transport = _FakeSyncTransport()
+          ..remoteRecords.addAll(_remoteFavorites(count));
+        var applied = 0;
+        final controller = _controller(
+          storage: storage,
+          transport: transport,
+          applyRecord: (record) async {
+            if (record.type == CloudSyncRecordType.favorite) applied++;
+          },
+        );
+        addTearDown(controller.dispose);
+        _load(controller, 'account-a', 1);
+        await controller.settle();
+        expect(controller.status.phase, SyncPhase.synced);
+        expect(applied, count);
+        expect(_stateJson(storage, 'account-a')['cursor'], count);
+        expect(transport.afterRevisions.where((v) => v == 0), hasLength(1));
+      },
+    );
+  }
+
+  test(
+    'first sync resumes at last durable page without echoing seen keys',
+    () async {
+      final storage = _MemorySyncStorage();
+      final transport = _FakeSyncTransport()
+        ..remoteRecords.addAll(_remoteFavorites(201));
+      final first = _controller(
+        storage: storage,
+        transport: transport,
+        applyRecord: (record) async {
+          if (record.serverRevision == 201) throw StateError('interrupted');
+        },
+      );
+      _load(first, 'account-a', 1);
+      await first.settle();
+      expect(first.status.phase, SyncPhase.error);
+      first.dispose();
+      final restarted = _controller(
+        storage: storage,
+        transport: transport,
+        readSnapshot: () => SyncLocalSnapshot(
+          favorites: [
+            LibraryEntry.fromJson(transport.remoteRecords.first.payload),
+          ],
+        ),
+      );
+      addTearDown(restarted.dispose);
+      _load(restarted, 'account-a', 1);
+      await restarted.settle();
+      expect(transport.afterRevisions.take(3), [0, 200, 200]);
+      expect(
+        transport.pushed
+            .expand((batch) => batch)
+            .any((m) => m.type == CloudSyncRecordType.favorite),
+        isFalse,
+      );
+      expect(restarted.status.phase, SyncPhase.synced);
+    },
+  );
+
+  test(
+    'nonempty stalled cursor page is rejected before publishing a row',
+    () async {
+      final storage = _MemorySyncStorage()
+        ..values[_stateKey('account-a')] = _state(migrated: true, cursor: 1);
+      final transport = _FakeSyncTransport()
+        ..pullResults.add(
+          CloudSyncPullResult(records: _remoteFavorites(1), nextRevision: 1),
+        );
+      final applied = <CloudSyncRecord>[];
+      final controller = _controller(
+        storage: storage,
+        transport: transport,
+        applyRecord: (r) async => applied.add(r),
+      );
+      addTearDown(controller.dispose);
+      _load(controller, 'account-a', 1);
+      await controller.settle();
+      expect(controller.status.phase, SyncPhase.error);
+      expect(applied, isEmpty);
+    },
+  );
+
+  test(
     'toggling optional history upload does not cancel cloud initialization',
     () async {
       final storage = _MemorySyncStorage()
@@ -896,12 +1284,27 @@ void main() {
   );
 }
 
+List<CloudSyncRecord> _remoteFavorites(int count) => List.generate(
+  count,
+  (i) => _recordFromMutation(
+    CloudSyncMutation.library(
+      mutationId: 'sync:v1:remote-device:favorite-$i',
+      type: CloudSyncRecordType.favorite,
+      entry: _entry.copyWith(
+        subject: _entry.subject.copyWith(stableKey: 'bangumi:${100 + i}'),
+      ),
+    ),
+    i + 1,
+  ),
+);
+
 SyncController _controller({
   required _MemorySyncStorage storage,
   required _FakeSyncTransport transport,
   int Function()? activeVersion,
   SyncLocalSnapshot Function()? readSnapshot,
   Future<void> Function(CloudSyncRecord)? applyRecord,
+  Future<void> Function(Iterable<CloudSyncRecord>)? applyLibraryRecords,
   Duration retryDelay = const Duration(days: 1),
 }) => SyncController(
   uploadHistory: (_, _, _) async => false,
@@ -910,6 +1313,7 @@ SyncController _controller({
   storage: storage,
   readLocalSnapshot: readSnapshot ?? () => const SyncLocalSnapshot(),
   applyRecord: applyRecord ?? (_) async {},
+  applyLibraryRecords: applyLibraryRecords,
   publishStatus: (_) {},
   operationTimeout: const Duration(seconds: 1),
   retryDelay: retryDelay,
@@ -949,12 +1353,14 @@ class _FakeSyncTransport implements CloudSyncTransport {
   bool expired = false;
   Completer<void>? pushGate;
   int pushCalls = 0;
+  int maxBatch = 100;
   int pullCalls = 0;
   int _revision = 0;
 
   @override
   Future<CloudSyncPushResult> push(List<CloudSyncMutation> mutations) async {
     pushCalls++;
+    if (mutations.length > maxBatch) throw const CloudSyncPageTooLarge();
     if (expired) throw const CloudSyncAuthenticationException();
     if (unavailable) throw const CloudSyncUnavailableException();
     final gate = pushGate;

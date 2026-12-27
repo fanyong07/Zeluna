@@ -7,6 +7,8 @@ const _playlistMetadataTimeout = Duration(seconds: 6);
 const _metadataEnrichmentBudget = Duration(seconds: 2);
 const _probeChunkIdleTimeout = Duration(milliseconds: 1200);
 const _initialProbeRangeEnd = 2048;
+int _probeEnd(HlsByteRange range) =>
+    range.start + (range.length - 1).clamp(0, _initialProbeRangeEnd);
 const _maxBinaryProbeSampleBytes = 64 * 1024;
 const _maxManifestProbeSampleBytes = 512 * 1024;
 const _minimumBinaryProbeBytes = 4 * 1024;
@@ -27,8 +29,45 @@ final class _HlsProbeSamples {
   ({Uri uri, _PlayableProbeResponse sample})? variant;
   ({Uri uri, int? bytes})? segment;
   bool largeOpening = false;
-  bool captionAdRisk = false;
-  double? singleVariantSeconds;
+  bool deferredFirst = false;
+  ({String host, String prefix})? opening;
+  RouteAdRisk captionEvidence = RouteAdRisk.unknown;
+  _ProbeMediaMetadata? selected;
+  Set<int> rejectedLines = const {};
+  (int, int)? preferred;
+  VerifiedVodRoot? _fallback;
+
+  _VodIdentity? selectionFor(
+    int generation,
+    Uri source,
+    Map<String, String> headers,
+    _PlayableProbeResponse master,
+  ) {
+    final child = variant?.sample;
+    if (rejectedLines.isEmpty && preferred == null ||
+        kIsWeb ||
+        !master.sampleComplete ||
+        master.redirected ||
+        child == null ||
+        !child.sampleComplete ||
+        child.redirected) {
+      return null;
+    }
+    final identity = VerifiedVodRoot.forSelection(
+      source,
+      effectiveMediaRequestHeaders(headers),
+      master.sample,
+      rejectedLines,
+      preferred: preferred,
+      validFor: rejectedLines.isEmpty
+          ? _availableProbeCacheTtl
+          : _failedProbeCacheTtl,
+    );
+    _fallback = identity;
+    return identity == null
+        ? null
+        : (generation: generation, identity: identity);
+  }
 
   VerifiedVodManifests? forOpen(
     PlaybackLine line,
@@ -40,7 +79,8 @@ final class _HlsProbeSamples {
         !line.available ||
         !line.clientVerified ||
         line.isLive ||
-        line.publicHttpOnly ||
+        line.publicHttpOnly &&
+            (line.sourceInventoryId.isEmpty || _fallback != null) ||
         line.url == null ||
         child != null &&
             (!child.sample.sampleComplete || child.sample.redirected)) {
@@ -49,10 +89,12 @@ final class _HlsProbeSamples {
     return VerifiedVodManifests.fromProbe(
       root: Uri.parse(line.url!),
       headers: headers,
+      publicHttpOnly: line.publicHttpOnly,
       started: _started,
       response: first.response,
       bytes: first.sample,
       verifiedSegment: segment?.uri,
+      fallback: _fallback,
       child: child == null
           ? null
           : (
@@ -99,32 +141,50 @@ extension _MediaProbe on RulePlaybackResolver {
           ? _manifestProbeHeaders(sourceHeaders)
           : sourceHeaders,
     );
-    final key = ruleRequestCacheKey(
-      '${enrichMetadata ? 'PROBE' : 'PROBE_QUICK'}'
-      '${catalog ? '_CATALOG' : ''}${live ? '_LIVE' : ''}'
+    final requestKey = ruleRequestCacheKey(
+      'PROBE${catalog ? '_CATALOG' : ''}${live ? '_LIVE' : ''}'
       '${_requiresDrpyPublicMediaProbe ? '_DRPY_PUBLIC' : ''}',
       requestUri,
       requestHeaders,
     );
+    final key = (requestKey, enrichMetadata);
     if (!forceRefresh) {
-      final cached = _freshCacheValue(_probeCache, key);
-      if (cached != null) return cached;
+      final cached = _probeCache[key];
+      if (cached != null) {
+        if (DateTime.now().isBefore(cached.expiresAt)) return cached.value;
+        _probeCache.remove(key);
+      }
     }
 
-    final inFlightKey = _resolveScopedInFlightKey(key);
-    final existing = _probeRequests[inFlightKey];
-    if (existing != null) return existing;
-
+    // Joining requires the same mode, refresh policy and cancellation owner.
+    final pending = _probeRequests.putIfAbsent(requestKey, _PendingProbes.new);
+    final scope = (
+      _activeRulePlaybackResolveContext,
+      enrichMetadata,
+      forceRefresh,
+    );
+    final existing = pending.active[scope];
+    if (existing != null && existing.id >= pending.published) {
+      return existing.work;
+    }
+    final id = ++pending.issued;
     final cacheGeneration = _cacheGeneration;
     final limiter = forceRefresh
         ? _foregroundProbeLimiter
         : _playableProbeLimiter;
+    final observeCaption = LocalRouteRanker.instance.captionObserver(
+      target,
+      headers: headers,
+      publicHttpOnly: _requiresDrpyPublicMediaProbe,
+    );
     final request = limiter.run(
       () => _performPlayableProbe(
         client,
+        generation: cacheGeneration,
         sourceUri: target,
         requestUri: requestUri,
         headers: requestHeaders,
+        mediaHeaders: headers,
         sourceHeaders: sourceHeaders,
         enrichMetadata: enrichMetadata,
         catalog: catalog,
@@ -132,32 +192,45 @@ extension _MediaProbe on RulePlaybackResolver {
         handoff: handoff,
       ),
     );
-    _probeRequests[inFlightKey] = request;
+    pending.active[scope] = (id: id, work: request);
     try {
       final result = await request;
       _throwIfLookupCancelled(requestUri);
-      if (cacheGeneration == _cacheGeneration) {
+      if (cacheGeneration == _cacheGeneration && id > pending.published) {
+        pending.published = id;
+        // Opposite modes never share successes or refresh each other's TTL.
+        final other = (requestKey, !enrichMetadata);
+        final previous = _probeCache[other];
+        if (previous != null &&
+            (!DateTime.now().isBefore(previous.expiresAt) ||
+                result.conflicts(previous.value))) {
+          _probeCache.remove(other);
+        }
+        // When budgets select different renditions, a clean segment from one
+        // cannot revoke a stronger, still-current observation from the other.
+        final peer = _probeCache[other]?.value.captionEvidence;
         if (result.available &&
             result.inspectedSegment &&
             !live &&
-            !result.isLive) {
-          LocalRouteRanker.instance.recordCaptionProbe(
-            target,
-            captioned: result.captionAdRisk,
-          );
+            !result.isLive &&
+            (peer == null || peer.index <= result.captionEvidence.index)) {
+          observeCaption(result.captionEvidence);
         }
-        _storeCacheValue(
-          _probeCache,
-          key,
-          result,
-          result.available ? _availableProbeCacheTtl : _failedProbeCacheTtl,
-          _maxProbeCacheEntries,
-        );
+        final ttl = result.available && !result.usedFallback
+            ? _availableProbeCacheTtl
+            : _failedProbeCacheTtl;
+        _probeCache.remove(key);
+        _probeCache[key] = (value: result, expiresAt: DateTime.now().add(ttl));
+        if (_probeCache.length > _maxProbeCacheEntries) {
+          _probeCache.remove(_probeCache.keys.first);
+        }
       }
       return result;
     } finally {
-      if (identical(_probeRequests[inFlightKey], request)) {
-        _probeRequests.remove(inFlightKey);
+      if (pending.active[scope]?.id == id) pending.active.remove(scope);
+      if (pending.active.isEmpty &&
+          identical(_probeRequests[requestKey], pending)) {
+        _probeRequests.remove(requestKey);
       }
     }
   }
@@ -182,9 +255,11 @@ extension _MediaProbe on RulePlaybackResolver {
 
   Future<_PlayableProbeResult> _performPlayableProbe(
     http.Client client, {
+    required int generation,
     required Uri sourceUri,
     required Uri requestUri,
     required Map<String, String> headers,
+    required Map<String, String> mediaHeaders,
     required Map<String, String> sourceHeaders,
     required bool enrichMetadata,
     required bool catalog,
@@ -208,7 +283,8 @@ extension _MediaProbe on RulePlaybackResolver {
       var response = sample.response;
       if (response.statusCode >= 200 && response.statusCode < 300) {
         if (!sample.sampleComplete &&
-            _isManifestResponse(requestUri, response)) {
+            (_isManifestResponse(requestUri, response) ||
+                sample.startsWithManifest)) {
           try {
             final expandedSample = await _sendPlayableProbe(
               client,
@@ -217,6 +293,7 @@ extension _MediaProbe on RulePlaybackResolver {
                 sourceUri,
                 _manifestProbeHeaders(sourceHeaders),
               ),
+              manifest: true,
               timeout: _playlistMetadataTimeout,
             );
             if (expandedSample.response.statusCode >= 200 &&
@@ -241,22 +318,16 @@ extension _MediaProbe on RulePlaybackResolver {
         final detectedFormat = _detectedMediaFormat(
           sourceUri,
           response.headers['content-type'],
-          utf8.decode(sample.sample, allowMalformed: true),
+          sample.text,
         );
+        // Expand relative HLS entries from the playlist that actually
+        // answered, using only headers that survived every redirect.
+        final moved = detectedFormat == 'HLS' ? sample.playlistHop : null;
+        final playlistUri = moved?.uri ?? sourceUri;
         final samples = handoff ?? _HlsProbeSamples();
         _ProbeMediaMetadata metadata;
         try {
-          metadata = _mediaMetadataFromSample(sourceUri, sample);
-          if (enrichMetadata) {
-            metadata = await _probeMediaMetadata(
-              client,
-              sourceUri: sourceUri,
-              sourceHeaders: sourceHeaders,
-              sample: sample,
-              metadata: metadata,
-              samples: samples,
-            );
-          }
+          metadata = _mediaMetadataFromSample(playlistUri, sample);
         } catch (_) {
           if (detectedFormat == 'HLS' || detectedFormat == 'DASH') {
             return _PlayableProbeResult(
@@ -284,13 +355,15 @@ extension _MediaProbe on RulePlaybackResolver {
             errorCategory: 'short_clip',
           );
         }
+        ReviewedHls? reviewedHls;
         if (metadata.format == 'HLS') {
           final hlsFailure = await _verifyHlsMediaReachability(
             client,
-            sourceUri: sourceUri,
-            sourceHeaders: sourceHeaders,
+            sourceUri: playlistUri,
+            sourceHeaders: moved?.headers ?? sourceHeaders,
             metadata: metadata,
             samples: samples,
+            enrichMetadata: enrichMetadata,
           );
           if (hlsFailure != null) {
             return _PlayableProbeResult(
@@ -300,7 +373,32 @@ extension _MediaProbe on RulePlaybackResolver {
               latency: totalLatency(),
             );
           }
-          if (samples.largeOpening && metadata.variants.length <= 1) {
+          final single = metadata.variants.length <= 1;
+          metadata = samples.selected ?? metadata;
+          final playlist = samples.variant?.sample ?? sample;
+          if (!live &&
+              !metadata.isLive &&
+              sample.sampleComplete &&
+              playlist.sampleComplete &&
+              samples.segment != null) {
+            if (ReviewedHls.needsCheck(metadata.durationSeconds) &&
+                samples.opening != null) {
+              reviewedHls = ReviewedHls.inspect(
+                playlist.lines,
+                samples.opening!.prefix,
+              );
+            }
+            if (samples.captionEvidence != RouteAdRisk.recurringOverlay) {
+              samples.captionEvidence = samples.captionEvidence.merge(
+                RouteAdRisk.observedPlaylist(
+                  metadata.durationSeconds,
+                  playlist.lines,
+                  opening: samples.opening,
+                ),
+              );
+            }
+          }
+          if (samples.largeOpening && single) {
             metadata = metadata.copyWith(
               startupProfile: PlaybackStartupProfile.hlsLargeOpening,
             );
@@ -313,6 +411,7 @@ extension _MediaProbe on RulePlaybackResolver {
             handoff.root = sample;
           }
           if (enrichMetadata &&
+              !metadata.adaptive &&
               !metadata.isLive &&
               metadata.sizeBytes == null) {
             metadata = _estimateHlsSizeFromSegment(metadata, samples);
@@ -347,16 +446,32 @@ extension _MediaProbe on RulePlaybackResolver {
               ? null
               : switch (metadata.format) {
                   'MP4' => metadata.durationSeconds,
-                  'HLS' when sample.sampleComplete =>
-                    metadata.variantUri == null
-                        ? metadata.durationSeconds
-                        : samples.singleVariantSeconds,
+                  'HLS'
+                      when sample.sampleComplete &&
+                          samples.variant?.sample.sampleComplete != false =>
+                    metadata.durationSeconds,
                   _ => null,
                 },
+          usedFallback: samples.rejectedLines.isNotEmpty,
+          deferredFirst: samples.deferredFirst,
+          variantIdentity: live || metadata.isLive
+              ? null
+              : samples.selectionFor(
+                  generation,
+                  sourceUri,
+                  mediaHeaders,
+                  sample,
+                ),
           inspectedSegment: samples.segment != null,
-          captionAdRisk:
-              samples.captionAdRisk ||
-              LocalRouteRanker.knownCaptionHost(response.request?.url),
+          reviewedHls: reviewedHls,
+          captionEvidence: samples.captionEvidence.merge(
+            LocalRouteRanker.captionRisk(
+              response.request?.url,
+              seconds: metadata.isLive || live
+                  ? null
+                  : metadata.durationSeconds,
+            ),
+          ),
           sizeBytes: metadata.sizeBytes,
           sizeEstimated: metadata.sizeEstimated,
           videoWidth: metadata.videoWidth,
@@ -406,113 +521,17 @@ extension _MediaProbe on RulePlaybackResolver {
     }
   }
 
-  Future<_ProbeMediaMetadata> _probeMediaMetadata(
-    http.Client client, {
-    required Uri sourceUri,
-    required Map<String, String> sourceHeaders,
-    required _PlayableProbeResponse sample,
-    required _ProbeMediaMetadata metadata,
-    required _HlsProbeSamples samples,
-  }) async {
-    final needsExpandedManifest =
-        !sample.sampleComplete &&
-        (metadata.format == 'HLS' || metadata.format == 'DASH');
-    final needsExtraRequest =
-        needsExpandedManifest ||
-        (metadata.format == 'HLS' && metadata.variantUri != null);
-    if (!needsExtraRequest) return metadata;
-    final enriched = await _metadataProbeLimiter.runIfAvailable(() async {
-      final enrichmentStopwatch = Stopwatch()..start();
-      Duration requestTimeout() {
-        final remaining =
-            _metadataEnrichmentBudget - enrichmentStopwatch.elapsed;
-        if (remaining <= Duration.zero) {
-          throw TimeoutException('Media metadata enrichment timed out.');
-        }
-        return remaining < _playlistMetadataTimeout
-            ? remaining
-            : _playlistMetadataTimeout;
-      }
-
-      var enriched = metadata;
-      try {
-        if (needsExpandedManifest) {
-          final expandedSample = await _sendPlayableProbe(
-            client,
-            ruleRequestUri(sourceUri),
-            ruleRequestHeaders(sourceUri, _manifestProbeHeaders(sourceHeaders)),
-            timeout: requestTimeout(),
-          );
-          if (expandedSample.response.statusCode >= 200 &&
-              expandedSample.response.statusCode < 400) {
-            enriched = _mediaMetadataFromSample(sourceUri, expandedSample);
-          }
-        }
-        if (enriched.format != 'HLS') return enriched;
-
-        final variantUri = enriched.variantUri;
-        if (variantUri != null) {
-          final childHeaders = ruleChildHeaders(
-            sourceUri,
-            variantUri,
-            sourceHeaders,
-          );
-          final variantSample = await _sendPlayableProbe(
-            client,
-            ruleRequestUri(variantUri),
-            ruleRequestHeaders(variantUri, _manifestProbeHeaders(childHeaders)),
-            timeout: requestTimeout(),
-          );
-          if (variantSample.response.statusCode >= 200 &&
-              variantSample.response.statusCode < 300) {
-            final media = _mediaMetadataFromSample(variantUri, variantSample);
-            if (variantSample.sampleComplete && !media.isLive) {
-              samples.variant = (uri: variantUri, sample: variantSample);
-            }
-            var sizeBytes = media.sizeBytes;
-            var sizeEstimated = media.sizeEstimated;
-            final durationSeconds = media.durationSeconds;
-            if (sizeBytes == null &&
-                !media.isLive &&
-                durationSeconds != null &&
-                durationSeconds > 0 &&
-                enriched.bitrate != null &&
-                enriched.bitrate! > 0) {
-              sizeBytes = (enriched.bitrate! * durationSeconds / 8).round();
-              sizeEstimated = true;
-            }
-            enriched = enriched.copyWith(
-              sizeBytes: sizeBytes,
-              sizeEstimated: sizeEstimated,
-              isLive: media.isLive,
-              durationSeconds: durationSeconds,
-              sampleSegmentUri: media.sampleSegmentUri,
-              sampleSegmentUris: media.sampleSegmentUris,
-              segmentCandidates: media.segmentCandidates,
-              sampleSegmentDurationSeconds: media.sampleSegmentDurationSeconds,
-            );
-          }
-        }
-      } catch (_) {
-        // 规格补全失败不影响线路可播放性，保留首个清单已经确认的信息。
-      }
-      return enriched;
-    });
-    return enriched ?? metadata;
-  }
-
+  // A media URL without an extension or MIME type can still return a
+  // playlist. Recognize it before treating a short range as a full response.
   Future<String?> _verifyHlsMediaReachability(
     http.Client client, {
     required Uri sourceUri,
     required Map<String, String> sourceHeaders,
     required _ProbeMediaMetadata metadata,
     required _HlsProbeSamples samples,
+    required bool enrichMetadata,
   }) async {
-    final variants = metadata.variants.isNotEmpty
-        ? metadata.variants.take(3).toList(growable: false)
-        : metadata.variantUri == null
-        ? const <_HlsProbeVariant>[]
-        : <_HlsProbeVariant>[_HlsProbeVariant(uri: metadata.variantUri!)];
+    final variants = metadata.variants;
     if (variants.isEmpty) {
       return _verifyHlsSegments(
         client,
@@ -523,50 +542,95 @@ extension _MediaProbe on RulePlaybackResolver {
       );
     }
 
+    // Several audio or subtitle groups can point to one video URL. They
+    // share a reachability check and consume one slot, not the whole budget.
+    final seen = <Uri>{};
+    final attempts = variants.where((v) => seen.add(v.uri)).take(3).toList();
     String? lastFailure;
-    for (final variant in variants) {
+    for (var index = 0; index < attempts.length; index++) {
+      _throwIfLookupCancelled(sourceUri);
+      final variant = attempts[index];
       try {
-        final variantHeaders = ruleChildHeaders(
+        final variantHeaders = _probeChildHeaders(
           sourceUri,
           variant.uri,
           sourceHeaders,
         );
-        final read = samples.variant;
-        final variantSample = read != null && read.uri == variant.uri
-            ? read.sample
-            : await _sendPlayableProbe(
-                client,
-                ruleRequestUri(variant.uri),
-                ruleRequestHeaders(
-                  variant.uri,
-                  _manifestProbeHeaders(variantHeaders),
-                ),
-                timeout: _playlistMetadataTimeout,
-              );
-        final validation = _validatePlayableSample(variant.uri, variantSample);
-        if (variantSample.response.statusCode < 200 ||
-            variantSample.response.statusCode >= 300 ||
-            !validation.available) {
+        Future<_PlayableProbeResponse> fetch(Duration timeout) =>
+            _sendPlayableProbe(
+              client,
+              ruleRequestUri(variant.uri),
+              ruleRequestHeaders(
+                variant.uri,
+                _manifestProbeHeaders(variantHeaders),
+              ),
+              manifest: true,
+              timeout: timeout,
+            );
+        // Keep the original mandatory retry on an optional timeout, but
+        // only after other choices fail. Never retry a definitive HTTP 404.
+        final estimate =
+            enrichMetadata && (index == 0 || variant != attempts.first);
+        _PlayableProbeResponse? early;
+        if (enrichMetadata && index == 0) {
+          try {
+            early = await _metadataProbeLimiter.runIfAvailable(
+              () => fetch(_metadataEnrichmentBudget),
+            );
+          } on TimeoutException {
+            samples.deferredFirst = true;
+            attempts.add(variant);
+            rethrow;
+          }
+        }
+        final variantSample = early ?? await fetch(_playlistMetadataTimeout);
+        if (!variantSample.ok ||
+            !_validatePlayableSample(variant.uri, variantSample).available) {
           lastFailure = 'HLS 子清单已经失效。';
           continue;
         }
+        final moved = variantSample.playlistHop;
+        final playlistUri = moved?.uri ?? variant.uri;
         final mediaMetadata = _mediaMetadataFromSample(
-          variant.uri,
+          playlistUri,
           variantSample,
         );
         final failure = await _verifyHlsSegments(
           client,
-          credentialSourceUri: variant.uri,
-          sourceHeaders: variantHeaders,
+          credentialSourceUri: playlistUri,
+          sourceHeaders: moved?.headers ?? variantHeaders,
           metadata: mediaMetadata,
           samples: samples,
         );
         if (failure == null) {
+          if (variant == attempts.first) samples.deferredFirst = false;
           samples.variant = (uri: variant.uri, sample: variantSample);
-          if (variants.length == 1 &&
-              variantSample.sampleComplete &&
-              !mediaMetadata.isLive) {
-            samples.singleVariantSeconds = mediaMetadata.durationSeconds;
+          samples.selected = mediaMetadata.forRendition(
+            variant,
+            estimate: estimate,
+          );
+          final rejected = index == 0
+              ? const <Uri>{}
+              : {
+                  for (final tried in attempts.take(index))
+                    if (tried.uri != variant.uri) tried.uri,
+                };
+          if (variants.any(
+            (other) =>
+                !rejected.contains(other.uri) &&
+                other.uri != variant.uri &&
+                other.winsPeakOver(variant),
+          )) {
+            samples.preferred = variant.lines;
+          }
+          if (rejected.isNotEmpty) {
+            samples.rejectedLines = {
+              for (final failed in variants)
+                if (rejected.contains(failed.uri)) ...[
+                  failed.lines.$1,
+                  failed.lines.$2,
+                ],
+            };
           }
           return null;
         }
@@ -587,65 +651,98 @@ extension _MediaProbe on RulePlaybackResolver {
     required _ProbeMediaMetadata metadata,
     required _HlsProbeSamples samples,
   }) async {
-    final candidates = metadata.segmentCandidates.isNotEmpty
-        ? metadata.segmentCandidates.take(3).toList(growable: false)
-        : metadata.sampleSegmentUris.isNotEmpty
-        ? metadata.sampleSegmentUris
-              .take(3)
-              .map((uri) => _HlsProbeSegment(uri: uri))
-              .toList(growable: false)
-        : metadata.sampleSegmentUri == null
-        ? const <_HlsProbeSegment>[]
-        : <_HlsProbeSegment>[_HlsProbeSegment(uri: metadata.sampleSegmentUri!)];
+    final candidates = metadata.segmentCandidates;
     if (candidates.isEmpty) {
       return 'HLS 清单没有返回可验证的媒体分片。';
     }
     var timedOut = false;
-    final keyAvailability = <Uri, bool>{};
+    Future<_PlayableProbeResponse> read(Uri uri, [HlsByteRange? range]) =>
+        _probeChildResource(
+          client,
+          credentialSourceUri,
+          uri,
+          sourceHeaders,
+          range: range,
+        );
+    Map<Uri, bool>? keys;
+    Map<_HlsProbeResource, bool>? initializers;
     // VOD starts with the first segment. A working later segment cannot make
     // its missing opening segment/key playable; the decoder still opens it.
     // Live windows may expire while checked, so retain their recent fallback.
     for (final candidate in candidates.take(metadata.isLive ? 3 : 1)) {
       try {
-        var aes128KeyVerified = false;
         if (candidate.usesAes128) {
-          final keyUri = candidate.keyUri;
-          if (keyUri == null) continue;
-          aes128KeyVerified =
-              keyAvailability[keyUri] ??
-              await _verifyHlsAes128Key(
-                client,
-                credentialSourceUri: credentialSourceUri,
-                keyUri: keyUri,
-                sourceHeaders: sourceHeaders,
-              );
-          keyAvailability[keyUri] = aes128KeyVerified;
-          if (!aes128KeyVerified) continue;
+          final key = candidate.keyUri;
+          if (key == null) continue;
+          keys ??= {};
+          if (!keys.containsKey(key)) {
+            final sample = await read(key);
+            keys[key] = sample.ok && sample.sample.length == 16;
+          }
+          if (keys[key] != true) continue;
         }
         final segmentUri = candidate.uri;
-        final segmentHeaders = ruleChildHeaders(
-          credentialSourceUri,
+        _PlayableProbeResponse? shared;
+        final init = candidate.initialization;
+        if (init != null &&
+            (init.uri != segmentUri || init.range != candidate.range)) {
+          initializers ??= {};
+          if (!initializers.containsKey(init)) {
+            final first = await read(init.uri, init.range);
+            initializers[init] = first
+                .part(init.range)
+                .isMedia(init.uri, encrypted: candidate.usesAes128);
+            // One bounded response may already include both independent
+            // byte windows when the origin ignores a range request.
+            final range = candidate.range;
+            if (init.uri == segmentUri &&
+                range != null &&
+                first.response.statusCode == 200 &&
+                first.sample.length > _probeEnd(range)) {
+              shared = first;
+            }
+          }
+          if (initializers[init] != true) continue;
+        }
+        final segmentSample =
+            (shared ?? await read(segmentUri, candidate.range)).part(
+              candidate.range,
+            );
+        if (segmentSample.isMedia(
           segmentUri,
-          sourceHeaders,
-        );
-        final segmentSample = await _sendPlayableProbe(
-          client,
-          ruleRequestUri(segmentUri),
-          ruleRequestHeaders(segmentUri, _videoProbeHeaders(segmentHeaders)),
-          timeout: _playlistMetadataTimeout,
-        );
-        if (segmentSample.response.statusCode >= 200 &&
-            segmentSample.response.statusCode < 300 &&
-            (_validatePlayableSample(segmentUri, segmentSample).available ||
-                (aes128KeyVerified &&
-                    _isOpaqueEncryptedHlsSegment(segmentSample)))) {
+          encrypted: candidate.usesAes128,
+        )) {
           final bytes = _responseTotalBytes(segmentSample.response);
           samples.segment = (uri: segmentUri, bytes: bytes);
-          samples.captionAdRisk =
-              LocalRouteRanker.knownCaptionHost(segmentUri) ||
-              LocalRouteRanker.knownCaptionHost(
-                segmentSample.response.request?.url,
+          final secondsForRisk = metadata.isLive
+              ? null
+              : metadata.durationSeconds;
+          samples.captionEvidence =
+              LocalRouteRanker.captionRisk(
+                segmentUri,
+                seconds: secondsForRisk,
+              ).merge(
+                LocalRouteRanker.captionRisk(
+                  segmentSample.response.request?.url,
+                  seconds: secondsForRisk,
+                ),
               );
+          final range = segmentSample.response.headers['content-range'];
+          final length = segmentSample.sample.length;
+          if (!candidate.usesAes128 &&
+              candidate.range == null &&
+              (RouteAdRisk.canCheckOpening(secondsForRisk, length, range) ||
+                  (ReviewedHls.needsCheck(secondsForRisk) &&
+                      (segmentSample.response.statusCode == 200 ||
+                          range != null) &&
+                      ReviewedHls.coversOpening(length, range)))) {
+            samples.opening = (
+              host: stableDigest(segmentUri.host),
+              prefix: sha256
+                  .convert(segmentSample.sample.sublist(0, 2048))
+                  .toString(),
+            );
+          }
           // Give lighter alternatives a brief chance on unusually demanding
           // starts. Use the already verified segment, never the entire object
           // behind a byte range or a short live window. Do not extrapolate
@@ -670,26 +767,23 @@ extension _MediaProbe on RulePlaybackResolver {
     return timedOut ? 'HLS 媒体分片验证超时。' : 'HLS 清单存在，但媒体分片无法读取。';
   }
 
-  Future<bool> _verifyHlsAes128Key(
-    http.Client client, {
-    required Uri credentialSourceUri,
-    required Uri keyUri,
-    required Map<String, String> sourceHeaders,
-  }) async {
-    final keyHeaders = ruleChildHeaders(
-      credentialSourceUri,
-      keyUri,
-      sourceHeaders,
-    );
-    final sample = await _sendPlayableProbe(
+  Future<_PlayableProbeResponse> _probeChildResource(
+    http.Client client,
+    Uri source,
+    Uri uri,
+    Map<String, String> headers, {
+    HlsByteRange? range,
+  }) {
+    final child = _videoProbeHeaders(_probeChildHeaders(source, uri, headers));
+    if (range != null) {
+      child['Range'] = 'bytes=${range.start}-${_probeEnd(range)}';
+    }
+    return _sendPlayableProbe(
       client,
-      ruleRequestUri(keyUri),
-      ruleRequestHeaders(keyUri, _videoProbeHeaders(keyHeaders)),
+      ruleRequestUri(uri),
+      ruleRequestHeaders(uri, child),
       timeout: _playlistMetadataTimeout,
     );
-    return sample.response.statusCode >= 200 &&
-        sample.response.statusCode < 300 &&
-        sample.sample.length == 16;
   }
 
   Future<String?> _verifyDashMediaReachability(
@@ -703,20 +797,13 @@ extension _MediaProbe on RulePlaybackResolver {
     }
     for (final resource in metadata.dashResources.take(3)) {
       try {
-        final childHeaders = ruleChildHeaders(
+        final sample = await _probeChildResource(
+          client,
           sourceUri,
           resource.uri,
           sourceHeaders,
         );
-        final sample = await _sendPlayableProbe(
-          client,
-          ruleRequestUri(resource.uri),
-          ruleRequestHeaders(resource.uri, _videoProbeHeaders(childHeaders)),
-          timeout: _playlistMetadataTimeout,
-        );
-        if (sample.response.statusCode < 200 ||
-            sample.response.statusCode >= 300 ||
-            !_validatePlayableSample(resource.uri, sample).available) {
+        if (!sample.isMedia(resource.uri)) {
           return 'DASH ${resource.label}无法读取。';
         }
       } on TimeoutException {
@@ -733,10 +820,11 @@ extension _MediaProbe on RulePlaybackResolver {
     _HlsProbeSamples samples,
   ) {
     final segment = samples.segment;
-    final segmentDuration = metadata.sampleSegmentDurationSeconds;
+    final candidate = metadata.segmentCandidates.firstOrNull;
+    final segmentDuration = candidate?.duration;
     final totalDuration = metadata.durationSeconds;
     if (segment == null ||
-        segment.uri != metadata.sampleSegmentUri ||
+        segment.uri != candidate?.uri ||
         segmentDuration == null ||
         !segmentDuration.isFinite ||
         segmentDuration <= 0 ||
@@ -757,6 +845,7 @@ extension _MediaProbe on RulePlaybackResolver {
     Uri requestUri,
     Map<String, String> headers, {
     required Duration timeout,
+    bool manifest = false,
   }) async {
     final stopwatch = Stopwatch()..start();
     final first = await _sendPlayableProbeOnce(
@@ -764,11 +853,14 @@ extension _MediaProbe on RulePlaybackResolver {
       requestUri,
       headers,
       timeout: timeout,
+      manifest: manifest,
     );
     const rangeRejectedStatuses = <int>{400, 405, 416};
-    final hasRange = headers.keys.any((name) => name.toLowerCase() == 'range');
-    if (!hasRange ||
-        !rangeRejectedStatuses.contains(first.response.statusCode)) {
+    // An unbounded retry cannot establish a nonzero fragment offset.
+    final prefix = headers.entries.any(
+      (e) => e.key.toLowerCase() == 'range' && e.value.startsWith('bytes=0-'),
+    );
+    if (!prefix || !rangeRejectedStatuses.contains(first.response.statusCode)) {
       return first;
     }
     final remaining = timeout - stopwatch.elapsed;
@@ -778,6 +870,7 @@ extension _MediaProbe on RulePlaybackResolver {
       requestUri,
       withoutRuleHeader(headers, 'range'),
       timeout: remaining,
+      manifest: manifest,
     );
   }
 
@@ -786,6 +879,7 @@ extension _MediaProbe on RulePlaybackResolver {
     Uri requestUri,
     Map<String, String> headers, {
     required Duration timeout,
+    required bool manifest,
   }) async {
     final drpyPublicOnly = _requiresDrpyPublicMediaProbe;
     final sandboxedRule = _activeRulePlaybackResolveContext?.rule != null;
@@ -848,7 +942,11 @@ extension _MediaProbe on RulePlaybackResolver {
             ruleProxyUpstreamUri(nextUri) ?? nextUri,
           );
         }
-        currentHeaders = ruleChildHeaders(currentUri, nextUri, currentHeaders);
+        currentHeaders = _probeChildHeaders(
+          currentUri,
+          nextUri,
+          currentHeaders,
+        );
         currentUri = nextUri;
       }
       if (response.statusCode < 200 || response.statusCode >= 400) {
@@ -860,7 +958,10 @@ extension _MediaProbe on RulePlaybackResolver {
       final stream = StreamIterator<List<int>>(response.stream);
       final sample = <int>[];
       Duration? firstByteLatency;
-      final manifestResponse = _isManifestResponse(requestUri, response);
+      // A declared child is still a playlist when a CDN omits both the
+      // extension and MIME type. Keep the usual bounded playlist allowance.
+      final manifestResponse =
+          manifest || _isManifestResponse(requestUri, response);
       final sampleLimit = manifestResponse
           ? _maxManifestProbeSampleBytes
           : _maxBinaryProbeSampleBytes;
@@ -921,7 +1022,9 @@ extension _MediaProbe on RulePlaybackResolver {
         sample: List<int>.unmodifiable(sample),
         latency: firstByteLatency ?? stopwatch.elapsed,
         sampleComplete: sampleComplete,
-        redirected: redirected,
+        redirect: redirected
+            ? (uri: currentUri, headers: currentHeaders)
+            : null,
       );
     }();
     try {
@@ -938,20 +1041,80 @@ extension _MediaProbe on RulePlaybackResolver {
   }
 }
 
+typedef _MediaHop = ({Uri uri, Map<String, String> headers});
+
 class _PlayableProbeResponse {
-  const _PlayableProbeResponse(
+  _PlayableProbeResponse(
     this.response, {
     this.sample = const [],
     this.latency,
     this.sampleComplete = false,
-    this.redirected = false,
+    this.redirect,
   });
 
   final http.StreamedResponse response;
   final List<int> sample;
   final Duration? latency;
   final bool sampleComplete;
-  final bool redirected;
+  final _MediaHop? redirect;
+  bool get redirected => redirect != null;
+  // Web requests are translated through a separate media-proxy URI.
+  _MediaHop? get playlistHop => kIsWeb ? null : redirect;
+
+  bool get ok => response.statusCode >= 200 && response.statusCode < 300;
+
+  static final _rangeStart = RegExp(
+    r'^\s*bytes\s+(\d+)-',
+    caseSensitive: false,
+  );
+
+  _PlayableProbeResponse part(HlsByteRange? range) {
+    // An ordinary HLS resource also asks for its opening bytes. A later
+    // transport packet may look valid without proving that opening.
+    if (response.statusCode == 206) {
+      final header = response.headers['content-range'];
+      final start = header == null
+          ? 0
+          : int.tryParse(_rangeStart.firstMatch(header)?.group(1) ?? '');
+      if (start != (range?.start ?? 0)) {
+        throw const FormatException('Unexpected HLS range.');
+      }
+    }
+    if (range == null || !ok) return this;
+
+    final end = range.start + range.length;
+    final total = _responseTotalBytes(response);
+    if (total != null && end > total) {
+      throw const FormatException('Truncated HLS range.');
+    }
+    if (response.statusCode == 206) return this;
+    // If the server ignored Range, only bytes already in our bounded sample
+    // can prove the requested fragment. An init header is not a video frame.
+    if (response.statusCode != 200 || range.start >= sample.length) {
+      throw const FormatException('Missing HLS range.');
+    }
+    return _PlayableProbeResponse(
+      response,
+      sample: sample.sublist(range.start, end.clamp(0, sample.length)),
+    );
+  }
+
+  // A large VOD playlist is validated and parsed from the same lines.
+  // Neither this text nor the original bytes enter the result cache.
+  late final text = utf8.decode(sample, allowMalformed: true);
+  late final lines = const LineSplitter()
+      .convert(text)
+      .map((s) => s.trim())
+      .toList(growable: false);
+  bool get startsWithManifest {
+    final prefix = text.trimLeft();
+    return prefix.startsWith('#EXTM3U') || prefix.startsWith('<MPD');
+  }
+
+  bool isMedia(Uri uri, {bool encrypted = false}) =>
+      ok &&
+      (_validatePlayableSample(uri, this, requireBinary: true).available ||
+          encrypted && _isOpaqueEncryptedHlsSegment(this));
 }
 
 int? _responseTotalBytes(http.StreamedResponse response) {
@@ -1009,33 +1172,18 @@ class _AsyncLimiter {
   }
 }
 
-class _TimedCacheEntry<T> {
-  const _TimedCacheEntry(this.value, this.expiresAt);
+typedef _TimedProbe = ({_PlayableProbeResult value, DateTime expiresAt});
 
-  final T value;
-  final DateTime expiresAt;
-}
-
-T? _freshCacheValue<T>(Map<String, _TimedCacheEntry<T>> cache, String key) {
-  final entry = cache[key];
-  if (entry == null) return null;
-  if (DateTime.now().isBefore(entry.expiresAt)) return entry.value;
-  cache.remove(key);
-  return null;
-}
-
-void _storeCacheValue<T>(
-  Map<String, _TimedCacheEntry<T>> cache,
-  String key,
-  T value,
-  Duration ttl,
-  int maxEntries,
-) {
-  cache.remove(key);
-  cache[key] = _TimedCacheEntry(value, DateTime.now().add(ttl));
-  while (cache.length > maxEntries) {
-    cache.remove(cache.keys.first);
-  }
+/// Separate checks can finish out of order. Only a newer completed check may
+/// supersede a previous result. Cancelled requests never publish.
+final class _PendingProbes {
+  int issued = 0;
+  int published = 0;
+  final active =
+      <
+        (RulePageRequestScope?, bool, bool),
+        ({int id, Future<_PlayableProbeResult> work})
+      >{};
 }
 
 class _PlayableProbeResult {
@@ -1046,8 +1194,9 @@ class _PlayableProbeResult {
     this.errorCategory = '',
     this.format,
     this.startupProfile = PlaybackStartupProfile.unknown,
-    this.captionAdRisk = false,
+    this.captionEvidence = RouteAdRisk.unknown,
     this.inspectedSegment = false,
+    this.reviewedHls,
     this.vodSeconds,
     this.sizeBytes,
     this.sizeEstimated = false,
@@ -1057,6 +1206,9 @@ class _PlayableProbeResult {
     this.codecs,
     this.isLive = false,
     this.adaptive = false,
+    this.usedFallback = false,
+    this.deferredFirst = false,
+    this.variantIdentity,
   });
 
   final String errorCategory;
@@ -1065,8 +1217,9 @@ class _PlayableProbeResult {
   final Duration? latency;
   final String? format;
   final String startupProfile;
-  final bool captionAdRisk;
+  final RouteAdRisk captionEvidence;
   final bool inspectedSegment;
+  final ReviewedHls? reviewedHls;
   final double? vodSeconds;
   final int? sizeBytes;
   final bool sizeEstimated;
@@ -1076,6 +1229,34 @@ class _PlayableProbeResult {
   final String? codecs;
   final bool isLive;
   final bool adaptive;
+  final bool usedFallback;
+  final bool deferredFirst;
+  final _VodIdentity? variantIdentity;
+
+  bool conflicts(_PlayableProbeResult other) {
+    if (available != other.available ||
+        errorCategory != other.errorCategory ||
+        format != other.format ||
+        isLive != other.isLive ||
+        reviewedHls != other.reviewedHls ||
+        captionEvidence.index > other.captionEvidence.index) {
+      return true;
+    }
+    // A short optional budget can select a different playable rendition.
+    // This alone cannot disprove the slower check, or vice versa.
+    if (deferredFirst && !other.usedFallback ||
+        other.deferredFirst && !usedFallback) {
+      return false;
+    }
+    return captionEvidence != other.captionEvidence ||
+        usedFallback != other.usedFallback ||
+        adaptive != other.adaptive ||
+        vodSeconds != other.vodSeconds ||
+        videoWidth != other.videoWidth ||
+        videoHeight != other.videoHeight ||
+        bitrate != other.bitrate ||
+        codecs != other.codecs;
+  }
 }
 
 /// User-facing text for a resolver exception.
@@ -1086,6 +1267,7 @@ class _PlayableProbeResult {
 /// StateError messages are written for users, so those pass through directly.
 String _probeFailureCategory(Object error) {
   if (error is TimeoutException) return 'timeout';
+  if (error is NetworkSecurityException) return 'policy';
   if (error is FormatException) return 'invalid_media';
   // Do not export exception text, which may embed signed URLs/credentials.
   final type = error.runtimeType.toString().toLowerCase();
@@ -1094,6 +1276,18 @@ String _probeFailureCategory(Object error) {
   if (type.contains('socket') || type.contains('client')) return 'connection';
   return 'probe_failed';
 }
+
+// Mirror the native transport at redirects and HLS parent/child boundaries.
+// Web media uses a separate upstream header envelope.
+Map<String, String> _probeChildHeaders(
+  Uri from,
+  Uri to,
+  Map<String, String> headers,
+) => ruleChildHeaders(
+  from,
+  to,
+  kIsWeb ? headers : headersForNetworkRedirect(from, to, headers),
+);
 
 Map<String, String> _videoProbeHeaders(Map<String, String> headers) {
   final result = withoutRuleHeader(
@@ -1116,6 +1310,7 @@ Map<String, String> _manifestProbeHeaders(Map<String, String> headers) {
 /// it, which put raw exception text -- English drpy messages included -- in the
 /// line list.
 String _shortError(Object error) {
+  if (error is NetworkSecurityException) return '网络策略不允许访问这条线路';
   if (error is StateError) return error.message;
   final text = error.toString();
   if (text.contains('SocketException')) return '网络不可用，或来源连不上';

@@ -1067,12 +1067,16 @@ class RuleImportBundle {
     required this.rules,
     this.sourceUrl = '',
     this.managedInternal = false,
+    this.isComplete = true,
   });
 
   final String name;
   final List<RulePlugin> rules;
   final String sourceUrl;
   final bool managedInternal;
+
+  /// Unreadable children cannot establish which rules have been withdrawn.
+  final bool isComplete;
 }
 
 class RuleImportResult {

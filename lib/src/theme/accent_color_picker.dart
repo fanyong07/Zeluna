@@ -63,60 +63,46 @@ class _ZelunaAccentColorPickerState extends State<ZelunaAccentColorPicker> {
     super.dispose();
   }
 
-  void _selectMonochrome(BuildContext swatchContext) {
+  void _select(BuildContext context, [ZelunaAccentPreset? preset]) {
+    final color = preset?.color;
     final next = widget.settings.copyWith(
-      accentMode: ThemeAccentMode.monochrome,
-    );
-    final changed = widget.settings.accentMode != ThemeAccentMode.monochrome;
-    setState(() => _paletteExpanded = false);
-    if (!changed) {
-      widget.onChanged(next);
-      return;
-    }
-    final dark = Theme.of(swatchContext).brightness == Brightness.dark;
-    ThemeRippleHost.runIfAvailable(
-      swatchContext,
-      origin: ThemeRippleHost.globalCenterOf(swatchContext),
-      accentColor: ThemeRippleHost.accentColorFor(next, dark: dark),
-      nextIsDark: dark,
-      applyChange: () => widget.onChanged(next),
-    );
-  }
-
-  void _selectPreset(BuildContext swatchContext, ZelunaAccentPreset preset) {
-    final nextHsv = HSVColor.fromColor(preset.color);
-    final next = widget.settings.copyWith(
-      accentMode: ThemeAccentMode.preset,
-      accentColorValue: preset.color.toARGB32(),
+      accentMode: color == null
+          ? ThemeAccentMode.monochrome
+          : ThemeAccentMode.preset,
+      accentColorValue: color?.toARGB32(),
     );
     final changed =
-        widget.settings.accentMode != ThemeAccentMode.preset ||
-        (widget.settings.accentColorValue | 0xFF000000) !=
-            preset.color.toARGB32();
+        widget.settings.accentMode != next.accentMode ||
+        color != null &&
+            (widget.settings.accentColorValue | 0xFF000000) != color.toARGB32();
     setState(() {
-      _hsv = nextHsv;
-      _hexController.text = ZelunaColorPalette.toHex(preset.color);
-      _hexInvalid = false;
+      if (color == null) {
+        _paletteExpanded = false;
+      } else {
+        _hsv = HSVColor.fromColor(color);
+        _hexController.text = ZelunaColorPalette.toHex(color);
+        _hexInvalid = false;
+      }
     });
     if (!changed) {
       widget.onChanged(next);
       return;
     }
-    final dark = Theme.of(swatchContext).brightness == Brightness.dark;
+    final dark = Theme.of(context).brightness == Brightness.dark;
     ThemeRippleHost.runIfAvailable(
-      swatchContext,
-      origin: ThemeRippleHost.globalCenterOf(swatchContext),
+      context,
+      origin: ThemeRippleHost.globalCenterOf(context),
       accentColor: ThemeRippleHost.accentColorFor(next, dark: dark),
       nextIsDark: dark,
       applyChange: () => widget.onChanged(next),
     );
   }
 
-  void _updateCustomHsv(HSVColor next) {
-    final color = next.toColor();
+  void _updateCustomHsv(HSVColor next, [Color? typed]) {
+    final color = typed ?? next.toColor();
     setState(() {
       _hsv = next;
-      _hexController.text = ZelunaColorPalette.toHex(color);
+      if (typed == null) _hexController.text = ZelunaColorPalette.toHex(color);
       _hexInvalid = false;
     });
     widget.onChanged(
@@ -128,21 +114,31 @@ class _ZelunaAccentColorPickerState extends State<ZelunaAccentColorPicker> {
   }
 
   void _onHexSubmitted(String raw) {
-    final parsed = ZelunaColorPalette.tryParseHex(raw);
-    if (parsed == null) {
+    final color = ZelunaColorPalette.tryParseHex(raw);
+    if (color == null) {
       setState(() => _hexInvalid = true);
-      return;
+    } else {
+      _updateCustomHsv(HSVColor.fromColor(color), color);
     }
-    setState(() {
-      _hsv = HSVColor.fromColor(parsed);
-      _hexInvalid = false;
-    });
-    widget.onChanged(
-      widget.settings.copyWith(
-        accentMode: ThemeAccentMode.custom,
-        accentColorValue: parsed.toARGB32(),
-      ),
-    );
+  }
+
+  // During an HSV drag only the palette trigger changes. Each preset still
+  // listens to the ambient theme, pointer, and accessibility settings.
+  List<Widget>? _presets;
+  Record? _selection;
+
+  List<Widget> _choices(bool monochrome, ZelunaAccentPreset? selected) {
+    final selection = (monochrome, selected);
+    if (_presets != null && _selection == selection) return _presets!;
+    _selection = selection;
+    return _presets = [
+      for (final preset in const [null, ...ZelunaColorPalette.spectrumPresets])
+        _Swatch.choice(
+          preset: preset,
+          selected: preset == null ? monochrome : preset == selected,
+          onTap: (context) => _select(context, preset),
+        ),
+    ];
   }
 
   @override
@@ -191,30 +187,17 @@ class _ZelunaAccentColorPickerState extends State<ZelunaAccentColorPicker> {
           spacing: 10,
           runSpacing: 12,
           children: [
-            Builder(
-              builder: (swatchContext) => _MonochromeSwatch(
-                selected: monochromeSelected,
-                onTap: () => _selectMonochrome(swatchContext),
-              ),
+            ..._choices(
+              monochromeSelected,
+              settings.accentMode == ThemeAccentMode.preset
+                  ? ZelunaColorPalette.matchPreset(settings.accentColorValue)
+                  : null,
             ),
-            for (final preset in ZelunaColorPalette.spectrumPresets)
-              Builder(
-                builder: (swatchContext) => _ColorSwatchButton(
-                  label: preset.label,
-                  color: preset.color,
-                  selected:
-                      settings.accentMode == ThemeAccentMode.preset &&
-                      (settings.accentColorValue | 0xFF000000) ==
-                          preset.color.toARGB32(),
-                  onTap: () => _selectPreset(swatchContext, preset),
-                ),
-              ),
-            _CustomPaletteTrigger(
-              selected: customSelected || _paletteExpanded,
+            _Swatch.palette(
               color: _hsv.toColor(),
-              onTap: () {
-                setState(() => _paletteExpanded = !_paletteExpanded);
-              },
+              selected: customSelected || _paletteExpanded,
+              onTap: (_) =>
+                  setState(() => _paletteExpanded = !_paletteExpanded),
             ),
           ],
         ),
@@ -257,7 +240,7 @@ class _ZelunaAccentColorPickerState extends State<ZelunaAccentColorPicker> {
                       const Spacer(),
                       Builder(
                         builder: (btnContext) => TextButton(
-                          onPressed: () => _selectMonochrome(btnContext),
+                          onPressed: () => _select(btnContext),
                           style: TextButton.styleFrom(
                             visualDensity: VisualDensity.compact,
                             padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -310,7 +293,10 @@ class _ZelunaAccentColorPickerState extends State<ZelunaAccentColorPicker> {
                               value,
                             );
                             if (parsed != null) {
-                              _onHexSubmitted(value);
+                              _updateCustomHsv(
+                                HSVColor.fromColor(parsed),
+                                parsed,
+                              );
                             }
                           },
                           onSubmitted: _onHexSubmitted,
@@ -487,25 +473,31 @@ class _MiniNavIcon extends StatelessWidget {
   }
 }
 
-class _InteractiveSwatchFrame extends StatefulWidget {
-  const _InteractiveSwatchFrame({
-    required this.label,
+class _Swatch extends StatefulWidget {
+  const _Swatch.choice({
+    required this.preset,
     required this.selected,
     required this.onTap,
-    required this.swatch,
-  });
+  }) : customColor = null;
+  const _Swatch.palette({
+    required Color color,
+    required this.selected,
+    required this.onTap,
+  }) : customColor = color,
+       preset = null;
 
-  final String label;
+  final ZelunaAccentPreset? preset;
+  final Color? customColor;
   final bool selected;
-  final VoidCallback onTap;
-  final Widget swatch;
+  final ValueChanged<BuildContext> onTap;
+
+  String get label => customColor != null ? '调色板' : preset?.label ?? '黑白';
 
   @override
-  State<_InteractiveSwatchFrame> createState() =>
-      _InteractiveSwatchFrameState();
+  State<_Swatch> createState() => _SwatchState();
 }
 
-class _InteractiveSwatchFrameState extends State<_InteractiveSwatchFrame> {
+class _SwatchState extends State<_Swatch> {
   bool _hovered = false;
   bool _pressed = false;
 
@@ -534,7 +526,7 @@ class _InteractiveSwatchFrameState extends State<_InteractiveSwatchFrame> {
             behavior: HitTestBehavior.opaque,
             onTap: () {
               zelunaSelectionHaptic();
-              widget.onTap();
+              widget.onTap(context);
             },
             child: SizedBox(
               width: 56,
@@ -551,7 +543,7 @@ class _InteractiveSwatchFrameState extends State<_InteractiveSwatchFrame> {
                         ? Duration.zero
                         : const Duration(milliseconds: 140),
                     curve: Curves.easeOutCubic,
-                    child: widget.swatch,
+                    child: _circle(scheme),
                   ),
                   const SizedBox(height: 5),
                   Text(
@@ -575,152 +567,92 @@ class _InteractiveSwatchFrameState extends State<_InteractiveSwatchFrame> {
       ),
     );
   }
-}
 
-class _MonochromeSwatch extends StatelessWidget {
-  const _MonochromeSwatch({required this.selected, required this.onTap});
-
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return _InteractiveSwatchFrame(
-      label: '黑白',
-      selected: selected,
-      onTap: onTap,
-      swatch: Container(
-        width: 38,
-        height: 38,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          gradient: const LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            stops: [0.49, 0.51],
-            colors: [Color(0xFF141418), Color(0xFFF5F5F7)],
-          ),
-          border: Border.all(
-            color: selected ? scheme.primary : scheme.outline,
-            width: selected ? 2.5 : 1,
-          ),
-        ),
-        child: selected
-            ? Icon(
-                Icons.check_rounded,
-                size: 18,
-                color: scheme.brightness == Brightness.dark
-                    ? const Color(0xFF141418)
-                    : const Color(0xFFFFFFFF),
-              )
-            : null,
-      ),
+  Widget _circle(ColorScheme scheme) {
+    final color = widget.preset?.color;
+    final palette = widget.customColor;
+    final selected = widget.selected;
+    final mono = color == null && palette == null;
+    final borderColor = selected
+        ? (mono ? scheme.primary : scheme.onSurface)
+        : (color == null
+              ? scheme.outline
+              : Colors.white.withValues(alpha: 0.16));
+    final decoration = BoxDecoration(
+      shape: BoxShape.circle,
+      color: color,
+      gradient: mono
+          ? _blackWhite
+          : palette != null
+          ? _spectrum
+          : null,
+      border: Border.all(color: borderColor, width: selected ? 2.5 : 1),
     );
-  }
-}
-
-class _ColorSwatchButton extends StatelessWidget {
-  const _ColorSwatchButton({
-    required this.label,
-    required this.color,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final Color color;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final fg = ZelunaColorPalette.contrastingForeground(color);
-    return _InteractiveSwatchFrame(
-      label: label,
-      selected: selected,
-      onTap: onTap,
-      swatch: AnimatedContainer(
-        duration: const Duration(milliseconds: 160),
-        width: 38,
-        height: 38,
-        decoration: BoxDecoration(
-          color: color,
-          shape: BoxShape.circle,
-          border: Border.all(
+    Widget? child;
+    if (palette != null) {
+      child = Center(
+        child: Container(
+          width: 18,
+          height: 18,
+          decoration: BoxDecoration(
+            color: selected ? palette : scheme.surface,
+            shape: BoxShape.circle,
+          ),
+          child: Icon(
+            Icons.tune_rounded,
+            size: 12,
             color: selected
-                ? scheme.onSurface
-                : Colors.white.withValues(alpha: 0.16),
-            width: selected ? 2.5 : 1,
+                ? ZelunaColorPalette.contrastingForeground(palette)
+                : scheme.onSurface,
           ),
         ),
-        child: selected ? Icon(Icons.check_rounded, size: 18, color: fg) : null,
-      ),
-    );
-  }
-}
-
-class _CustomPaletteTrigger extends StatelessWidget {
-  const _CustomPaletteTrigger({
-    required this.selected,
-    required this.color,
-    required this.onTap,
-  });
-
-  final bool selected;
-  final Color color;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return _InteractiveSwatchFrame(
-      label: '调色板',
-      selected: selected,
-      onTap: onTap,
-      swatch: Container(
+      );
+    } else if (selected) {
+      child = Icon(
+        Icons.check_rounded,
+        size: 18,
+        color: color != null
+            ? ZelunaColorPalette.contrastingForeground(color)
+            : scheme.brightness == Brightness.dark
+            ? const Color(0xFF141418)
+            : const Color(0xFFFFFFFF),
+      );
+    }
+    if (color == null) {
+      return Container(
         width: 38,
         height: 38,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          gradient: const SweepGradient(
-            colors: [
-              Color(0xFFEF4444),
-              Color(0xFFF97316),
-              Color(0xFFEAB308),
-              Color(0xFF10B981),
-              Color(0xFF06B6D4),
-              Color(0xFF3B82F6),
-              Color(0xFF8B5CF6),
-              Color(0xFFEF4444),
-            ],
-          ),
-          border: Border.all(
-            color: selected ? scheme.onSurface : scheme.outline,
-            width: selected ? 2.5 : 1,
-          ),
-        ),
-        child: Center(
-          child: Container(
-            width: 18,
-            height: 18,
-            decoration: BoxDecoration(
-              color: selected ? color : scheme.surface,
-              shape: BoxShape.circle,
-            ),
-            child: Icon(
-              Icons.tune_rounded,
-              size: 12,
-              color: selected
-                  ? ZelunaColorPalette.contrastingForeground(color)
-                  : scheme.onSurface,
-            ),
-          ),
-        ),
-      ),
+        decoration: decoration,
+        child: child,
+      );
+    }
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 160),
+      width: 38,
+      height: 38,
+      decoration: decoration,
+      child: child,
     );
   }
+
+  static const _blackWhite = LinearGradient(
+    begin: Alignment.topLeft,
+    end: Alignment.bottomRight,
+    stops: [0.49, 0.51],
+    colors: [Color(0xFF141418), Color(0xFFF5F5F7)],
+  );
+  static const _spectrum = SweepGradient(
+    colors: [
+      Color(0xFFEF4444),
+      Color(0xFFF97316),
+      Color(0xFFEAB308),
+      Color(0xFF10B981),
+      Color(0xFF06B6D4),
+      Color(0xFF3B82F6),
+      Color(0xFF8B5CF6),
+      Color(0xFFEF4444),
+    ],
+  );
 }
 
 class _SvColorBoard extends StatelessWidget {
@@ -849,6 +781,8 @@ class _HueBarPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    // AnimatedCrossFade may temporarily give the outgoing slider no width.
+    if (size.isEmpty) return;
     final trackRect = RRect.fromRectAndRadius(
       Rect.fromLTWH(0, (size.height - 12) / 2, size.width, 12),
       const Radius.circular(999),
@@ -870,7 +804,8 @@ class _HueBarPainter extends CustomPainter {
         ).createShader(trackRect.outerRect),
     );
     final x = (hue / 360.0).clamp(0.0, 1.0) * size.width;
-    final center = Offset(x.clamp(9, size.width - 9), size.height / 2);
+    final inset = (size.width / 2).clamp(0.0, 9.0);
+    final center = Offset(x.clamp(inset, size.width - inset), size.height / 2);
     final thumbColor = HSVColor.fromAHSV(1, hue, 1, 1).toColor();
     canvas.drawCircle(center, 9.5, Paint()..color = Colors.white);
     canvas.drawCircle(center, 7, Paint()..color = thumbColor);

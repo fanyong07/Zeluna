@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/bangumi_metadata_repository.dart';
 import 'package:anime/src/data/media_download_task.dart';
@@ -110,6 +112,132 @@ void main() {
       expect(_StaleDownloadPageController.historyCalls, 0);
     },
   );
+
+  for (final result in ['valid', 'missing', 'account changed', 'retry']) {
+    testWidgets('pending local playback waits for verification: $result', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(320, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final controller = _PendingController();
+      PlaySessionRequest? request;
+      final router = GoRouter(
+        routes: [
+          GoRoute(path: '/', builder: (_, _) => const DownloadManagementPage()),
+          GoRoute(
+            path: '/player',
+            builder: (_, state) {
+              request = state.extra! as PlaySessionRequest;
+              return const Scaffold(body: Text('本地播放页面'));
+            },
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [animeControllerProvider.overrideWith(() => controller)],
+          child: MaterialApp.router(routerConfig: router),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('待校验'), findsOneWidget);
+      expect(find.byTooltip('播放本地文件'), findsNothing);
+      expect(find.byTooltip('删除下载文件'), findsOneWidget);
+      final play = find.byTooltip('校验并播放');
+      await tester.tap(play);
+      await tester.tap(play);
+      await tester.pump();
+      expect(controller.clicks, 1);
+      expect(request, isNull);
+      if (result == 'account changed') controller._contextVersion++;
+      controller.check.complete(
+        result == 'retry'
+            ? null
+            : controller.pending.copyWith(
+                verificationPending: false,
+                status: result == 'missing'
+                    ? MediaDownloadTaskStatus.missing
+                    : MediaDownloadTaskStatus.completed,
+                message: '本地文件已不存在，请重新下载',
+              ),
+      );
+      await tester.pumpAndSettle();
+      if (result == 'valid') {
+        expect(request?.offlineOnly, isTrue);
+        final current = controller.playbackInventoryScope;
+        expect(request?.inventoryScope, current);
+        expect(request!.forInventory((current.$1, Object())), same(request));
+        expect(request!.forInventory((current.$1 + 1, current.$2)), isNull);
+        expect(request?.resumePosition, const Duration(seconds: 38));
+        expect(request?.episode.id, _episode.id);
+        expect(request?.initialLine?.url, startsWith('file:'));
+        router.pop();
+        await tester.pumpAndSettle();
+        expect(router.canPop(), isFalse);
+      } else {
+        expect(request, isNull);
+        if (result == 'missing') {
+          expect(find.text('本地文件已不存在，请重新下载'), findsOneWidget);
+        }
+        if (result == 'retry') {
+          expect(find.text('暂时无法校验本地文件，请稍后重试'), findsOneWidget);
+          await tester.tap(play);
+          await tester.pumpAndSettle();
+          expect(controller.clicks, 2);
+        }
+      }
+      expect(tester.takeException(), isNull);
+    });
+  }
+}
+
+class _PendingController extends _StaleDownloadPageController {
+  final pending = _task.copyWith(
+    status: MediaDownloadTaskStatus.completed,
+    localPath: r'C:\Anime\episode-1.mp4',
+    verificationPending: true,
+  );
+  final check = Completer<MediaDownloadTask?>();
+  var clicks = 0;
+
+  @override
+  Future<AnimeState> build() async => AnimeState(
+    homeFeed: BangumiMetadataRepository().fallbackHomeFeed(),
+    history: [
+      LibraryEntry(
+        subject: _subject,
+        updatedAt: DateTime.utc(2026, 10),
+        episode: AnimeEpisode.fromJson({
+          ..._episode.toJson(),
+          'stableKey': null,
+          'id': 102,
+          'number': 2,
+        }),
+        positionSeconds: 70,
+        durationSeconds: 1440,
+        previousEpisodes: {
+          _episode.identityKey(
+            subjectKey: _subject.identityKey,
+          ): EpisodeCheckpoint(
+            38,
+            1440,
+            EpisodeWatchStage.watching,
+            DateTime.utc(2026, 9),
+          ),
+        },
+      ),
+    ],
+    offlineTasks: [pending],
+  );
+
+  @override
+  Future<MediaDownloadTask?> verifyForPlayback(MediaDownloadTask task) {
+    clicks++;
+    return check.future;
+  }
 }
 
 class _DownloadPageController extends AnimeController {

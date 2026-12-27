@@ -145,6 +145,23 @@ void main() {
       expect(allocator.outstanding, isEmpty);
     });
 
+    test(
+      'the final native row omits padding and the pixels survive release',
+      () {
+        final fixture = _FrameResult();
+        final result = calloc<generated.mpv_node>();
+        addTearDown(() => calloc.free(result));
+        fixture.attach(result);
+        fixture.pixels[12] = 93;
+        final frame = copyDecodedScreenshot(result)!;
+        fixture.pixels[12] = 7;
+        fixture.dispose();
+        expect((frame.width, frame.height, frame.stride), (2, 2, 12));
+        expect(frame.bytes.length, 20);
+        expect(frame.bytes[frame.stride], 93);
+      },
+    );
+
     for (final invalid in [
       'not a map',
       'null map',
@@ -154,6 +171,8 @@ void main() {
       'zero width',
       'negative height',
       'short stride',
+      'oversized width',
+      'oversized height',
     ]) {
       test('rejects $invalid', () {
         final fixture = _FrameResult();
@@ -178,8 +197,13 @@ void main() {
             fixture.values[3].u.int64 = -1;
           case 'short stride':
             fixture.values[1].u.int64 = 7;
+          case 'oversized width':
+            fixture.values[2].u.int64 = 1 << 62;
+          case 'oversized height':
+            fixture.values[3].u.int64 = (1 << 62) + 1;
         }
         expect(hasDecodedScreenshotFrame(result), isFalse);
+        expect(copyDecodedScreenshot(result), isNull);
       });
     }
   });

@@ -4,6 +4,34 @@ import 'package:anime/src/player/video/native_video_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('only public adaptive HLS lets the worker own segment read-ahead', () {
+    NativePlaybackRequest request({
+      String format = 'HLS',
+      bool adaptive = true,
+      bool library = false,
+    }) => NativePlaybackRequest(
+      url: 'https://media.example.test/show.m3u8',
+      headers: const {},
+      format: format,
+      publicHttpOnly: false,
+      adaptiveVod: adaptive,
+      privateLibraryOrigin: library ? Uri.https('media.example.test') : null,
+    );
+    final direct = request().streamOptions(publicWorker: false);
+    expect(direct, contains('http_multiple=1,rw_timeout=8000000'));
+    expect(request(library: true).streamOptions(publicWorker: true), direct);
+    for (final other in [request(adaptive: false), request(format: 'mp4')]) {
+      expect(
+        other.streamOptions(publicWorker: true),
+        contains('http_multiple=1,rw_timeout=24000000'),
+      );
+    }
+    expect(
+      request().streamOptions(publicWorker: true),
+      contains('http_multiple=0,rw_timeout=24000000'),
+    );
+  });
+
   testWidgets(
     'a resume filling the target segment is not a frozen video clock',
     (tester) async {
@@ -196,6 +224,115 @@ void main() {
     );
   }
 
+  for (final mode in [
+    'slow',
+    'accelerating',
+    'stable after grace',
+    'surge during grace',
+    'late acceleration',
+    'probe throws',
+    'near end',
+    'fast index',
+    'small',
+    'position',
+    'buffer',
+    'metadata',
+    'decoded',
+    'blocked',
+    'unknown',
+    'manual',
+    'no spare',
+    'stale',
+    'not approved',
+  ]) {
+    testWidgets('pending MP4 index rechecks only an eligible spare: $mode', (
+      tester,
+    ) async {
+      final watchdog = NativeFirstFrameWatchdog();
+      addTearDown(watchdog.dispose);
+      final events = <NativeStartupTimeoutEvent>[];
+      var left = mode == 'small'
+          ? 2047
+          : mode == 'fast index'
+          ? 9000
+          : 3500;
+      var checks = 0;
+      var verified = false;
+      var current = true;
+      watchdog.start(
+        isCurrent: () => current,
+        prepareSilentOpen: mode != 'manual',
+        readSnapshot: () => NativePlaybackStartupSnapshot(
+          matchesCurrentOpen: mode != 'unknown',
+          playing: true,
+          buffering: true,
+          hasAlternative: mode != 'no spare',
+          hasVerifiedAlternative: verified,
+          hasVideoMetadata: mode == 'metadata',
+          decodedFrame: mode == 'decoded',
+          position: Duration(seconds: mode == 'position' ? 1 : 0),
+          buffer: Duration(seconds: mode == 'buffer' ? 1 : 0),
+          receivingMedia: true,
+        ),
+        pendingIndexKiB: () => left,
+        onNeedsBackup: () {},
+        onSlowIndex: () {
+          if (mode == 'blocked') return null;
+          checks++;
+          if (mode == 'probe throws') {
+            return Future<void>.error(StateError('offline'));
+          }
+          verified = mode != 'not approved';
+          return Future<void>.value();
+        },
+        onTimeout: events.add,
+      );
+      await tester.pump(const Duration(seconds: 7));
+      for (var i = 0; i < 8; i++) {
+        expect(checks, 0);
+        if (mode == 'stale') current = false;
+        left -= mode == 'fast index' ? 224 : 100;
+        await tester.pump(const Duration(seconds: 1));
+      }
+      final retry = {
+        'slow',
+        'accelerating',
+        'near end',
+        'stable after grace',
+        'surge during grace',
+        'late acceleration',
+        'probe throws',
+        'not approved',
+      }.contains(mode);
+      expect(checks, retry ? 1 : 0);
+      expect(events, isEmpty);
+      // A recovered primary retains its full opening budget.
+      if (mode == 'accelerating') left = 2400;
+      if (mode == 'near end' || mode == 'fast index') left = 256;
+      if (mode == 'blocked') verified = true;
+      await tester.pump(const Duration(seconds: 1));
+
+      if (mode == 'surge during grace' || mode == 'blocked') left -= 800;
+      for (var i = 0; i < 5; i++) {
+        if (mode == 'stable after grace' && i < 3) left -= 100;
+        if (mode == 'late acceleration' && i == 2) left -= 420;
+        await tester.pump(const Duration(seconds: 1));
+      }
+      if (mode == 'slow' || mode == 'stable after grace' || mode == 'blocked') {
+        expect(events.single.phase, NativeStartupTimeoutPhase.soft);
+      } else {
+        expect(events, isEmpty);
+      }
+      await tester.pump(const Duration(seconds: 4));
+      expect(checks, retry ? 1 : 0);
+      if (mode == 'stale') {
+        expect(events, isEmpty);
+      } else {
+        expect(events, hasLength(1));
+      }
+    });
+  }
+
   test('delayed polling does not extend the native startup deadline', () async {
     final watchdog = NativeFirstFrameWatchdog();
     addTearDown(watchdog.dispose);
@@ -218,6 +355,60 @@ void main() {
     expect(events.single.phase, NativeStartupTimeoutPhase.hard);
     expect(watchdog.isActive, isFalse);
   });
+
+  for (final change in ['clock reset', 'ownership lost', 'resume echo']) {
+    testWidgets('check frame eligibility again after $change', (tester) async {
+      final monitor = NativeDecodedFrameMonitor();
+      addTearDown(monitor.dispose);
+      final pending = Completer<bool>();
+      final media = Media('https://media.test/episode.mp4');
+      final guard = NativeMediaEventGuard()
+        ..beginOpen(openSerial: 2, mediaUri: media.uri)
+        ..finishOpen(openSerial: 2);
+      const target = Duration(seconds: 20);
+      final moving = PlayerState().copyWith(
+        playlist: Playlist([media]),
+        playing: true,
+        position: const Duration(seconds: 21),
+      );
+      var state = moving;
+      final probes = <String>[];
+      var reads = 0;
+      var frames = 0;
+      monitor.start(
+        isCurrent: () => true,
+        canRead: () {
+          final sample = guard.readStartupSnapshot(
+            currentOpenSerial: 2,
+            playerState: state,
+            hasAlternative: true,
+          );
+          return sample.position > Duration.zero && sample.position != target;
+        },
+        readFrame: () => ++reads == 1 ? pending.future : Future.value(true),
+        onFrame: () => frames++,
+        onProbe: probes.add,
+      );
+      monitor.onProgress();
+      expect(reads, 1);
+      state = switch (change) {
+        'clock reset' => moving.copyWith(position: Duration.zero),
+        'ownership lost' => moving.copyWith(playlist: Playlist([])),
+        _ => moving.copyWith(position: target),
+      };
+      pending.complete(true);
+      await tester.pump();
+      expect(frames, 0);
+      expect(probes, isEmpty);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(reads, 1);
+      state = moving;
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(reads, 2);
+      expect(frames, 1);
+      expect(probes, ['frame_available']);
+    });
+  }
 
   testWidgets(
     'decoded-frame sample from a replaced open cannot confirm the new open',

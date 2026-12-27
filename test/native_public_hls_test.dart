@@ -198,6 +198,130 @@ void main() {
     },
   );
 
+  test(
+    'Origin VOD applies Retry-After to MAP media without probing another segment',
+    () async {
+      final bridge = await NativeMediaBridge.start(
+        Uri.parse(gatedUrl),
+        headers: pageHeaders,
+        manifestOnly: true,
+        readAheadPublicHls: true,
+        onFailure: failures.add,
+        clientFactory: () => MockClient((request) async {
+          final path = request.url.path;
+          counts.update(path, (n) => n + 1, ifAbsent: () => 1);
+          if (path.endsWith('.m3u8')) {
+            return http.Response(
+              '#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI="init.mp4"\n'
+              '#EXTINF:1,\na.m4s\n#EXTINF:1,\nb.m4s\n'
+              '#EXTINF:1,\nhttps://other.example.test/c.m4s\n#EXT-X-ENDLIST\n',
+              200,
+            );
+          }
+          if (path == '/c.m4s') return http.Response.bytes([7], 200);
+          return http.Response('', 429, headers: {'retry-after': '120'});
+        }),
+      );
+      addTearDown(bridge.dispose);
+      final body = (await local.get(bridge.uri)).body;
+      final parts = body
+          .split('\n')
+          .where((s) => s.startsWith('http:'))
+          .map(Uri.parse)
+          .toList();
+      expect(parts, hasLength(3));
+      expect((await local.get(parts[0])).statusCode, greaterThanOrEqualTo(400));
+      expect((await local.get(parts[2])).bodyBytes, [7]);
+      expect((await local.get(parts[1])).statusCode, 403);
+      expect(failures.single.status, 429);
+      expect(failures.single.segmentBlocked, isTrue);
+      expect(counts, {'/series.m3u8': 1, '/a.m4s': 1, '/c.m4s': 1});
+    },
+  );
+
+  test(
+    'Origin VOD reports requested ranges but not aliased init bytes, keys or text',
+    () async {
+      final seen = <String?>[];
+      final bridge = await NativeMediaBridge.start(
+        Uri.parse(gatedUrl),
+        headers: pageHeaders,
+        manifestOnly: true,
+        readAheadPublicHls: true,
+        clientFactory: () => MockClient((request) async {
+          final path = request.url.path;
+          if (path.endsWith('.m3u8')) {
+            return http.Response(
+              '#EXTM3U\n#EXT-X-TARGETDURATION:4\n'
+              '#EXT-X-MAP:URI="file.mp4",BYTERANGE="65536@0"\n'
+              '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\n'
+              '#EXTINF:4,\n#EXT-X-BYTERANGE:65536@65536\nfile.mp4\n'
+              '#EXTINF:4,\nrejected.m4s\n#EXT-X-ENDLIST\n',
+              200,
+            );
+          }
+          final range = request.headers['range'];
+          seen.add(range);
+          return http.Response.bytes(
+            Uint8List(65536),
+            range == null ? 200 : 206,
+            headers: {
+              'content-type': path == '/rejected.m4s'
+                  ? 'text/html'
+                  : 'video/mp4',
+              if (range != null)
+                'content-range': 'bytes ${range.substring(6)}/131072',
+            },
+          );
+        }),
+      );
+      addTearDown(bridge.dispose);
+      final body = (await local.get(bridge.uri)).body;
+      final attrs = RegExp(
+        'URI="([^"]+)"',
+      ).allMatches(body).map((m) => Uri.parse(m[1]!)).toList();
+      final parts = body
+          .split('\n')
+          .where((s) => s.startsWith('http:'))
+          .map(Uri.parse)
+          .toList();
+      const init = 'bytes=0-65535';
+      const media = 'bytes=65536-131071';
+      await local.get(attrs[0], headers: {'Range': init});
+      await local.get(attrs[1]);
+      await local.get(parts[1]);
+      expect(bridge.deliveredKiB, 0);
+      final response = await local.get(parts[0], headers: {'Range': media});
+      expect(response.statusCode, 206);
+      expect(response.bodyBytes, hasLength(65536));
+      expect(bridge.deliveredKiB, 64);
+      expect(seen, [init, null, null, media]);
+      expect(bridge.deliveries.served, 0);
+    },
+  );
+
+  test('MAP stays direct without a public Origin relay', () async {
+    final bridge = await NativeMediaBridge.start(
+      Uri.parse(gatedUrl),
+      manifestOnly: true,
+      readAheadPublicHls: true,
+      clientFactory: () => MockClient((request) async {
+        expect(request.url, Uri.parse(gatedUrl));
+        return http.Response(
+          '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI="init.mp4"\n'
+          '#EXTINF:4,\na.m4s\n#EXTINF:4,\nb.m4s\n#EXT-X-ENDLIST\n',
+          200,
+        );
+      }),
+    );
+    addTearDown(bridge.dispose);
+    final body = (await local.get(bridge.uri)).body;
+    for (final name in ['init.mp4', 'a.m4s', 'b.m4s']) {
+      expect(body, contains(Uri.parse(gatedUrl).resolve(name).toString()));
+    }
+    expect(bridge.deliveredKiB, 0);
+  });
+
   test('Windows opts in only for verified public server playlists', () async {
     final transport = NativeMediaTransport();
     addTearDown(transport.dispose);
@@ -524,6 +648,85 @@ void main() {
       expect(failures, isEmpty);
     },
   );
+
+  for (final renditions in [1, 4]) {
+    test(
+      'decoder probes $renditions HLS video renditions before selecting one',
+      () async {
+        final primed = Completer<void>();
+        final bridge = await NativeMediaBridge.start(
+          Uri.parse(gatedUrl),
+          manifestOnly: true,
+          readAheadPublicHls: true,
+          headers: pageHeaders,
+          onFailure: failures.add,
+          clientFactory: () => MockClient((request) async {
+            final path = request.url.path;
+            expect(request.headers['Origin'], pageHeaders['Origin']);
+            if (path == '/series.m3u8') {
+              return http.Response(
+                [
+                  '#EXTM3U',
+                  '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="audio",URI="audio.m3u8"',
+                  for (var i = 0; i < renditions; i++) ...[
+                    '#EXT-X-STREAM-INF:BANDWIDTH=1${i}0000,AUDIO="a"',
+                    'v$i.m3u8',
+                  ],
+                ].join('\n'),
+                200,
+              );
+            }
+            if (path.endsWith('.m3u8')) {
+              final track = path.split('.').first;
+              return http.Response(
+                [
+                  '#EXTM3U',
+                  for (var i = 0; i < 5; i++) ...['#EXTINF:4,', '$track-$i.ts'],
+                  '#EXT-X-ENDLIST',
+                ].join('\n'),
+                200,
+              );
+            }
+            counts.update(path, (n) => n + 1, ifAbsent: () => 1);
+            if (path == '/v2-1.ts') return http.Response('', 429);
+            if (path == '/v0-2.ts' && !primed.isCompleted) primed.complete();
+            return http.Response.bytes([42], 200);
+          }),
+        );
+        addTearDown(bridge.dispose);
+        Future<List<Uri>> urls(Uri uri) async =>
+            RegExp(r'http://127\.0\.0\.1:[^"\s]+')
+                .allMatches((await local.get(uri)).body)
+                .map((m) => Uri.parse(m[0]!))
+                .toList();
+        final master = await urls(bridge.uri);
+        expect(master, hasLength(renditions + 1));
+        final tracks = [for (final child in master) await urls(child)];
+        final selected = tracks[1];
+        if (renditions == 1) {
+          await local.get(selected.first);
+        } else {
+          // Windows mpv probes every child. A denied second segment on an
+          // unused variant must not put the chosen route into origin backoff.
+          for (final parts in tracks) {
+            expect((await local.get(parts.first)).statusCode, 200);
+          }
+          await local.get(selected.first);
+          expect(
+            counts.keys,
+            unorderedEquals([
+              '/audio-0.ts',
+              for (var i = 0; i < renditions; i++) '/v$i-0.ts',
+            ]),
+          );
+          expect((await local.get(selected[1])).statusCode, 200);
+        }
+        await primed.future.timeout(const Duration(seconds: 2));
+        expect(counts['/v0-2.ts'], 1);
+        expect(failures, isEmpty);
+      },
+    );
+  }
 
   test(
     'resume primes the target and preceding keyframe after header read',

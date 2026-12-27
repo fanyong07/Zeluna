@@ -556,6 +556,7 @@ void main() {
               '<script>var u="https://cdn.example.com/ok.m3u8";</script>',
             );
           }
+          if (request.url.path == '/seg0.ts') return _playableSegment();
           return http.Response(
             '#EXTM3U\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n',
             200,
@@ -609,6 +610,7 @@ void main() {
               '<script>var u="https://cdn.example.com/ok.m3u8";</script>',
             );
           }
+          if (request.url.path == '/seg0.ts') return _playableSegment();
           return http.Response(
             '#EXTM3U\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n',
             200,
@@ -2156,6 +2158,7 @@ current.ts
 
   test('HLS master falls back when its highest variant is dead', () async {
     var lowerVariantRequests = 0;
+    var deadRequests = 0;
     final line = await _resolveSinglePlayableLine(
       'https://cdn.example.com/fallback-master.m3u8',
       probe: (request) {
@@ -2173,6 +2176,7 @@ working-720.m3u8
               headers: {'content-type': 'application/vnd.apple.mpegurl'},
             );
           case '/dead-1080.m3u8':
+            deadRequests++;
             return http.Response('gone', 404);
           case '/working-720.m3u8':
             lowerVariantRequests++;
@@ -2186,6 +2190,13 @@ working-720.m3u8
 
     expect(line.available, isTrue);
     expect(lowerVariantRequests, 1);
+    expect(line.videoHeight, 720);
+    expect(line.videoWidth, 1280);
+    expect(line.quality, '720P');
+    expect(line.bitrate, 2000000);
+    expect(line.sizeBytes, 2500000);
+    expect(line.vodSeconds, 10);
+    expect(deadRequests, 1);
   });
 
   test('media MIME and octet-stream do not make text playable', () async {
@@ -3048,6 +3059,510 @@ segment-1.ts
     expect(lines.single.url, 'https://cdn.example.com/anime/02.m3u8');
     expect(lines.single.headers['Cookie'], 'quality=1080; session=active');
   });
+
+  for (final (label, entries, hit) in [
+    ('sparse', ['第01集', '第03集'], -1),
+    ('reordered', ['第02集', '第01集'], 0),
+    ('special', ['第1集', 'SP02', '第02集'], 2),
+    ('unlabelled', ['前篇', '后篇'], 1),
+    ('single different episode', ['第1集'], -1),
+  ]) {
+    test('Aikanbot keeps the selected episode in a $label group', () async {
+      final media = <String>[];
+      final client = MockClient((request) async {
+        final path = request.url.path;
+        if (path == '/search') {
+          return _html(
+            '<div class="media"><a class="title-text" href="/play/722004">测试番剧 2022</a></div>',
+          );
+        }
+        if (path == '/play/722004') {
+          return _html(
+            '<input id="current_id" value="722004"/><input id="e_token" value="abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"/><input id="mtype" value="18"/>',
+          );
+        }
+        if (path == '/api/getResN') {
+          final urls = [
+            for (final (index, title) in entries.indexed)
+              '$title\$https://cdn.example.com/gap/$index.m3u8',
+          ];
+          return _json(
+            jsonEncode({
+              'state': 1,
+              'data': {
+                'list': [
+                  {
+                    'resData': jsonEncode([
+                      {'url': urls.join('#')},
+                    ]),
+                  },
+                ],
+              },
+            }),
+          );
+        }
+        if (path.endsWith('.m3u8')) {
+          media.add(path);
+          return _playableHls();
+        }
+        return _playableSegment();
+      });
+      final lines = await RulePlaybackResolver(client: client).resolveRule(
+        rule: _aikanbotRule,
+        subject: _animeSubject,
+        episode: _episode2,
+      );
+      expect(media.toSet(), <String>{if (hit >= 0) '/gap/$hit.m3u8'});
+      expect(lines.any((l) => l.available), hit >= 0);
+    });
+  }
+
+  group('split broadcast follows the selected result', () {
+    const part = '作品 第２クール';
+    const series = '作品';
+    final api = _kazumiRule.copyWith(
+      kazumi: KazumiParserConfig.fromJson({
+        ..._kazumiRule.kazumi!.toJson(),
+        'chapterMode': 'api',
+        'chapterApiConfig': {
+          'request': {'url': 'https://example.com/detail/7'},
+          'format': 'delimited',
+          'roadNamesPath': r'$.names',
+          'roadEpisodesPath': r'$.urls',
+        },
+      }),
+    );
+    final xg = _aikanbotRule.copyWith(
+      engine: 'xgcartoon-api',
+      rawConfig: const {
+        'videoBaseUrl': 'https://example.com',
+        'mediaBaseUrl': 'https://cdn.example.com',
+      },
+    );
+    final routes = [
+      _animekoRule,
+      _kazumiRule,
+      _xbpqRule,
+      api,
+      _aikanbotRule,
+      xg,
+      _soraniRule,
+    ];
+
+    Future<void> check(
+      RulePlugin rule,
+      String candidate,
+      List<String> labels, {
+      int? first,
+      int? season,
+      bool split = true,
+      bool useOrder = false,
+      bool entryMatches = true,
+      bool race = false,
+      String? soraniAlias,
+    }) async {
+      final seen = <int>{};
+      final started = Completer<void>();
+      final released = Completer<void>();
+      var searches = 0, details = 0;
+      final links = [
+        for (final (i, name) in labels.indexed)
+          '$name\$https://cdn.example.com/watch/$i.m3u8',
+      ].join('#');
+      final client = MockClient((r) async {
+        final path = r.url.path;
+        if (path.contains('search') || path == '/api/video') searches++;
+        if (path == '/detail/7' || path == '/api/video/7') details++;
+        if (path.contains('search')) {
+          final lateAlias = race && r.url.queryParameters['wd'] == series;
+          if (lateAlias) {
+            await started.future;
+            released.complete();
+          }
+          final title = lateAlias
+              ? (candidate == part ? series : part)
+              : candidate;
+          return _html('''
+            <div class="item"><strong>$title</strong><a class="detail" href="/detail/7">详情</a></div>
+            <div class="result"><a href="/detail/7" title="$title">$title</a></div>
+            <div class="module-item-pic"><a href="/detail/7" title="$title">$title</a></div>
+            <div class="topic-list-box"><a href="/detail/7">$title</a></div>
+            <a class="title-text" href="/detail/7">$title</a>
+          ''');
+        }
+        if (path == '/detail/7') {
+          if (race) {
+            started.complete();
+            await released.future;
+          }
+          if (rule == api) {
+            return _json(jsonEncode({'names': 'a', 'urls': links}));
+          }
+          if (rule == _aikanbotRule) {
+            return _html(
+              '<input id="current_id" value="722004"/>'
+              '<input id="e_token" value="abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"/>'
+              '<input id="mtype" value="18"/>',
+            );
+          }
+          final rows = [
+            for (final (i, name) in labels.indexed)
+              '<li><a class="goto-chapter" href="/watch/$i?chapter_id=$i"><span>$name</span></a></li>',
+          ].join();
+          return _html(
+            '<div class="scroll-content"><div class="playlist"><ul class="line">$rows</ul></div></div>',
+          );
+        }
+        if (path == '/api/getResN') {
+          return _json(
+            jsonEncode({
+              'state': 1,
+              'data': {
+                'list': [
+                  {
+                    'resData': jsonEncode([
+                      {'url': links},
+                    ]),
+                  },
+                ],
+              },
+            }),
+          );
+        }
+        if (path == '/api/video') {
+          return _json(
+            jsonEncode({
+              'data': {
+                'records': [
+                  {'id': 7, 'title': candidate, 'alias': ?soraniAlias},
+                ],
+              },
+            }),
+          );
+        }
+        if (path == '/api/video/7') {
+          return _json(
+            jsonEncode({
+              'data': {
+                'episodes': [
+                  for (final (i, name) in labels.indexed)
+                    {
+                      'episodeId': i + 1,
+                      'episodeName': name,
+                      if (useOrder) 'episodeOrder': i + 1,
+                    },
+                ],
+              },
+            }),
+          );
+        }
+        if (path.startsWith('/api/video/episode/')) {
+          seen.add(int.parse(r.url.pathSegments[3]) - 1);
+        } else if (path.endsWith('/content_pframe_url')) {
+          seen.add(int.parse(r.url.queryParameters['chapter_id']!));
+        } else if (path.startsWith('/watch/')) {
+          seen.add(int.parse(r.url.pathSegments.last.split('.').first));
+        }
+        return http.Response('end of fixture', 404);
+      });
+      final lines = await RulePlaybackResolver(client: client).resolveRule(
+        rule: rule,
+        subject: AnimeSubject.fromJson({
+          ..._animeSubject.toJson(),
+          'title': split ? '作品 第2部分' : series,
+          'originalTitle': series,
+          'totalEpisodes': 13,
+        }),
+        episode: AnimeEpisode.fromJson({
+          ..._episode.toJson(),
+          'number': 13,
+          'seasonEpisodeNumber': 1,
+          'seasonNumber': season,
+        }),
+        verifyPlayable: false,
+      );
+      for (final line in lines) {
+        expect(line.episodeId, _episode.id);
+        final path = Uri.tryParse(line.url ?? '')?.path ?? '';
+        if (path.startsWith('/watch/')) {
+          seen.add(int.parse(path.split('/').last.split('.').first));
+        }
+      }
+      expect(searches, race ? 2 : greaterThan(0));
+      expect(details, entryMatches ? 1 : 0);
+      expect(seen, <int>{?first});
+    }
+
+    for (final rule in routes) {
+      group(rule == api ? 'chapter API' : rule.engine, () {
+        test('an alias cannot lend another title its part number', () async {
+          await check(rule, '作品 / 番外 第2部分', ['第1集'], entryMatches: false);
+          await check(rule, '作品 / 作品 第2部分', ['第1集'], first: 0);
+        });
+        test('two different parts cannot identify one result', () async {
+          await check(rule, '作品 第3部分 / 作品 第2部分', ['第1集'], entryMatches: false);
+        });
+        if (rule == _kazumiRule || rule == _animekoRule || rule == _xbpqRule) {
+          test('late alias leaves the selected numbering unchanged', () async {
+            await check(rule, part, ['第1集'], first: 0, race: true);
+            await check(rule, series, ['第1集'], race: true);
+          });
+        }
+        test('named part with season-wide chapters', () async {
+          final rows = [for (var n = 13; n <= 25; n++) 'S01E$n'];
+          await check(rule, part, rows, first: 0);
+          await check(rule, part, rows, first: 0, season: 1);
+        });
+        test('named part with restarted numbering', () async {
+          await check(rule, part, [
+            for (var n = 1; n <= 13; n++) '第$n集',
+          ], first: 0);
+        });
+        test('bare alias cannot supply local one', () async {
+          await check(rule, series, ['第1集', '第2集']);
+          await check(rule, series, ['第1集', '第13集'], first: 1);
+        });
+        test(
+          'reject wrong part, conflicting season and unsupported guesses',
+          () async {
+            await check(rule, '作品 第3部分', ['第1集'], entryMatches: false);
+            await check(rule, part, ['S02E01', 'S02E13'], season: 1);
+            await check(rule, series, ['S01E13'], split: false);
+            await check(rule, part, ['第13集']);
+          },
+        );
+      });
+    }
+    for (final title in [part, '作品 第2部分']) {
+      test(
+        'Sorani preserves $title when alias repeats the exact base',
+        () async {
+          await check(
+            _soraniRule,
+            title,
+            [for (var n = 13; n <= 25; n++) 'S01E$n'],
+            soraniAlias: series,
+            first: 0,
+          );
+          await check(_soraniRule, title, ['第13集'], soraniAlias: series);
+        },
+      );
+    }
+    test(
+      'Sorani needs direct part evidence, not subtitle text or other names',
+      () async {
+        for (final (title, alias) in [
+          ('作品 第3部分', series),
+          ('作品 全集 字幕提及 第2部分', series),
+          ('作品 第2部分 预告', series),
+          ('续作 第2部分', series),
+          (part, '另一部'),
+          (part, '作品 第3部分'),
+          (part, '作品 第二季'),
+        ]) {
+          await check(
+            _soraniRule,
+            title,
+            ['第1集'],
+            soraniAlias: alias,
+            entryMatches: false,
+          );
+        }
+      },
+    );
+    test(
+      'provider order remains authoritative inside the selected part',
+      () async {
+        await check(
+          _soraniRule,
+          part,
+          [for (var n = 13; n <= 25; n++) '第$n集'],
+          first: 0,
+          useOrder: true,
+        );
+      },
+    );
+  });
+
+  group('selected season', () {
+    AnimeSubject entry(String title) => AnimeSubject.fromJson({
+      ..._animeSubject.toJson(),
+      'title': title,
+      'originalTitle': '作品',
+    });
+    AnimeEpisode target(int? season) => AnimeEpisode.fromJson({
+      ..._episode2.toJson(),
+      'seasonNumber': season,
+      'seasonEpisodeNumber': 2,
+    });
+
+    for (final (label, title, season, result, chapter, detail, play) in [
+      ('wrong entry', '作品', 1, '作品第二季', '第2集', false, false),
+      ('wrong order label', '作品', 1, '作品', 'S02E02', true, false),
+      ('named season', '作品 第一季', null, '作品', '第二季 第2集', true, false),
+      ('same season', '作品', 2, '作品第二季', 'S02E02', true, true),
+      ('unknown season', '作品', null, '作品第二季', 'S02E02', true, true),
+      ('programme number', '作品', 1, '作品', '第2期', true, true),
+    ]) {
+      test('Sorani $label', () async {
+        final paths = <String>[];
+        final client = MockClient((request) async {
+          final path = request.url.path;
+          paths.add(path);
+          final data = switch (path) {
+            '/api/video' => {
+              'records': [
+                {'id': 10, 'title': result},
+              ],
+            },
+            '/api/video/10' => {
+              'episodes': [
+                {'episodeId': 20, 'episodeOrder': 2, 'episodeName': chapter},
+              ],
+            },
+            _ => {'canPlay': false},
+          };
+          return _json(jsonEncode({'data': data}));
+        });
+        await RulePlaybackResolver(client: client).resolveRule(
+          rule: _soraniRule,
+          subject: entry(title),
+          episode: target(season),
+          verifyPlayable: false,
+        );
+        expect(paths, contains('/api/video'));
+        expect(paths.contains('/api/video/10'), detail);
+        expect(paths.contains('/api/video/episode/20/play'), play);
+      });
+    }
+
+    for (final (label, title, season, result, chapter, hit) in [
+      ('wrong chapter', '作品 第一季', null, '作品第一季', 'S02E02', false),
+      ('named chapter', '作品 第一季', null, '作品第一季', 'S01E02', true),
+      ('unknown season', '作品', null, '作品第二季', '第2集', false),
+      ('wrong series name', '作品 第一季', 2, '作品第一季', '第2集', false),
+      ('explicit sequel', '作品 第一季', 2, '作品第二季', '第2集', true),
+    ]) {
+      test('TVBox $label', () async {
+        final client = MockClient(
+          (_) async => _json(
+            jsonEncode({
+              'list': [
+                {
+                  'vod_id': '101',
+                  'vod_name': result,
+                  'type_name': '国产动漫',
+                  'vod_play_url': '$chapter\$https://media.example/item.mp4',
+                },
+              ],
+            }),
+          ),
+        );
+        final lines = await RulePlaybackResolver(client: client).resolveRule(
+          rule: _soraniRule.copyWith(
+            engine: 'tvbox-json-api',
+            baseUrl: 'https://catalog.example/api.php',
+            rawConfig: const {'searchAction': 'detail'},
+          ),
+          subject: entry(title),
+          episode: target(season),
+          verifyPlayable: false,
+        );
+        expect(lines.any((line) => line.url?.isNotEmpty == true), hit);
+      });
+    }
+
+    for (final rule in [_animekoRule, _kazumiRule, _xbpqRule]) {
+      for (final (label, episode) in [
+        ('field', target(1)),
+        (
+          'chapter',
+          AnimeEpisode.fromJson({...target(null).toJson(), 'title': 'S01E02'}),
+        ),
+      ]) {
+        test(
+          '${rule.name} $label ignores wrong seasons even when returned first',
+          () async {
+            final details = <String>[];
+            final client = MockClient((request) async {
+              final path = request.url.path;
+              if (!path.contains('search')) {
+                details.add(path);
+                return http.Response('not found', 404);
+              }
+              return _html(
+                [
+                  for (final n in [2, 1]) ...[
+                    '<div class="item"><strong>作品第$n季</strong><a class="detail" href="/d$n">详情</a></div>',
+                    '<div class="result"><a href="/d$n" title="作品第$n季">作品第$n季</a></div>',
+                    '<div class="module-item-pic"><a href="/d$n" title="作品第$n季">作品第$n季</a></div>',
+                  ],
+                ].join(),
+              );
+            });
+            await RulePlaybackResolver(
+              client: client,
+            ).resolveRule(rule: rule, subject: entry('作品'), episode: episode);
+            expect(details, ['/d1']);
+          },
+        );
+      }
+    }
+  });
+
+  for (final (label, orders, hit) in [
+    ('sparse', <Object>[1, 3], -1),
+    ('fraction', <Object>[1, 1.5, 3], -1),
+    ('string', <Object>['02', '01'], 0),
+    ('integer decimal', <Object>[2.0, 1], 0),
+    ('ambiguous', <Object>[1, 2, 2], -1),
+    ('invalid', <Object>[1, '??'], -1),
+    ('ordered', <Object?>[null, null], 1),
+  ]) {
+    test('Sorani preserves identity for $label episode orders', () async {
+      final played = <String>[];
+      final client = MockClient((request) async {
+        final path = request.url.path;
+        if (path == '/api/video') {
+          return _json(
+            '{"data":{"records":[{"id":4550,"title":"测试番剧","alias":"Test Anime"}]}}',
+          );
+        }
+        if (path == '/api/video/4550') {
+          return _json(
+            jsonEncode({
+              'data': {
+                'episodes': [
+                  for (final (i, order) in orders.indexed)
+                    {
+                      'episodeId': i + 10,
+                      'episodeOrder': ?order,
+                      'isVip': false,
+                    },
+                ],
+              },
+            }),
+          );
+        }
+        if (path.startsWith('/api/video/episode/')) {
+          played.add(path);
+          return _json(
+            '{"data":{"canPlay":true,"playUrl":"https://cdn.example.com/sorani/02.m3u8"}}',
+          );
+        }
+        return path.endsWith('.m3u8') ? _playableHls() : _playableSegment();
+      });
+      final lines = await RulePlaybackResolver(client: client).resolveRule(
+        rule: _soraniRule,
+        subject: _animeSubject,
+        episode: _episode2,
+      );
+      expect(played.toSet(), <String>{
+        if (hit >= 0) '/api/video/episode/${hit + 10}/play',
+      });
+      expect(lines.any((l) => l.available), hit >= 0);
+    });
+  }
 
   test('Aikanbot full inventory keeps more than eight independent routes', () async {
     final client = MockClient((request) async {

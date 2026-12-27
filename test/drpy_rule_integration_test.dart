@@ -1,8 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ffi';
 import 'dart:io';
-import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:anime/src/domain/anime_models.dart';
@@ -17,8 +15,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
+import 'support/windows_jsf.dart';
+
 void main() {
-  setUpAll(_preloadJsfForWindowsTests);
+  setUpAll(preloadJsfForWindowsTests);
 
   test(
     'CORE-001 DRPY public denial cancels redirect before address validation',
@@ -715,35 +715,6 @@ RulePlugin _withTestPermissions(RulePlugin rule) {
       customReferer: true,
     ),
   );
-}
-
-Future<void> _preloadJsfForWindowsTests() async {
-  if (!Platform.isWindows) return;
-  final dllUri = await _resolveJsfDllUri();
-  DynamicLibrary.open(File.fromUri(dllUri).path);
-}
-
-Future<Uri> _resolveJsfDllUri() async {
-  try {
-    final packageUri = await Isolate.resolvePackageUri(
-      Uri.parse('package:jsf/jsf.dart'),
-    );
-    if (packageUri != null) return packageUri.resolve('../windows/jsf.dll');
-  } on UnsupportedError {
-    // See drpy_runtime_test.dart: Flutter test may disable this VM API.
-  }
-  final configFile = File('.dart_tool/package_config.json').absolute;
-  final config = jsonDecode(await configFile.readAsString()) as Map;
-  final packages = config['packages'] as List? ?? const [];
-  final jsf = packages.whereType<Map>().firstWhere(
-    (entry) => entry['name'] == 'jsf',
-    orElse: () => throw StateError('Unable to locate jsf in package_config.'),
-  );
-  final rootUri = configFile.uri.resolve(jsf['rootUri'].toString());
-  final directoryUri = rootUri.path.endsWith('/')
-      ? rootUri
-      : rootUri.replace(path: '${rootUri.path}/');
-  return directoryUri.resolve('windows/jsf.dll');
 }
 
 Uint8List _mp4Sample() {

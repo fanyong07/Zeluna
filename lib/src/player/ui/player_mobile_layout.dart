@@ -1,69 +1,42 @@
 part of '../player_page.dart';
 
 class _PortraitPlayerDetails extends StatefulWidget {
-  const _PortraitPlayerDetails({
-    required this.subject,
-    required this.episodes,
-    required this.episode,
-    required this.line,
-    required this.lines,
-    required this.failedLineIds,
-    required this.loadingLines,
-    required this.onEpisodePanel,
-    required this.onEpisodeSelected,
-    required this.onLinePanel,
-    required this.onLineSelected,
-    required this.onReportAd,
-  });
+  const _PortraitPlayerDetails(this.layout);
 
-  final AnimeSubject subject;
-  final List<AnimeEpisode> episodes;
-  final AnimeEpisode episode;
-  final PlaybackLine? line;
-  final List<PlaybackLine> lines;
-  final Set<String> failedLineIds;
-  final bool loadingLines;
-  final VoidCallback onEpisodePanel;
-  final ValueChanged<AnimeEpisode> onEpisodeSelected;
-  final VoidCallback onLinePanel;
-  final ValueChanged<PlaybackLine> onLineSelected;
-  final ValueChanged<PlaybackLine> onReportAd;
+  final _ResponsivePlayerLayout layout;
 
   @override
   State<_PortraitPlayerDetails> createState() => _PortraitPlayerDetailsState();
 }
 
 class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
+  _ResponsivePlayerLayout get _layout => widget.layout;
+
   var _summaryExpanded = false;
 
   @override
   Widget build(BuildContext context) {
-    final summary = _portraitPlayerSummary(widget.subject, widget.episode);
-    final episodeIndex = widget.episodes.indexWhere(
-      (item) => item.id == widget.episode.id,
+    final summary = _portraitPlayerSummary(_layout.subject, _layout.episode);
+    final episodeIndex = _layout.episodes.indexWhere(
+      (item) => item.id == _layout.episode.id,
     );
     final previewEpisodes = _portraitEpisodePreview(
-      widget.episodes,
-      widget.episode,
+      _layout.episodes,
+      _layout.episode,
     );
-    final displayLines = allPlaybackLinesForDisplay(widget.lines).toList();
-    final selectedLine = widget.line;
-    if (selectedLine != null &&
-        !displayLines.any((line) => line.id == selectedLine.id)) {
-      displayLines.insert(0, selectedLine);
-    }
+    final displayLines = withSelectedPlaybackLine(_layout.lines, _layout.line);
     final routeCount = displayLines
         .where((line) => line.url?.trim().isNotEmpty ?? false)
         .length;
     final pendingCount = displayLines.length - routeCount;
-    final playableCount = selectablePlaybackLinesForDisplay(
+    final playableCount = selectablePlaybackLines(
       displayLines,
-      failedLineIds: widget.failedLineIds,
+      _layout.failedRequests,
     ).length;
     final metadata = <String>[
-      if (widget.subject.year != '未知') widget.subject.year,
-      if (widget.subject.platform.trim().isNotEmpty) widget.subject.platform,
-      ...widget.subject.categories
+      if (_layout.subject.year != '未知') _layout.subject.year,
+      if (_layout.subject.platform.trim().isNotEmpty) _layout.subject.platform,
+      ..._layout.subject.categories
           .map((item) => item.name.trim())
           .where((item) => item.isNotEmpty)
           .take(3),
@@ -78,7 +51,7 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                widget.subject.title,
+                _layout.subject.title,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: Theme.of(context).textTheme.titleLarge?.copyWith(
@@ -89,7 +62,7 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
               ),
               const SizedBox(height: 4),
               Text(
-                widget.episode.displayTitle,
+                _layout.episode.displayTitle,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: Theme.of(context).textTheme.bodyMedium?.copyWith(
@@ -141,11 +114,11 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     _PortraitSectionHeader(
-                      title: '选集 · ${widget.episode.displayTitle}',
-                      trailing: widget.episodes.isEmpty
+                      title: '选集 · ${_layout.episode.displayTitle}',
+                      trailing: _layout.episodes.isEmpty
                           ? '0/0'
-                          : '${episodeIndex < 0 ? 1 : episodeIndex + 1}/${widget.episodes.length}',
-                      onTap: widget.onEpisodePanel,
+                          : '${episodeIndex < 0 ? 1 : episodeIndex + 1}/${_layout.episodes.length}',
+                      onTap: _layout.onEpisodePanel,
                     ),
                     const Divider(height: 25, color: AppColors.theaterBorder),
                     if (previewEpisodes.isEmpty)
@@ -167,10 +140,10 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
                           itemBuilder: (context, index) {
                             final episode = previewEpisodes[index];
                             return _PortraitEpisodeCard(
-                              subject: widget.subject,
+                              subject: _layout.subject,
                               episode: episode,
-                              selected: episode.id == widget.episode.id,
-                              onTap: () => widget.onEpisodeSelected(episode),
+                              selected: episode.id == _layout.episode.id,
+                              onTap: () => _layout.onEpisodeSelected(episode),
                             );
                           },
                         ),
@@ -185,10 +158,10 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
                     _PortraitSectionHeader(
                       title: '播放线路',
                       trailing: displayLines.isEmpty
-                          ? (widget.loadingLines ? '查找中' : '暂无')
+                          ? (_layout.loadingLines ? '查找中' : '暂无')
                           : '$routeCount 条 · $playableCount 可播'
                                 '${pendingCount > 0 ? ' · $pendingCount 项待查' : ''}',
-                      onTap: widget.onLinePanel,
+                      onTap: _layout.onLinePanel,
                     ),
                     const Divider(height: 21, color: AppColors.theaterBorder),
                     if (displayLines.isEmpty)
@@ -196,7 +169,7 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
                         padding: const EdgeInsets.only(bottom: 4),
                         child: Row(
                           children: [
-                            if (widget.loadingLines) ...[
+                            if (_layout.loadingLines) ...[
                               const SizedBox(
                                 width: 16,
                                 height: 16,
@@ -208,7 +181,7 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
                             ],
                             Expanded(
                               child: Text(
-                                widget.loadingLines
+                                _layout.loadingLines
                                     ? '正在查找并验证可用线路…'
                                     : '当前没有可直接播放的线路',
                                 style: const TextStyle(
@@ -217,7 +190,7 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
                               ),
                             ),
                             TextButton(
-                              onPressed: widget.onLinePanel,
+                              onPressed: _layout.onLinePanel,
                               child: const Text('管理'),
                             ),
                           ],
@@ -226,10 +199,10 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
                     else
                       PortraitPlaybackLineList(
                         lines: displayLines,
-                        selectedLineId: widget.line?.id,
-                        failedLineIds: widget.failedLineIds,
-                        onSelected: widget.onLineSelected,
-                        onReportAd: widget.onReportAd,
+                        selectedLine: _layout.line,
+                        failedRequests: _layout.failedRequests,
+                        onSelected: _layout.onLineSelected,
+                        onReportAd: _layout.onReportAd,
                       ),
                   ],
                 ),
@@ -247,20 +220,27 @@ class PortraitPlaybackLineList extends StatelessWidget {
   const PortraitPlaybackLineList({
     super.key,
     required this.lines,
-    required this.selectedLineId,
-    required this.failedLineIds,
+    required this.selectedLine,
+    required this.failedRequests,
     required this.onSelected,
     this.onReportAd,
   });
   final List<PlaybackLine> lines;
-  final String? selectedLineId;
-  final Set<String> failedLineIds;
+  final PlaybackLine? selectedLine;
+  final Set<PlaybackRequestKey> failedRequests;
   final ValueChanged<PlaybackLine> onSelected;
   final ValueChanged<PlaybackLine>? onReportAd;
 
   @override
   Widget build(BuildContext context) {
     final visible = allPlaybackLinesForDisplay(lines);
+    final rows = _PlaybackRows(
+      visible,
+      selectedLine,
+      failedRequests,
+      onSelected: onSelected,
+      onReportAd: onReportAd,
+    );
     return SizedBox(
       height: math.min(visible.length * 168.0, 420),
       child: ListView.separated(
@@ -269,21 +249,7 @@ class PortraitPlaybackLineList extends StatelessWidget {
         separatorBuilder: (_, _) =>
             const Divider(height: 1, color: AppColors.theaterBorder),
         itemBuilder: (_, index) {
-          final line = visible[index];
-          final selectable = _canSelectPlaybackLine(line);
-          return _PortraitPlaybackLineRow(
-            key: ValueKey('portrait-route-${line.id}'),
-            line: line,
-            selected: line.id == selectedLineId,
-            failed: failedLineIds.contains(line.id),
-            onTap: selectable ? () => onSelected(line) : null,
-            onReportAd:
-                line.available &&
-                    line.id == selectedLineId &&
-                    onReportAd != null
-                ? () => onReportAd!(line)
-                : null,
-          );
+          return rows.tile(visible[index], portrait: true);
         },
       ),
     );
@@ -487,35 +453,6 @@ class _PortraitEpisodeCard extends StatelessWidget {
           ],
         ),
       ),
-    );
-  }
-}
-
-class _PortraitPlaybackLineRow extends StatelessWidget {
-  const _PortraitPlaybackLineRow({
-    super.key,
-    required this.line,
-    required this.selected,
-    required this.failed,
-    required this.onTap,
-    required this.onReportAd,
-  });
-
-  final PlaybackLine line;
-  final bool selected;
-  final VoidCallback? onTap;
-  final VoidCallback? onReportAd;
-  final bool failed;
-
-  @override
-  Widget build(BuildContext context) {
-    return PlaybackLineTile(
-      line: line,
-      selected: selected,
-      runtimeFailed: failed,
-      onTap: onTap,
-      onReportAd: onReportAd,
-      compact: true,
     );
   }
 }

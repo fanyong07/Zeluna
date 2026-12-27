@@ -47,15 +47,48 @@ final class _PlaybackWindowFocus with WindowListener {
 /// Keep observing after a recovery. A working backup is useful evidence but
 /// cannot turn a disrupted viewing session into uninterrupted playback.
 extension _LiveContinuity on _LiveRun {
-  Future<void> verifyAutoNext(int previous) async {
+  Future<void> fromTail(int first) async {
+    episode(first + 1);
+    await prove(first, seconds: 12);
+    expect(player.state.duration.inSeconds, inInclusiveRange(1000, 5400));
+    await seekFromBar(first, 98);
+    final serialBefore = serial();
+    final stop = player.state.duration.inMilliseconds;
+    report({
+      'tail_only': true,
+      'remaining_ms': stop - player.state.position.inMilliseconds,
+    });
+    stalls = bufferingMs = 0;
+    sampling = true;
+    try {
+      await until('tail_eof', () => completedOpen != null, seconds: 145);
+    } finally {
+      sampling = false;
+    }
+    expect(completedOpen!.serial, serialBefore);
+    expect((completionPosition! - stop).abs(), lessThan(2500));
+    report({'tail_signal_count': stalls, 'tail_buffer_ms': bufferingMs});
+    expect(stalls, lessThanOrEqualTo(1));
+    expect(bufferingMs, lessThan(100));
+    if (stalls == 1) {
+      expect(lastTerminalPosition, completionPosition);
+      expect(lastTerminalAt, isNotNull);
+      expect((completionAt! - lastTerminalAt!).abs(), lessThan(100));
+    }
+    expect(sampledStalls, 0);
+    await verifyAutoNext(first, seconds: 10);
+  }
+
+  Future<void> verifyAutoNext(int previous, {int seconds = 90}) async {
     stage = 'auto_next';
     final endAt = completionAt!;
     opened = completedOpen!.serial;
     frameCount = 1;
-    await prove(previous + 1, seconds: 90);
+    await prove(previous + 1, seconds: seconds);
     final transition = started + firstFrame! - endAt;
     report({
       'auto_next_ms': transition,
+      'next_sample_s': seconds,
       'from': previous,
       'to': previous + 1,
       'taps': switches,

@@ -10,9 +10,9 @@ import 'package:crypto/crypto.dart';
 import 'package:html/dom.dart' as html_dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
-import 'package:http/io_client.dart';
 import 'package:jsf/jsf.dart';
 
+import '../core/network/network_http_client_io.dart';
 import 'drpy_runtime_models.dart';
 import 'rule_playback_cancellation.dart';
 
@@ -31,74 +31,12 @@ Future<void> ensurePublicDrpyHttpUri(Uri uri) =>
 
 http.Client createDrpyPublicHttpClient({DrpyAddressLookup? addressLookup}) {
   final lookup = addressLookup ?? _defaultDrpyAddressLookup;
-  final ioClient = HttpClient();
-  ioClient.findProxy = (_) => 'DIRECT';
-  ioClient.connectionFactory = (uri, proxyHost, proxyPort) async {
-    if (proxyHost != null || proxyPort != null) {
-      throw const SocketException('drpy HTTP proxies are disabled.');
-    }
-    final addresses = await _publicAddressesForUri(uri, lookup);
-    final orderedAddresses = addresses.toList(growable: false)
-      ..sort((a, b) {
-        final aRank = a.type == InternetAddressType.IPv4 ? 0 : 1;
-        final bRank = b.type == InternetAddressType.IPv4 ? 0 : 1;
-        return aRank.compareTo(bRank);
-      });
-    final port = uri.hasPort
-        ? uri.port
-        : uri.scheme.toLowerCase() == 'https'
-        ? 443
-        : 80;
-    var cancelled = false;
-    ConnectionTask<Socket>? activeTask;
-    Socket? connectedSocket;
-    Future<Socket> connect() async {
-      Object? lastError;
-      StackTrace? lastStackTrace;
-      for (final address in orderedAddresses) {
-        if (cancelled) {
-          throw const SocketException('drpy connection cancelled.');
-        }
-        try {
-          final task = await Socket.startConnect(address, port);
-          activeTask = task;
-          final rawSocket = await task.socket;
-          activeTask = null;
-          if (cancelled) {
-            rawSocket.destroy();
-            throw const SocketException('drpy connection cancelled.');
-          }
-          connectedSocket = rawSocket;
-          if (uri.scheme.toLowerCase() != 'https') return rawSocket;
-          final secureSocket = await SecureSocket.secure(
-            rawSocket,
-            host: uri.host,
-          );
-          connectedSocket = secureSocket;
-          return secureSocket;
-        } catch (error, stackTrace) {
-          activeTask = null;
-          connectedSocket?.destroy();
-          connectedSocket = null;
-          if (cancelled) rethrow;
-          lastError = error;
-          lastStackTrace = stackTrace;
-        }
-      }
-      if (lastError != null && lastStackTrace != null) {
-        Error.throwWithStackTrace(lastError, lastStackTrace);
-      }
-      throw const SocketException('drpy public host has no usable address.');
-    }
-
-    final socket = connect();
-    return ConnectionTask.fromSocket(socket, () {
-      cancelled = true;
-      activeTask?.cancel();
-      connectedSocket?.destroy();
-    });
-  };
-  return IOClient(ioClient);
+  const limits = DrpyRuntimeLimits();
+  return createRuleRuntimeTransport(
+    lookup,
+    timeout: limits.networkTimeout,
+    maxBytes: limits.maxResponseBytes,
+  );
 }
 
 class DrpyRuntime {
@@ -1135,82 +1073,7 @@ Future<void> _ensurePublicHttpUri(
   Uri uri,
   DrpyAddressLookup addressLookup,
 ) async {
-  await _publicAddressesForUri(uri, addressLookup);
-}
-
-Future<List<InternetAddress>> _publicAddressesForUri(
-  Uri uri,
-  DrpyAddressLookup addressLookup,
-) async {
-  final scheme = uri.scheme.toLowerCase();
-  if (!const {'http', 'https'}.contains(scheme) || uri.host.isEmpty) {
-    throw const FormatException(
-      'drpy requests only allow public HTTP(S) URLs.',
-    );
-  }
-  if (uri.userInfo.isNotEmpty) {
-    throw const FormatException(
-      'drpy request URLs cannot contain credentials.',
-    );
-  }
-  final host = uri.host.toLowerCase();
-  if (host == 'localhost' || host.endsWith('.localhost')) {
-    throw const FormatException('drpy private-network request blocked.');
-  }
-  final literal = InternetAddress.tryParse(host);
-  final addresses = literal == null
-      ? await addressLookup(host).timeout(const Duration(seconds: 3))
-      : [literal];
-  if (addresses.isEmpty || addresses.any(_isBlockedAddress)) {
-    throw const FormatException('drpy private-network request blocked.');
-  }
-  return List<InternetAddress>.unmodifiable(addresses);
-}
-
-bool _isBlockedAddress(InternetAddress address) {
-  if (address.isLoopback || address.isLinkLocal || address.isMulticast) {
-    return true;
-  }
-  final bytes = address.rawAddress;
-  if (address.type == InternetAddressType.IPv4 && bytes.length == 4) {
-    return _isBlockedIpv4Bytes(bytes);
-  }
-  if (address.type == InternetAddressType.IPv6 && bytes.length == 16) {
-    final ipv4Mapped =
-        bytes.take(10).every((value) => value == 0) &&
-        bytes[10] == 0xff &&
-        bytes[11] == 0xff;
-    if (ipv4Mapped) return _isBlockedIpv4Bytes(bytes.sublist(12));
-    final allZero = bytes.every((value) => value == 0);
-    final loopback =
-        bytes.take(15).every((value) => value == 0) && bytes.last == 1;
-    final uniqueLocal = (bytes[0] & 0xfe) == 0xfc;
-    final linkLocal = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80;
-    return allZero || loopback || uniqueLocal || linkLocal || bytes[0] == 0xff;
-  }
-  return true;
-}
-
-bool _isBlockedIpv4Bytes(List<int> bytes) {
-  if (bytes.length != 4) return true;
-  final first = bytes[0];
-  final second = bytes[1];
-  final third = bytes[2];
-  return first == 0 ||
-      first == 10 ||
-      first == 127 ||
-      (first == 100 && second >= 64 && second <= 127) ||
-      (first == 169 && second == 254) ||
-      (first == 172 && second >= 16 && second <= 31) ||
-      (first == 192 &&
-          ((second == 0 && third == 0) ||
-              (second == 0 && third == 2) ||
-              (second == 88 && third == 99) ||
-              second == 168)) ||
-      (first == 198 &&
-          (second == 18 || second == 19 || (second == 51 && third == 100))) ||
-      (first == 203 && second == 0 && third == 113) ||
-      first >= 224;
+  await resolvePublicRuleAddresses(uri, addressLookup);
 }
 
 // Keep the bootstrap ASCII-only. Some Windows shells can transcode Chinese

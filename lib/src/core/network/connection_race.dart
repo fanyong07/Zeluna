@@ -20,6 +20,7 @@ ConnectionAttempt<T> raceConnections<T>({
   Duration stagger = const Duration(milliseconds: 250),
   Duration timeout = const Duration(seconds: 12),
   Object? cancellationError,
+  bool Function(Object)? retryable,
 }) {
   final result = Completer<T>();
   final attempts = <int, ConnectionAttempt<T>>{};
@@ -79,6 +80,7 @@ ConnectionAttempt<T> raceConnections<T>({
         stop();
       } catch (error, stack) {
         attempts.remove(index)?.cancel();
+        if (retryable != null && !retryable(error)) fail(error, stack);
         lastError = error;
         lastStack = stack;
       } finally {

@@ -19,6 +19,68 @@ const _verifiedBreaks = {
       '66981014964bc3d74d5b4ae0e77b86806728dbf8b1a3e690e3783383f497cc3d',
 };
 
+// Mid-rolls with their own video clock, confirmed in two unrelated shows.
+// A match at the end cannot prove there is no remaining programme material.
+const _internalBreaks = {
+  '5567,2933,5700,3333,1533':
+      'c4f50ab2996cfacb4528d96b5eb504ba6f9909479e2357a02216421b7636f515',
+  '6667,2133,3233,5433':
+      '728dd30500e7db9cf85ae59f726f23edf38c610057c5d034521e99b48f5aa906',
+};
+
+String? _breakPattern(List<_PlaylistEntry> group) {
+  for (final entry in group) {
+    final d = entry.duration;
+    if (d == null ||
+        !d.isFinite ||
+        d <= 0 ||
+        d > 7 ||
+        entry.uris.length != 1 ||
+        entry.tags.isNotEmpty ||
+        entry.preTags.isNotEmpty) {
+      return null;
+    }
+  }
+  return group.map((e) => (e.duration! * 1000).round()).join(',');
+}
+
+// This is a scheduling hint only. Even a perfect match still requires
+// the normal independent content check before a single URI can be removed.
+List<Uri>? openingBreakChecks(String text, Uri base) {
+  if (!text.contains('#EXT-X-DISCONTINUITY')) return const [];
+  if (!base.isScheme('https') ||
+      base.host.isEmpty ||
+      base.userInfo.isNotEmpty) {
+    return null;
+  }
+  final parsed = _parseMediaPlaylist(const LineSplitter().convert(text));
+  final groups = parsed.groups;
+  if (!parsed.canEdit || groups.length != 5) return null;
+  final checks = <Uri>[];
+  for (final (i, group) in groups.indexed) {
+    if (i.isEven) {
+      if (group.length <= 6) return null;
+      continue;
+    }
+    final pattern = _breakPattern(group);
+    if (!_internalBreaks.containsKey(pattern)) return null;
+    for (final segment in group) {
+      final uri = base.resolve(segment.uris.single);
+      if (!uri.isScheme('https') ||
+          uri.host.isEmpty ||
+          uri.origin != base.origin ||
+          uri.userInfo.isNotEmpty ||
+          uri.hasQuery ||
+          uri.hasFragment ||
+          !uri.path.toLowerCase().endsWith('.ts')) {
+        return null;
+      }
+    }
+    checks.add(base.resolve(group.first.uris.single));
+  }
+  return checks.first != checks.last ? checks : null;
+}
+
 // These isolated spots also appear immediately after the final scene. Only
 // the exact sequence AND the payload fingerprint qualify at that boundary.
 const _standaloneBreaks = {
@@ -50,22 +112,21 @@ Future<HlsCleanResult> cleanVerifiedHlsPlaylist(
   required Uri baseUri,
   required Future<String?> Function(Uri) prefixDigest,
 }) async {
+  final original = _passthrough(text);
+  if (original != null) return original;
   if (!text.contains('#EXT-X-DISCONTINUITY') ||
-      !text.contains('#EXT-X-ENDLIST') ||
-      text.contains('#EXT-X-STREAM-INF') ||
       text.contains('#EXT-X-KEY:') ||
       text.contains('#EXT-X-MAP:') ||
-      text.contains('#EXT-X-BYTERANGE:') ||
       !baseUri.isScheme('https') ||
       baseUri.userInfo.isNotEmpty) {
-    return cleanHlsPlaylist(text, baseUri: baseUri);
+    return _cleanHlsPlaylist(text, baseUri: baseUri);
   }
   final parsed = _parseMediaPlaylist(text.split(RegExp(r'\r?\n')));
   final groups = parsed.groups;
   final verified = <int>{};
   final needsProof = <int>{};
   var breaks = 0;
-  if (parsed.hasEndlist && groups.length >= 3) {
+  if (parsed.canEdit && groups.length >= 3) {
     final regular = _hasRegularBlocks(groups);
     final pending = <Future<void>>[];
     final reads = <Uri, Future<String?>>{};
@@ -77,24 +138,14 @@ Future<HlsCleanResult> cleanVerifiedHlsPlaylist(
           groups[i + 1].length == 3;
       if (!split && (first.length < 4 || first.length > 6)) continue;
       final group = split ? [...first, ...groups[i + 1]] : first;
-      if (group.any(
-        (e) =>
-            e.duration == null ||
-            !e.duration!.isFinite ||
-            e.duration! <= 0 ||
-            e.duration! > 6.634 ||
-            e.uris.length != 1 ||
-            e.tags.isNotEmpty ||
-            e.preTags.isNotEmpty,
-      )) {
-        continue;
-      }
-      final pattern = group.map((e) => (e.duration! * 1000).round()).join(',');
+      final pattern = _breakPattern(group);
+      if (pattern == null) continue;
       final last = i == groups.length - 1;
       final pair = last ? null : _splitBreaks[pattern];
       final signature =
           pair?.first ??
           (!split ? _standaloneBreaks[pattern] : null) ??
+          (!split && !last ? _internalBreaks[pattern] : null) ??
           (regular && !split && !last ? _verifiedBreaks[pattern] : null);
       if (signature == null) continue;
       // Timeout, a foreign origin or an exhausted probe budget must not

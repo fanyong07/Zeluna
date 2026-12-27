@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show listEquals, mapEquals;
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:http/http.dart' as http;
 
@@ -128,6 +129,7 @@ final class SourceController {
     BundledCommunitySubscriptionRepository? communitySubscriptions,
     String? Function()? resolveBootstrapEndpoint,
     http.Client Function()? bootstrapHttpClient,
+    bool Function(int)? isContextCurrent,
     RuleHealthProbe? ruleHealthProbe,
     DateTime Function()? now,
   }) : _storage = storage,
@@ -138,6 +140,7 @@ final class SourceController {
        _communitySubscriptions = communitySubscriptions,
        _resolveBootstrapEndpoint = resolveBootstrapEndpoint,
        _bootstrapHttpClient = bootstrapHttpClient,
+       _isContextCurrent = isContextCurrent,
        _ruleHealthProbe = ruleHealthProbe ?? _defaultRuleHealthProbe,
        _now = now ?? DateTime.now;
 
@@ -149,6 +152,7 @@ final class SourceController {
   final BundledCommunitySubscriptionRepository? _communitySubscriptions;
   final String? Function()? _resolveBootstrapEndpoint;
   final http.Client Function()? _bootstrapHttpClient;
+  final bool Function(int)? _isContextCurrent;
   final RuleHealthProbe _ruleHealthProbe;
   final DateTime Function() _now;
   static const _subscriptionRefreshInterval = Duration(hours: 6);
@@ -161,6 +165,7 @@ final class SourceController {
   var _hydrationVersion = 0;
   Future<void> _mutationQueue = Future<void>.value();
   Timer? _subscriptionRefreshTimer;
+  ({String? endpoint, bool manual, Future<bool> result})? _activeBootstrap;
   final Map<String, RuleHealthProbeResult> _lastRuleHealth =
       <String, RuleHealthProbeResult>{};
   int _ruleHealthProbeGeneration = 0;
@@ -300,29 +305,9 @@ final class SourceController {
   Future<int> disableFailedRules(Iterable<RuleHealthProbeResult> results) =>
       disableFailedRulePlugins(results);
 
-  Future<bool> refreshManagedCommunityRules() async {
-    final communitySubscriptions = _communitySubscriptions;
-    if (communitySubscriptions == null || !_loaded) return false;
-    final scope = _scope();
-    final seed = await _loadBootstrapSeed(
-      communitySubscriptions,
-      forceRefresh: true,
-    );
-    if (seed.isEmpty || !_isCurrent(scope.accountId, scope.contextVersion)) {
-      return false;
-    }
-    await _mutate(scope, () async {
-      if (!_isCurrent(scope.accountId, scope.contextVersion)) return;
-      final current = _snapshot.rulePlugins;
-      final updated = _applyCommunitySubscriptionSeed(
-        current,
-        seed,
-        refreshExisting: true,
-      );
-      await _replaceRulePlugins(scope, updated);
-    });
-    return _isCurrent(scope.accountId, scope.contextVersion);
-  }
+  Future<bool> refreshManagedCommunityRules() => _loaded
+      ? _refreshBootstrap(_scope(), forceRefresh: true, manual: true)
+      : Future.value(false);
 
   RulePluginRepository repositoryFor(RulePluginState state) =>
       RulePluginRepository(extraRules: state.customRules);
@@ -330,62 +315,92 @@ final class SourceController {
   Future<SourceSnapshot> loadForAccount({
     required String? accountId,
     required int contextVersion,
-  }) {
+  }) async {
     _subscriptionRefreshTimer?.cancel();
+    _activeBootstrap = null;
     final loadVersion = ++_loadVersion;
     _ruleHealthProbeGeneration++;
     _lastRuleHealth.clear();
-    return _enqueue(() async {
+    void checkAccount() {
+      if (loadVersion != _loadVersion ||
+          _isContextCurrent?.call(contextVersion) == false) {
+        throw const AccountException('账号已切换，请重新打开线路管理');
+      }
+    }
+
+    // Finish local writes before switching, but never hold the write queue
+    // while fetching a new account's initial rules or loading the catalog.
+    await _enqueue(() async {
+      checkAccount();
       _loaded = false;
       _accountId = accountId;
       _contextVersion = contextVersion;
       _hydrationVersion++;
+    });
+    checkAccount();
 
-      var rulePlugins = _restoreRulePlugins(
-        _storage.get(
-          AccountController.settingsKeyFor(accountId, 'rulePlugins'),
-        ),
-      );
-      var seededCommunity = false;
-      final communitySubscriptions = _communitySubscriptions;
-      if (communitySubscriptions != null &&
-          (rulePlugins.communitySeedVersion <
-                  currentCommunitySubscriptionSeedVersion ||
-              communitySubscriptions.alwaysFetchOnStartup)) {
-        BundledCommunitySubscriptionSeed seed;
-        try {
-          seed = await _loadBootstrapSeed(communitySubscriptions);
-        } catch (_) {
-          seed = const BundledCommunitySubscriptionSeed.empty();
-        }
-        if (!seed.isEmpty && rulePlugins.communitySeedVersion < seed.version) {
-          rulePlugins = _applyCommunitySubscriptionSeed(rulePlugins, seed);
-          seededCommunity = true;
-        }
-      }
-      final enabledOverrides = _enabledOverridesFromJson(
-        _storage.get(
-          AccountController.settingsKeyFor(accountId, 'sourceEnabled'),
-        ),
-      );
-      SourceCatalogState loadedCatalog;
+    final stored = _storage.get(
+      AccountController.settingsKeyFor(accountId, 'rulePlugins'),
+    );
+    var rulePlugins = _restoreRulePlugins(stored);
+    // An intentionally empty selection is a valid local configuration.
+    // A legacy selection rejected by normalization still needs migration.
+    final savedSelection = stored is Map ? stored['enabledIds'] : null;
+    final restored =
+        rulePlugins.enabledIds.isNotEmpty ||
+        (savedSelection is List &&
+            savedSelection.isEmpty &&
+            (rulePlugins.installedIds.isNotEmpty ||
+                rulePlugins.uninstalledIds.isNotEmpty));
+    var seededCommunity = false;
+    final communitySubscriptions = _communitySubscriptions;
+    if (communitySubscriptions != null &&
+        (communitySubscriptions.alwaysFetchOnStartup ||
+            (!restored &&
+                rulePlugins.communitySeedVersion <
+                    currentCommunitySubscriptionSeedVersion))) {
+      final endpoint = _resolveBootstrapEndpoint?.call();
+      BundledCommunitySubscriptionSeed seed;
       try {
-        loadedCatalog = await _catalogRepository.loadCatalog(
-          enabledOverrides: enabledOverrides,
+        seed = await _loadBootstrapSeed(communitySubscriptions, endpoint);
+      } catch (_) {
+        seed = const BundledCommunitySubscriptionSeed.empty();
+      }
+      checkAccount();
+      if (!seed.isEmpty &&
+          endpoint == _resolveBootstrapEndpoint?.call() &&
+          rulePlugins.communitySeedVersion < seed.version) {
+        rulePlugins = _normalizeRulePlugins(
+          _applyCommunitySubscriptionSeed(
+            rulePlugins,
+            seed,
+            migrateLegacy: !restored && rulePlugins.communitySeedVersion > 0,
+          ),
         );
-      } catch (error) {
-        loadedCatalog = SourceCatalogState.failed(error);
+        seededCommunity = true;
       }
-      if (loadVersion != _loadVersion ||
-          _accountId != accountId ||
-          _contextVersion != contextVersion) {
-        throw const AccountException('账号已切换，请重新打开线路管理');
-      }
+    }
+    final enabledOverrides = _enabledOverridesFromJson(
+      _storage.get(
+        AccountController.settingsKeyFor(accountId, 'sourceEnabled'),
+      ),
+    );
+    SourceCatalogState loadedCatalog;
+    try {
+      loadedCatalog = await _catalogRepository.loadCatalog(
+        enabledOverrides: enabledOverrides,
+      );
+    } catch (error) {
+      loadedCatalog = SourceCatalogState.failed(error);
+    }
+    return _enqueue(() async {
+      checkAccount();
       if (seededCommunity) {
         await _storage.put(
           AccountController.settingsKeyFor(accountId, 'rulePlugins'),
           rulePlugins.toJson(),
         );
+        checkAccount();
       }
       final bridge = _sourceRuleBridge.build(loadedCatalog);
       _snapshot = SourceSnapshot(
@@ -404,7 +419,7 @@ final class SourceController {
     void refreshDue({required bool periodic}) {
       if (!_isCurrent(scope.accountId, scope.contextVersion)) return;
       unawaited(
-        _syncRemoteBootstrapIfNewer(
+        _refreshBootstrap(
           scope,
           forceRefresh: periodic,
         ).then<void>((_) {}, onError: (Object _, StackTrace _) {}),
@@ -428,6 +443,7 @@ final class SourceController {
 
   void dispose() {
     _subscriptionRefreshTimer?.cancel();
+    _activeBootstrap = null;
     _ruleHealthProbeGeneration++;
     _lastRuleHealth.clear();
     _loaded = false;
@@ -654,6 +670,7 @@ final class SourceController {
         try {
           seed = await _loadBootstrapSeed(
             communitySubscriptions,
+            _resolveBootstrapEndpoint?.call(),
             forceRefresh: true,
           );
         } catch (_) {
@@ -690,6 +707,7 @@ final class SourceController {
     required List<RulePlugin> rules,
     String sourceUrl = '',
     bool enable = false,
+    bool isComplete = true,
   }) {
     final scope = _scope();
     return _importRuleBundle(
@@ -697,6 +715,7 @@ final class SourceController {
         name: repositoryName,
         rules: List<RulePlugin>.unmodifiable(rules),
         sourceUrl: sourceUrl,
+        isComplete: isComplete,
       ),
       scope: scope,
       enable: enable,
@@ -754,6 +773,7 @@ final class SourceController {
             name: bundle.name,
             sourceUrl: bundle.sourceUrl,
             managedInternal: bundle.managedInternal,
+            isComplete: bundle.isComplete,
             rules: bundle.rules
                 .where(
                   (rule) => !isSpecialtyAdultProvider(
@@ -790,6 +810,11 @@ final class SourceController {
           .firstOrNull;
       if (refreshing != null && !identical(previous, refreshing)) {
         throw StateError('订阅已被更新，请重新刷新');
+      }
+      if (!importedBundle.isComplete &&
+          previous != null &&
+          (enable || refreshing != null)) {
+        throw const FormatException('部分规则暂时无法读取，已保留原订阅。');
       }
       bool belongsToRepository(RulePlugin rule) =>
           sourceUrl.isNotEmpty &&
@@ -918,15 +943,63 @@ final class SourceController {
 
   Future<void> _replaceRulePlugins(
     ({String? accountId, int contextVersion}) scope,
-    RulePluginState value,
-  ) async {
-    final normalized = _normalizeRulePlugins(value);
-    _publish(_snapshot.copyWith(rulePlugins: normalized));
+    RulePluginState value, {
+    bool Function()? commitIfCurrent,
+  }) async {
+    final old = _snapshot.rulePlugins;
+    var normalized = _normalizeRulePlugins(value);
+    bool sameIds(Set<String> a, Set<String> b) =>
+        listEquals(a.toList(), b.toList());
+    if (old.communitySeedVersion != normalized.communitySeedVersion &&
+        identical(old.customRules, value.customRules) &&
+        sameIds(old.installedIds, normalized.installedIds) &&
+        sameIds(old.enabledIds, normalized.enabledIds) &&
+        sameIds(old.uninstalledIds, normalized.uninstalledIds) &&
+        mapEquals(
+          old.approvedPermissionDigests,
+          normalized.approvedPermissionDigests,
+        )) {
+      normalized = old.copyWith(
+        repositories: normalized.repositories,
+        communitySeedVersion: normalized.communitySeedVersion,
+      );
+    }
+    // Keep the old revision eligible for retry if the bootstrap save fails.
+    void publish() => _publish(_snapshot.copyWith(rulePlugins: normalized));
+    if (commitIfCurrent == null) publish();
     await _storage.put(
       AccountController.settingsKeyFor(scope.accountId, 'rulePlugins'),
       normalized.toJson(),
     );
+    if (commitIfCurrent?.call() == true) publish();
   }
+
+  // The manifest covers the executable content and permissions. Also check
+  // metadata, ranking, and fields deliberately omitted from persistence.
+  static bool _sameRuleRevision(RulePlugin a, RulePlugin b) =>
+      a.effectiveManifest.permissionDigest ==
+          b.effectiveManifest.permissionDigest &&
+      a.source == b.source &&
+      a.contentType == b.contentType &&
+      a.updatedAt == b.updatedAt &&
+      a.qualityScore == b.qualityScore &&
+      a.searchable == b.searchable &&
+      a.quickSearch == b.quickSearch &&
+      a.filterable == b.filterable &&
+      a.requiresWebView == b.requiresWebView &&
+      a.requiresCaptcha == b.requiresCaptcha &&
+      a.requiresPrivateAuth == b.requiresPrivateAuth &&
+      a.installedByDefault == b.installedByDefault &&
+      a.managedInternal == b.managedInternal &&
+      a.groupId == b.groupId &&
+      a.priority == b.priority &&
+      a.note == b.note &&
+      a.unsupportedReason == b.unsupportedReason &&
+      a.animeko?.cookies == b.animeko?.cookies &&
+      listEquals(a.tags, b.tags) &&
+      listEquals(a.legacyIds, b.legacyIds) &&
+      mapEquals(a.requestHeaders, b.requestHeaders) &&
+      mapEquals(a.rawConfig, b.rawConfig);
 
   RulePluginState _normalizeRulePlugins(RulePluginState value) =>
       repositoryFor(value).normalizeState(value);
@@ -934,32 +1007,61 @@ final class SourceController {
   RulePluginState _restoreRulePlugins(Object? value) {
     if (value is! Map) return const RulePluginRepository().defaultState();
     try {
+      final parsed = RulePluginState.fromJson(value.cast<String, dynamic>());
+      final repository = repositoryFor(parsed);
       return _installNewRecommendedRules(
-        _normalizeRulePlugins(
-          RulePluginState.fromJson(value.cast<String, dynamic>()),
-        ),
+        repository.normalizeState(parsed),
+        repository,
       );
     } catch (_) {
       return const RulePluginRepository().defaultState();
     }
   }
 
-  RulePluginState _installNewRecommendedRules(RulePluginState state) {
-    final repository = repositoryFor(state);
-    final defaults = repository.defaultState();
-    final missing = defaults.installedIds
-        .difference(state.installedIds)
-        .difference(state.uninstalledIds);
+  RulePluginState _installNewRecommendedRules(
+    RulePluginState state, [
+    RulePluginRepository? loaded,
+  ]) {
+    // Canonical rules already combine alias defaults. Reuse the indexed
+    // collection from restore instead of deriving a second default state.
+    final repository = loaded ?? repositoryFor(state);
+    final missing = <RulePlugin>[
+      for (final rule in repository.allRules)
+        if (rule.installedByDefault &&
+            !state.installedIds.contains(rule.id) &&
+            !state.uninstalledIds.contains(rule.id))
+          rule,
+    ];
     if (missing.isEmpty) return state;
     return repository.normalizeState(
       state.copyWith(
-        installedIds: {...state.installedIds, ...missing},
+        installedIds: {
+          ...state.installedIds,
+          for (final rule in missing) rule.id,
+        },
         enabledIds: {
           ...state.enabledIds,
-          ...defaults.enabledIds.intersection(missing),
+          for (final rule in missing)
+            if (!rule.effectiveManifest.requiresApproval) rule.id,
         },
       ),
     );
+  }
+
+  // The saved digest binds the exact payload. Managed subscriptions may
+  // rotate revisions, but never carry approval across a change of access.
+  static bool _sameManagedAccess(RulePlugin prior, RulePlugin next) {
+    final old = prior.effectiveManifest;
+    final fresh = next.effectiveManifest;
+    if (old.permissionDigest == fresh.permissionDigest) return true;
+    final updated = old.copyWith(
+      id: fresh.id,
+      name: fresh.name,
+      version: fresh.version,
+      contentHash: fresh.contentHash,
+      minimumCoreVersion: fresh.minimumCoreVersion,
+    );
+    return updated.permissionDigest == fresh.permissionDigest;
   }
 
   RulePluginState _applyCommunitySubscriptionSeed(
@@ -968,14 +1070,15 @@ final class SourceController {
     bool respectUninstalled = true,
     bool forceEnableSeeded = false,
     bool refreshExisting = false,
+    bool migrateLegacy = false,
   }) {
-    final upgradingExistingSeed =
+    final upgrade =
         refreshExisting ||
+        forceEnableSeeded ||
         (current.communitySeedVersion > 0 &&
             current.communitySeedVersion < seed.version);
-    final existingCustom = {
-      for (final rule in current.customRules) rule.id: rule,
-    };
+    final original = {for (final rule in current.customRules) rule.id: rule};
+    final custom = {...original};
     final repositories = [...current.repositories];
     final installedIds = {...current.installedIds};
     final enabledIds = {...current.enabledIds};
@@ -983,227 +1086,253 @@ final class SourceController {
         ? {...current.uninstalledIds}
         : <String>{};
     final approvals = {...current.approvedPermissionDigests};
-
-    final pendingSeedBundles =
-        <
-          ({
-            String recordId,
-            String name,
-            String sourceUrl,
-            bool managedInternal,
-            List<String> rawIds,
-            bool addRecord,
-            bool updateRecord,
-          })
-        >[];
-
+    final allDisabled =
+        !migrateLegacy &&
+        enabledIds.isEmpty &&
+        (installedIds.isNotEmpty || uninstalledIds.isNotEmpty);
+    final pending =
+        <RuleImportBundle, ({int index, String recordId, Set<String> ids})>{};
     for (final bundle in seed.bundles) {
-      final sourceUrl = bundle.sourceUrl.trim();
-      final filteredRules = bundle.rules
-          .where(
-            (rule) => !isSpecialtyAdultProvider(
-              rule.id,
-              rule.name,
-              rule.name,
-              rule.baseUrl,
-            ),
-          )
-          .toList(growable: false);
-      // A manual refresh must also be able to clear a subscription whose
-      // current revision contains only rejected adult entries.
-      if (sourceUrl.isEmpty || (filteredRules.isEmpty && !refreshExisting)) {
-        continue;
-      }
-      final recordId = 'url:${_stableRuleRepositoryId(sourceUrl)}';
-      final alreadySubscribed = repositories.any(
-        (record) => record.id == recordId || record.url.trim() == sourceUrl,
+      final url = bundle.sourceUrl.trim();
+      if (url.isEmpty) continue;
+      final recordId = 'url:${_stableRuleRepositoryId(url)}';
+      final index = repositories.indexWhere(
+        (r) => r.id == recordId || r.url.trim() == url,
       );
-      if (alreadySubscribed && !forceEnableSeeded && !upgradingExistingSeed) {
+      if (index >= 0 && !upgrade) continue;
+      bool owns(RulePlugin rule) {
+        final owner = rule.effectiveManifest.sourceRepository.trim();
+        return owner == url ||
+            (owner.isEmpty && rule.managedInternal && rule.note.contains(url));
+      }
+
+      // Explicit user subscriptions keep their own refresh/approval workflow.
+      if (index >= 0 &&
+          !migrateLegacy &&
+          repositories[index].autoRefresh &&
+          !isManagedInternalRepository(repositories[index])) {
         continue;
       }
-      final newBundleRuleIds = {for (final rule in filteredRules) rule.id};
-      if (alreadySubscribed && (upgradingExistingSeed || forceEnableSeeded)) {
-        // Prune dead or duplicate rules previously seeded for this subscription
-        // that were curated out in the newer seed revision.
-        final staleIds = <String>[
-          for (final entry in existingCustom.entries)
-            if (!newBundleRuleIds.contains(entry.key) &&
-                ((entry.value.permissionManifest?.sourceRepository.trim() ??
-                            entry.value.effectiveManifest.sourceRepository
-                                .trim()) ==
-                        sourceUrl ||
-                    entry.value.note.contains(sourceUrl)))
-              entry.key,
-        ];
-        for (final staleId in staleIds) {
-          existingCustom.remove(staleId);
-          installedIds.remove(staleId);
-          enabledIds.remove(staleId);
-          approvals.remove(staleId);
+      final filtered = {
+        for (final r in bundle.rules)
+          if (!isSpecialtyAdultProvider(r.id, r.name, r.name, r.baseUrl))
+            r.id: r,
+      };
+      // A manual refresh can clear a subscription containing only rejected entries.
+      if (filtered.isEmpty && !refreshExisting) continue;
+      final ids = <String>{};
+      for (final rule in filtered.values) {
+        final previous = [
+          rule.id,
+          ...rule.legacyIds,
+        ].map((id) => custom[id]).nonNulls.toList(growable: false);
+        if (previous.any((r) => !owns(r))) continue;
+        final managed =
+            bundle.managedInternal ||
+            rule.managedInternal ||
+            isBundledCommunitySubscriptionUrl(url);
+        final next = rule.copyWith(
+          managedInternal: managed,
+          permissionManifest:
+              (rule.permissionManifest ?? rule.effectiveManifest).copyWith(
+                sourceRepository: url,
+                contentHash: '',
+                trustLevel: RuleTrustLevel.untrusted,
+              ),
+        );
+        // Internal rules are hidden from the permissions UI. Keep the last
+        // working revision if the replacement would require new approval.
+        if (previous.any((prior) => !_sameManagedAccess(prior, next))) {
+          if (managed ||
+              previous.any(
+                (r) => isBundledCommunityRule(r, repositories: repositories),
+              )) {
+            ids.addAll(previous.map((r) => r.id));
+            continue;
+          }
+          for (final prior in previous) {
+            enabledIds.remove(prior.id);
+            approvals.remove(prior.id);
+          }
+        }
+        ids.add(rule.id);
+        final prior = custom[rule.id];
+        if (prior == null || !_sameRuleRevision(prior, next)) {
+          custom[rule.id] = next;
         }
       }
-      final rawIds = <String>[];
-      for (final rule in filteredRules) {
-        rawIds.add(rule.id);
-        final isManaged = bundle.managedInternal || rule.managedInternal;
-        if (!alreadySubscribed ||
-            upgradingExistingSeed ||
-            !existingCustom.containsKey(rule.id)) {
-          existingCustom[rule.id] = rule.copyWith(
-            managedInternal: isManaged,
-            permissionManifest: rule.effectiveManifest.copyWith(
-              sourceRepository: sourceUrl,
-              contentHash: '',
-              trustLevel: RuleTrustLevel.untrusted,
-            ),
-          );
-        } else if (isManaged && !existingCustom[rule.id]!.managedInternal) {
-          existingCustom[rule.id] = existingCustom[rule.id]!.copyWith(
-            managedInternal: true,
-          );
-        }
+      if (index >= 0 && bundle.isComplete) {
+        // Keep legacy selections until normalization maps any declared renames.
+        custom.removeWhere((id, rule) => !ids.contains(id) && owns(rule));
       }
-      pendingSeedBundles.add((
-        recordId: recordId,
-        name: bundle.name,
-        sourceUrl: sourceUrl,
-        managedInternal: bundle.managedInternal,
-        rawIds: rawIds,
-        addRecord: !alreadySubscribed,
-        updateRecord:
-            alreadySubscribed && (upgradingExistingSeed || forceEnableSeeded),
-      ));
+      pending[bundle] = (index: index, recordId: recordId, ids: ids);
     }
 
-    final mergedCustomRules = existingCustom.values.toList(growable: false);
-    final mergedRepository = RulePluginRepository(
-      extraRules: mergedCustomRules,
-    );
+    RulePluginRepository merged() {
+      final rules = custom.values.toList(growable: false);
+      return listEquals(rules, current.customRules)
+          ? repositoryFor(current)
+          : RulePluginRepository(extraRules: rules);
+    }
+
+    var repository = merged();
+    // Two different IDs may still resolve to the same rule. Do not let a
+    // managed alias absorb a local import or its request headers.
+    final seeded = {for (final item in pending.values) ...item.ids};
+    final protectedIds = {
+      for (final id in custom.keys)
+        if (!seeded.contains(id)) repository.byId(id)?.id,
+    };
+    if (protectedIds.isNotEmpty) {
+      final conflicts = seeded
+          .where((id) => protectedIds.contains(repository.byId(id)?.id))
+          .toSet();
+      if (conflicts.isNotEmpty) {
+        for (final id in conflicts) {
+          final old = original[id];
+          if (old == null) {
+            custom.remove(id);
+          } else {
+            custom[id] = old;
+          }
+        }
+        for (final item in pending.values) {
+          item.ids.removeAll(conflicts);
+        }
+        repository = merged();
+      }
+    }
+    bool install(RulePlugin rule) {
+      final id = rule.id;
+      if (uninstalledIds.contains(id) ||
+          rule.legacyIds.any(uninstalledIds.contains)) {
+        return false;
+      }
+      final added =
+          installedIds.add(id) &&
+          !rule.legacyIds.any(current.installedIds.contains);
+      final shouldEnable =
+          forceEnableSeeded ||
+          enabledIds.contains(id) ||
+          rule.legacyIds.any(enabledIds.contains) ||
+          (added && !allDisabled);
+      if (rule.canResolveNatively && shouldEnable) {
+        final manifest = rule.effectiveManifest;
+        if (manifest.requiresApproval) {
+          approvals[id] = manifest.permissionDigest;
+        }
+        enabledIds.add(id);
+      }
+      return true;
+    }
 
     if (seed.includeOptionalBuiltInRules) {
       for (final rule in const RulePluginRepository().allRules) {
-        final effectiveRule = mergedRepository.byId(rule.id) ?? rule;
-        if (respectUninstalled && uninstalledIds.contains(effectiveRule.id)) {
-          continue;
-        }
-        final wasInstalled = current.installedIds.contains(effectiveRule.id);
-        installedIds.add(effectiveRule.id);
-        uninstalledIds.remove(effectiveRule.id);
-        if (effectiveRule.canResolveNatively &&
-            (forceEnableSeeded || !wasInstalled)) {
-          final manifest = effectiveRule.effectiveManifest;
-          if (manifest.requiresApproval) {
-            approvals[effectiveRule.id] = manifest.permissionDigest;
-          }
-          enabledIds.add(effectiveRule.id);
-        }
+        install(repository.byId(rule.id) ?? rule);
       }
     }
 
     final seededAt = _now();
-    for (final pending in pendingSeedBundles) {
-      final matches = mergedRepository.byIds(pending.rawIds);
-      final effectiveBundleIds = <String>{};
-      for (final rawId in pending.rawIds) {
-        final effectiveRule = matches[rawId];
-        if (effectiveRule == null) continue;
-        if (respectUninstalled && uninstalledIds.contains(effectiveRule.id)) {
-          continue;
-        }
-        effectiveBundleIds.add(effectiveRule.id);
-        final wasInstalled = current.installedIds.contains(effectiveRule.id);
-        final wasEnabled = current.enabledIds.contains(effectiveRule.id);
-        installedIds.add(effectiveRule.id);
-        uninstalledIds.remove(effectiveRule.id);
-        final shouldEnable =
-            forceEnableSeeded ||
-            !upgradingExistingSeed ||
-            !wasInstalled ||
-            wasEnabled;
-        if (effectiveRule.canResolveNatively && shouldEnable) {
-          final manifest = effectiveRule.effectiveManifest;
-          if (manifest.requiresApproval) {
-            approvals[effectiveRule.id] = manifest.permissionDigest;
-          }
-          enabledIds.add(effectiveRule.id);
-        }
-      }
-      if (pending.addRecord) {
-        repositories.add(
-          RuleRepositoryRecord(
-            id: pending.recordId,
-            name: pending.name,
-            url: pending.sourceUrl,
-            importedAt: seededAt,
-            ruleCount: effectiveBundleIds.length,
-            autoRefresh: false,
-            managedInternal: pending.managedInternal,
-          ),
-        );
-      } else if (pending.updateRecord) {
-        for (var i = 0; i < repositories.length; i++) {
-          final record = repositories[i];
-          if (record.id == pending.recordId ||
-              record.url.trim() == pending.sourceUrl) {
-            repositories[i] = RuleRepositoryRecord(
-              id: record.id,
-              name: pending.name,
-              url: pending.sourceUrl,
-              importedAt: seededAt,
-              ruleCount: effectiveBundleIds.length,
-              autoRefresh: false,
-              managedInternal:
-                  pending.managedInternal || record.managedInternal,
-            );
-          }
-        }
+    for (final entry in pending.entries) {
+      final bundle = entry.key;
+      final item = entry.value;
+      final prior = item.index < 0 ? null : repositories[item.index];
+      final ids = {
+        for (final rule in repository.byIds(item.ids).values)
+          if (install(rule)) rule.id,
+      };
+      final record = RuleRepositoryRecord(
+        id: prior?.id ?? item.recordId,
+        name: bundle.name,
+        url: bundle.sourceUrl.trim(),
+        importedAt: seededAt,
+        ruleCount: ids.length,
+        managedInternal:
+            bundle.managedInternal || prior?.managedInternal == true,
+        legacyIds: prior?.legacyIds ?? const [],
+      );
+      if (prior == null) {
+        repositories.add(record);
+      } else {
+        repositories[item.index] = record;
       }
     }
-
-    return mergedRepository.normalizeState(
-      current.copyWith(
-        installedIds: installedIds,
-        enabledIds: enabledIds,
-        uninstalledIds: uninstalledIds,
-        approvedPermissionDigests: approvals,
-        customRules: mergedCustomRules,
-        repositories: repositories,
-        communitySeedVersion: seed.version,
-      ),
+    return current.copyWith(
+      installedIds: installedIds,
+      enabledIds: enabledIds,
+      uninstalledIds: uninstalledIds,
+      approvedPermissionDigests: approvals,
+      customRules: repository.extraRules,
+      repositories: repositories,
+      communitySeedVersion: seed.version,
     );
   }
 
   Future<BundledCommunitySubscriptionSeed> _loadBootstrapSeed(
-    BundledCommunitySubscriptionRepository repository, {
+    BundledCommunitySubscriptionRepository repository,
+    String? endpoint, {
     bool forceRefresh = false,
-  }) {
-    final endpoint = _resolveBootstrapEndpoint?.call();
-    final client = _bootstrapHttpClient?.call();
-    return repository.loadSeed(
-      backendBaseUrl: endpoint,
-      client: client,
-      forceRefresh: forceRefresh,
-    );
-  }
+  }) => repository.loadSeed(
+    backendBaseUrl: endpoint,
+    client: _bootstrapHttpClient?.call(),
+    forceRefresh: forceRefresh,
+  );
 
-  Future<void> _syncRemoteBootstrapIfNewer(
+  // A scheduled poll joins any current fetch. A manual refresh may replace
+  // a cached check and is allowed to reapply the same remote revision.
+  Future<bool> _refreshBootstrap(
     ({String? accountId, int contextVersion}) scope, {
     required bool forceRefresh,
+    bool manual = false,
   }) async {
-    final communitySubscriptions = _communitySubscriptions;
-    if (communitySubscriptions == null) return;
-    final seed = await _loadBootstrapSeed(
-      communitySubscriptions,
-      forceRefresh: forceRefresh,
-    );
-    if (seed.isEmpty) return;
-    if (!_isCurrent(scope.accountId, scope.contextVersion)) return;
-    await _mutate(scope, () async {
-      final current = _snapshot.rulePlugins;
-      if (current.communitySeedVersion >= seed.version) return;
-      final updated = _applyCommunitySubscriptionSeed(current, seed);
-      await _replaceRulePlugins(scope, updated);
-    });
+    final repository = _communitySubscriptions;
+    if (repository == null ||
+        !_isCurrent(scope.accountId, scope.contextVersion)) {
+      return false;
+    }
+    final endpoint = _resolveBootstrapEndpoint?.call();
+    final active = _activeBootstrap;
+    if (active != null &&
+        active.endpoint == endpoint &&
+        (!manual || active.manual)) {
+      return active.result;
+    }
+    late final Future<bool> result;
+    bool current() =>
+        identical(_activeBootstrap?.result, result) &&
+        _isCurrent(scope.accountId, scope.contextVersion) &&
+        endpoint == _resolveBootstrapEndpoint?.call();
+    Future<bool> refresh() async {
+      final seed = await _loadBootstrapSeed(
+        repository,
+        endpoint,
+        forceRefresh: forceRefresh,
+      );
+      if (seed.isEmpty || !current()) return false;
+      return _enqueue(() async {
+        if (!current()) return false;
+        final state = _snapshot.rulePlugins;
+        if (seed.version < state.communitySeedVersion ||
+            (!manual && seed.version == state.communitySeedVersion)) {
+          return false;
+        }
+        final updated = _applyCommunitySubscriptionSeed(
+          state,
+          seed,
+          refreshExisting: manual,
+        );
+        await _replaceRulePlugins(scope, updated, commitIfCurrent: current);
+        return current();
+      });
+    }
+
+    result = refresh();
+    _activeBootstrap = (endpoint: endpoint, manual: manual, result: result);
+    try {
+      return await result;
+    } finally {
+      if (identical(_activeBootstrap?.result, result)) _activeBootstrap = null;
+    }
   }
 
   void _publish(SourceSnapshot value) {
@@ -1231,7 +1360,10 @@ final class SourceController {
   }
 
   bool _isCurrent(String? accountId, int contextVersion) =>
-      _loaded && _accountId == accountId && _contextVersion == contextVersion;
+      _loaded &&
+      _accountId == accountId &&
+      _contextVersion == contextVersion &&
+      _isContextCurrent?.call(contextVersion) != false;
 
   void _ensureScope(({String? accountId, int contextVersion}) scope) {
     if (!_isCurrent(scope.accountId, scope.contextVersion)) {

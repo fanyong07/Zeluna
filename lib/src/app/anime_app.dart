@@ -218,10 +218,14 @@ final routerProvider = Provider<GoRouter>((ref) {
       parentNavigatorKey: rootNavigatorKey,
       builder: (context, state) {
         final request = state.extra;
-        if (request is PlaySessionRequest) {
-          return PlayerPage(request: request);
-        }
-        return const MissingPlayerPage();
+        if (request is! PlaySessionRequest) return const MissingPlayerPage();
+        final owner = ProviderScope.containerOf(
+          context,
+          listen: false,
+        ).read(animeControllerProvider.notifier);
+        final opening = request.forInventory(owner.playbackInventoryScope);
+        if (opening == null) return const MissingPlayerPage();
+        return PlayerPage(request: opening);
       },
     ),
     GoRoute(
@@ -304,13 +308,31 @@ class AnimeApp extends ConsumerWidget {
 }
 
 class AsyncAnimeGate extends ConsumerWidget {
-  const AsyncAnimeGate({super.key, required this.builder});
+  const AsyncAnimeGate({super.key, this.select, required this.builder});
+
+  final Object? Function(AnimeState state)? select;
 
   final Widget Function(BuildContext context, AnimeState state) builder;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final async = ref.watch(animeControllerProvider);
+    final project = select;
+    final AsyncValue<AnimeState> async;
+    if (project == null) {
+      async = ref.watch(animeControllerProvider);
+    } else {
+      ref.watch(
+        animeControllerProvider.select((result) {
+          final value = result.value;
+          return (
+            result.isLoading,
+            result.hasError,
+            value == null ? null : project(value),
+          );
+        }),
+      );
+      async = ref.read(animeControllerProvider);
+    }
     return async.when(
       data: (state) => _RestoreStartupSystemUi(child: builder(context, state)),
       loading: () => const ZelunaStartupView(),

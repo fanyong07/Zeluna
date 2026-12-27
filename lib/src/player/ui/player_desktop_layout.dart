@@ -12,7 +12,7 @@ class _ResponsivePlayerLayout extends StatelessWidget {
     required this.episode,
     required this.line,
     required this.lines,
-    required this.failedLineIds,
+    required this.failedRequests,
     required this.loadingLines,
     required this.onEpisodePanel,
     required this.onEpisodeSelected,
@@ -31,7 +31,7 @@ class _ResponsivePlayerLayout extends StatelessWidget {
   final AnimeEpisode episode;
   final PlaybackLine? line;
   final List<PlaybackLine> lines;
-  final Set<String> failedLineIds;
+  final Set<PlaybackRequestKey> failedRequests;
   final bool loadingLines;
   final VoidCallback onEpisodePanel;
   final ValueChanged<AnimeEpisode> onEpisodeSelected;
@@ -53,22 +53,7 @@ class _ResponsivePlayerLayout extends StatelessWidget {
               child: player,
             ),
             const Divider(height: 1, color: AppColors.theaterBorder),
-            Expanded(
-              child: _PortraitPlayerDetails(
-                subject: subject,
-                episodes: episodes,
-                episode: episode,
-                line: line,
-                lines: lines,
-                failedLineIds: failedLineIds,
-                loadingLines: loadingLines,
-                onEpisodePanel: onEpisodePanel,
-                onEpisodeSelected: onEpisodeSelected,
-                onLinePanel: onLinePanel,
-                onLineSelected: onLineSelected,
-                onReportAd: onReportAd,
-              ),
-            ),
+            Expanded(child: _PortraitPlayerDetails(this)),
           ],
         ),
       );
@@ -83,21 +68,8 @@ class _ResponsivePlayerLayout extends StatelessWidget {
     if (!desktopSplit) return player;
 
     return _DesktopTheaterLayout(
+      this,
       key: const ValueKey('desktopTheaterLayout'),
-      player: player,
-      subject: subject,
-      episodes: episodes,
-      episode: episode,
-      line: line,
-      lines: lines,
-      failedLineIds: failedLineIds,
-      loadingLines: loadingLines,
-      onToggleTheaterMode: onToggleTheaterMode,
-      onEpisodePanel: onEpisodePanel,
-      onEpisodeSelected: onEpisodeSelected,
-      onLinePanel: onLinePanel,
-      onLineSelected: onLineSelected,
-      onReportAd: onReportAd,
     );
   }
 }
@@ -106,59 +78,38 @@ class _ResponsivePlayerLayout extends StatelessWidget {
 /// left video stage + concise title/action footer, right 344px tabbed sidebar
 /// for instant episode & playback line switching.
 class _DesktopTheaterLayout extends StatefulWidget {
-  const _DesktopTheaterLayout({
-    super.key,
-    required this.player,
-    required this.subject,
-    required this.episodes,
-    required this.episode,
-    required this.line,
-    required this.lines,
-    required this.failedLineIds,
-    required this.loadingLines,
-    required this.onToggleTheaterMode,
-    required this.onEpisodePanel,
-    required this.onEpisodeSelected,
-    required this.onLinePanel,
-    required this.onLineSelected,
-    required this.onReportAd,
-  });
+  const _DesktopTheaterLayout(this.layout, {super.key});
 
-  final Widget player;
-  final AnimeSubject subject;
-  final List<AnimeEpisode> episodes;
-  final AnimeEpisode episode;
-  final PlaybackLine? line;
-  final List<PlaybackLine> lines;
-  final Set<String> failedLineIds;
-  final bool loadingLines;
-  final VoidCallback? onToggleTheaterMode;
-  final VoidCallback onEpisodePanel;
-  final ValueChanged<AnimeEpisode> onEpisodeSelected;
-  final VoidCallback onLinePanel;
-  final ValueChanged<PlaybackLine> onLineSelected;
-  final ValueChanged<PlaybackLine> onReportAd;
+  final _ResponsivePlayerLayout layout;
 
   @override
   State<_DesktopTheaterLayout> createState() => _DesktopTheaterLayoutState();
 }
 
 class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
+  _ResponsivePlayerLayout get _layout => widget.layout;
+
   var _sidebarTab = 0; // 0 = 选集, 1 = 播放线路
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final displayLines = allPlaybackLinesForDisplay(widget.lines).toList();
-    final selectedLine = widget.line;
-    if (selectedLine != null &&
-        !displayLines.any((l) => l.id == selectedLine.id)) {
-      displayLines.insert(0, selectedLine);
-    }
-    final playableCount = selectablePlaybackLinesForDisplay(
+    final quality = PlaybackMetricScope.quality(context, _layout.line);
+    final displayLines = withSelectedPlaybackLine(
+      allPlaybackLinesForDisplay(_layout.lines),
+      _layout.line,
+    );
+    final playableCount = selectablePlaybackLines(
       displayLines,
-      failedLineIds: widget.failedLineIds,
+      _layout.failedRequests,
     ).length;
+    final rows = _PlaybackRows(
+      displayLines,
+      _layout.line,
+      _layout.failedRequests,
+      onSelected: _layout.onLineSelected,
+      onReportAd: _layout.onReportAd,
+    );
 
     return ColoredBox(
       color: AppColors.theaterBg,
@@ -170,7 +121,7 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Expanded(child: widget.player),
+                Expanded(child: _layout.player),
                 Container(
                   padding: const EdgeInsets.fromLTRB(18, 12, 18, 12),
                   decoration: const BoxDecoration(
@@ -193,7 +144,7 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                               children: [
                                 Flexible(
                                   child: Text(
-                                    widget.subject.title,
+                                    _layout.subject.title,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: Theme.of(context)
@@ -220,7 +171,7 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                                     ),
                                   ),
                                   child: Text(
-                                    widget.episode.displayTitle,
+                                    _layout.episode.displayTitle,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: Theme.of(context)
@@ -237,14 +188,14 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                             const SizedBox(height: 4),
                             Text(
                               [
-                                if (widget.line?.providerName.isNotEmpty ??
+                                if (_layout.line?.providerName.isNotEmpty ??
                                     false)
-                                  widget.line!.providerName,
-                                if (widget.line?.quality.isNotEmpty ?? false)
-                                  widget.line!.quality,
+                                  _layout.line!.providerName,
+                                if (quality != null && quality.isNotEmpty)
+                                  quality,
                                 if (playableCount > 0) '$playableCount 条可用线路',
-                                if (widget.subject.year != '未知')
-                                  widget.subject.year,
+                                if (_layout.subject.year != '未知')
+                                  _layout.subject.year,
                               ].join(' · '),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
@@ -255,9 +206,9 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                         ),
                       ),
                       const SizedBox(width: 12),
-                      if (widget.onToggleTheaterMode != null)
+                      if (_layout.onToggleTheaterMode != null)
                         OutlinedButton.icon(
-                          onPressed: widget.onToggleTheaterMode,
+                          onPressed: _layout.onToggleTheaterMode,
                           style: OutlinedButton.styleFrom(
                             foregroundColor: AppColors.theaterInk,
                             side: const BorderSide(
@@ -292,7 +243,7 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                   child: Row(
                     children: [
                       _TheaterSidebarTab(
-                        label: '选集 (${widget.episodes.length})',
+                        label: '选集 (${_layout.episodes.length})',
                         selected: _sidebarTab == 0,
                         onTap: () => setState(() => _sidebarTab = 0),
                       ),
@@ -307,8 +258,8 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                         tooltip: _sidebarTab == 0 ? '展开全部选集' : '管理线路',
                         visualDensity: VisualDensity.compact,
                         onPressed: _sidebarTab == 0
-                            ? widget.onEpisodePanel
-                            : widget.onLinePanel,
+                            ? _layout.onEpisodePanel
+                            : _layout.onLinePanel,
                         icon: const Icon(
                           Icons.open_in_full_rounded,
                           size: 16,
@@ -322,16 +273,16 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                 Expanded(
                   child: _sidebarTab == 0
                       ? _DesktopEpisodeGrid(
-                          episodes: widget.episodes,
-                          selected: widget.episode,
-                          onSelected: widget.onEpisodeSelected,
+                          episodes: _layout.episodes,
+                          selected: _layout.episode,
+                          onSelected: _layout.onEpisodeSelected,
                         )
                       : displayLines.isEmpty
                       ? Center(
                           child: Padding(
                             padding: const EdgeInsets.all(20),
                             child: Text(
-                              widget.loadingLines ? '正在检索可用线路…' : '暂无可切换线路',
+                              _layout.loadingLines ? '正在检索可用线路…' : '暂无可切换线路',
                               style: const TextStyle(
                                 color: AppColors.theaterMuted,
                               ),
@@ -349,23 +300,7 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                             color: AppColors.theaterBorder,
                           ),
                           itemBuilder: (_, index) {
-                            final line = displayLines[index];
-                            final selectable = _canSelectPlaybackLine(line);
-                            return PlaybackLineTile(
-                              line: line,
-                              selected: line.id == widget.line?.id,
-                              runtimeFailed: widget.failedLineIds.contains(
-                                line.id,
-                              ),
-                              onTap: selectable
-                                  ? () => widget.onLineSelected(line)
-                                  : null,
-                              onReportAd:
-                                  line.available && line.id == widget.line?.id
-                                  ? () => widget.onReportAd(line)
-                                  : null,
-                              compact: true,
-                            );
+                            return rows.tile(displayLines[index]);
                           },
                         ),
                 ),

@@ -15,6 +15,98 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  test(
+    'a selected import persists the effective rule once and keeps unsupported engines off',
+    () async {
+      final storage = _MemorySourceStorage();
+      final controller = SourceController(
+        storage: storage,
+        catalogRepository: const _EmptyCatalogRepository(),
+        sourceRuleBridge: const SourceRuleBridge(),
+        publishSnapshot: (_) {},
+      );
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      final older = _fixtureManagedRule(
+        id: 'custom:older',
+        name: '旧版规则',
+        host: 'feed.example',
+        managedInternal: false,
+      );
+      final newer = older.copyWith(
+        id: 'custom:newer',
+        version: '2.0',
+        updatedAt: DateTime.utc(2026, 12, 1),
+      );
+      final blocked = _fixtureManagedRule(
+        id: 'custom:blocked',
+        name: '尚无执行器',
+        host: 'other.example',
+        managedInternal: false,
+      ).copyWith(engine: 'unsupported-fixture');
+      expect(blocked.executionStatus, RuleExecutionStatus.unsupportedEngine);
+      final imported = await controller.importSelectedRulePlugins(
+        repositoryName: '本地合集',
+        rules: [newer, blocked, older],
+        enable: true,
+      );
+      expect(imported.ruleCount, 3);
+      expect(imported.installedCount, 2);
+      expect(imported.enabledCount, 1);
+      await controller.setAllInstalledRulePluginsEnabled(false);
+      await controller.setAllInstalledRulePluginsEnabled(true);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 2);
+      final rules = controller.snapshot.rulePlugins;
+      expect(rules.repositories.single.ruleCount, 2);
+      expect(
+        rules.customRules.map((rule) => rule.id),
+        unorderedEquals([newer.id, blocked.id]),
+      );
+      expect(rules.installedIds, containsAll([newer.id, blocked.id]));
+      expect(rules.installedIds, isNot(contains(older.id)));
+      expect(rules.enabledIds, contains(newer.id));
+      expect(rules.enabledIds, isNot(contains(blocked.id)));
+      expect(rules.approvedPermissionDigests.containsKey(blocked.id), isFalse);
+    },
+  );
+
+  test('a delayed source refresh cannot undo a newer bulk switch', () async {
+    final storage = _MemorySourceStorage();
+    final bridge = _SwitchBridge();
+    final controller = SourceController(
+      storage: storage,
+      catalogRepository: const _FixtureCatalogRepository(),
+      sourceRuleBridge: bridge,
+      publishSnapshot: (_) {},
+    );
+    addTearDown(controller.dispose);
+    await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+    final pending = controller.toggleVideoSource('source:fixture', true);
+    await bridge.started.future;
+    await controller.setAllInstalledRulePluginsEnabled(false);
+    bridge.response.complete(
+      SourceRuleBridgeResult(
+        rules: [_hydratedRule],
+        ruleCountsBySource: {'source:fixture': 1},
+        availableRuleCount: 1,
+      ),
+    );
+    await pending;
+    final disabled = controller.snapshot.sourceCatalog;
+    expect(disabled.sources.single.enabled, isFalse);
+    expect(disabled.activePlaybackRuleCount, 0);
+    expect(disabled.playbackRuleCountFor('source:fixture'), 0);
+    expect(storage.values['account.a.sourceEnabled'], {
+      'source:fixture': false,
+    });
+    await controller.setAllInstalledRulePluginsEnabled(true);
+    final enabled = controller.snapshot.sourceCatalog;
+    expect(enabled.sources.single.enabled, isTrue);
+    expect(enabled.activePlaybackRuleCount, 1);
+    expect(enabled.playbackRuleCountFor('source:fixture'), 1);
+    expect(storage.values['account.a.sourceEnabled'], {'source:fixture': true});
+  });
+
   testWidgets('periodic managed refresh checks beyond the startup cache', (
     tester,
   ) async {
@@ -925,6 +1017,19 @@ final class _DeferredRuleImporter extends RuleImporter {
     if (!started.isCompleted) started.complete();
     return response.future;
   }
+}
+
+final class _SwitchBridge extends _DeferredSourceRuleBridge {
+  @override
+  bool mayContributePlaybackRules(VideoSource source) =>
+      source.id == 'source:fixture';
+
+  @override
+  Future<SourceRuleBridgeResult> buildHydrated(SourceCatalogState catalog) =>
+      catalog.sources.single.enabled &&
+          (!started.isCompleted || response.isCompleted)
+      ? super.buildHydrated(catalog)
+      : Future.value(build(catalog));
 }
 
 final class _DeferredSourceRuleBridge extends SourceRuleBridge {

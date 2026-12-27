@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../domain/anime_models.dart';
+import '../../playback/playback_request_identity.dart' show samePlaybackRoute;
 import '../../shared_ui/app_design.dart';
 import '../playback_line_display.dart';
 
@@ -34,6 +35,53 @@ abstract final class PlaybackLineTileColors {
       brightness == Brightness.dark ? AppColors.muted : AppColors.lightMuted;
 }
 
+/// A later probe may select another HLS child. Use the decoded rendition
+/// only for the visible size and quality. Keep every action on the real row.
+class PlaybackMetricScope extends InheritedWidget {
+  const PlaybackMetricScope({
+    super.key,
+    required PlaybackLine? decoded,
+    required super.child,
+  }) : _decoded = decoded;
+
+  final PlaybackLine? _decoded;
+
+  @override
+  bool updateShouldNotify(PlaybackMetricScope oldWidget) =>
+      !identical(oldWidget._decoded, _decoded);
+
+  static String? quality(BuildContext context, PlaybackLine? line) =>
+      _metricsFor(context, line)?.quality;
+
+  static String? qualityChip(BuildContext context, PlaybackLine? line) =>
+      playbackQualityChipLabel(_metricsFor(context, line));
+
+  static bool _measured(PlaybackLine item) =>
+      item.available &&
+      item.clientVerified &&
+      item.adaptive &&
+      !item.isLive &&
+      item.format == 'HLS' &&
+      item.acceptsPublicProbe &&
+      playbackLineHasKnownResolution(item);
+
+  static PlaybackLine? _metricsFor(BuildContext context, PlaybackLine? line) {
+    final opened = context
+        .dependOnInheritedWidgetOfExactType<PlaybackMetricScope>()
+        ?._decoded;
+    if (opened == null ||
+        line == null ||
+        (opened.videoWidth == line.videoWidth &&
+            opened.videoHeight == line.videoHeight) ||
+        !_measured(opened) ||
+        !_measured(line) ||
+        !samePlaybackRoute(line, opened)) {
+      return line;
+    }
+    return opened;
+  }
+}
+
 /// Shared flat route row for detail pages and both player layouts.
 ///
 /// [onTap] is the route-selection action. URL inspection/copy have their own
@@ -64,6 +112,9 @@ class PlaybackLineTile extends StatelessWidget {
     final brightness = theme.brightness;
     final muted = PlaybackLineTileColors.unknown(brightness);
     final accent = theme.colorScheme.primary;
+    final metrics = selected
+        ? PlaybackMetricScope._metricsFor(context, line)!
+        : line;
     final provider = playbackLineProviderLabel(line);
     final title = playbackLineTitleLabel(line);
     final url = playbackLineMediaUrl(line);
@@ -209,22 +260,23 @@ class PlaybackLineTile extends StatelessWidget {
                           ),
                         ),
                         Text(
-                          playbackLineSizeLabel(line),
+                          playbackLineSizeLabel(metrics),
                           key: ValueKey('line-size-${line.id}'),
-                          semanticsLabel: '视频大小：${playbackLineSizeLabel(line)}',
+                          semanticsLabel:
+                              '视频大小：${playbackLineSizeLabel(metrics)}',
                           style: metricStyle.copyWith(
-                            color: playbackLineHasKnownSize(line)
+                            color: playbackLineHasKnownSize(metrics)
                                 ? PlaybackLineTileColors.size(brightness)
                                 : muted,
                           ),
                         ),
                         Text(
-                          playbackLineResolutionLabel(line),
+                          playbackLineResolutionLabel(metrics),
                           key: ValueKey('line-resolution-${line.id}'),
                           semanticsLabel:
-                              '分辨率：${playbackLineResolutionLabel(line)}',
+                              '分辨率：${playbackLineResolutionLabel(metrics)}',
                           style: metricStyle.copyWith(
-                            color: playbackLineHasKnownResolution(line)
+                            color: playbackLineHasKnownResolution(metrics)
                                 ? PlaybackLineTileColors.resolution(brightness)
                                 : muted,
                           ),

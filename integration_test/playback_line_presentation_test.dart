@@ -18,12 +18,19 @@ void main() {
   ) async {
     await initializeDesktopWindow();
     final lines = List<PlaybackLine>.generate(77, (index) {
+      final tag = switch (index) {
+        0 => '源A-3',
+        2 => '源B',
+        3 => '源C',
+        4 => '源D',
+        _ => 'hb-$index',
+      };
       return PlaybackLine(
         id: 'presentation-$index',
         episodeId: 1,
         providerId: index == 1 ? 'crawler.animeko' : 'crawler.anich',
-        providerName: index == 1 ? 'xifan-dongman' : 'hb-$index',
-        sourceName: index == 1 ? '稀饭动漫' : 'hb-$index',
+        providerName: index == 1 ? 'xifan-dongman' : tag,
+        sourceName: index == 1 ? '稀饭动漫' : tag,
         title: '第1集 · 官方简中',
         quality: '1080P',
         format: 'HLS',
@@ -55,7 +62,7 @@ void main() {
             child: PlaybackSourcePanel(
               selected: lines.first,
               lines: lines,
-              failedLineIds: const {},
+              failedRequests: const {},
               scanning: false,
               completedRules: 1,
               totalRules: 1,
@@ -69,8 +76,11 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.byType(PlaybackLineTile), findsNWidgets(77));
-    expect(find.text('hb-0'), findsOneWidget);
+    expect(
+      find.byType(PlaybackLineTile).evaluate().length,
+      inExclusiveRange(0, lines.length),
+    );
+    expect(find.text('源A-3'), findsOneWidget);
     expect(find.textContaining('Animeko'), findsNothing);
     expect(find.textContaining('Kazumi'), findsNothing);
     expect(find.textContaining('AniCh'), findsNothing);
@@ -89,19 +99,14 @@ void main() {
       find.byKey(const ValueKey('view-line-url-presentation-0')),
     );
     await tester.pumpAndSettle();
-    expect(find.byType(SelectableText), findsOneWidget);
+    expect(
+      tester.widget<SelectableText>(find.byType(SelectableText)).data,
+      lines.first.url,
+    );
     expect(selections, 0);
     await tester.tap(find.text('关闭'));
     await tester.pumpAndSettle();
-    Scrollable.of(
-      tester.element(find.byKey(const ValueKey('presentation-76'))),
-    ).position.jumpTo(
-      Scrollable.of(
-        tester.element(find.byKey(const ValueKey('presentation-76'))),
-      ).position.maxScrollExtent,
-    );
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('presentation-76')), findsOneWidget);
+    await _visitInventory(tester, lines);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(
       MaterialApp(
@@ -113,8 +118,8 @@ void main() {
                 const Text('线路展示验证 · 示例数据'),
                 PortraitPlaybackLineList(
                   lines: lines,
-                  selectedLineId: lines.first.id,
-                  failedLineIds: const {},
+                  selectedLine: lines.first,
+                  failedRequests: const {},
                   onSelected: (_) => selections++,
                 ),
               ],
@@ -124,7 +129,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('hb-0'), findsOneWidget);
+    expect(find.text('源A-3'), findsOneWidget);
+    await _visitInventory(tester, lines);
+    expect(selections, 0);
     expect(tester.takeException(), isNull);
     debugPrint(
       'ROUTE_PRESENTATION_VERIFIED platform=${Platform.operatingSystem} routes=77 colors=distinct labels=real url=complete fixtures=true',
@@ -145,4 +152,39 @@ void main() {
       'failed_route_retained': true,
     };
   });
+}
+
+// Walk the production scrollable, including rows that do not yet exist.
+Future<void> _visitInventory(
+  WidgetTester tester,
+  List<PlaybackLine> lines,
+) async {
+  final tiles = find.byType(PlaybackLineTile);
+  final position = Scrollable.of(tester.element(tiles.first)).position;
+  final seen = <String>{};
+  for (var page = 0; page < lines.length * 3; page++) {
+    for (final tile in tester.widgetList<PlaybackLineTile>(tiles)) {
+      if (!seen.add(tile.line.id)) continue;
+      expect(tile.onTap != null, tile.line.available);
+      if (tile.line.providerName.startsWith('源')) {
+        expect(
+          find.descendant(
+            of: find.byWidget(tile),
+            matching: find.text(tile.line.providerName),
+          ),
+          findsOneWidget,
+        );
+      }
+    }
+    if (position.extentAfter <= 0) break;
+    position.jumpTo(
+      (position.pixels + position.viewportDimension * 0.8).clamp(
+        0.0,
+        position.maxScrollExtent,
+      ),
+    );
+    await tester.pump();
+  }
+  expect(seen, unorderedEquals(lines.map((line) => line.id)));
+  expect(position.extentAfter, 0);
 }

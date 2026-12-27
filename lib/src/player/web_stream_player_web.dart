@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
-import 'dart:ui_web' as ui_web;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
@@ -58,6 +57,8 @@ class WebStreamPlayer extends StatefulWidget {
   final Map<String, String> headers;
   final WebStreamPlayerController? controller;
   final bool forceHls;
+
+  /// The active source has produced its first video frame.
   final VoidCallback? onReady;
   final VoidCallback? onError;
   final ValueChanged<Duration>? onPosition;
@@ -73,31 +74,24 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
   // Kept in web/vendor so the first HLS playback never waits on a third-party
   // CDN. web/index.html preloads the same version during application startup.
   static const _hlsScriptAsset = 'vendor/hls-1.5.18.min.js';
-  static int _nextId = 0;
   static Completer<void>? _hlsScript;
 
-  late final String _viewType;
-  late final web.HTMLDivElement _host;
   late final web.HTMLVideoElement _video;
   late final web.HTMLButtonElement _nativePlayButton;
   JSObject? _hls;
   JSFunction? _hlsErrorHandler;
   var _loadSerial = 0;
-  var _readySerial = -1;
-  var _errorSerial = -1;
-  var _videoErrorSerial = -1;
+  var _sourceSerial = -1;
+  var _ready = false;
+  var _isHls = false;
+  Duration? _pendingSeek;
+  int? _frameRequest;
   Timer? _loadTimeout;
-  StreamSubscription<web.Event>? _canPlaySub;
-  StreamSubscription<web.Event>? _timeSub;
-  StreamSubscription<web.Event>? _errorSub;
-  StreamSubscription<web.Event>? _playSub;
-  StreamSubscription<web.Event>? _pauseSub;
-  StreamSubscription<web.Event>? _endedSub;
+  final _subscriptions = <StreamSubscription<web.Event>>[];
 
   @override
   void initState() {
     super.initState();
-    _viewType = 'anime-web-stream-${_nextId++}';
     widget.controller?._attach(this);
     _video = web.HTMLVideoElement()
       ..autoplay = false
@@ -121,14 +115,6 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
       ..height = '100%'
       ..backgroundColor = 'black'
       ..objectFit = 'contain'
-      ..pointerEvents = 'none';
-    _host = web.HTMLDivElement();
-    _host.style
-      ..position = 'relative'
-      ..width = '100%'
-      ..height = '100%'
-      ..overflow = 'hidden'
-      ..backgroundColor = 'black'
       ..pointerEvents = 'none';
     _nativePlayButton = web.HTMLButtonElement()
       ..type = 'button'
@@ -156,12 +142,6 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
       ..cursor = 'pointer'
       ..pointerEvents = 'auto'
       ..zIndex = '2';
-    _host
-      ..appendChild(_video)
-      ..appendChild(_nativePlayButton);
-    ui_web.platformViewRegistry.registerViewFactory(_viewType, (int _) {
-      return _host;
-    });
     _bindEvents();
     unawaited(_load(widget.url));
   }
@@ -173,16 +153,16 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
       oldWidget.controller?._detach(this);
       widget.controller?._attach(this);
     }
+    _video.volume = widget.volume.clamp(0, 1);
+    if (oldWidget.rate != widget.rate) {
+      _video.defaultPlaybackRate = _safePlaybackRate(widget.rate);
+      _video.playbackRate = _safePlaybackRate(widget.rate);
+    }
     if (oldWidget.url != widget.url ||
         !mapEquals(oldWidget.headers, widget.headers) ||
         oldWidget.forceHls != widget.forceHls) {
       unawaited(_load(widget.url));
       return;
-    }
-    _video.volume = widget.volume.clamp(0, 1);
-    if (oldWidget.rate != widget.rate) {
-      _video.defaultPlaybackRate = _safePlaybackRate(widget.rate);
-      _video.playbackRate = _safePlaybackRate(widget.rate);
     }
     if (widget.playing != oldWidget.playing) {
       if (widget.playing) {
@@ -191,9 +171,11 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
         _video.pause();
       }
     }
-    final desired = widget.position.inMilliseconds / 1000;
-    if ((desired - _video.currentTime).abs() > 1.5) {
-      _video.currentTime = desired;
+    if (oldWidget.position != widget.position &&
+        (_pendingSeek != null ||
+            (widget.position.inMilliseconds / 1000 - _video.currentTime).abs() >
+                1.5)) {
+      _seekFromUserGesture(widget.position);
     }
   }
 
@@ -202,15 +184,12 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
     _loadSerial++;
     _loadTimeout?.cancel();
     widget.controller?._detach(this);
-    _canPlaySub?.cancel();
-    _timeSub?.cancel();
-    _errorSub?.cancel();
-    _playSub?.cancel();
-    _pauseSub?.cancel();
-    _endedSub?.cancel();
+    _cancelFirstFrame();
+    for (final subscription in _subscriptions) {
+      subscription.cancel();
+    }
     _destroyHls();
     _video.pause();
-    _video.playbackRate = _safePlaybackRate(widget.rate);
     _video.removeAttribute('src');
     _video.load();
     super.dispose();
@@ -218,27 +197,59 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
 
   @override
   Widget build(BuildContext context) {
-    return HtmlElementView(viewType: _viewType);
+    // A per-source factory would keep a strong reference to every old video
+    // in Flutter's global registry, even after its page was disposed.
+    return HtmlElementView.fromTagName(
+      tagName: 'div',
+      onElementCreated: (element) {
+        if (!mounted) return;
+        final host = element as web.HTMLDivElement;
+        host.style
+          ..position = 'relative'
+          ..width = '100%'
+          ..height = '100%'
+          ..overflow = 'hidden'
+          ..backgroundColor = 'black'
+          ..pointerEvents = 'none';
+        host
+          ..appendChild(_video)
+          ..appendChild(_nativePlayButton);
+      },
+    );
   }
 
   void _bindEvents() {
-    _canPlaySub = _video.onCanPlay.listen((_) {
-      final serial = _loadSerial;
-      if (_errorSerial == serial || _readySerial == serial) return;
-      _loadTimeout?.cancel();
-      _loadTimeout = null;
-      _readySerial = serial;
-      widget.onReady?.call();
-      final duration = _video.duration;
-      if (duration.isFinite && duration >= 0) {
-        widget.onDuration?.call(
-          Duration(milliseconds: (duration * 1000).round()),
-        );
-      }
-      if (widget.playing) unawaited(_playIfAllowed());
+    void listen(Stream<web.Event> events, VoidCallback action) {
+      _subscriptions.add(
+        events.listen((_) {
+          if (_isActiveLoad(_sourceSerial)) action();
+        }),
+      );
+    }
+
+    listen(_video.onLoadedMetadata, () {
+      final target = _pendingSeek;
+      if (target != null) _seekFromUserGesture(target);
     });
-    _timeSub = _video.onTimeUpdate.listen((_) {
-      if (_readySerial != _loadSerial) return;
+    listen(_video.onLoadedData, _tryReady);
+    listen(_video.onCanPlay, () {
+      // A complete file with audio alone can keep its clock alive for hours.
+      // Adaptive streams may append audio before video, so keep waiting there.
+      if (!_ready &&
+          !_isHls &&
+          !_video.seeking &&
+          _video.readyState >= web.HTMLMediaElement.HAVE_FUTURE_DATA &&
+          _video.duration.isFinite &&
+          _video.videoWidth == 0 &&
+          _video.videoHeight == 0) {
+        _reportLoadError(_sourceSerial);
+        return;
+      }
+      _tryReady();
+    });
+    listen(_video.onSeeked, _tryReady);
+    listen(_video.onTimeUpdate, () {
+      if (!_ready) return;
       final position = _video.currentTime;
       if (position.isFinite && position >= 0) {
         widget.onPosition?.call(
@@ -246,31 +257,103 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
         );
       }
     });
-    _errorSub = _video.onError.listen((_) {
-      final serial = _videoErrorSerial;
-      if (serial >= 0) _reportLoadError(serial);
+    listen(_video.onError, () {
+      if (_video.error != null) _reportLoadError(_sourceSerial);
     });
-    _playSub = _video.onPlay.listen((_) {
+    listen(_video.onPlay, () {
+      if (_video.paused) return;
       _nativePlayButton.style.display = 'none';
       widget.onPlaying?.call(true);
     });
-    _pauseSub = _video.onPause.listen((_) {
+    listen(_video.onPause, () {
+      if (!_video.paused) return;
       _nativePlayButton.style.display = 'block';
       widget.onPlaying?.call(false);
     });
-    _endedSub = _video.onEnded.listen((_) {
-      if (_readySerial != _loadSerial || !_video.ended) return;
-      widget.onEnded?.call();
+    listen(_video.onEnded, () {
+      if (!_video.ended) return;
+      if (_ready) {
+        widget.onEnded?.call();
+      } else {
+        // An audio-only response must not advance the episode or its history.
+        _reportLoadError(_sourceSerial);
+      }
     });
+  }
+
+  void _watchFirstFrame() {
+    if (_pendingSeek != null) return;
+    final request = _video.getProperty<JSAny?>(
+      'requestVideoFrameCallback'.toJS,
+    );
+    if (request == null || !request.isA<JSFunction>()) return;
+    final serial = _sourceSerial;
+    try {
+      late final int id;
+      id = _video.requestVideoFrameCallback(
+        ((num _, JSAny? _) {
+          // Cancellation cannot retract a callback already queued by the engine.
+          if (!_isActiveLoad(serial) || id != _frameRequest) return;
+          _frameRequest = null;
+          _tryReady();
+        }).toJS,
+      );
+      _frameRequest = id;
+    } catch (_) {
+      // Some embedded browsers expose a method that throws NotSupportedError.
+      // Keep the loaded-data fallback available.
+      _frameRequest = null;
+    }
+  }
+
+  void _cancelFirstFrame() {
+    final id = _frameRequest;
+    if (id == null) return;
+    _frameRequest = null;
+    try {
+      _video.cancelVideoFrameCallback(id);
+    } catch (_) {
+      // Partial implementations can lack cancellation. The ID is invalidated.
+    }
+  }
+
+  void _tryReady() {
+    // A media clock or canplay event alone also works for audio. On older
+    // browsers require current frame data and real video dimensions.
+    if (_ready ||
+        _frameRequest != null ||
+        _pendingSeek != null ||
+        _video.ended ||
+        _video.seeking ||
+        _video.readyState < web.HTMLMediaElement.HAVE_CURRENT_DATA ||
+        _video.videoWidth <= 0 ||
+        _video.videoHeight <= 0) {
+      return;
+    }
+    _loadTimeout?.cancel();
+    _loadTimeout = null;
+    _ready = true;
+    widget.onReady?.call();
+    // An autoplay denial can precede the frame. The page ignores pauses
+    // during a source reset, so reconcile actual state once ready.
+    if (widget.playing && _video.paused) widget.onPlaying?.call(false);
+    final duration = _video.duration;
+    if (duration.isFinite && duration >= 0) {
+      widget.onDuration?.call(
+        Duration(milliseconds: (duration * 1000).round()),
+      );
+    }
   }
 
   Future<void> _load(String url) async {
     final serial = ++_loadSerial;
     final headers = Map<String, String>.of(widget.headers);
     final forceHls = widget.forceHls;
-    _readySerial = -1;
-    _errorSerial = -1;
-    _videoErrorSerial = -1;
+    _ready = false;
+    _sourceSerial = -1;
+    _pendingSeek = widget.position > Duration.zero ? widget.position : null;
+    _nativePlayButton.style.display = 'block';
+    _cancelFirstFrame();
     _loadTimeout?.cancel();
     _loadTimeout = Timer(
       // The page performs a seven-second soft fallback when another line is
@@ -293,56 +376,55 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
       return;
     }
     final playbackUrl = _mediaProxyUrl(url, session);
-    final isHls =
+    _isHls =
         forceHls ||
         RegExp(r'\.m3u8(?:$|[?#])').hasMatch(lower) ||
         lower.contains('type=m3u8') ||
         lower.contains('format=m3u8');
-    if (isHls) {
+    if (_isHls) {
       try {
         await _ensureHlsScript();
         if (!_isActiveLoad(serial)) return;
         if (_isHlsSupported()) {
-          final hls = _newHls();
-          if (!_isActiveLoad(serial)) {
-            hls.callMethod('destroy'.toJS);
-            return;
-          }
-          _hls = hls;
+          final hls = _hls = _newHls();
           _attachHlsErrorHandler(hls, serial);
-          _videoErrorSerial = serial;
           hls.callMethod('loadSource'.toJS, playbackUrl.toJS);
           hls.callMethod('attachMedia'.toJS, _video);
-          return;
         }
       } catch (_) {
+        if (!_isActiveLoad(serial)) return;
         _destroyHls();
         // Fall back to native HLS below for Safari-like browsers.
       }
-      final nativeHls = _video
-          .canPlayType('application/vnd.apple.mpegurl')
-          .isNotEmpty;
-      if (!nativeHls) {
+      if (_hls == null &&
+          _video.canPlayType('application/vnd.apple.mpegurl').isEmpty) {
         _reportLoadError(serial);
         return;
       }
     }
 
     if (!_isActiveLoad(serial)) return;
-    _videoErrorSerial = serial;
-    _video.src = playbackUrl;
-    _video.load();
+    _sourceSerial = serial;
+    if (_hls == null) {
+      _video.src = playbackUrl;
+      _video.load();
+    }
+    _watchFirstFrame();
     if (widget.playing) await _playIfAllowed();
   }
 
   Future<void> _playIfAllowed() async {
+    final serial = _sourceSerial;
+    if (!_isActiveLoad(serial)) return;
     try {
       await _video.play().toDart;
     } catch (_) {
       // Browsers commonly reject autoplay with audio after the asynchronous
       // source lookup has consumed the original user gesture. That is not a
       // broken media URL: keep the video mounted and let the user press play.
-      if (mounted) widget.onPlaying?.call(false);
+      if (_isActiveLoad(serial) && _ready && _video.paused) {
+        widget.onPlaying?.call(false);
+      }
     }
   }
 
@@ -355,7 +437,16 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
   }
 
   void _seekFromUserGesture(Duration position) {
+    if (_video.readyState < web.HTMLMediaElement.HAVE_METADATA) {
+      _pendingSeek = position;
+      return;
+    }
+    _pendingSeek = null;
     _video.currentTime = position.inMilliseconds / 1000;
+    if (!_ready && _isActiveLoad(_sourceSerial)) {
+      _cancelFirstFrame();
+      _watchFirstFrame();
+    }
   }
 
   Future<void> _ensureHlsScript() {
@@ -512,16 +603,18 @@ class _WebStreamPlayerState extends State<WebStreamPlayer> {
   }
 
   bool _isActiveLoad(int serial) {
-    return mounted && serial == _loadSerial && _errorSerial != serial;
+    return mounted && serial == _loadSerial;
   }
 
   void _reportLoadError(int serial) {
-    if (!mounted || serial != _loadSerial || _errorSerial == serial) return;
-    _errorSerial = serial;
+    if (!_isActiveLoad(serial)) return;
+    _loadSerial++;
     _loadTimeout?.cancel();
     _loadTimeout = null;
-    _videoErrorSerial = -1;
+    _sourceSerial = -1;
+    _cancelFirstFrame();
     _destroyHls();
+    _video.pause();
     widget.onError?.call();
   }
 

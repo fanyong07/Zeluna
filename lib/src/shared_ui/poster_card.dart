@@ -38,6 +38,11 @@ class PosterCard extends StatefulWidget {
 class _PosterCardState extends State<PosterCard> {
   bool _hovered = false;
   bool _pressed = false;
+  Record? _inputs;
+  Widget? _card;
+
+  // A parent may replace the action without changing anything visible.
+  void _tap() => widget.onTap();
 
   void _setPressed(bool value) {
     if (_pressed == value || !mounted) return;
@@ -46,23 +51,51 @@ class _PosterCardState extends State<PosterCard> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    // Public catalog metadata is remapped to a new subject on each build.
+    // Compare the visible values, retaining no previous subject or tap closure.
+    final subject = widget.subject;
+    final title = subject.title;
+    final subtitle = subject.subtitle;
+    final status = widget.badge ?? subject.status;
+    final score =
+        shouldShowPosterRating(
+          score: subject.ratingScore,
+          ratingTotal: subject.ratingTotal,
+        )
+        ? subject.ratingScore
+        : null;
+    final primary = widget.landscape
+        ? _networkUrl(subject.bannerUrl)
+        : subject.coverUrl;
+    final secondary = widget.landscape ? _networkUrl(subject.coverUrl) : null;
+    final inputs = (
+      title,
+      subtitle,
+      status,
+      score,
+      primary,
+      secondary,
+      widget.landscape,
+      widget.trailing,
+      _hovered,
+      _pressed,
+      theme,
+      reduceMotion,
+    );
+    if (_card != null && _inputs == inputs) return _card!;
+    _inputs = inputs;
     final duration = reduceMotion ? Duration.zero : AppMotion.standard;
     final scaleDuration = reduceMotion
         ? Duration.zero
         : _pressed
         ? AppMotion.quick
         : AppMotion.standard;
-    final status = widget.badge ?? widget.subject.status;
-    final hasRating = shouldShowPosterRating(
-      score: widget.subject.ratingScore,
-      ratingTotal: widget.subject.ratingTotal,
-    );
-
-    return Semantics(
+    return _card = Semantics(
       button: true,
-      label: '查看${widget.subject.title}',
+      label: '查看$title',
       child: MouseRegion(
         onEnter: (_) => setState(() => _hovered = true),
         onExit: (_) => setState(() => _hovered = false),
@@ -82,7 +115,7 @@ class _PosterCardState extends State<PosterCard> {
             child: Material(
               color: Colors.transparent,
               child: InkWell(
-                onTap: widget.onTap,
+                onTap: _tap,
                 borderRadius: BorderRadius.circular(AppRadius.md),
                 hoverColor: Colors.transparent,
                 splashColor: scheme.primary.withValues(alpha: 0.14),
@@ -111,17 +144,12 @@ class _PosterCardState extends State<PosterCard> {
                           child: Stack(
                             fit: StackFit.expand,
                             children: [
-                              if (widget.landscape)
-                                _PosterCardBackdropArt(
-                                  bannerUrl: widget.subject.bannerUrl,
-                                  posterUrl: widget.subject.coverUrl,
-                                  title: widget.subject.title,
-                                )
-                              else
-                                PosterArt(
-                                  coverUrl: widget.subject.coverUrl,
-                                  title: widget.subject.title,
-                                ),
+                              PosterArt(
+                                coverUrl: primary,
+                                fallbackCoverUrl: secondary,
+                                title: title,
+                                allowHtmlFallback: !widget.landscape,
+                              ),
                               const DecoratedBox(
                                 decoration: BoxDecoration(
                                   gradient: AppGradients.mediaScrim,
@@ -137,13 +165,11 @@ class _PosterCardState extends State<PosterCard> {
                                     child: _MediaPill(text: status),
                                   ),
                                 ),
-                              if (hasRating)
+                              if (score != null)
                                 Positioned(
                                   right: 6,
                                   bottom: 6,
-                                  child: _RatingPill(
-                                    score: widget.subject.ratingScore!,
-                                  ),
+                                  child: _RatingPill(score: score),
                                 ),
                               if (_hovered)
                                 const Positioned.fill(
@@ -156,7 +182,7 @@ class _PosterCardState extends State<PosterCard> {
                                   type: MaterialType.transparency,
                                   child: InkWell(
                                     key: const ValueKey('posterCardInk'),
-                                    onTap: widget.onTap,
+                                    onTap: _tap,
                                     hoverColor: Colors.transparent,
                                     splashColor: scheme.primary.withValues(
                                       alpha: 0.24,
@@ -182,18 +208,17 @@ class _PosterCardState extends State<PosterCard> {
                             children: [
                               Expanded(
                                 child: Text(
-                                  widget.subject.title,
+                                  title,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: Theme.of(context).textTheme.labelLarge
-                                      ?.copyWith(
-                                        color: _hovered
-                                            ? scheme.primary
-                                            : scheme.onSurface,
-                                        fontWeight: FontWeight.w700,
-                                        fontSize: 12.5,
-                                        height: 1.25,
-                                      ),
+                                  style: theme.textTheme.labelLarge?.copyWith(
+                                    color: _hovered
+                                        ? scheme.primary
+                                        : scheme.onSurface,
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 12.5,
+                                    height: 1.25,
+                                  ),
                                 ),
                               ),
                               if (widget.trailing != null) ...[
@@ -204,16 +229,15 @@ class _PosterCardState extends State<PosterCard> {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            widget.subject.subtitle,
+                            subtitle,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.labelSmall
-                                ?.copyWith(
-                                  color: scheme.onSurfaceVariant,
-                                  fontWeight: FontWeight.w400,
-                                  fontSize: 11,
-                                  height: 1.2,
-                                ),
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                              fontWeight: FontWeight.w400,
+                              fontSize: 11,
+                              height: 1.2,
+                            ),
                           ),
                         ],
                       ),
@@ -245,7 +269,7 @@ class PosterNetworkScope extends InheritedWidget {
       catalogBase != oldWidget.catalogBase;
 }
 
-class PosterArt extends StatelessWidget {
+class PosterArt extends StatefulWidget {
   const PosterArt({
     super.key,
     required this.coverUrl,
@@ -264,76 +288,119 @@ class PosterArt extends StatelessWidget {
   final bool allowHtmlFallback;
 
   @override
-  Widget build(BuildContext context) {
-    final fallbackColor = _fallbackColor(coverUrl, title);
-    final primaryUrl = coverUrl?.trim() ?? '';
-    final secondaryUrl = fallbackCoverUrl?.trim() ?? '';
-    final url = _isNetworkUrl(primaryUrl) ? primaryUrl : secondaryUrl;
-    if (_isNetworkUrl(url)) {
-      return LayoutBuilder(
-        builder: (context, constraints) {
-          final pixelRatio = MediaQuery.devicePixelRatioOf(context);
-          final cacheWidth = _decodeDimension(
-            constraints.hasBoundedWidth ? constraints.maxWidth : null,
-            pixelRatio,
-          );
-          // Specifying both decode dimensions stretches the bitmap before
-          // BoxFit gets a chance to crop it. One bound preserves source ratio.
-          final cacheHeight = cacheWidth == null
-              ? _decodeDimension(
-                  constraints.hasBoundedHeight ? constraints.maxHeight : null,
-                  pixelRatio,
-                )
-              : null;
-          final candidates = posterImageCandidates(
-            url,
-            targetPixelWidth: cacheWidth,
-            webProxyBase: kIsWeb ? Uri.base : null,
-            catalogProxyBase: PosterNetworkScope.catalogBaseOf(context),
-            fallbackValues:
-                _isNetworkUrl(primaryUrl) &&
-                    _isNetworkUrl(secondaryUrl) &&
-                    primaryUrl != secondaryUrl
-                ? [secondaryUrl]
-                : const [],
-          );
-          return _RetryingNetworkImage(
-            urls: candidates,
-            fit: fit,
-            alignment: alignment,
-            cacheWidth: cacheWidth,
-            cacheHeight: cacheHeight,
-            allowHtmlFallback: allowHtmlFallback,
-            fallbackColor: fallbackColor,
-            title: title,
-          );
-        },
-      );
-    }
-    return PosterPlaceholder(color: fallbackColor, title: title);
-  }
+  State<PosterArt> createState() => _PosterArtState();
 }
 
-class _PosterCardBackdropArt extends StatelessWidget {
-  const _PosterCardBackdropArt({
-    required this.bannerUrl,
-    required this.posterUrl,
-    required this.title,
-  });
+class _PosterArtState extends State<PosterArt> {
+  List<String> _urls = const [];
+  var _index = 0;
+  var _advanceScheduled = false;
+  Record? _inputs;
+  Widget? _art;
 
-  final String? bannerUrl;
-  final String? posterUrl;
-  final String title;
+  void _tryNext(List<String> urls, int index) {
+    if (_advanceScheduled || !identical(_urls, urls) || index != _index) return;
+    _advanceScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      // A new list can reuse the same primary URL but have different fallbacks.
+      if (!mounted || !identical(_urls, urls)) return;
+      setState(() {
+        _index++;
+        _advanceScheduled = false;
+        _art = null;
+      });
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
-    final banner = bannerUrl?.trim() ?? '';
-    final poster = posterUrl?.trim() ?? '';
-    return PosterArt(
-      coverUrl: _isNetworkUrl(banner) ? banner : null,
-      fallbackCoverUrl: _isNetworkUrl(poster) ? poster : null,
-      title: title,
-      allowHtmlFallback: false,
+    // Reuse the layout subtree for parent-only rebuilds. Its own constraints,
+    // device scale and catalog relay remain live LayoutBuilder dependencies.
+    final inputs = (
+      widget.coverUrl,
+      widget.fallbackCoverUrl,
+      widget.title,
+      widget.fit,
+      widget.alignment,
+      widget.allowHtmlFallback,
+      kIsWeb ? Uri.base : null,
+    );
+    if (_art != null && _inputs == inputs) return _art!;
+    _inputs = inputs;
+    final fallbackColor = _fallbackColor(widget.coverUrl, widget.title);
+    Widget placeholder({bool loading = false}) => PosterPlaceholder(
+      color: fallbackColor,
+      title: widget.title,
+      loading: loading,
+    );
+    final secondary = _networkUrl(widget.fallbackCoverUrl);
+    final primary = _networkUrl(widget.coverUrl) ?? secondary;
+    if (primary == null) {
+      _urls = const [];
+      return _art = placeholder();
+    }
+
+    return _art = LayoutBuilder(
+      builder: (context, constraints) {
+        final ratio = MediaQuery.devicePixelRatioOf(context);
+        // Limit one dimension so decoding preserves the source aspect ratio.
+        final width = _decodeDimension(constraints.maxWidth, ratio);
+        final height = width == null
+            ? _decodeDimension(constraints.maxHeight, ratio)
+            : null;
+        final next = posterImageCandidates(
+          primary,
+          targetPixelWidth: width,
+          catalogProxyBase: PosterNetworkScope.catalogBaseOf(context),
+          webProxyBase: kIsWeb ? Uri.base : null,
+          fallbackValues: [
+            if (secondary != null && secondary != primary) secondary,
+          ],
+        );
+        if (!listEquals(_urls, next)) {
+          _urls = next;
+          _index = 0;
+          _advanceScheduled = false;
+        }
+        if (_urls.isEmpty) return placeholder();
+        final urls = _urls;
+        final index = _index;
+        final url = urls[index];
+        final hasFallback = index < urls.length - 1;
+        return Image(
+          image: ResizeImage.resizeIfNeeded(
+            width,
+            height,
+            createPosterImageProvider(
+              url,
+              allowHtmlFallback: widget.allowHtmlFallback,
+            ),
+          ),
+          key: ValueKey(url),
+          fit: widget.fit,
+          alignment: widget.alignment,
+          filterQuality: FilterQuality.low,
+          frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+            if (wasSynchronouslyLoaded) return child;
+            if (frame == null) {
+              return placeholder(loading: true);
+            }
+            if (MediaQuery.disableAnimationsOf(context)) return child;
+            return TweenAnimationBuilder<double>(
+              tween: Tween(begin: 0, end: 1),
+              duration: AppMotion.standard,
+              curve: Curves.easeOut,
+              child: child,
+              builder: (context, opacity, child) =>
+                  Opacity(opacity: opacity, child: child),
+            );
+          },
+          errorBuilder: (context, error, stackTrace) {
+            if (hasFallback) _tryNext(urls, index);
+            return placeholder(loading: hasFallback);
+          },
+        );
+      },
     );
   }
 }
@@ -352,48 +419,40 @@ class BackdropArt extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final banner = bannerUrl?.trim() ?? '';
-    if (_isNetworkUrl(banner)) {
+    final banner = _networkUrl(bannerUrl);
+    final poster = _networkUrl(posterUrl);
+    if (banner != null) {
       return PosterArt(
         coverUrl: banner,
-        fallbackCoverUrl: _isNetworkUrl(posterUrl?.trim() ?? '')
-            ? posterUrl!.trim()
-            : null,
+        fallbackCoverUrl: poster,
         title: title,
         allowHtmlFallback: false,
       );
     }
-    final poster = posterUrl?.trim() ?? '';
-    if (!_isNetworkUrl(poster)) {
+    if (poster == null) {
       return PosterArt(coverUrl: null, title: title);
     }
     final isMobile =
         !kIsWeb &&
         (defaultTargetPlatform == TargetPlatform.android ||
             defaultTargetPlatform == TargetPlatform.iOS);
+    final background = Transform.scale(
+      scale: isMobile ? 1.08 : 1.16,
+      child: PosterArt(
+        coverUrl: poster,
+        title: title,
+        allowHtmlFallback: false,
+      ),
+    );
     return Stack(
       fit: StackFit.expand,
       children: [
         if (isMobile)
-          Transform.scale(
-            scale: 1.08,
-            child: PosterArt(
-              coverUrl: poster,
-              title: title,
-              allowHtmlFallback: false,
-            ),
-          )
+          background
         else
           ImageFiltered(
             imageFilter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-            child: Transform.scale(
-              scale: 1.16,
-              child: PosterArt(
-                coverUrl: poster,
-                title: title,
-                allowHtmlFallback: false,
-              ),
-            ),
+            child: background,
           ),
         ColoredBox(
           color: isMobile ? const Color(0xA6000000) : const Color(0x70000000),
@@ -415,114 +474,6 @@ class BackdropArt extends StatelessWidget {
   }
 }
 
-class _RetryingNetworkImage extends StatefulWidget {
-  const _RetryingNetworkImage({
-    required this.urls,
-    required this.fit,
-    required this.alignment,
-    required this.cacheWidth,
-    required this.cacheHeight,
-    required this.allowHtmlFallback,
-    required this.fallbackColor,
-    required this.title,
-  });
-
-  final List<String> urls;
-  final BoxFit fit;
-  final AlignmentGeometry alignment;
-  final int? cacheWidth;
-  final int? cacheHeight;
-  final bool allowHtmlFallback;
-  final Color fallbackColor;
-  final String title;
-
-  @override
-  State<_RetryingNetworkImage> createState() => _RetryingNetworkImageState();
-}
-
-class _RetryingNetworkImageState extends State<_RetryingNetworkImage> {
-  var _index = 0;
-  var _advanceScheduled = false;
-
-  @override
-  void didUpdateWidget(covariant _RetryingNetworkImage oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!listEquals(oldWidget.urls, widget.urls)) {
-      _index = 0;
-      _advanceScheduled = false;
-    }
-  }
-
-  void _tryNext(String failedUrl) {
-    if (_advanceScheduled || _index >= widget.urls.length - 1) return;
-    _advanceScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final currentUrl = widget.urls[_index];
-      setState(() {
-        if (currentUrl == failedUrl && _index < widget.urls.length - 1) {
-          _index++;
-        }
-        _advanceScheduled = false;
-      });
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (widget.urls.isEmpty) {
-      return PosterPlaceholder(
-        color: widget.fallbackColor,
-        title: widget.title,
-      );
-    }
-    final safeIndex = _index.clamp(0, widget.urls.length - 1);
-    final url = widget.urls[safeIndex];
-    final hasFallback = safeIndex < widget.urls.length - 1;
-    return Image(
-      image: ResizeImage.resizeIfNeeded(
-        widget.cacheWidth,
-        widget.cacheHeight,
-        createPosterImageProvider(
-          url,
-          allowHtmlFallback: widget.allowHtmlFallback,
-        ),
-      ),
-      key: ValueKey(url),
-      fit: widget.fit,
-      alignment: widget.alignment,
-      filterQuality: FilterQuality.low,
-      frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-        if (wasSynchronouslyLoaded) return child;
-        if (frame == null) {
-          return PosterPlaceholder(
-            color: widget.fallbackColor,
-            title: widget.title,
-            loading: true,
-          );
-        }
-        if (MediaQuery.disableAnimationsOf(context)) return child;
-        return TweenAnimationBuilder<double>(
-          tween: Tween(begin: 0, end: 1),
-          duration: AppMotion.standard,
-          curve: Curves.easeOut,
-          child: child,
-          builder: (context, opacity, child) =>
-              Opacity(opacity: opacity, child: child),
-        );
-      },
-      errorBuilder: (context, error, stackTrace) {
-        if (hasFallback) _tryNext(url);
-        return PosterPlaceholder(
-          color: widget.fallbackColor,
-          title: widget.title,
-          loading: hasFallback,
-        );
-      },
-    );
-  }
-}
-
 class PosterPlaceholder extends StatelessWidget {
   const PosterPlaceholder({
     super.key,
@@ -537,19 +488,15 @@ class PosterPlaceholder extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    // Like a poster, this sits under the media scrim with light lettering.
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: scheme.surfaceContainer,
         gradient: LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: [
-            Color.alphaBlend(
-              color.withValues(alpha: 0.52),
-              scheme.surfaceContainer,
-            ),
-            scheme.surfaceContainerLowest,
+            Color.alphaBlend(color.withValues(alpha: 0.32), AppColors.panel),
+            AppColors.bg,
           ],
         ),
       ),
@@ -721,12 +668,16 @@ class _RatingPill extends StatelessWidget {
   }
 }
 
+String? _networkUrl(String? raw) {
+  final value = raw?.trim() ?? '';
+  return _isNetworkUrl(value) ? value : null;
+}
+
 bool _isNetworkUrl(String value) =>
     value.startsWith('http://') || value.startsWith('https://');
 
-int? _decodeDimension(double? logicalPixels, double pixelRatio) {
-  if (logicalPixels == null ||
-      !logicalPixels.isFinite ||
+int? _decodeDimension(double logicalPixels, double pixelRatio) {
+  if (!logicalPixels.isFinite ||
       logicalPixels <= 0 ||
       !pixelRatio.isFinite ||
       pixelRatio <= 0) {
@@ -743,28 +694,33 @@ List<String> posterImageCandidates(
   Uri? catalogProxyBase,
   Iterable<String> fallbackValues = const [],
 }) {
-  final source = _normalizeArtworkUrl(value.trim());
-  if (!_isNetworkUrl(source)) return const [];
+  if (!_isNetworkUrl(value.trim())) return const [];
   final upstream = <String>{};
-  for (final rawValue in [source, ...fallbackValues]) {
-    final candidate = _normalizeArtworkUrl(rawValue.trim());
-    if (!_isNetworkUrl(candidate)) continue;
-    upstream.addAll(_sizedPosterCandidates(candidate, targetPixelWidth));
-  }
-  final upstreamList = upstream.toList(growable: false);
   final candidates = <String>{};
-  if (catalogProxyBase != null) {
-    for (final url in upstreamList) {
-      final parsed = Uri.parse(url);
-      if (parsed.scheme == 'https' &&
-          parsed.userInfo.isEmpty &&
-          const {'lain.bgm.tv', 'api.bgm.tv'}.contains(parsed.host)) {
+  for (final raw in [value, ...fallbackValues]) {
+    var url = raw.trim();
+    if (!_isNetworkUrl(url)) continue;
+    var uri = Uri.tryParse(url);
+    if (uri == null || uri.host.isEmpty) continue;
+    final bangumi = uri.host == 'lain.bgm.tv' || uri.host == 'api.bgm.tv';
+    if (bangumi && uri.scheme == 'http') {
+      uri = uri.replace(scheme: 'https');
+      url = uri.toString();
+    }
+    final sizes = _sizedPosterCandidates(uri, url, targetPixelWidth ?? 400);
+    upstream.addAll(sizes);
+    // Keep all native relay attempts ahead of web relay and direct URLs.
+    if (catalogProxyBase != null &&
+        bangumi &&
+        uri.scheme == 'https' &&
+        uri.userInfo.isEmpty) {
+      final root = catalogProxyBase.path.replaceFirst(_trailingSlashes, '');
+      for (final size in sizes) {
         candidates.add(
           catalogProxyBase
               .replace(
-                path:
-                    '${catalogProxyBase.path.replaceFirst(RegExp(r'/+$'), '')}/api/v3/catalog/image',
-                queryParameters: {'url': url},
+                path: '$root/api/v3/catalog/image',
+                queryParameters: {'url': size},
               )
               .toString(),
         );
@@ -772,123 +728,71 @@ List<String> posterImageCandidates(
     }
   }
   if (webProxyBase != null) {
-    for (final url in upstreamList) {
-      candidates.add(_imageProxyUrl(url, webProxyBase));
+    final proxy = webProxyBase.resolve('/image-proxy');
+    for (final url in upstream) {
+      candidates.add(proxy.replace(queryParameters: {'url': url}).toString());
     }
   }
-  for (final url in upstreamList) {
-    candidates.add(url);
-  }
-  return candidates.toList(growable: false);
+  if (candidates.isEmpty) return upstream.toList(growable: false);
+  return (candidates..addAll(upstream)).toList(growable: false);
 }
 
-List<String> _sizedPosterCandidates(String value, int? targetPixelWidth) {
-  final normalized = _normalizeArtworkUrl(value);
-  final uri = Uri.tryParse(normalized);
-  if (uri == null) return [normalized];
+final _trailingSlashes = RegExp(r'/+$');
+final _bangumiSize = RegExp(r'^/pic/cover/[lcmsg]/');
+final _anilistSize = RegExp(r'/cover/(?:medium|large)/');
+final _tvMazeSize = RegExp(
+  r'/uploads/images/(?:medium_portrait|original_untouched)/',
+);
+
+Set<String> _sizedPosterCandidates(Uri uri, String original, int width) {
   final candidates = <String>{};
-  final host = uri.host.toLowerCase();
-  final width = targetPixelWidth ?? 400;
+  final host = uri.host;
+  final path = uri.path;
+  void add(String sized) => candidates.add(uri.replace(path: sized).toString());
+  void pair(RegExp pattern, String small, String large, int threshold) {
+    final match = pattern.firstMatch(path);
+    if (match == null) return;
+    final (first, second) = width <= threshold
+        ? (small, large)
+        : (large, small);
+    add(path.replaceRange(match.start, match.end, first));
+    add(path.replaceRange(match.start, match.end, second));
+  }
 
   if (host == 'lain.bgm.tv') {
-    final coverAt = uri.path.indexOf('/pic/cover/');
+    final coverAt = path.indexOf('/pic/cover/');
     if (coverAt >= 0) {
-      final coverPath = uri.path
+      final cover = path
           .substring(coverAt)
-          .replaceFirst(RegExp(r'^/pic/cover/(?:l|c|m|s|g)/'), '/pic/cover/l/');
+          .replaceFirst(_bangumiSize, '/pic/cover/l/');
       final size = switch (width) {
         <= 200 => 200,
         <= 400 => 400,
         <= 600 => 600,
         _ => 800,
       };
-      candidates.add(uri.replace(path: '/r/$size$coverPath').toString());
-      if (size != 400) {
-        candidates.add(uri.replace(path: '/r/400$coverPath').toString());
-      }
+      add('/r/$size$cover');
+      if (size != 400) add('/r/400$cover');
     }
   } else if (host.endsWith('.anilist.co') || host == 'anilist.co') {
-    final coverSize = RegExp(r'/cover/(?:medium|large)/');
-    if (coverSize.hasMatch(uri.path)) {
-      final preferred = width <= 360 ? 'medium' : 'large';
-      final alternate = preferred == 'medium' ? 'large' : 'medium';
-      candidates.add(
-        uri
-            .replace(
-              path: uri.path.replaceFirst(coverSize, '/cover/$preferred/'),
-            )
-            .toString(),
-      );
-      candidates.add(
-        uri
-            .replace(
-              path: uri.path.replaceFirst(coverSize, '/cover/$alternate/'),
-            )
-            .toString(),
-      );
-    }
+    pair(_anilistSize, '/cover/medium/', '/cover/large/', 360);
+  } else if (host == 'static.tvmaze.com') {
+    pair(
+      _tvMazeSize,
+      '/uploads/images/medium_portrait/',
+      '/uploads/images/original_untouched/',
+      420,
+    );
   } else if (host == 'image.tmdb.org' && !uri.hasQuery) {
     // w500 is used for both posters and portraits; w185 works for both.
-    final path = uri.path;
     if (path.startsWith('/t/p/w500/') && width <= 185) {
-      candidates.add(
-        uri.replace(path: path.replaceFirst('/w500/', '/w185/')).toString(),
-      );
+      add(path.replaceFirst('/w500/', '/w185/'));
     } else if (path.startsWith('/t/p/w1280/') && width <= 780) {
       final size = width <= 300 ? 'w300' : 'w780';
-      candidates.add(
-        uri.replace(path: path.replaceFirst('/w1280/', '/$size/')).toString(),
-      );
-    }
-  } else if (host == 'static.tvmaze.com') {
-    final imageSize = RegExp(
-      r'/uploads/images/(?:medium_portrait|original_untouched)/',
-    );
-    if (imageSize.hasMatch(uri.path)) {
-      final preferred = width <= 420 ? 'medium_portrait' : 'original_untouched';
-      final alternate = preferred == 'medium_portrait'
-          ? 'original_untouched'
-          : 'medium_portrait';
-      candidates.add(
-        uri
-            .replace(
-              path: uri.path.replaceFirst(
-                imageSize,
-                '/uploads/images/$preferred/',
-              ),
-            )
-            .toString(),
-      );
-      candidates.add(
-        uri
-            .replace(
-              path: uri.path.replaceFirst(
-                imageSize,
-                '/uploads/images/$alternate/',
-              ),
-            )
-            .toString(),
-      );
+      add(path.replaceFirst('/w1280/', '/$size/'));
     }
   }
-
-  candidates.add(normalized);
-  return candidates.toList(growable: false);
-}
-
-String _normalizeArtworkUrl(String value) {
-  final uri = Uri.tryParse(value);
-  if (uri == null || uri.scheme != 'http') return value;
-  final host = uri.host.toLowerCase();
-  if (host != 'lain.bgm.tv' && host != 'api.bgm.tv') return value;
-  return uri.replace(scheme: 'https').toString();
-}
-
-String _imageProxyUrl(String value, Uri baseUri) {
-  return baseUri
-      .resolve('/image-proxy')
-      .replace(queryParameters: {'url': value})
-      .toString();
+  return candidates..add(original);
 }
 
 Color _fallbackColor(String? value, String title) {

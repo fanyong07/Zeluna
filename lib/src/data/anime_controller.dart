@@ -334,7 +334,7 @@ class AnimeState {
 
   final AnimeHomeFeed homeFeed;
   final PlaybackSettings settings;
-  final Map<int, AnimeDetailBundle> selectedSubjects;
+  final Map<CatalogDetailKey, AnimeDetailBundle> selectedSubjects;
   final List<LibraryEntry> favorites;
   final List<LibraryEntry> history;
   final List<LibraryEntry> following;
@@ -355,7 +355,7 @@ class AnimeState {
   AnimeState copyWith({
     AnimeHomeFeed? homeFeed,
     PlaybackSettings? settings,
-    Map<int, AnimeDetailBundle>? selectedSubjects,
+    Map<CatalogDetailKey, AnimeDetailBundle>? selectedSubjects,
     List<LibraryEntry>? favorites,
     List<LibraryEntry>? history,
     List<LibraryEntry>? following,
@@ -416,6 +416,8 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       RecommendationDailyRotationState.initial(DateTime.now());
   String? _lastServedRecommendationFingerprint;
   CatalogSnapshot? _lastCatalogPublication;
+  final _activePlayers = <Object, int>{};
+  int? _pendingHomeRefresh;
 
   AccountController get _accounts {
     final controller = _accountController;
@@ -474,7 +476,17 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   LocalAccount? get _activeAccount => _accountController?.activeAccount;
   int get _accountContextVersion => _accountController?.contextVersion ?? 0;
   int get accountContextVersion => _accountController?.contextVersion ?? 0;
+  bool allowsRecentRoute(
+    AnimeSubject subject,
+    AnimeEpisode episode,
+    PlaybackLine line,
+  ) =>
+      _playbackDiscoveryController?.allowsRecentRoute(subject, episode, line) ??
+      true;
+
   Object? get playbackCacheScope => _playbackDiscoveryController?.cacheScope;
+  PlaybackInventoryScope get playbackInventoryScope =>
+      (accountContextVersion, _playbackDiscoveryController?.inventoryScope);
 
   bool isAccountContextCurrent(int version) =>
       _accountController?.isContextCurrent(version) ?? version == 0;
@@ -570,6 +582,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     final services = settingsSnapshot.services;
     final profileJson = _settings.get(_accountSettingsKey('profile'));
     _sourceController = SourceController(
+      isContextCurrent: _accounts.isContextCurrent,
       storage: HiveSourceStorage(_settings),
       catalogRepository: ref.read(sourceCatalogRepositoryProvider),
       sourceRuleBridge: ref.read(sourceRuleBridgeProvider),
@@ -597,10 +610,16 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     final downloadSnapshot = await _downloadDomain.loadForAccount(
       accountId: activeAccount?.id,
       contextVersion: _accounts.contextVersion,
+      deferVerification: true,
     );
     _libraryController = LibraryController(
       storage: HiveLibraryStorage(_library),
       publishSnapshot: _publishLibrarySnapshot,
+      writeHistoryClear: (context, entries) => _syncDomain.enqueueHistoryClear(
+        accountId: context.accountId,
+        contextVersion: context.contextVersion,
+        entries: entries,
+      ),
       syncHistory: (context, subject, episode) async {
         await _syncDomain.syncHistory(
           accountId: context.accountId,
@@ -636,6 +655,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       storage: HiveSyncStorage(_settings),
       readLocalSnapshot: _readSyncLocalSnapshot,
       applyRecord: _applyCloudSyncRecord,
+      applyLibraryRecords: _libraryDomain.applyRemoteRecords,
       publishStatus: _publishSyncStatus,
     );
     final playbackResolver = ref.read(rulePlaybackResolverProvider);
@@ -670,9 +690,10 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     _catalogController = CatalogController(
       storage: HiveCatalogStorage(_library),
       publishSnapshot: _publishCatalogSnapshot,
-      search: (query, settings) async {
+      search: (query, settings, scope) async {
         final repository = _backendCatalogRepositoryFor(settings);
-        return repository == null ? const [] : repository.search(query);
+        if (repository == null) throw StateError('片库服务未连接');
+        return repository.search(query, scope: scope);
       },
       loadHome: (type, settings) async {
         final repository = _backendCatalogRepositoryFor(settings);
@@ -767,6 +788,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
           services: services,
         );
         _sourceDomain.startSubscriptionRefresh();
+        unawaited(_downloadDomain.verifyRestoredDownloads());
       }),
     );
     if (!catalogLoad.homeFresh) {
@@ -785,6 +807,8 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     );
     ref.onDispose(() {
       bootstrapCancelled = true;
+      _activePlayers.clear();
+      _pendingHomeRefresh = null;
       _sourceController?.dispose();
       _downloadController?.dispose();
       _libraryController?.dispose();
@@ -799,8 +823,10 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   Future<void> refreshHome() =>
       _catalogController?.refreshHome() ?? Future<void>.value();
 
-  Future<List<AnimeSubject>> search(String keyword) =>
-      _catalogDomain.search(keyword);
+  Future<List<AnimeSubject>> search(
+    String keyword, {
+    SubjectContentType? scope,
+  }) => _catalogDomain.search(keyword, scope: scope);
 
   Future<SourceAdapterBatch<TorrentResource>> searchTorrentResources(
     String keyword,
@@ -1072,27 +1098,8 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     );
   }
 
-  AnimeDetailBundle _fallbackDetail(AnimeSubject subject) {
-    final episodes = [
-      for (var number = 1; number <= subject.totalEpisodes; number++)
-        AnimeEpisode(
-          id: subject.id * 1000 + number,
-          subjectId: subject.id,
-          number: number,
-          title: '',
-          airdate: null,
-          duration: '',
-          description: '',
-        ),
-    ];
-    return AnimeDetailBundle(
-      subject: subject,
-      episodes: episodes,
-      characters: const [],
-      staff: const [],
-      recommendations: const [],
-    );
-  }
+  AnimeDetailBundle _fallbackDetail(AnimeSubject subject) =>
+      CatalogOfflineDetail(subject);
 
   Stream<PlaybackLineLookupUpdate> lineUpdatesForEpisode(
     AnimeSubject subject,
@@ -1424,11 +1431,13 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     required List<RulePlugin> rules,
     String sourceUrl = '',
     bool enable = false,
+    bool isComplete = true,
   }) => _sourceDomain.importSelectedRulePlugins(
     repositoryName: repositoryName,
     rules: rules,
     sourceUrl: sourceUrl,
     enable: enable,
+    isComplete: isComplete,
   );
 
   Future<void> toggleVideoSource(String id, bool enabled) =>
@@ -1448,6 +1457,27 @@ class AnimeController extends AsyncNotifier<AnimeState> {
         resolver: ref.read(rulePlaybackResolverProvider),
         settings: _settings,
       );
+
+  /// Continue publishing history and writing checkpoints while the full
+  /// player covers home. The last player folds progress into the legacy
+  /// list and rebuilds recommendations once for the account that owns it.
+  Future<void> Function() beginPlaybackSession() {
+    final owner = Object();
+    final version = accountContextVersion;
+    _activePlayers[owner] = version;
+    return () async {
+      if (_activePlayers.remove(owner) == null ||
+          !ref.mounted ||
+          !isAccountContextCurrent(version) ||
+          _activePlayers.containsValue(version)) {
+        return;
+      }
+      if (_pendingHomeRefresh == version) {
+        _rebuildRecommendedHome(recordServed: false);
+      }
+      await _libraryController?.flushProgress();
+    };
+  }
 
   Future<bool> toggleFavorite(AnimeSubject subject) =>
       _libraryDomain.toggleFavorite(subject);
@@ -1484,8 +1514,19 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     expectedContextVersion: expectedAccountContextVersion,
   );
 
+  Future<MediaDownloadTask?> verifyForPlayback(MediaDownloadTask task) =>
+      _downloadDomain.verifyForPlayback(task);
+
   Future<String> queueOffline(AnimeSubject subject, AnimeEpisode? episode) =>
       _downloadDomain.queueOffline(subject, episode);
+
+  Future<int> queueOfflineBatch(
+    AnimeSubject subject,
+    List<AnimeEpisode> episodes, {
+    required int expectedAccountContextVersion,
+  }) => isAccountContextCurrent(expectedAccountContextVersion)
+      ? _downloadDomain.queueOfflineBatch(subject, episodes)
+      : Future.value(0);
 
   bool get supportsOfflineDownloads =>
       _downloadController?.supportsDownloads ??
@@ -1557,6 +1598,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     final downloadSnapshot = await _downloadDomain.loadForAccount(
       accountId: accountId,
       contextVersion: activation.contextVersion,
+      deferVerification: true,
     );
     final librarySnapshot = await _libraryDomain.loadForAccount(
       accountId: accountId,
@@ -1623,6 +1665,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       ),
     );
     _sourceDomain.startSubscriptionRefresh();
+    unawaited(_downloadDomain.verifyRestoredDownloads());
     _syncDomain.loadForAccount(
       accountId: accountId,
       contextVersion: activation.contextVersion,
@@ -1666,6 +1709,14 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   void _publishSettingsSnapshot(SettingsSnapshot snapshot) {
     final current = state.value;
     if (current == null) return;
+    // Publish the new playback inventory together with the settings.
+    // The page can rebuild before an asynchronous storage write settles.
+    if (!identical(current.services, snapshot.services)) {
+      _playbackDiscoveryController?.applyServices(
+        snapshot.services,
+        contextVersion: _accountContextVersion,
+      );
+    }
     final recommendationModeChanged =
         current.homePreferences.personalizedRecommendations !=
         snapshot.homePreferences.personalizedRecommendations;
@@ -1706,7 +1757,9 @@ class AnimeController extends AsyncNotifier<AnimeState> {
           AppearanceSettings.fromJson(record.payload),
         );
       case CloudSyncRecordType.playbackSettings:
-        final next = PlaybackSettings.fromJson(record.payload);
+        final next = record.playbackSettingsOver(
+          _settingsDomain.snapshot.playback,
+        );
         await _settingsDomain.applyRemotePlayback(next);
         if (!next.rememberLine) {
           await _playbackLineMemory.clearForCurrentAccount(
@@ -1747,10 +1800,13 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   void _publishLibrarySnapshot(LibrarySnapshot snapshot) {
     final current = state.value;
     if (current == null) return;
-    _playbackDiscoveryController?.updateHistory(
-      snapshot.history,
-      contextVersion: _accountContextVersion,
-    );
+    final historyChanged = !identical(current.history, snapshot.history);
+    if (historyChanged) {
+      _playbackDiscoveryController?.updateHistory(
+        snapshot.history,
+        contextVersion: _accountContextVersion,
+      );
+    }
     state = AsyncData(
       current.copyWith(
         favorites: snapshot.favorites,
@@ -1760,7 +1816,11 @@ class AnimeController extends AsyncNotifier<AnimeState> {
         feedbacks: snapshot.feedbacks,
       ),
     );
-    _rebuildRecommendedHome(recordServed: false);
+    if (historyChanged ||
+        !identical(current.following, snapshot.following) ||
+        !identical(current.favorites, snapshot.favorites)) {
+      _rebuildRecommendedHome(recordServed: false);
+    }
   }
 
   void _publishCatalogSnapshot(CatalogSnapshot snapshot) {
@@ -1786,6 +1846,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       ),
     );
     if (homeChanged) {
+      _pendingHomeRefresh = null;
       unawaited(_recordCurrentHomeRecommendationsServed().onError((_, _) {}));
     }
   }
@@ -1952,6 +2013,11 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   }
 
   void _rebuildRecommendedHome({required bool recordServed}) {
+    if (!recordServed && _activePlayers.containsValue(accountContextVersion)) {
+      _pendingHomeRefresh = accountContextVersion;
+      return;
+    }
+    _pendingHomeRefresh = null;
     final current = state.value;
     final catalog = _catalogController;
     final library = _libraryController;
@@ -2016,12 +2082,6 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       change.current,
       contextVersion: change.contextVersion,
     );
-    if (change.playbackBackendChanged) {
-      playbackDiscovery.applyServices(
-        change.current,
-        contextVersion: change.contextVersion,
-      );
-    }
     if (!change.metadataChanged && !change.playbackBackendChanged) return;
     await _catalogDomain.applyServices(
       change.current,

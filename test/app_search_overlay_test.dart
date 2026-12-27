@@ -1,9 +1,11 @@
+import 'package:anime/src/accounts/local_account_repository.dart';
 import 'package:anime/src/app/app_theme.dart';
 import 'package:anime/src/catalog/catalog_page.dart';
 import 'package:anime/src/catalog/catalog_controller.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/search_history_store.dart';
 import 'package:anime/src/domain/anime_models.dart';
+import 'package:anime/src/domain/subject_content_type.dart';
 import 'package:anime/src/shared_ui/app_chrome.dart';
 import 'package:anime/src/sources/external_source_adapters.dart';
 import 'package:flutter/gestures.dart';
@@ -12,6 +14,88 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets(
+    'home title suggestions appear before the network debounce and respect scope',
+    (tester) async {
+      final controller = _SearchController();
+      await _mount(
+        tester,
+        AppChrome(
+          active: ChromeDestination.anime,
+          searchScope: SubjectContentType.anime,
+          onSearch: (_) {},
+          child: const SizedBox.expand(),
+        ),
+        controller: controller,
+      );
+      await tester.enterText(find.byType(TextField), 'ＦＩＸ');
+      await tester.pump();
+      expect(
+        _suggestion('Home fixture'),
+        findsNothing,
+        reason: 'a substring alone is not a prefix',
+      );
+      await tester.enterText(find.byType(TextField), 'ＨＯＭＥ');
+      await tester.pump();
+      expect(_suggestion('Home fixture'), findsOneWidget);
+      expect(controller.searches, isEmpty);
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pumpAndSettle();
+      expect(controller.searches, ['ＨＯＭＥ']);
+      expect(_suggestion('Home fixture'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'editing closes the previous suggestions before debounce and submits only the current scope',
+    (tester) async {
+      final controller = _SearchController();
+      final submitted = <String>[];
+      await _mount(
+        tester,
+        AppChrome(
+          active: ChromeDestination.anime,
+          onSearch: submitted.add,
+          searchScope: SubjectContentType.anime,
+          child: const SizedBox.expand(),
+        ),
+        controller: controller,
+      );
+      await _suggest(tester);
+      expect(controller.scopes, [SubjectContentType.anime]);
+      await tester.enterText(find.byType(TextField), '新词');
+      await tester.pump();
+      expect(_suggestion('白箱'), findsNothing);
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(submitted, ['新词']);
+      expect(controller.searches, ['S']);
+    },
+  );
+
+  testWidgets(
+    'changing accounts clears search terms, results and suggestions',
+    (tester) async {
+      final controller = _SearchController();
+      await _mount(
+        tester,
+        const SearchPage(keyword: '旧搜索词'),
+        controller: controller,
+      );
+      expect(find.text('影视与资料'), findsOneWidget);
+      await _suggest(tester);
+      final calls = controller.searches.length;
+      controller.switchAccount();
+      await tester.pumpAndSettle();
+      expect(_field(tester).controller!.text, isEmpty);
+      expect(find.textContaining('旧搜索词'), findsNothing);
+      expect(find.text('影视与资料'), findsNothing);
+      expect(_suggestion('白箱'), findsNothing);
+      expect(controller.searches, hasLength(calls));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   for (final (platform, kind, width, index) in [
     (TargetPlatform.windows, PointerDeviceKind.mouse, 1440.0, 0),
     (TargetPlatform.windows, PointerDeviceKind.mouse, 826.0, 5),
@@ -346,6 +430,23 @@ class _PushObserver extends NavigatorObserver {
 }
 
 class _SearchController extends AnimeController {
+  final scopes = <SubjectContentType?>[];
+  void switchAccount() {
+    final other = LocalAccount(
+      id: 'other',
+      email: 'test@example.invalid',
+      nickname: '测试用户',
+      createdAt: DateTime.utc(2026),
+      lastLoginAt: DateTime.utc(2026),
+    );
+    state = AsyncData(
+      AnimeState(
+        homeFeed: _feed,
+        accountSession: LocalAccountSession(current: other),
+      ),
+    );
+  }
+
   final searches = <String>[];
   final details = <AnimeSubject>[];
 
@@ -353,8 +454,12 @@ class _SearchController extends AnimeController {
   Future<AnimeState> build() async => const AnimeState(homeFeed: _feed);
 
   @override
-  Future<List<AnimeSubject>> search(String keyword) async {
+  Future<List<AnimeSubject>> search(
+    String keyword, {
+    SubjectContentType? scope,
+  }) async {
     searches.add(keyword);
+    scopes.add(scope);
     return _subjects;
   }
 

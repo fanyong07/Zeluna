@@ -3,53 +3,18 @@ part of '../rule_playback_resolver.dart';
 // TVBox JSON/XML catalog search and episode resolution.
 
 extension _TvBoxApiResolution on RulePlaybackResolver {
-  Future<List<PlaybackLine>> _resolveTvBoxJsonApi(
-    http.Client client,
-    RulePlugin rule,
-    AnimeSubject subject,
-    AnimeEpisode episode,
-    Stopwatch started, {
-    required bool verifyPlayable,
-  }) async {
-    return _resolveTvBoxApi(
-      client,
-      rule,
-      subject,
-      episode,
-      started,
-      decodePage: _tvBoxJsonPage,
-      verifyPlayable: verifyPlayable,
-    );
-  }
-
-  Future<List<PlaybackLine>> _resolveTvBoxXmlApi(
-    http.Client client,
-    RulePlugin rule,
-    AnimeSubject subject,
-    AnimeEpisode episode,
-    Stopwatch started, {
-    required bool verifyPlayable,
-  }) async {
-    return _resolveTvBoxApi(
-      client,
-      rule,
-      subject,
-      episode,
-      started,
-      decodePage: (text) => (items: _tvBoxXmlItems(text), pages: 1),
-      verifyPlayable: verifyPlayable,
-    );
-  }
-
   Future<List<PlaybackLine>> _resolveTvBoxApi(
     http.Client client,
     RulePlugin rule,
     AnimeSubject subject,
     AnimeEpisode episode,
     Stopwatch started, {
-    required _TvBoxPage Function(String) decodePage,
+    required bool xml,
     required bool verifyPlayable,
   }) async {
+    final _TvBoxPage Function(String) decodePage = xml
+        ? (text) => (items: _tvBoxXmlItems(text), pages: 1)
+        : _tvBoxJsonPage;
     final endpoint = Uri.tryParse(rule.baseUrl.trim());
     if (endpoint == null || !endpoint.hasScheme || endpoint.host.isEmpty) {
       return [_unavailableLine(rule, subject, episode, '这个来源的地址不对，用不了。')];
@@ -110,15 +75,29 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
       }
     }
 
-    final movie = subjectContentTypeOf(subject) == SubjectContentType.movie;
+    final type = subjectContentTypeOf(subject);
+    final movie = type == SubjectContentType.movie;
     final rawGroups = _tvBoxPlayGroups(item);
     final groups = movie && episode.number == 1
         ? _filmGroups(rawGroups)
         : rawGroups;
-    final lookup = hit.lookup ?? _seasonLookupForItem(item, episode);
+    final broadcast = type == SubjectContentType.anime
+        ? broadcastNumbering(subject, _tvBoxTitle(item))
+        : null;
+    final lookup = playbackChapterTarget(
+      subject,
+      broadcast == null
+          ? hit.lookup ?? _seasonLookupForItem(item, episode, type)
+          : episode,
+    );
     final selections = [
       for (final group in groups)
-        _pickTvBoxEpisode(group.episodes, lookup, movie: movie),
+        _pickTvBoxEpisode(
+          group.episodes,
+          lookup,
+          movie: movie,
+          broadcast: broadcast,
+        ),
     ];
     if (groups.isNotEmpty && selections.every((entry) => entry == null)) {
       return [_unavailableLine(rule, subject, episode, '已匹配作品，但来源缺少本集。')];
@@ -255,7 +234,7 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
     Uri endpoint,
     _TvBoxPlayGroup group,
     Stopwatch started, {
-    required _TvBoxEpisode? selected,
+    required _EpisodeLink? selected,
     required bool verifyPlayable,
   }) async {
     if (selected == null) return null;
@@ -293,27 +272,16 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
         enrichMetadata: verifyPlayable,
         handoff: handoff,
       );
-      final line = probe.available
-          ? _availableLine(
-              rule,
-              episode,
-              url: playableUrl,
-              title: title,
-              probe: probe,
-              referer: endpoint.toString(),
-              headers: headers,
-              routeKey: routeKey,
-            )
-          : _deadLine(
-              rule,
-              episode,
-              url: playableUrl,
-              title: title,
-              latency: probe.latency,
-              message: probe.message,
-              headers: headers,
-              routeKey: routeKey,
-            );
+      final line = _lineFromProbe(
+        rule,
+        episode,
+        probe,
+        url: playableUrl,
+        title: title,
+        referer: endpoint.toString(),
+        headers: headers,
+        routeKey: routeKey,
+      );
       if (generation == _cacheGeneration &&
           _activeRulePlaybackResolveContext?.cancellationToken?.isCancelled !=
               true) {
@@ -454,6 +422,7 @@ AnimeEpisode _seasonLookup(AnimeEpisode episode, int season, int local) =>
 AnimeEpisode _seasonLookupForItem(
   Map<String, dynamic> item,
   AnimeEpisode episode,
+  SubjectContentType type,
 ) {
   final local = episode.seasonEpisodeNumber;
   final season = episode.seasonNumber;
@@ -461,14 +430,18 @@ AnimeEpisode _seasonLookupForItem(
       local <= 0 ||
       season == null ||
       season <= 0 ||
-      seasonNumberInLabel(item['vod_name']?.toString() ?? '') != season) {
+      seasonNumberInLabel(
+            _tvBoxTitle(item),
+            animeTitle: type == SubjectContentType.anime,
+          ) !=
+          season) {
     return episode;
   }
   return _seasonLookup(episode, season, local);
 }
 
 final _seasonSuffix = RegExp(
-  r'(?:第\s*[0-9一二三四五六七八九十两兩]+\s*季|season\s*\d+|s\d+)$',
+  r'(?:第\s*[0-9０-９一二三四五六七八九十两兩]+\s*季|season\s*[0-9０-９]+|s[0-9０-９]+)$',
   caseSensitive: false,
 );
 final _seriesOrdinal = RegExp(r'^(?:第)?0*(\d+)(?:集)?$');
@@ -494,10 +467,7 @@ _TvBoxHit? _splitSeriesHit(
   }
   final startYear = _catalogYear(subject.date);
   if (startYear == null) return null;
-  final targets = {
-    _normalizeTitle(subject.title),
-    _normalizeTitle(subject.originalTitle),
-  }..remove('');
+  final targets = _TitleQuery(subject).names;
   final seasons = <int, ({Map<String, dynamic> item, int year, int count})>{};
   var total = 0;
   for (final item in items) {
@@ -508,14 +478,20 @@ _TvBoxHit? _splitSeriesHit(
         !targets.contains(_normalizeTitle(title.substring(0, suffix.start)))) {
       continue;
     }
-    final category = (item['type_name'] ?? item['type'] ?? '').toString();
+    final category = _tvBoxTypeName(item) ?? '';
     if (_tvBoxCategory(category) != SubjectContentType.series ||
-        _seriesOriginConflict(subject, item, category) ||
+        catalogEntryConflicts(
+          SubjectContentType.series,
+          subject,
+          episode,
+          item,
+          category,
+        ) ||
         RegExp(r'解说|解說|预告|預告|花絮|短剧|短劇').hasMatch(category)) {
       continue;
     }
     final n = seasonNumberInLabel(suffix[0]!);
-    final year = _catalogYear(item['vod_year'] ?? item['year']);
+    final year = _tvBoxYear(item);
     if (n == null || year == null || seasons.containsKey(n)) return null;
     final groups = _tvBoxPlayGroups(item);
     if (groups.isEmpty) return null;
@@ -560,18 +536,44 @@ Map<String, dynamic>? _matchTvBoxDetail(
   AnimeEpisode episode,
 ) {
   final vodId = item['vod_id']?.toString().trim();
-  return _rankBestTvBoxItem(
-    [
-      for (final detail in details)
-        if ((detail['vod_id']?.toString().trim() ?? '').isEmpty ||
-            detail['vod_id'].toString().trim() == vodId)
-          {...item, ...detail},
-    ],
-    subject,
-    episode,
-    0,
-  )?.value;
+  final candidates = <Map<String, dynamic>>[];
+  for (final detail in details) {
+    final id = detail['vod_id']?.toString().trim() ?? '';
+    final title = _tvBoxTitle(detail);
+    // XML emits empty fields where JSON often omits them. Inherit a title
+    // only on an ID match. A supplied title must always be re-evaluated.
+    if (id.isEmpty ? title.isEmpty : id != vodId) continue;
+    candidates.add({
+      ...item,
+      ...detail,
+      // Detail aliases must outrank the search row's canonical fields.
+      // An empty XML value carries no new identity information.
+      'vod_name': title.isEmpty ? _tvBoxTitle(item) : title,
+      'type_name': _tvBoxTypeName(detail) ?? _tvBoxTypeName(item),
+      'vod_year': _tvBoxYear(detail) ?? _tvBoxYear(item),
+    });
+  }
+  return _rankBestTvBoxItem(candidates, subject, episode, 0)?.value;
 }
+
+String? _tvBoxField(Map<String, dynamic> item, List<String> keys) {
+  for (final key in keys) {
+    final value = item[key]?.toString().trim();
+    if (value != null && value.isNotEmpty) return value;
+  }
+  return null;
+}
+
+String _tvBoxTitle(Map<String, dynamic> item) =>
+    _tvBoxField(item, const ['vod_name', 'name', 'title']) ?? '';
+
+String? _tvBoxTypeName(Map<String, dynamic> item) =>
+    _tvBoxField(item, const ['type_name', 'type']);
+
+int? _tvBoxYear(Map<String, dynamic> item) =>
+    _catalogYear(item['vod_year']) ?? _catalogYear(item['year']);
+
+final _nonEpisodeCategory = RegExp(r'解说|解說|预告|預告|花絮|短视频|短視頻');
 
 _RankedResult<Map<String, dynamic>>? _rankBestTvBoxItem(
   List<Map<String, dynamic>> items,
@@ -580,153 +582,100 @@ _RankedResult<Map<String, dynamic>>? _rankBestTvBoxItem(
   int preference,
 ) {
   if (items.isEmpty) return null;
-  var best = items.first;
-  var bestScore = -1;
-  for (final item in items) {
-    final title =
-        item['vod_name']?.toString() ??
-        item['name']?.toString() ??
-        item['title']?.toString() ??
-        '';
-    final score = _tvBoxMatchScore(item, title, subject, episode);
-    if (score > bestScore) {
-      best = item;
-      bestScore = score;
-    }
-  }
-  return bestScore <= 0
-      ? null
-      : _RankedResult(value: best, score: bestScore, preference: preference);
-}
-
-// The same localized title can have both a mainland and a Western TV
-// adaptation. A single, specific catalogue category is stronger evidence
-// than an inconsistent premiere year or a list of co-production countries.
-String? _seriesOriginGroup(String value) => switch (value
-    .trim()
-    .toUpperCase()) {
-  'CN' || '中国大陆' || '大陆' || '内地' || '国产剧' || '内地剧' || '大陆剧' || '陆剧' => '国产剧',
-  'US' || 'GB' || '英国' || '美国' || '欧美剧' || '英剧' || '美剧' => '欧美剧',
-  _ => null,
-};
-
-bool _seriesOriginConflict(
-  AnimeSubject subject,
-  Map<String, dynamic> item,
-  String category,
-) {
-  final expected = _seriesOriginGroup(subject.region);
-  if (expected == null) return false;
-  final candidate =
-      _seriesOriginGroup(category) ??
-      _seriesOriginGroup(item['vod_area']?.toString() ?? '');
-  return candidate != null && candidate != expected;
-}
-
-// Reject explicit conflicts, but keep legacy metadata-poor feeds usable.
-int _tvBoxMatchScore(
-  Map<String, dynamic> item,
-  String title,
-  AnimeSubject subject,
-  AnimeEpisode episode,
-) {
-  if (title.trim().isEmpty || title.length > 512) return 0;
-  final score = _matchScore(title, subject);
-  final targetType = subjectContentTypeOf(subject);
-  if (score < 80) return 0;
-  final category = (item['type_name'] ?? item['type'] ?? '').toString();
-  if (RegExp(r'解说|解說|预告|預告|花絮|短视频|短視頻').hasMatch(category)) return 0;
-  final candidateType = _tvBoxCategory(category);
+  final query = _TitleQuery(subject);
+  final targetType = query.type;
+  final expectedYear = query.year;
   final anime = targetType == SubjectContentType.anime;
-  // Several catalogues use 动画片 for both animated films and TV shows.
-  final sharedAnimation =
-      anime && const {'动画片', '動畫片'}.contains(category.trim());
-  if (candidateType != null &&
-      candidateType != targetType &&
-      !sharedAnimation) {
-    return 0;
-  }
-  if ((anime || targetType == SubjectContentType.movie) &&
-      RegExp(r'短剧|短劇|漫剧|漫劇|爽文|微剧|微劇|竖屏|豎屏').hasMatch(category)) {
-    return 0;
-  }
-  final expectedYear = _catalogYear(subject.date);
-  final candidateYear = _catalogYear(item['vod_year'] ?? item['year']);
-  if (targetType == SubjectContentType.movie &&
-      !_matchesFilmTitle(title, subject, expectedYear ?? candidateYear)) {
-    return 0;
-  }
-  // Search APIs commonly put the newest season or a live-action remake
-  // first. Work identity must be checked before testing the media URL.
-  final namedSeason =
-      seasonNumberInLabel(subject.title) ??
-      seasonNumberInLabel(subject.originalTitle);
-  final requestedSeason =
-      namedSeason ??
-      ((episode.seasonNumber ?? 0) > 0 ? episode.seasonNumber : null);
-  final candidateSeason = targetType == SubjectContentType.movie
-      ? null
-      : seasonNumberInLabel(title);
-  if (candidateSeason != null && candidateSeason != (requestedSeason ?? 1)) {
-    return 0;
-  }
-  // A multi-season catalogue gives the premiere date of the entire show.
-  // A separately published, explicitly matched later season has its own year.
-  final laterSeason = namedSeason == null && (candidateSeason ?? 1) > 1;
-  if (targetType == SubjectContentType.series) {
-    if (_seriesOriginConflict(subject, item, category)) return 0;
-    // A feed may use the original's year for both adaptations. Respect
-    // an explicit year appended to the requested name, not a numeric title.
-    if (!laterSeason && score < 100 && expectedYear != null) {
-      final key = _normalizeTitle(title);
-      final suffix = _titleYearSuffix.firstMatch(key);
-      if (suffix != null &&
-          int.tryParse(suffix[1]!) != expectedYear &&
-          _matchScore(key.substring(0, suffix.start), subject) == 100) {
-        return 0;
+  final namedSeason = query.namedSeason;
+  final requestedSeason = chapterSeason(episode) ?? namedSeason;
+  // Season 1 is implicit for TV series. Do not reward an extra first-season
+  // label, and stop only at a score no later candidate can improve on.
+  final rewardSeason =
+      targetType != SubjectContentType.movie &&
+      requestedSeason != null &&
+      !(targetType == SubjectContentType.series &&
+          namedSeason == null &&
+          requestedSeason == 1);
+  const categoryBonus = 8;
+  final yearBonus = expectedYear == null ? 0 : 10;
+  final seasonBonus = rewardSeason ? 32 : 0;
+  final maximum = 100 + categoryBonus + yearBonus + seasonBonus;
+  _RankedResult<Map<String, dynamic>>? best;
+  for (final item in items) {
+    final title = _tvBoxTitle(item);
+    if (title.isEmpty || title.length > 512) continue;
+    final key = _normalizeTitle(title);
+    final score = query.score(title, key);
+    if (score < 80) continue;
+    final category = _tvBoxTypeName(item) ?? '';
+    if (_nonEpisodeCategory.hasMatch(category)) continue;
+    final candidateType = _tvBoxCategory(category);
+    // Several catalogues use 动画片 for both animated films and TV shows.
+    final sharedAnimation = anime && const {'动画片', '動畫片'}.contains(category);
+    if (candidateType != null &&
+        candidateType != targetType &&
+        !sharedAnimation) {
+      continue;
+    }
+    if (catalogEntryConflicts(targetType, subject, episode, item, category)) {
+      continue;
+    }
+    final candidateYear = _tvBoxYear(item);
+    if (targetType == SubjectContentType.movie &&
+        !query.matchesFilm(key, expectedYear ?? candidateYear)) {
+      continue;
+    }
+    final candidateSeason = targetType == SubjectContentType.movie
+        ? null
+        : seasonNumberInLabel(title, animeTitle: anime);
+    if (candidateSeason != null && candidateSeason != (requestedSeason ?? 1)) {
+      continue;
+    }
+    // A multi-season catalogue gives the premiere date of the entire show.
+    // A separately published, explicitly matched later season has its own year.
+    final laterSeason = namedSeason == null && (candidateSeason ?? 1) > 1;
+    if (!laterSeason && expectedYear != null) {
+      if (candidateYear != null && (expectedYear - candidateYear).abs() > 1) {
+        continue;
+      }
+      // Reject a conflicting year suffix only on the exact base name.
+      if (targetType == SubjectContentType.series && score < 100) {
+        final suffix = _titleYearSuffix.firstMatch(key);
+        if (suffix != null &&
+            int.tryParse(suffix[1]!) != expectedYear &&
+            query.names.contains(key.substring(0, suffix.start))) {
+          continue;
+        }
       }
     }
+    final yearScore = expectedYear == null || candidateYear == null
+        ? 0
+        : expectedYear == candidateYear
+        ? yearBonus
+        : 4;
+    final total =
+        score +
+        (candidateType == targetType ? categoryBonus : 0) +
+        yearScore +
+        (candidateSeason == requestedSeason ? seasonBonus : 0);
+    if (total <= (best?.score ?? 0)) continue;
+    best = _RankedResult(value: item, score: total, preference: preference);
+    if (total == maximum) break;
   }
-  if (!laterSeason &&
-      expectedYear != null &&
-      candidateYear != null &&
-      (expectedYear - candidateYear).abs() > 1) {
-    return 0;
-  }
-  final yearBonus = expectedYear != null && candidateYear != null
-      ? (expectedYear == candidateYear ? 10 : 4)
-      : 0;
-  // Season 1 is implicit for most TV catalogues. An added "first season"
-  // suffix alone must not outrank an exact title with the right year.
-  final implicitFirst =
-      targetType == SubjectContentType.series &&
-      namedSeason == null &&
-      candidateSeason == 1;
-  final seasonBonus =
-      !implicitFirst &&
-          candidateSeason != null &&
-          candidateSeason == requestedSeason
-      ? 32
-      : 0;
-  return score +
-      (candidateType == targetType ? 8 : 0) +
-      yearBonus +
-      seasonBonus;
+  return best;
 }
 
+final _movieCategory = RegExp(r'电影|片|movie|film', caseSensitive: false);
+final _animeCategory = RegExp(r'动漫|动画|動漫|動畫|anime', caseSensitive: false);
+final _seriesCategory = RegExp(
+  r'电视剧|连续剧|国产剧|内地剧|大陆剧|欧美剧|香港剧|台湾剧|韩国剧|日本剧|海外剧|泰剧|陆剧|港剧|台剧|韩剧|日剧|美剧|综艺|series',
+  caseSensitive: false,
+);
+
 SubjectContentType? _tvBoxCategory(String value) {
-  if (RegExp(r'电影|片|movie|film', caseSensitive: false).hasMatch(value)) {
-    return SubjectContentType.movie;
-  }
-  if (RegExp(r'动漫|动画|動漫|動畫|anime', caseSensitive: false).hasMatch(value)) {
-    return SubjectContentType.anime;
-  }
-  if (RegExp(
-    r'电视剧|连续剧|国产剧|内地剧|大陆剧|欧美剧|香港剧|台湾剧|韩国剧|日本剧|海外剧|泰剧|陆剧|港剧|台剧|韩剧|日剧|美剧|综艺|series',
-    caseSensitive: false,
-  ).hasMatch(value)) {
-    return SubjectContentType.series;
-  }
+  if (_movieCategory.hasMatch(value)) return SubjectContentType.movie;
+  if (_animeCategory.hasMatch(value)) return SubjectContentType.anime;
+  if (_seriesCategory.hasMatch(value)) return SubjectContentType.series;
   return null;
 }
 
@@ -744,21 +693,16 @@ List<_TvBoxPlayGroup> _tvBoxPlayGroups(Map<String, dynamic>? item) {
   final sourceNames = (item?['vod_play_from']?.toString() ?? '').split(r'$$$');
   final groups = playText.split(r'$$$');
   final result = <_TvBoxPlayGroup>[];
-  for (var groupIndex = 0; groupIndex < groups.length; groupIndex++) {
-    final episodes = <_TvBoxEpisode>[];
-    final rawEpisodes = groups[groupIndex].split('#');
-    for (
-      var episodeIndex = 0;
-      episodeIndex < rawEpisodes.length;
-      episodeIndex++
-    ) {
-      final raw = rawEpisodes[episodeIndex].trim();
+  for (final (groupIndex, group) in groups.indexed) {
+    final episodes = <_EpisodeLink>[];
+    for (final entry in group.split('#')) {
+      final raw = entry.trim();
       if (raw.isEmpty) continue;
       final separator = raw.indexOf(r'$');
       final title = separator < 0 ? '' : raw.substring(0, separator).trim();
       final url = separator < 0 ? raw : raw.substring(separator + 1).trim();
       if (url.isEmpty) continue;
-      episodes.add(_TvBoxEpisode(title: title, url: url));
+      episodes.add(_EpisodeLink(title: title, url: url));
     }
     if (episodes.isEmpty) continue;
     result.add(
@@ -832,14 +776,16 @@ List<_TvBoxPlayGroup> _filmGroups(List<_TvBoxPlayGroup> groups) {
   return result;
 }
 
-_TvBoxEpisode? _pickTvBoxEpisode(
-  List<_TvBoxEpisode> candidates,
+_EpisodeLink? _pickTvBoxEpisode(
+  List<_EpisodeLink> candidates,
   AnimeEpisode episode, {
   bool movie = false,
+  BroadcastNumbering? broadcast,
 }) => matchingEpisodes(
   candidates,
   episode,
   (item) => item.title,
+  broadcast: broadcast,
   movie: movie,
 ).firstOrNull;
 
@@ -851,13 +797,6 @@ class _TvBoxPlayGroup {
   });
 
   final String name;
-  final List<_TvBoxEpisode> episodes;
+  final List<_EpisodeLink> episodes;
   final int index;
-}
-
-class _TvBoxEpisode {
-  const _TvBoxEpisode({required this.title, required this.url});
-
-  final String title;
-  final String url;
 }

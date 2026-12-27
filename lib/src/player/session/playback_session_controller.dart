@@ -12,8 +12,14 @@ final class PlaybackSessionController extends ChangeNotifier {
 
   PlaybackSessionState get state => _state;
 
-  bool dispatch(PlaybackSessionEvent event) {
-    if (_disposed || _state.phase == PlaybackSessionPhase.disposed) {
+  /// A fresh generation is allocated even when retrying the same URL and ID.
+  int beginOpen(String lineId, {Duration position = Duration.zero}) {
+    dispatch(PlaybackSessionEvent.openRequested(lineId, position: position));
+    return _state.generation;
+  }
+
+  bool dispatch(PlaybackSessionEvent event, {int? generation}) {
+    if (_disposed || generation != null && generation != _state.generation) {
       return false;
     }
     final next = reducePlaybackSession(_state, event);
@@ -38,108 +44,83 @@ PlaybackSessionState reducePlaybackSession(
 ) {
   if (current.phase == PlaybackSessionPhase.disposed) return current;
 
-  var phase = current.phase;
+  var phase = current.mediaPhase;
+  var generation = current.generation;
+  var presentedGeneration = current.presentedGeneration;
   var episodeId = current.episodeId;
   var lineId = current.lineId;
   var position = current.position;
   var failureReason = current.failureReason;
-  var applicationPhaseBeforePause = current.applicationPhaseBeforePause;
   var appInForeground = current.appInForeground;
   var userIntent = current.userIntent;
 
   switch (event.type) {
     case PlaybackSessionEventType.lookupStarted:
-      phase = PlaybackSessionPhase.discovering;
-      failureReason = null;
     case PlaybackSessionEventType.lineDiscovered:
     case PlaybackSessionEventType.lineVerified:
-      lineId = event.lineId ?? lineId;
-      if (phase == PlaybackSessionPhase.idle ||
-          phase == PlaybackSessionPhase.failed ||
-          phase == PlaybackSessionPhase.ended) {
-        phase = PlaybackSessionPhase.discovering;
-      }
+      // Background discovery owns the inventory, never the active player.
+      if (lineId != null || current.isTerminal) return current;
+      phase = PlaybackSessionPhase.discovering;
     case PlaybackSessionEventType.openRequested:
+    case PlaybackSessionEventType.alternativeSelected:
+      generation++;
       phase = PlaybackSessionPhase.opening;
       lineId = event.lineId ?? lineId;
       position = event.position ?? position;
       failureReason = null;
     case PlaybackSessionEventType.firstFrame:
-      phase = userIntent == PlaybackIntent.paused
-          ? PlaybackSessionPhase.paused
-          : PlaybackSessionPhase.playing;
-      lineId = event.lineId ?? lineId;
+      if (!current.acceptsMedia || current.hasFrame || event.lineId != lineId) {
+        return current;
+      }
+      presentedGeneration = generation;
+      phase = PlaybackSessionPhase.playing;
       failureReason = null;
     case PlaybackSessionEventType.bufferingStarted:
-      if (userIntent != PlaybackIntent.paused &&
-          phase != PlaybackSessionPhase.failed &&
-          phase != PlaybackSessionPhase.ended) {
-        phase = PlaybackSessionPhase.buffering;
-      }
+      if (!current.acceptsMedia) return current;
+      phase = PlaybackSessionPhase.buffering;
     case PlaybackSessionEventType.bufferingEnded:
-      if (phase == PlaybackSessionPhase.buffering) {
-        phase = userIntent == PlaybackIntent.paused
-            ? PlaybackSessionPhase.paused
-            : PlaybackSessionPhase.playing;
-      }
+      if (phase != PlaybackSessionPhase.buffering) return current;
+      phase = current.hasFrame
+          ? PlaybackSessionPhase.playing
+          : PlaybackSessionPhase.opening;
     case PlaybackSessionEventType.mediaError:
     case PlaybackSessionEventType.softTimeout:
     case PlaybackSessionEventType.hardTimeout:
     case PlaybackSessionEventType.lineFailed:
-      phase = userIntent == PlaybackIntent.paused
-          ? PlaybackSessionPhase.paused
-          : event.hasAlternative
+      if (current.isTerminal ||
+          event.lineId != null && event.lineId != lineId) {
+        return current;
+      }
+      phase = event.hasAlternative
           ? PlaybackSessionPhase.recovering
           : PlaybackSessionPhase.failed;
-      lineId = event.lineId ?? lineId;
       failureReason = event.reason ?? event.type.name;
-    case PlaybackSessionEventType.alternativeSelected:
-      phase = PlaybackSessionPhase.opening;
-      lineId = event.lineId ?? lineId;
-      failureReason = null;
     case PlaybackSessionEventType.episodeChanged:
+      generation++;
       phase = PlaybackSessionPhase.discovering;
+      presentedGeneration = null;
       episodeId = event.episodeId ?? episodeId;
       lineId = null;
       position = Duration.zero;
       failureReason = null;
-      applicationPhaseBeforePause = null;
       userIntent = PlaybackIntent.playing;
     case PlaybackSessionEventType.userSeek:
       position = event.position ?? position;
     case PlaybackSessionEventType.applicationPaused:
-      if (userIntent == PlaybackIntent.playing &&
-          phase != PlaybackSessionPhase.paused) {
-        applicationPhaseBeforePause = phase;
-      }
-      phase = PlaybackSessionPhase.paused;
       appInForeground = false;
     case PlaybackSessionEventType.applicationResumed:
       appInForeground = true;
-      if (userIntent == PlaybackIntent.playing &&
-          applicationPhaseBeforePause != null) {
-        phase = applicationPhaseBeforePause;
-      } else if (userIntent == PlaybackIntent.paused) {
-        phase = PlaybackSessionPhase.paused;
-      }
-      applicationPhaseBeforePause = null;
     case PlaybackSessionEventType.playbackPaused:
       userIntent = PlaybackIntent.paused;
-      phase = PlaybackSessionPhase.paused;
-      applicationPhaseBeforePause = null;
     case PlaybackSessionEventType.playbackResumed:
       userIntent = PlaybackIntent.playing;
-      phase = PlaybackSessionPhase.playing;
-      applicationPhaseBeforePause = null;
     case PlaybackSessionEventType.playbackStateChanged:
-      if (event.playing == true) {
-        phase = userIntent == PlaybackIntent.paused
-            ? PlaybackSessionPhase.paused
-            : PlaybackSessionPhase.playing;
-      } else if (userIntent == PlaybackIntent.paused || !appInForeground) {
-        phase = PlaybackSessionPhase.paused;
+      if (!current.acceptsMedia || !current.hasFrame || event.playing != true) {
+        return current;
       }
+      phase = PlaybackSessionPhase.playing;
     case PlaybackSessionEventType.playbackEnded:
+      if (!current.canComplete) return current;
       phase = PlaybackSessionPhase.ended;
     case PlaybackSessionEventType.dispose:
       phase = PlaybackSessionPhase.disposed;
@@ -152,7 +133,8 @@ PlaybackSessionState reducePlaybackSession(
     position: position,
     failureReason: failureReason,
     lastEvent: event.type,
-    applicationPhaseBeforePause: applicationPhaseBeforePause,
+    generation: generation,
+    presentedGeneration: presentedGeneration,
     eventSequence: current.eventSequence + 1,
     appInForeground: appInForeground,
     userIntent: userIntent,

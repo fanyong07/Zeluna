@@ -1,19 +1,24 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
-import '../core/identity/stable_identity.dart';
+import '../core/identity/account_scope.dart';
 import '../data/playback_prefetch_cache.dart';
 import '../data/playback_source_repository.dart';
 import '../data/zeluna_backend_playback_repository.dart';
 import '../domain/anime_models.dart';
+import '../domain/episode_matching.dart';
+import '../domain/reviewed_hls.dart';
 import '../domain/subject_content_type.dart';
 import '../rules/rule_models.dart';
 import '../rules/rule_playback_resolver.dart';
 import '../settings/settings_controller.dart';
 import '../sources/media_library_adapter.dart';
+import 'catalog_short_clip.dart';
 import 'local_route_ranker.dart';
 import 'playback_request_identity.dart';
+import 'reviewed_playback_requests.dart';
 
 typedef PlaybackBackendRepositoryFactory =
     PlaybackSourceRepository? Function(ExternalServiceSettings services);
@@ -30,6 +35,12 @@ typedef PlaybackContextGuard = bool Function(int contextVersion);
 
 enum PlaybackLookupIntent { interactive, warmup }
 
+bool Function(PlaybackLine) _compatibleEdition(AnimeSubject subject) {
+  final movie = subjectContentTypeOf(subject) == SubjectContentType.movie;
+  final key = subject.identityKey;
+  return (line) => !catalogEditionConflict(line, movie: movie, catalogKey: key);
+}
+
 const _maxBackendClientProbeCandidates = 12;
 const _maxBackgroundHttpProbes = 12;
 const _maxBackgroundWebViewResolves = 3;
@@ -40,6 +51,209 @@ const _maxBackgroundProbeConcurrency = 4;
 // second source is already in flight, without making a genuinely empty or
 // single-source lookup wait for the full rule timeout.
 const _interactiveAlternativeSettleWindow = Duration(milliseconds: 650);
+// The public quick request has a 4.5 s server budget. An enabled local
+// rule can be verified concurrently, but its speed cannot establish that
+// the primary catalogue has no match. Never wait for an empty inventory.
+const _animationLookupWindow = Duration(seconds: 5);
+const _mirrorSettleWindow = Duration(milliseconds: 2400);
+const _rememberedSettleWindow = Duration(milliseconds: 220);
+
+enum _LookupStep {
+  backend,
+  probe,
+  rules,
+  preferred,
+  fallback,
+  headStart,
+  settle,
+  adGrace,
+  primaryWait,
+  hedge,
+  cancelled,
+}
+
+typedef _LookupEvent = ({_LookupStep kind, List<PlaybackLine> lines});
+
+/// One lifetime for a lookup, including its delayed decisions. Closing the
+/// winner also cancels pending timers, probes and the caller subscription.
+final class _LookupRace {
+  _LookupRace(
+    this.owner,
+    this.scope,
+    this.subject,
+    this.episode, {
+    this.forceRefresh = false,
+    RulePlaybackCancellationToken? caller,
+  }) {
+    owner._activeLookupTokens.add(token);
+    token.register(
+      () => cancelled.complete((
+        kind: _LookupStep.cancelled,
+        lines: const <PlaybackLine>[],
+      )),
+    );
+    _unlink = caller?.register(token.cancel);
+  }
+
+  final PlaybackDiscoveryController owner;
+  final _PlaybackDiscoveryScope scope;
+  final AnimeSubject subject;
+  final AnimeEpisode episode;
+  final bool forceRefresh;
+  final token = RulePlaybackCancellationToken();
+  final cancelled = Completer<_LookupEvent>();
+  final pending = <_LookupStep, Future<_LookupEvent>>{};
+  late final void Function()? _unlink;
+  late final anime = usesAnimationSources(subject);
+  var backend = const <PlaybackLine>[];
+  var probes = const <PlaybackLine>[];
+
+  bool get current => !token.isCancelled && owner._scope.isCurrent(scope);
+
+  // Start the grace period with the request it protects. Only subscribe
+  // when a backup is ready. With no backup the normal timeout still applies.
+  Future<_LookupEvent>? _primaryDeadline;
+
+  Future<_LookupEvent> loadBackend({bool expandAll = false}) {
+    if (anime && !expandAll) {
+      _primaryDeadline = delay(_LookupStep.primaryWait, _animationLookupWindow);
+    }
+    return tagged(
+      _LookupStep.backend,
+      owner
+          ._backendLinesForEpisode(
+            scope,
+            subject,
+            episode,
+            expandAll: expandAll,
+            forceRefresh: forceRefresh,
+            cancellationToken: token,
+          )
+          .timeout(
+            expandAll
+                ? const Duration(seconds: 20)
+                : PlaybackDiscoveryController._quickBackendDeadline,
+            onTimeout: () => const <PlaybackLine>[],
+          ),
+    );
+  }
+
+  bool holdForAnimationSource() {
+    final deadline = _primaryDeadline;
+    if (deadline == null) return false;
+    pending[_LookupStep.primaryWait] = deadline;
+    return true;
+  }
+
+  void inspectBackend(List<PlaybackLine> lines, {String? preferredProviderId}) {
+    pending.remove(_LookupStep.primaryWait);
+    final quickAnimation = _primaryDeadline != null;
+    _primaryDeadline = null;
+    backend = lines;
+    if (lines.isEmpty) return;
+    final threshold = owner._now().add(const Duration(seconds: 15));
+    final candidates = lines.where(
+      (line) => PlaybackDiscoveryController._canProbeAtStartup(line, threshold),
+    );
+    if (candidates.isEmpty) return;
+    if (quickAnimation &&
+        candidates.any(PlaybackDiscoveryController._preferredMirror)) {
+      _primaryDeadline = delay(_LookupStep.primaryWait, _mirrorSettleWindow);
+    }
+    start(
+      _LookupStep.probe,
+      owner._probeBackendClientCandidates(
+        scope,
+        lines,
+        catalogKey: subject.identityKey,
+        anime: anime,
+        preferredProviderId: preferredProviderId,
+        cancellationToken: token,
+      ),
+    );
+  }
+
+  // A route ID only narrows the search. All updates still match the
+  // submitted request, including headers, signed URLs and rejections.
+  // The last check of a repeated request wins, as in sequential updates.
+  void applyProbes(List<PlaybackLine> lines) {
+    pending.remove(_LookupStep.primaryWait);
+    _primaryDeadline = null;
+    probes = lines;
+    if (lines.isEmpty) return;
+    if (lines.length == 1) {
+      backend = _replaceBackendRouteProbe(backend, lines.single);
+      return;
+    }
+    final byId = <String, Map<Object, PlaybackLine>>{};
+    for (final line in lines) {
+      (byId[line.id] ??= {})[_backendProbeRequestKey(line)] = line;
+    }
+    backend = List<PlaybackLine>.unmodifiable([
+      for (final line in backend)
+        byId[line.id]?[_backendProbeRequestKey(line)] ?? line,
+    ]);
+  }
+
+  void cacheBackend(Iterable<PlaybackLine> lines, {bool expandAll = false}) =>
+      owner._cacheBackendPlaybackLines(
+        scope,
+        subject,
+        episode,
+        lines,
+        expandAll: expandAll,
+      );
+
+  bool _settleStarted = false;
+
+  void settle() {
+    if (_settleStarted || pending.isEmpty) return;
+    _settleStarted = true;
+    schedule(_LookupStep.settle, _interactiveAlternativeSettleWindow);
+  }
+
+  void start(_LookupStep kind, Future<List<PlaybackLine>> work) {
+    pending[kind] = tagged(kind, work);
+  }
+
+  void schedule(_LookupStep kind, Duration duration) {
+    pending.putIfAbsent(kind, () => delay(kind, duration));
+  }
+
+  Future<_LookupEvent> tagged(
+    _LookupStep kind,
+    Future<List<PlaybackLine>> work,
+  ) async {
+    try {
+      return (kind: kind, lines: await work);
+    } catch (_) {
+      return (kind: kind, lines: const <PlaybackLine>[]);
+    }
+  }
+
+  Future<_LookupEvent> delay(_LookupStep kind, Duration duration) {
+    if (token.isCancelled) return cancelled.future;
+    final event = Completer<_LookupEvent>();
+    final timer = Timer(
+      duration,
+      () => event.complete((kind: kind, lines: const <PlaybackLine>[])),
+    );
+    token.register(timer.cancel);
+    return event.future;
+  }
+
+  Future<_LookupEvent> next() async {
+    final result = await Future.any([...pending.values, cancelled.future]);
+    pending.remove(result.kind);
+    return result;
+  }
+
+  void close() {
+    owner._activeLookupTokens.remove(token);
+    _unlink?.call();
+    token.cancel();
+  }
+}
 
 /// Runs every supplied playback probe with a small concurrency window and
 /// emits each result as soon as it finishes. This keeps a large route
@@ -101,59 +315,17 @@ Stream<PlaybackLine> probePlaybackLinesProgressively(
 PlaybackLine _failedPlaybackProbe(
   PlaybackLine line, {
   required bool timedOut,
-}) => PlaybackLine(
-  id: line.id,
-  episodeId: line.episodeId,
-  providerId: line.providerId,
-  providerName: line.providerName,
-  title: line.title,
-  quality: line.quality,
-  format: line.format,
-  url: line.url,
-  clientResolver: line.clientResolver,
-  headers: line.headers,
-  latency: line.latency,
-  sizeLabel: line.sizeLabel,
-  sizeBytes: line.sizeBytes,
-  sizeEstimated: line.sizeEstimated,
-  videoWidth: line.videoWidth,
-  videoHeight: line.videoHeight,
-  bitrate: line.bitrate,
-  codecs: line.codecs,
-  isLive: line.isLive,
-  adaptive: line.adaptive,
-  publicHttpOnly: line.publicHttpOnly,
-  serverVerified: line.serverVerified,
-  requiresClientProbe: true,
-  clientVerified: false,
-  startupProfile: line.startupProfile,
-  captionAdRisk: line.captionAdRisk,
-  adFallback: line.adFallback,
-  vodSeconds: line.vodSeconds,
-  cacheState: line.cacheState,
+}) => line.withEvidence(
+  outcome: ClientProbeOutcome.retryable,
   sourceErrorCategory: timedOut ? 'probe_timeout' : 'probe_error',
-  sourceName: line.sourceName,
-  sourceInventoryId: line.sourceInventoryId,
-  catalogRuntime: line.catalogRuntime,
-  clientQuerySupported: line.clientQuerySupported,
-  queryLocation: line.queryLocation,
-  sourceAddress: line.sourceAddress,
   diagnosticStatus: PlaybackDiscoveryStatus.routeUnavailable,
-  queried: line.queried,
-  aliasesAttempted: line.aliasesAttempted,
-  searchHitCount: line.searchHitCount,
-  bestMatchScore: line.bestMatchScore,
-  matched: line.matched,
-  episodeFound: line.episodeFound,
-  discoveryElapsed: line.discoveryElapsed,
-  expiresAt: line.expiresAt,
-  available: false,
   message: timedOut ? '本次线路验证超时，可重新搜索全部线路。' : '本次线路验证失败，可重新搜索全部线路。',
 );
 
 Future<List<PlaybackLine>> probeSinglePlaybackBackupSequentially(
   Iterable<PlaybackLine> candidates, {
   int maxCandidates = 3,
+  String catalogKey = '',
   RulePlaybackCancellationToken? cancellationToken,
   required Future<PlaybackLine> Function(PlaybackLine line) verify,
 }) async {
@@ -163,8 +335,10 @@ Future<List<PlaybackLine>> probeSinglePlaybackBackupSequentially(
   final checked = <PlaybackLine>[];
   final ranker = LocalRouteRanker.instance;
   int? bestPenalty;
+  ReviewedRequests? conflicts;
   for (final candidate in candidates.take(maxCandidates)) {
     if (cancellationToken?.isCancelled == true) break;
+    if (conflicts?.contains(candidate) == true) continue;
     if (bestPenalty != null &&
         ranker.autoplayPenalty(candidate) >= bestPenalty) {
       continue;
@@ -172,6 +346,10 @@ Future<List<PlaybackLine>> probeSinglePlaybackBackupSequentially(
     final verified = await verify(candidate);
     checked.add(verified);
     if (!verified.available) continue;
+    if (verified.reviewedHls?.conflictsWith(catalogKey) == true) {
+      conflicts = ReviewedRequests.collect(conflicts, verified);
+      continue;
+    }
     // The final segment host may reveal a risk absent on the gateway.
     final penalty = ranker.autoplayPenalty(verified);
     if (penalty == 0) break;
@@ -191,7 +369,7 @@ List<PlaybackLine> rankPlaybackLinesForStartup(Iterable<PlaybackLine> lines) {
             line: line,
             index: index,
             availabilityGroup: _startupAvailabilityGroup(line),
-            networkTier: ranker.networkPriorityTierOf(line),
+            networkTier: ranker.networkOrder(line),
             verification: _startupVerificationRank(line),
             tier: ranker.cleanlinessTierOf(line).index,
             profile: _startupProfileRank(line),
@@ -283,7 +461,11 @@ final class PlaybackDiscoveryController {
        _backendRepository = backendRepository,
        _ruleRepository = ruleRepository,
        _verifyLine = verifyLine,
-       _isContextCurrent = isContextCurrent,
+       _scope = AccountScopeGate<PlaybackDiscoveryController>(
+         notLoaded: 'Playback discovery is not configured.',
+         closed: 'Playback discovery is disposed.',
+         isContextCurrent: isContextCurrent,
+       ),
        _clearRuleRuntimeCaches = clearRuleRuntimeCaches,
        _mediaLibrary = mediaLibrary,
        _createStartupProbeClient = createStartupProbeClient,
@@ -303,7 +485,7 @@ final class PlaybackDiscoveryController {
   final PlaybackBackendRepositoryFactory _backendRepository;
   final PlaybackRuleRepositoryFactory _ruleRepository;
   final PlaybackLineVerifier _verifyLine;
-  final PlaybackContextGuard _isContextCurrent;
+  final AccountScopeGate<PlaybackDiscoveryController> _scope;
   final void Function() _clearRuleRuntimeCaches;
   final MediaLibraryAdapter? _mediaLibrary;
   final http.Client Function()? _createStartupProbeClient;
@@ -322,30 +504,39 @@ final class PlaybackDiscoveryController {
   final Map<String, _PlaybackLookupOperation> _quickLookups = {};
   // One handoff from the player's quick request to its own immediate expansion.
   // Never turn an empty result into a shared or persistent negative cache.
-  final _emptyQuickAttempt = Expando<({String episode, DateTime until})>();
+  final _coldQuickAttempt =
+      Expando<
+        ({
+          String episode,
+          DateTime until,
+          RuleStartupProgress? rules,
+          bool skipQuick,
+          Map<Object, PlaybackLine> failed,
+        })
+      >();
   final Map<String, Future<void>> _prefetches = <String, Future<void>>{};
   final Map<String, RulePlaybackCancellationToken> _prefetchTokens =
       <String, RulePlaybackCancellationToken>{};
   final Set<RulePlaybackCancellationToken> _activeLookupTokens =
       <RulePlaybackCancellationToken>{};
 
-  String? _accountId;
-  var _contextVersion = 0;
-  var _scopeEpoch = 0;
-  var _loaded = false;
-  var _disposed = false;
   ExternalServiceSettings _services = const ExternalServiceSettings();
   RulePluginState _ruleState = const RulePluginState();
   List<LibraryEntry> _history = const <LibraryEntry>[];
 
-  String? get accountId => _accountId;
-  int get contextVersion => _contextVersion;
+  String? get accountId => _scope.accountId;
+  int get contextVersion => _scope.contextVersion;
   int get cachedBackendEntries => _backendCache.length;
   int get cachedWarmupEntries => _episodeWarmupCache.length;
 
   /// Page-local route snapshots expire with the discovery caches, including
   /// service and rule edits that do not change the signed-in account.
-  Object get cacheScope => (this, _scopeEpoch);
+  Object get cacheScope => (this, _scope.epoch);
+
+  // A cache flush (e.g. changing playback speed with memory disabled)
+  // does not revoke already discovered routes.
+  Object _inventoryScope = Object();
+  Object get inventoryScope => _inventoryScope;
 
   void loadForAccount({
     required String? accountId,
@@ -354,21 +545,22 @@ final class PlaybackDiscoveryController {
     required RulePluginState ruleState,
     required List<LibraryEntry> history,
   }) {
-    _ensureNotDisposed();
-    _invalidateScope();
-    _accountId = accountId;
-    _contextVersion = contextVersion;
+    final scope = _scope.begin(
+      accountId,
+      contextVersion,
+      retire: _retireAccount,
+    );
     _services = services;
     _ruleState = ruleState;
     _history = List<LibraryEntry>.unmodifiable(history);
-    _loaded = true;
+    _scope.ready(scope);
   }
 
   void applyServices(
     ExternalServiceSettings services, {
     required int contextVersion,
   }) {
-    final scope = _scope();
+    final scope = _scope.capture();
     if (scope.contextVersion != contextVersion) return;
     final changed =
         _servicesSignature(_services) != _servicesSignature(services);
@@ -381,10 +573,24 @@ final class PlaybackDiscoveryController {
     RulePluginState ruleState, {
     required int contextVersion,
   }) {
-    final scope = _scope();
+    final scope = _scope.capture();
     if (scope.contextVersion != contextVersion) return;
-    if (identical(_ruleState, ruleState)) return;
+    final prior = _ruleState;
+    if (identical(prior, ruleState)) return;
     _ruleState = ruleState;
+    // A bootstrap revision with exactly the same rule inputs shares these
+    // collections. Existing searches and prefetches can finish in this scope.
+    if (prior.communitySeedVersion != ruleState.communitySeedVersion &&
+        identical(prior.customRules, ruleState.customRules) &&
+        identical(prior.installedIds, ruleState.installedIds) &&
+        identical(prior.enabledIds, ruleState.enabledIds) &&
+        identical(prior.uninstalledIds, ruleState.uninstalledIds) &&
+        identical(
+          prior.approvedPermissionDigests,
+          ruleState.approvedPermissionDigests,
+        )) {
+      return;
+    }
     _invalidateAsyncWork();
     _retireRuleRuntimeScope();
   }
@@ -393,7 +599,7 @@ final class PlaybackDiscoveryController {
     List<LibraryEntry> history, {
     required int contextVersion,
   }) {
-    final scope = _scope();
+    final scope = _scope.capture();
     if (scope.contextVersion != contextVersion) return;
     _history = List<LibraryEntry>.unmodifiable(history);
   }
@@ -420,7 +626,7 @@ final class PlaybackDiscoveryController {
     bool forceRefresh = false,
     RulePlaybackCancellationToken? cancellationToken,
   }) async {
-    final scope = _scope();
+    final scope = _scope.capture();
     if (line is MediaLibraryPlaybackLine) return line;
     final verified = await _verifyLine(
       line,
@@ -428,18 +634,17 @@ final class PlaybackDiscoveryController {
       forceRefresh: forceRefresh,
       cancellationToken: cancellationToken,
     );
-    if (!_isCurrent(scope) || cancellationToken?.isCancelled == true) {
+    if (!_scope.isCurrent(scope) || cancellationToken?.isCancelled == true) {
       return line;
     }
-    if (!verified.available &&
-        verified.url == null &&
-        line.url != null &&
-        (verified.sourceErrorCategory == 'short_clip' ||
-            verified.sourceErrorCategory == 'incomplete_episode')) {
-      // The rejected result drops the URL. Preserve a way to replace the
-      // exact pending request without re-publishing that URL or collapsing
-      // another candidate with the same provider and id.
-      _rejectedRequestDigests[verified] = stableDigest(line.url!);
+    // Terminal rejections omit their URL. A resolved chapter changes URL,
+    // headers and sometimes query location. Remember only the submitted
+    // request key for these results, never all rows with a similar id.
+    rememberPlaybackRejection(line, verified);
+    if (isPendingPlaybackResolver(line) &&
+        !identical(line, verified) &&
+        playbackSourceSlot(line) == playbackSourceSlot(verified)) {
+      _submittedProbeKeys[verified] = playbackProbeKey(line);
     }
     return verified;
   }
@@ -453,37 +658,36 @@ final class PlaybackDiscoveryController {
     RulePlaybackCancellationToken? cancellationToken,
     PlaybackLookupIntent lookupIntent = PlaybackLookupIntent.interactive,
   }) async {
-    final scope = _scope();
+    final scope = _scope.capture();
     if (cancellationToken?.isCancelled ?? false) return const [];
     final preferred = LocalRouteRanker.instance.preferredProvider(
       preferredProviderId,
     );
+    RuleStartupProgress? startup;
+    _LookupRace? quickRace;
     Future<List<PlaybackLine>> discoverOnline(
       RulePlaybackCancellationToken? token,
     ) {
-      // Full discovery is an inventory, not the two-route startup shortlist.
-      if (expandAll ||
-          ((preferred == null || preferred.isEmpty) &&
-              lookupIntent == PlaybackLookupIntent.interactive)) {
-        return _linesForEpisodeWithoutPreference(
-          scope,
-          subject,
-          episode,
-          expandAll: expandAll,
-          forceRefresh: forceRefresh,
-          cancellationToken: token,
-        );
-      }
-      return _linesForEpisodeWithPreference(
+      final race = _LookupRace(
+        this,
         scope,
         subject,
         episode,
-        expandAll: expandAll,
         forceRefresh: forceRefresh,
-        preferredProviderId: preferred,
-        lookupIntent: lookupIntent,
-        cancellationToken: token,
+        caller: token,
       );
+      quickRace = race;
+      // Full discovery keeps the inventory even when a provider was remembered.
+      if (expandAll ||
+          (preferred == null || preferred.isEmpty) &&
+              lookupIntent == PlaybackLookupIntent.interactive) {
+        return _inventoryForEpisode(
+          race,
+          expandAll: expandAll,
+          startup: startup,
+        );
+      }
+      return _verifiedShortlist(race, preferred, lookupIntent);
     }
 
     Future<List<PlaybackLine>> discover(
@@ -493,7 +697,7 @@ final class PlaybackDiscoveryController {
       if (adapter == null || !_usesBackendPlayback(subject)) {
         return discoverOnline(token);
       }
-      bool isCurrent() => _isCurrent(scope) && token?.isCancelled != true;
+      bool isCurrent() => _scope.isCurrent(scope) && token?.isCancelled != true;
       final local = adapter.lookup(
         subject,
         episode,
@@ -565,10 +769,16 @@ final class PlaybackDiscoveryController {
     if (operation == null) {
       operation = _PlaybackLookupOperation();
       _quickLookups[key] = operation;
+      if (!forceRefresh &&
+          (preferredProviderId?.trim().isEmpty ?? true) &&
+          subjectContentTypeOf(subject) == SubjectContentType.series) {
+        startup = operation.rules = RuleStartupProgress();
+      }
       final owned = operation;
       owned.future =
           Future<List<PlaybackLine>>.sync(() async {
             final lines = await discover(owned.token);
+            owned.probes = quickRace?.probes ?? const [];
             return _rankInteractiveCandidates(
               scope,
               lines,
@@ -588,7 +798,7 @@ final class PlaybackDiscoveryController {
     );
     if (cancellationToken != null &&
         !cancellationToken.isCancelled &&
-        _isCurrent(scope)) {
+        _scope.isCurrent(scope)) {
       // The server can return a row for every registered provider even
       // when none supplied a URL or a chapter that the device can resolve.
       final noCandidates = result.every(
@@ -598,10 +808,36 @@ final class PlaybackDiscoveryController {
             line.clientResolver == null &&
             (line.url?.trim().isEmpty ?? true),
       );
-      _emptyQuickAttempt[cancellationToken] = noCandidates
+      // The player also expands a shortlist consisting entirely of manual
+      // routes. In that case keep polling the server, but qualify the first
+      // domestic alternatives just as we do for a ready quick response.
+      final waiting =
+          usesAnimationSources(subject) &&
+          !result.any(
+            (line) =>
+                line.available &&
+                (line.url?.trim().isNotEmpty ?? false) &&
+                !LocalRouteRanker.instance.manualOnly(line),
+          );
+      _coldQuickAttempt[cancellationToken] = noCandidates || waiting
           ? (
+              skipQuick: noCandidates,
+              failed: {
+                for (final line in operation.probes)
+                  if (!line.available &&
+                      result.contains(line) &&
+                      !line.isLive &&
+                      line is! MediaLibraryPlaybackLine &&
+                      line.clientResolver == null &&
+                      _submittedProbeKeys[line] == null &&
+                      (rejectedPlaybackProbeKey(line) != null ||
+                          line.requiresClientProbe &&
+                              line.sourceErrorCategory.isNotEmpty))
+                    _backendProbeRequestKey(line): line,
+              },
               episode: _episodePrefetchKey(scope, subject, episode),
               until: _now().add(const Duration(seconds: 2)),
+              rules: operation.rules,
             )
           : null;
     }
@@ -612,21 +848,19 @@ final class PlaybackDiscoveryController {
   Future<List<PlaybackLine>> downloadLinesForEpisode(
     AnimeSubject subject,
     AnimeEpisode episode,
-  ) => _linesForEpisodeWithoutPreference(
-    _scope(),
-    subject,
-    episode,
+  ) => _inventoryForEpisode(
+    _LookupRace(this, _scope.capture(), subject, episode),
     expandAll: true,
-    forceRefresh: false,
   );
 
   Future<List<PlaybackLine>> _rankInteractiveCandidates(
     _PlaybackDiscoveryScope scope,
     List<PlaybackLine> lines,
     String? preferredProviderId,
-    RulePlaybackCancellationToken token,
-  ) async {
-    if (!_isCurrent(scope) || token.isCancelled) return const [];
+    RulePlaybackCancellationToken token, {
+    bool domesticOnly = false,
+  }) async {
+    if (!_scope.isCurrent(scope) || token.isCancelled) return const [];
     final createClient = _createStartupProbeClient;
     if (lines.length < 2) return lines;
     final ranker = LocalRouteRanker.instance;
@@ -642,14 +876,44 @@ final class PlaybackDiscoveryController {
           line.providerId == preferredProviderId &&
           !ranker.avoidForAutoplay(line),
     );
-    final pool = preferred.isEmpty ? ready : preferred;
+    final pool = preferred.isEmpty || _preferredMirror(ready.first)
+        ? ready
+        : preferred;
     final first = pool.firstOrNull;
-    if (first == null || !LocalRouteRanker.canRace(first)) return ranked;
+    if (first == null || !LocalRouteRanker.canRace(first)) {
+      return domesticOnly ? lines : ranked;
+    }
     final tier = ranker.cleanlinessTierOf(first);
     final availabilityGroup = _startupAvailabilityGroup(first);
     final verification = _startupVerificationRank(first);
-    final networkTier = ranker.networkPriorityTierOf(first);
+    final networkTier = ranker.networkOrder(first);
     final profile = _startupProfileRank(first);
+    if (first.animeMirror &&
+        networkTier == 1 &&
+        !first.clientVerified &&
+        !ranker.avoidForAutoplay(first)) {
+      final eligible = pool.where(
+        (line) =>
+            line.animeMirror &&
+            line.serverVerified &&
+            !line.clientVerified &&
+            LocalRouteRanker.canRace(line) &&
+            ranker.networkOrder(line) == networkTier &&
+            !ranker.avoidForAutoplay(line) &&
+            ranker.cleanlinessTierOf(line) == tier &&
+            (first.videoHeight == null ||
+                line.videoHeight == null ||
+                line.videoHeight! >= first.videoHeight!),
+      );
+      final requests = <PlaybackRequestKey>{};
+      final choices = _prioritizeProbeHosts(eligible, prioritizeAll: true)
+          .where((line) => requests.add(playbackMediaRequestKey(line)))
+          .take(3)
+          .toList();
+      if (choices.length < 2) return domesticOnly ? lines : ranked;
+      return _qualifyDomesticMirrors(scope, ranked, choices, token);
+    }
+    if (domesticOnly) return lines;
     // Only compare peers. A quicker response must not outrank a cleaner line,
     // a higher-priority domestic CDN, an already checked route, or a container
     // that starts more efficiently.
@@ -657,7 +921,7 @@ final class PlaybackDiscoveryController {
       (line) =>
           LocalRouteRanker.canRace(line) &&
           _startupAvailabilityGroup(line) == availabilityGroup &&
-          ranker.networkPriorityTierOf(line) == networkTier &&
+          ranker.networkOrder(line) == networkTier &&
           _startupVerificationRank(line) == verification &&
           ranker.cleanlinessTierOf(line) == tier &&
           _startupProfileRank(line) == profile,
@@ -672,7 +936,7 @@ final class PlaybackDiscoveryController {
         client: client,
         timeout: const Duration(milliseconds: 600),
       );
-      if (!_isCurrent(scope) || token.isCancelled) return const [];
+      if (!_scope.isCurrent(scope) || token.isCancelled) return const [];
       return winner == null
           ? ranked
           : [winner, ...ranked.where((line) => !identical(line, winner))];
@@ -682,84 +946,67 @@ final class PlaybackDiscoveryController {
     }
   }
 
-  Future<List<PlaybackLine>> _linesForEpisodeWithoutPreference(
+  // CDN nodes sharing a hostname can serve different mirrors or have a
+  // broken object. Race the actual media checks, with one deadline for all
+  // requests. A hostname timing alone cannot promote a different mirror.
+  Future<List<PlaybackLine>> _qualifyDomesticMirrors(
     _PlaybackDiscoveryScope scope,
-    AnimeSubject subject,
-    AnimeEpisode episode, {
-    required bool expandAll,
-    required bool forceRefresh,
-    RulePlaybackCancellationToken? cancellationToken,
-  }) async {
-    final lookupWorkToken = RulePlaybackCancellationToken();
-    _activeLookupTokens.add(lookupWorkToken);
-    final unlinkLookupWork = cancellationToken?.register(
-      lookupWorkToken.cancel,
-    );
-    final cancelled = Completer<({String kind, List<PlaybackLine> lines})>();
-    final unlinkCancellation = lookupWorkToken.register(() {
-      if (!cancelled.isCompleted) {
-        cancelled.complete((kind: 'cancelled', lines: const <PlaybackLine>[]));
-      }
-    });
-    var lookupWorkStopped = false;
-    var backendLines = const <PlaybackLine>[];
-    var probedBackendLines = const <PlaybackLine>[];
-    var ruleLines = const <PlaybackLine>[];
-    var alternativeSettleStarted = false;
-    var alternativeSettleEligible = false;
-
-    List<PlaybackLine> finish(List<PlaybackLine> lines) {
-      if (!lookupWorkStopped) {
-        lookupWorkStopped = true;
-        _activeLookupTokens.remove(lookupWorkToken);
-        lookupWorkToken.cancel();
-        unlinkCancellation();
-        unlinkLookupWork?.call();
-      }
-      return lines;
-    }
-
-    bool isCurrentRequest() =>
-        _isCurrent(scope) && !(cancellationToken?.isCancelled ?? false);
-    bool hasPlayableLine(Iterable<PlaybackLine> lines) => lines.any(
-      (line) => line.available && (line.url?.trim().isNotEmpty ?? false),
-    );
+    List<PlaybackLine> ranked,
+    List<PlaybackLine> choices,
+    RulePlaybackCancellationToken token,
+  ) async {
+    final work = RulePlaybackCancellationToken();
+    final detach = token.register(work.cancel);
     final ranker = LocalRouteRanker.instance;
-    List<PlaybackLine> currentLines() {
-      return mergePlaybackLines(<PlaybackLine>[
-        ...backendLines,
-        ...probedBackendLines,
-        ...ruleLines,
-      ]);
-    }
-
-    Future<({String kind, List<PlaybackLine> lines})> tagged(
-      String kind,
-      Future<List<PlaybackLine>> future,
-    ) async {
-      try {
-        return (kind: kind, lines: await future);
-      } catch (_) {
-        return (kind: kind, lines: const <PlaybackLine>[]);
+    const ceiling = Duration(milliseconds: 800);
+    try {
+      await for (final hit in probePlaybackLinesProgressively(
+        choices,
+        maxConcurrent: choices.length,
+        cancellationToken: work,
+        verify: (line) => _verifyWithinBudget(
+          line,
+          parent: work,
+          enrichMetadata: false,
+          budget: _interactiveProbeBudget < ceiling
+              ? _interactiveProbeBudget
+              : ceiling,
+        ),
+      )) {
+        if (token.isCancelled || !_scope.isCurrent(scope)) return const [];
+        if (!hit.clientVerified ||
+            !hit.available ||
+            ranker.avoidForAutoplay(hit) ||
+            !_isVerifiedLookupLine(
+              hit,
+              _now().add(const Duration(seconds: 15)),
+            )) {
+          continue;
+        }
+        if (choices.any((line) => samePlaybackRoute(line, hit))) {
+          return [hit, ...ranked.where((l) => !samePlaybackRoute(l, hit))];
+        }
       }
+      return token.isCancelled || !_scope.isCurrent(scope) ? const [] : ranked;
+    } finally {
+      detach();
+      work.cancel();
     }
+  }
 
-    final backendEvent = tagged(
-      'backend',
-      _backendLinesForEpisode(
-        scope,
-        subject,
-        episode,
-        expandAll: expandAll,
-        forceRefresh: forceRefresh,
-        cancellationToken: lookupWorkToken,
-      ).timeout(
-        expandAll ? const Duration(seconds: 20) : _quickBackendDeadline,
-        onTimeout: () => const <PlaybackLine>[],
-      ),
-    );
-    final pending =
-        <String, Future<({String kind, List<PlaybackLine> lines})>>{};
+  Future<List<PlaybackLine>> _inventoryForEpisode(
+    _LookupRace race, {
+    required bool expandAll,
+    RuleStartupProgress? startup,
+  }) async {
+    final pending = race.pending;
+    final backendEvent = race.loadBackend(expandAll: expandAll);
+    var ruleLines = const <PlaybackLine>[];
+    final ranker = LocalRouteRanker.instance;
+    bool playable(PlaybackLine line) =>
+        line.available && (line.url?.trim().isNotEmpty ?? false);
+    List<PlaybackLine> currentLines() =>
+        mergePlaybackLines([...race.backend, ...race.probes, ...ruleLines]);
 
     // A stale server URL can still be marked available. Keep it in the
     // inventory, but don't let it stop a parallel search for a usable route.
@@ -770,8 +1017,7 @@ final class PlaybackDiscoveryController {
       final threshold = _now().add(const Duration(seconds: 15));
       return lines.any(
         (line) =>
-            line.available &&
-            (line.url?.trim().isNotEmpty ?? false) &&
+            playable(line) &&
             !_needsDeviceCheck(line) &&
             (line.expiresAt == null || line.expiresAt!.isAfter(threshold)) &&
             !exclude(line),
@@ -779,266 +1025,145 @@ final class PlaybackDiscoveryController {
     }
 
     bool hasOrdinaryRoute(List<PlaybackLine> lines) =>
-        hasReadyRoute(lines, ranker.hasAdRisk);
+        hasReadyRoute(lines, ranker.needsAlternative);
 
-    void allowAlternative(List<PlaybackLine> lines) {
-      if (expandAll ||
-          pending.isEmpty ||
-          !hasReadyRoute(lines, ranker.isLastResort)) {
-        return;
+    bool waitForDomesticProbe(List<PlaybackLine> lines) {
+      return race.anime &&
+          hasOrdinaryRoute(lines) &&
+          !hasReadyRoute(lines, (line) => !_preferredMirror(line)) &&
+          race.holdForAnimationSource();
+    }
+
+    void allowAdGrace(List<PlaybackLine> lines) {
+      if (pending.isNotEmpty && hasReadyRoute(lines, ranker.isLastResort)) {
+        race.schedule(_LookupStep.adGrace, LocalRouteRanker.alternativeWait);
       }
-      pending.putIfAbsent(
-        'ad-grace',
-        () => tagged(
-          'ad-grace',
-          Future<List<PlaybackLine>>.delayed(
-            LocalRouteRanker.alternativeWait,
-            () => const [],
-          ),
-        ),
-      );
-    }
-
-    void startAlternativeSettleWindow(List<PlaybackLine> lines) {
-      if (expandAll ||
-          alternativeSettleStarted ||
-          !alternativeSettleEligible ||
-          pending.isEmpty ||
-          !hasOrdinaryRoute(lines)) {
-        return;
-      }
-      // A single ready route can arrive after the backend head start. Do not
-      // wait for an unrelated provider's entire timeout in that case.
-      alternativeSettleStarted = true;
-      pending.putIfAbsent(
-        'alternative-settle',
-        () => tagged(
-          'alternative-settle',
-          Future<List<PlaybackLine>>.delayed(
-            _interactiveAlternativeSettleWindow,
-            () => const [],
-          ),
-        ),
-      );
-    }
-
-    void startRules() {
-      pending.putIfAbsent(
-        'rules',
-        () => tagged(
-          'rules',
-          _ruleLinesForEpisode(
-            scope,
-            subject,
-            episode,
-            expandAll: expandAll,
-            cancellationToken: lookupWorkToken,
-          ),
-        ),
-      );
-    }
-
-    void startBackendCandidateProbe() {
-      if (backendLines.isEmpty || pending.containsKey('probe')) return;
-      final threshold = _now().add(const Duration(seconds: 15));
-      final hasCandidate = backendLines.any(
-        (line) => _canProbeAtStartup(line, threshold),
-      );
-      if (!hasCandidate) return;
-      pending['probe'] = tagged(
-        'probe',
-        _probeBackendClientCandidates(
-          scope,
-          backendLines,
-          cancellationToken: lookupWorkToken,
-        ).onError((_, _) => const <PlaybackLine>[]),
-      );
     }
 
     try {
       // Cold movie/series catalogues often return an empty quick response
       // after several seconds. Give enabled local rules an earlier start,
       // retaining the existing head start for direct anime and full scans.
-      final hedgeDelay =
-          !expandAll &&
-              subjectContentTypeOf(subject) != SubjectContentType.anime
+      final hedgeDelay = !expandAll && !race.anime
           ? const Duration(milliseconds: 300)
           : const Duration(milliseconds: 900);
       final firstEvent = await Future.any([
         backendEvent,
-        Future<({String kind, List<PlaybackLine> lines})>.delayed(
-          hedgeDelay,
-          () => (kind: 'hedge', lines: const <PlaybackLine>[]),
-        ),
-        cancelled.future,
+        race.delay(_LookupStep.hedge, hedgeDelay),
+        race.cancelled.future,
       ]);
-      if (!isCurrentRequest() || firstEvent.kind == 'cancelled') {
-        return finish(const <PlaybackLine>[]);
-      }
-      if (firstEvent.kind == 'backend') {
-        backendLines = firstEvent.lines;
-        final merged = currentLines();
-        alternativeSettleEligible = true;
-        startBackendCandidateProbe();
-        if (!expandAll &&
-            hasOrdinaryRoute(merged) &&
-            !pending.containsKey('probe')) {
+      if (!race.current) return const [];
+      List<PlaybackLine>? first;
+      if (firstEvent.kind == _LookupStep.backend) {
+        race.inspectBackend(firstEvent.lines);
+        if (!expandAll) first = currentLines();
+        if (first != null &&
+            hasOrdinaryRoute(first) &&
+            !pending.containsKey(_LookupStep.probe)) {
           // Keep the original low-latency path for a single already usable
           // server route. The settle window is only needed when device-side
           // verification or an independent route can actually improve it.
-          return finish(merged);
+          return first;
         }
-        startRules();
-        // Do not publish the first server route as final while independent
-        // rules or client probes can still produce a cleaner/faster route.
-        startAlternativeSettleWindow(merged);
-        allowAlternative(merged);
       } else {
-        pending['backend'] = backendEvent;
-        startRules();
+        pending[_LookupStep.backend] = backendEvent;
+      }
+      race.start(
+        _LookupStep.rules,
+        _ruleLinesForEpisode(
+          race.scope,
+          race.subject,
+          race.episode,
+          startup: startup,
+          expandAll: expandAll,
+          forceRefresh: race.forceRefresh,
+          cancellationToken: race.token,
+        ),
+      );
+      if (first != null && !waitForDomesticProbe(first)) {
+        if (hasOrdinaryRoute(first)) race.settle();
+        allowAdGrace(first);
       }
 
       while (pending.isNotEmpty) {
-        final event = await Future.any([...pending.values, cancelled.future]);
-        if (event.kind == 'cancelled') return finish(const <PlaybackLine>[]);
-        pending.remove(event.kind);
-        if (!isCurrentRequest()) return finish(const <PlaybackLine>[]);
+        final event = await race.next();
+        if (!race.current) return const [];
         switch (event.kind) {
-          case 'backend':
-            backendLines = event.lines;
-            alternativeSettleEligible = true;
-            startBackendCandidateProbe();
-          case 'probe':
-            probedBackendLines = event.lines;
-            // Verification updates only the matching route/request; a peer
-            // with the same ID may carry a different request context.
-            for (final line in probedBackendLines) {
-              backendLines = _replaceBackendRouteProbe(backendLines, line);
-            }
-            if (hasPlayableLine(probedBackendLines)) {
-              _cacheBackendPlaybackLines(
-                scope,
-                subject,
-                episode,
-                mergePlaybackLines(<PlaybackLine>[
-                  ...backendLines,
-                  ...probedBackendLines,
-                ]),
+          case _LookupStep.backend:
+            race.inspectBackend(event.lines);
+          case _LookupStep.probe:
+            race.applyProbes(event.lines);
+            if (race.probes.any(playable)) {
+              race.cacheBackend(
+                mergePlaybackLines([...race.backend, ...race.probes]),
                 expandAll: expandAll,
               );
             }
-          case 'rules':
+          case _LookupStep.rules:
             ruleLines = event.lines;
+          default:
+            break;
         }
+        if (expandAll) continue;
         final merged = currentLines();
-        if (!expandAll && hasPlayableLine(merged)) {
+        final ready = merged.where(playable).firstOrNull;
+        if (ready != null) {
           // Several ad mirrors are still only a fallback. Wait for genuine
           // independent work, never for a timer after all sources finished.
           if (!hasOrdinaryRoute(merged)) {
             final searching = pending.keys.any(
-              (key) => key == 'backend' || key == 'probe' || key == 'rules',
+              (key) =>
+                  key == _LookupStep.backend ||
+                  key == _LookupStep.probe ||
+                  key == _LookupStep.rules,
             );
-            if (!searching || event.kind == 'ad-grace') {
-              return finish(ranker.fallbacksLast(merged));
+            if (!searching || event.kind == _LookupStep.adGrace) {
+              return ranker.fallbacksLast(merged);
             }
-            allowAlternative(merged);
+            allowAdGrace(merged);
             continue;
           }
-          final routeCount = merged
-              .where(
-                (line) =>
-                    line.available && (line.url?.trim().isNotEmpty ?? false),
-              )
-              .map((line) => line.id)
-              .toSet()
-              .length;
-          if (routeCount >= 2 ||
-              event.kind == 'rules' ||
-              event.kind == 'alternative-settle' ||
-              event.kind == 'ad-grace' ||
-              pending.keys.every((key) => key == 'ad-grace')) {
-            return finish(ranker.fallbacksLast(merged));
+          if (event.kind == _LookupStep.primaryWait) {
+            return ranker.fallbacksLast(merged);
           }
-          startAlternativeSettleWindow(merged);
-          allowAlternative(merged);
+          if (waitForDomesticProbe(merged)) continue;
+          if (merged.any((line) => line.id != ready.id && playable(line)) ||
+              event.kind == _LookupStep.rules ||
+              event.kind == _LookupStep.settle ||
+              event.kind == _LookupStep.adGrace ||
+              pending.keys.every((key) => key == _LookupStep.adGrace)) {
+            return ranker.fallbacksLast(merged);
+          }
+          // Once the backend has replied a playable route must not wait for
+          // the entire timeout of an unrelated provider.
+          if (!pending.containsKey(_LookupStep.backend)) race.settle();
+          allowAdGrace(merged);
         }
       }
 
-      return finish(
-        isCurrentRequest() ? currentLines() : const <PlaybackLine>[],
-      );
+      return race.current ? currentLines() : const <PlaybackLine>[];
     } finally {
-      finish(const <PlaybackLine>[]);
+      race.close();
     }
   }
 
-  Future<List<PlaybackLine>> _linesForEpisodeWithPreference(
-    _PlaybackDiscoveryScope scope,
-    AnimeSubject subject,
-    AnimeEpisode episode, {
-    required bool expandAll,
-    required bool forceRefresh,
-    required String? preferredProviderId,
-    required PlaybackLookupIntent lookupIntent,
+  Future<List<PlaybackLine>> _verifiedShortlist(
+    _LookupRace race,
+    String? preferredProviderId,
+    PlaybackLookupIntent intent, {
     void Function(List<PlaybackLine>)? onVerifiedLines,
-    RulePlaybackCancellationToken? cancellationToken,
   }) async {
-    final workToken = RulePlaybackCancellationToken();
-    _activeLookupTokens.add(workToken);
-    final unlinkCaller = cancellationToken?.register(workToken.cancel);
-    final cancelled = Completer<({String kind, List<PlaybackLine> lines})>();
-    final unlinkCancellation = workToken.register(() {
-      if (!cancelled.isCompleted) {
-        cancelled.complete((kind: 'cancelled', lines: const <PlaybackLine>[]));
-      }
-    });
-    var stopped = false;
-    var preferredHeadStartElapsed = lookupIntent == PlaybackLookupIntent.warmup;
+    final pending = race.pending;
+    final warmup = intent == PlaybackLookupIntent.warmup;
+    final compatible = _compatibleEdition(race.subject);
+    final ranker = LocalRouteRanker.instance;
+    var preferredHeadStartElapsed = warmup;
     var alternativeSettleElapsed = false;
-    var alternativeSettleStarted = false;
     var fallbackWorkStarted = false;
     var backendStarted = false;
-    var backendLines = const <PlaybackLine>[];
-    var probedBackendLines = const <PlaybackLine>[];
     var preferredRuleLines = const <PlaybackLine>[];
     var fallbackRuleLines = const <PlaybackLine>[];
-    var genericRuleLines = const <PlaybackLine>[];
 
-    List<PlaybackLine> finish(List<PlaybackLine> lines) {
-      if (!stopped) {
-        stopped = true;
-        _activeLookupTokens.remove(workToken);
-        workToken.cancel();
-        unlinkCancellation();
-        unlinkCaller?.call();
-      }
-      return lines;
-    }
-
-    bool isCurrentRequest() =>
-        _isCurrent(scope) && !(cancellationToken?.isCancelled ?? false);
-    Future<({String kind, List<PlaybackLine> lines})> tagged(
-      String kind,
-      Future<List<PlaybackLine>> future,
-    ) async {
-      try {
-        return (kind: kind, lines: await future);
-      } catch (_) {
-        return (kind: kind, lines: const <PlaybackLine>[]);
-      }
-    }
-
-    Future<List<PlaybackLine>> guardedRuleLookup(
-      FutureOr<List<PlaybackLine>> Function() start,
-    ) => Future<List<PlaybackLine>>.sync(start)
-        .timeout(
-          const Duration(seconds: 12),
-          onTimeout: () => const <PlaybackLine>[],
-        )
-        .onError((_, _) => const <PlaybackLine>[]);
-
-    final pending =
-        <String, Future<({String kind, List<PlaybackLine> lines})>>{};
     final hasPreferredSignal = preferredProviderId?.isNotEmpty == true;
     PlaybackSourceRepository? ruleRepository;
     if (_mayHaveRuleProviders(_ruleState)) {
@@ -1052,158 +1177,89 @@ final class PlaybackDiscoveryController {
         ruleRepository is ProviderAwarePlaybackSourceRepository
         ? ruleRepository as ProviderAwarePlaybackSourceRepository
         : null;
-    ProviderAwarePlaybackSourceRepository? preferredRuleRepository;
-    if (hasPreferredSignal && providerAware != null) {
-      try {
-        if (providerAware.canResolveProvider(
-          subject,
-          providerId: preferredProviderId!,
-        )) {
-          preferredRuleRepository = providerAware;
-        }
-      } catch (_) {
-        preferredRuleRepository = null;
-      }
-    }
-    final hasRuleProvider = preferredRuleRepository != null;
 
     void startBackend() {
       if (backendStarted) return;
       backendStarted = true;
-      pending.putIfAbsent(
-        'backend',
-        () => tagged(
-          'backend',
-          _backendLinesForEpisode(
-            scope,
-            subject,
-            episode,
-            expandAll: expandAll,
-            forceRefresh: forceRefresh,
-            cancellationToken: workToken,
-          ).timeout(
-            _quickBackendDeadline,
-            onTimeout: () => const <PlaybackLine>[],
-          ),
-        ),
-      );
+      pending[_LookupStep.backend] = race.loadBackend();
     }
 
-    void startPreferredRule() {
-      final preferredRepository = preferredRuleRepository;
-      final preferred = preferredProviderId;
-      if (preferredRepository == null || preferred == null) return;
-      pending.putIfAbsent(
-        'preferred-rule',
-        () => tagged(
-          'preferred-rule',
-          guardedRuleLookup(
-            () => preferredRepository.verifiedLinesForProvider(
-              subject,
-              episode,
-              providerId: preferred,
-              forceRefresh: forceRefresh,
-              cancellationToken: workToken,
-            ),
-          ),
-        ),
-      );
+    void startRule(
+      _LookupStep name,
+      Future<List<PlaybackLine>> Function(RulePlaybackCancellationToken) load,
+    ) {
+      race.start(name, _guardRuleLookup(ruleRepository!, race.token, load));
     }
 
-    void startFallbackRules() {
-      if (ruleRepository == null) return;
-      pending.putIfAbsent(
-        'fallback-rules',
-        () => tagged(
-          'fallback-rules',
-          guardedRuleLookup(
-            () => providerAware == null
-                ? _ruleLinesForEpisode(
-                    scope,
-                    subject,
-                    episode,
-                    expandAll: expandAll,
-                    cancellationToken: workToken,
-                  )
-                : providerAware.verifiedFallbackLinesExcludingProvider(
-                    subject,
-                    episode,
-                    excludedProviderId: preferredProviderId ?? '',
-                    forceRefresh: forceRefresh,
-                    cancellationToken: workToken,
-                  ),
-          ),
+    bool startPreferredRule() {
+      if (!hasPreferredSignal || providerAware == null) return false;
+      try {
+        if (!providerAware.canResolveProvider(
+          race.subject,
+          providerId: preferredProviderId!,
+        )) {
+          return false;
+        }
+      } catch (_) {
+        return false;
+      }
+      startRule(
+        _LookupStep.preferred,
+        (token) => providerAware.verifiedLinesForProvider(
+          race.subject,
+          race.episode,
+          providerId: preferredProviderId,
+          forceRefresh: race.forceRefresh,
+          cancellationToken: token,
         ),
       );
+      return true;
     }
 
     void startFallbackWork() {
       if (fallbackWorkStarted) return;
       fallbackWorkStarted = true;
       startBackend();
-      startFallbackRules();
-    }
-
-    void startBackendCandidateProbe() {
-      if (backendLines.isEmpty || pending.containsKey('probe')) return;
-      final threshold = _now().add(const Duration(seconds: 15));
-      final hasCandidate = backendLines.any(
-        (line) => _canProbeAtStartup(line, threshold),
-      );
-      if (!hasCandidate) return;
-      pending['probe'] = tagged(
-        'probe',
-        _probeBackendClientCandidates(
-          scope,
-          backendLines,
-          // The two-line limit applies only to verified warmup results.
-          // A remembered provider must not hide later usable candidates.
-          cancellationToken: workToken,
-        ).onError((_, _) => const <PlaybackLine>[]),
-      );
-    }
-
-    void startAlternativeSettleWindow(List<PlaybackLine> lines) {
-      if (lookupIntent == PlaybackLookupIntent.warmup ||
-          alternativeSettleStarted ||
-          !fallbackWorkStarted ||
-          pending.isEmpty ||
-          lines.isEmpty) {
-        return;
-      }
-      // currentVerifiedLines already enforces readiness. Only give peers
-      // extra time when an ordinary alternative could start on its own.
-      if (lines.every(LocalRouteRanker.instance.avoidForAutoplay)) return;
-      alternativeSettleStarted = true;
-      pending.putIfAbsent(
-        'alternative-settle',
-        () => tagged(
-          'alternative-settle',
-          Future<List<PlaybackLine>>.delayed(
-            _interactiveAlternativeSettleWindow,
-            () => const [],
-          ),
-        ),
+      final repository = ruleRepository;
+      if (repository == null) return;
+      startRule(
+        _LookupStep.fallback,
+        (token) => providerAware == null
+            ? repository.linesForEpisodeMode(
+                race.subject,
+                race.episode,
+                expandAll: false,
+                cancellationToken: token,
+              )
+            : providerAware.verifiedFallbackLinesExcludingProvider(
+                race.subject,
+                race.episode,
+                excludedProviderId: preferredProviderId ?? '',
+                forceRefresh: race.forceRefresh,
+                cancellationToken: token,
+              ),
       );
     }
 
-    List<PlaybackLine> currentVerifiedLines() {
+    List<PlaybackLine> currentVerifiedLines({bool automatic = false}) {
       final minExpiry = _now().add(const Duration(seconds: 15));
       final merged =
           mergePlaybackLines(<PlaybackLine>[
                 ...preferredRuleLines,
                 ...fallbackRuleLines,
-                ...genericRuleLines,
-                ...probedBackendLines,
-                ...backendLines,
+                ...race.probes,
+                ...race.backend,
               ])
               .where(
                 (line) =>
                     !_needsDeviceCheck(line) &&
-                    _isVerifiedLookupLine(line, minExpiry),
+                    _isVerifiedLookupLine(line, minExpiry) &&
+                    (!automatic || compatible(line)),
               )
               .toList();
-      if (lookupIntent == PlaybackLookupIntent.warmup || !hasPreferredSignal) {
+      if (warmup ||
+          !hasPreferredSignal ||
+          (race.anime && merged.any(_preferredMirror))) {
         return _warmupShortlist(merged, preferredProviderId);
       }
       final preferred = rankPlaybackLinesForStartup(
@@ -1212,10 +1268,21 @@ final class PlaybackDiscoveryController {
       final fallbacks = rankPlaybackLinesForStartup(
         merged.where((line) => line.providerId != preferredProviderId),
       );
-      return LocalRouteRanker.instance.fallbacksLast(<PlaybackLine>[
+      return ranker.fallbacksLast(<PlaybackLine>[
         ...preferred.take(1),
         ...fallbacks.take(1),
       ]);
+    }
+
+    // Settle on the original evidence, including completed manual rows.
+    // Filter before applying the two-slot cap at handoff, not when timing
+    // the lookup: otherwise an unrelated stalled provider can hold it open.
+    List<PlaybackLine> handoff(List<PlaybackLine> lines) {
+      if (lines.every(compatible)) return lines;
+      final proven = currentVerifiedLines(automatic: true);
+      if (warmup || proven.length >= 2) return proven;
+      if (proven.isEmpty) return lines;
+      return [proven.first, lines.firstWhere((line) => !compatible(line))];
     }
 
     bool shouldReturn(List<PlaybackLine> lines) {
@@ -1223,118 +1290,100 @@ final class PlaybackDiscoveryController {
       final hasPreferred = lines.any(
         (line) => line.providerId == preferredProviderId,
       );
-      final hasFallback = lines.any(
-        (line) => line.providerId != preferredProviderId,
-      );
-      if (lookupIntent == PlaybackLookupIntent.warmup) {
-        return hasPreferred && hasFallback;
+      if (warmup) {
+        return hasPreferred &&
+            lines.any((line) => line.providerId != preferredProviderId);
       }
-      return hasPreferred || (preferredHeadStartElapsed && hasFallback);
+      return hasPreferred || (preferredHeadStartElapsed && lines.isNotEmpty);
     }
 
     try {
-      if (lookupIntent == PlaybackLookupIntent.warmup) {
-        startPreferredRule();
+      final hasRuleProvider = startPreferredRule();
+      if (warmup) {
         startFallbackWork();
       } else {
-        startPreferredRule();
-        if (!hasRuleProvider) startBackend();
-        pending['preferred-head-start'] = tagged(
-          'preferred-head-start',
-          Future<List<PlaybackLine>>.delayed(
-            _interactivePreferredHeadStart,
-            () => const <PlaybackLine>[],
-          ),
-        );
+        if (!hasRuleProvider || race.anime) startBackend();
+        race.schedule(_LookupStep.headStart, _interactivePreferredHeadStart);
       }
 
       while (pending.isNotEmpty) {
-        final event = await Future.any([...pending.values, cancelled.future]);
-        if (event.kind == 'cancelled' || !isCurrentRequest()) {
-          return finish(const <PlaybackLine>[]);
-        }
-        pending.remove(event.kind);
+        final event = await race.next();
+        if (!race.current) return const [];
         switch (event.kind) {
-          case 'backend':
-            backendLines = event.lines;
-            startBackendCandidateProbe();
-          case 'probe':
-            probedBackendLines = event.lines;
-            // Verification updates only the matching route/request; a peer
-            // with the same ID may carry a different request context.
-            for (final line in probedBackendLines) {
-              backendLines = _replaceBackendRouteProbe(backendLines, line);
-            }
-            if (probedBackendLines.isNotEmpty) {
-              _cacheBackendPlaybackLines(
-                scope,
-                subject,
-                episode,
-                backendLines,
-                expandAll: expandAll,
-              );
-            }
-          case 'preferred-rule':
+          case _LookupStep.backend:
+            race.inspectBackend(
+              event.lines,
+              preferredProviderId: preferredProviderId,
+            );
+          case _LookupStep.probe:
+            race.applyProbes(event.lines);
+            if (race.probes.isNotEmpty) race.cacheBackend(race.backend);
+          case _LookupStep.preferred:
             preferredRuleLines = event.lines;
             if (preferredProviderId != null &&
                 event.lines.every(
                   (line) => line.providerId != preferredProviderId,
                 )) {
               preferredHeadStartElapsed = true;
-              pending.remove('preferred-head-start');
+              pending.remove(_LookupStep.headStart);
               startFallbackWork();
             }
-          case 'fallback-rules':
-            if (providerAware == null) {
-              genericRuleLines = event.lines;
-            } else {
-              fallbackRuleLines = event.lines;
-            }
-          case 'preferred-head-start':
+          case _LookupStep.fallback:
+            fallbackRuleLines = event.lines;
+          case _LookupStep.headStart:
             preferredHeadStartElapsed = true;
             startFallbackWork();
-          case 'alternative-settle':
+          case _LookupStep.settle:
             alternativeSettleElapsed = true;
+          default:
+            break;
         }
         final lines = currentVerifiedLines();
-        if (lines.isNotEmpty) onVerifiedLines?.call(lines);
-        startAlternativeSettleWindow(lines);
-        if (lines.isNotEmpty &&
-            lines.every(LocalRouteRanker.instance.avoidForAutoplay)) {
-          if (event.kind == 'ad-grace') return finish(lines);
+        final choices = handoff(lines);
+        if (lines.isNotEmpty && race.anime && !lines.any(_preferredMirror)) {
+          if (event.kind == _LookupStep.primaryWait) {
+            onVerifiedLines?.call(choices);
+            return choices;
+          }
+          if (race.holdForAnimationSource()) continue;
+        }
+        if (lines.isNotEmpty) onVerifiedLines?.call(choices);
+        if (lines.isNotEmpty && lines.every(ranker.avoidForAutoplay)) {
+          if (event.kind == _LookupStep.adGrace) return choices;
           startFallbackWork();
-          if (pending.keys.every((key) => key == 'ad-grace')) {
-            return finish(lines);
+          if (pending.keys.every((key) => key == _LookupStep.adGrace)) {
+            return choices;
           }
-          if (lines.every(LocalRouteRanker.instance.isLastResort)) {
-            continue;
+          if (!lines.every(ranker.isLastResort)) {
+            race.schedule(
+              _LookupStep.adGrace,
+              LocalRouteRanker.alternativeWait,
+            );
           }
-          pending.putIfAbsent(
-            'ad-grace',
-            () => tagged(
-              'ad-grace',
-              Future<List<PlaybackLine>>.delayed(
-                LocalRouteRanker.alternativeWait,
-                () => const [],
-              ),
-            ),
-          );
           continue;
+        }
+        // Only verified ordinary alternatives should start the settle window.
+        if (!warmup && fallbackWorkStarted && lines.isNotEmpty) {
+          race.settle();
         }
         if (shouldReturn(lines) &&
             (alternativeSettleElapsed ||
-                event.kind == 'preferred-rule' ||
-                (event.kind == 'backend' && !pending.containsKey('probe')) ||
-                lines.map((line) => line.id).toSet().length >= 2)) {
-          return finish(lines);
+                event.kind == _LookupStep.preferred ||
+                (event.kind == _LookupStep.probe &&
+                    !warmup &&
+                    lines.first.providerId == preferredProviderId) ||
+                (event.kind == _LookupStep.backend &&
+                    !pending.containsKey(_LookupStep.probe)) ||
+                lines.length > 1 && lines.first.id != lines.last.id)) {
+          return choices;
         }
       }
 
-      return finish(
-        isCurrentRequest() ? currentVerifiedLines() : const <PlaybackLine>[],
-      );
+      return race.current
+          ? handoff(currentVerifiedLines())
+          : const <PlaybackLine>[];
     } finally {
-      finish(const <PlaybackLine>[]);
+      race.close();
     }
   }
 
@@ -1348,20 +1397,20 @@ final class PlaybackDiscoveryController {
     final ranked = rankPlaybackLinesForStartup(lines);
     if (ranked.length < 2) return ranked;
     final primary =
-        ranked
-            .where(
-              (line) =>
-                  line.providerId == preferredProviderId &&
-                  !LocalRouteRanker.instance.avoidForAutoplay(line),
-            )
-            .firstOrNull ??
+        LocalRouteRanker.instance.firstReady(
+          ranked,
+          preferredProviderId: preferredProviderId,
+        ) ??
         ranked.first;
-    final distinct = ranked.where(
-      (line) =>
-          line.id != primary.id && line.url?.trim() != primary.url?.trim(),
-    );
-    // Different request headers can still qualify independently, even if the
-    // warmup cache ultimately keeps only one entry for a shared URL or ID.
+    final distinct = ranked.where((line) {
+      if (playbackRepeatsMediaRequest(primary, line)) return false;
+      // A device check supersedes the server's older trust version of
+      // that exact request. Do not count it as an independent backup.
+      return !primary.clientVerified ||
+          line.clientVerified ||
+          line.id != primary.id ||
+          _backendRouteRequestKey(line) != _backendRouteRequestKey(primary);
+    });
     final second =
         distinct
             .where(
@@ -1370,8 +1419,7 @@ final class PlaybackDiscoveryController {
                   !LocalRouteRanker.instance.avoidForAutoplay(line),
             )
             .firstOrNull ??
-        distinct.firstOrNull ??
-        ranked.where((line) => !identical(line, primary)).firstOrNull;
+        distinct.firstOrNull;
     return List<PlaybackLine>.unmodifiable([primary, ?second]);
   }
 
@@ -1379,24 +1427,66 @@ final class PlaybackDiscoveryController {
       !line.clientVerified &&
       (line.requiresClientProbe || line.cacheState == 'stale');
 
+  // Called only after matching the submitted route and access policy.
+  static bool _samePendingEvidence(PlaybackLine line, PlaybackLine failed) =>
+      _needsDeviceCheck(line) &&
+      !line.isLive &&
+      line.expiresAt == failed.expiresAt &&
+      line.captionEvidence == failed.captionEvidence &&
+      line.adFallback == failed.adFallback &&
+      line.catalogRuntime == failed.catalogRuntime &&
+      (!failed.requiresClientProbe ||
+          line.serverVerified == failed.serverVerified);
+
   static bool _canProbeAtStartup(PlaybackLine line, DateTime minExpiry) =>
       _needsDeviceCheck(line) &&
       (line.requiresClientProbe || (line.available && line.serverVerified)) &&
       ((line.url?.trim().isNotEmpty ?? false) || line.clientResolver != null) &&
       (line.expiresAt == null || line.expiresAt!.isAfter(minExpiry));
 
-  static bool _isVerifiedLookupLine(PlaybackLine line, DateTime minExpiry) {
-    if (!line.available || (!line.serverVerified && !line.clientVerified)) {
-      return false;
+  static bool _isVerifiedLookupLine(PlaybackLine line, DateTime minExpiry) =>
+      NextEpisodeWarmupCache.isVerifiedReusable(line, minExpiry);
+
+  /// A recent decode is a hint only. Consult existing episode-scoped
+  /// evidence without initiating work, extending lifetimes or granting access.
+  bool allowsRecentRoute(
+    AnimeSubject subject,
+    AnimeEpisode episode,
+    PlaybackLine line,
+  ) {
+    if (!_scope.loaded) return true;
+    final scope = _scope.capture();
+    return !_scope.isCurrent(scope) ||
+        _cachedVetoes(scope, subject, episode)?.contains(line) != true;
+  }
+
+  ReviewedRequests? _cachedVetoes(
+    _PlaybackDiscoveryScope scope,
+    AnimeSubject subject,
+    AnimeEpisode episode,
+  ) {
+    final key = subject.identityKey;
+    if (!ReviewedHls.hasConflictFor(key)) return null;
+    ReviewedRequests? vetoes;
+    for (final full in const [false, true]) {
+      final lookup = _backendPlaybackLookupKey(
+        scope,
+        _services,
+        subject,
+        episode,
+        expandAll: full,
+      );
+      if (lookup == null) break;
+      final rows = _backendCache.read(lookup, minValidity: Duration.zero);
+      if (rows == null) continue;
+      for (final row in rows) {
+        if (row.episodeId == episode.id &&
+            row.reviewedHls?.conflictsWith(key) == true) {
+          vetoes = ReviewedRequests.collect(vetoes, row, now: _now());
+        }
+      }
     }
-    final url = Uri.tryParse(line.url?.trim() ?? '');
-    if (url == null ||
-        (url.scheme != 'http' && url.scheme != 'https') ||
-        url.host.isEmpty) {
-      return false;
-    }
-    final expiresAt = line.expiresAt;
-    return expiresAt == null || expiresAt.isAfter(minExpiry);
+    return vetoes;
   }
 
   PlaybackLine? prefetchedLineForEpisode(
@@ -1405,7 +1495,7 @@ final class PlaybackDiscoveryController {
     String? preferredProviderId,
     Duration minValidity = const Duration(seconds: 60),
   }) {
-    final scope = _scope();
+    final scope = _scope.capture();
     final prefetched = _episodeWarmupCache.read(
       _episodePrefetchKey(scope, subject, episode),
       minValidity: minValidity,
@@ -1425,23 +1515,17 @@ final class PlaybackDiscoveryController {
     }
     // The backend snapshot often predates the device check. Do not replace
     // the ready warmup with its stale or still-pending server version.
-    final unique = <String, PlaybackLine>{};
-    for (final line in cached) {
-      if (!line.available ||
-          LocalRouteRanker.instance.avoidForAutoplay(line) ||
-          (!line.serverVerified && !line.clientVerified) ||
-          (line.url?.trim().isEmpty ?? true)) {
-        continue;
-      }
-      if (unique[line.id]?.clientVerified != true) unique[line.id] = line;
-    }
-    final preferred = preferredProviderId?.trim();
-    if (preferred != null && preferred.isNotEmpty) {
-      for (final line in unique.values) {
-        if (line.providerId == preferred) return line;
-      }
-    }
-    return unique.values.firstOrNull;
+    final minExpiry = _now().add(minValidity);
+    return LocalRouteRanker.instance.firstReady(
+      (_cachedVetoes(scope, subject, episode)?.project(cached) ?? cached)
+          .where(_compatibleEdition(subject))
+          .where(
+            (line) =>
+                line.episodeId == episode.id &&
+                _isVerifiedLookupLine(line, minExpiry),
+          ),
+      preferredProviderId: preferredProviderId,
+    );
   }
 
   NextEpisodeWarmupBundle? prefetchedWarmupBundleForEpisode(
@@ -1449,7 +1533,7 @@ final class PlaybackDiscoveryController {
     AnimeEpisode episode, {
     Duration minValidity = const Duration(seconds: 60),
   }) {
-    final scope = _scope();
+    final scope = _scope.capture();
     return _episodeWarmupCache.read(
       _episodePrefetchKey(scope, subject, episode),
       minValidity: minValidity,
@@ -1462,8 +1546,8 @@ final class PlaybackDiscoveryController {
     required PlaybackLine currentLine,
     RulePlaybackCancellationToken? cancellationToken,
   }) async {
-    final scope = _scope();
-    if (!_isCurrent(scope) || cancellationToken?.isCancelled == true) {
+    final scope = _scope.capture();
+    if (!_scope.isCurrent(scope) || cancellationToken?.isCancelled == true) {
       return const [];
     }
     // The server may return only aliases of the current caption-heavy
@@ -1490,8 +1574,10 @@ final class PlaybackDiscoveryController {
     _activeLookupTokens.add(token);
     final stopped = Completer<List<PlaybackLine>>();
     token.register(() => stopped.complete(const []));
+    final compatible = _compatibleEdition(subject);
     bool suitable(PlaybackLine line) =>
         line.episodeId == episode.id &&
+        compatible(line) &&
         !line.isLive &&
         !playbackRepeatsMediaRequest(currentLine, line) &&
         _isVerifiedLookupLine(line, _now().add(const Duration(seconds: 15))) &&
@@ -1504,13 +1590,14 @@ final class PlaybackDiscoveryController {
         episode,
         currentLine,
         token,
+        compatible,
       ).onError((_, _) => const <PlaybackLine>[]);
       if (rules == null) return await server;
       final early = await server.timeout(
         const Duration(milliseconds: 900),
         onTimeout: () => const [],
       );
-      if (!_isCurrent(scope) || token.isCancelled) return const [];
+      if (!_scope.isCurrent(scope) || token.isCancelled) return const [];
       if (early.any(suitable)) return early;
       final alternate = rules;
       final local =
@@ -1531,7 +1618,7 @@ final class PlaybackDiscoveryController {
               )
               .onError((_, _) => const <PlaybackLine>[])
               .then((lines) {
-                return lines
+                return ReviewedRequests.view(lines, subject.identityKey)
                     .where(
                       (line) =>
                           line.providerId != currentLine.providerId &&
@@ -1556,7 +1643,7 @@ final class PlaybackDiscoveryController {
           (lines) => lines.isEmpty ? server : lines,
         ),
       ]);
-      return _isCurrent(scope) && !token.isCancelled ? result : const [];
+      return _scope.isCurrent(scope) && !token.isCancelled ? result : const [];
     } finally {
       unlink?.call();
       _activeLookupTokens.remove(token);
@@ -1570,11 +1657,14 @@ final class PlaybackDiscoveryController {
     AnimeEpisode episode,
     PlaybackLine currentLine,
     RulePlaybackCancellationToken token,
+    bool Function(PlaybackLine) compatible,
   ) async {
     final attempted = <Object>{};
     var checked = const <PlaybackLine>[];
-    bool active() => _isCurrent(scope) && !token.isCancelled;
+    bool active() => _scope.isCurrent(scope) && !token.isCancelled;
     bool isOther(PlaybackLine line) =>
+        line.episodeId == episode.id &&
+        compatible(line) &&
         !playbackRepeatsMediaRequest(currentLine, line);
     bool ready(PlaybackLine line) =>
         isOther(line) &&
@@ -1584,6 +1674,7 @@ final class PlaybackDiscoveryController {
     // The first partial response can still contain just the current route and
     // failed quick candidates. Collect at most one more snapshot, sharing the
     // same three sequential device checks rather than restarting the scan.
+    final progress = PlaybackScanProgress();
     for (
       var round = 0;
       round < 2 && round < _backendFullRefreshAttempts;
@@ -1596,6 +1687,8 @@ final class PlaybackDiscoveryController {
         subject,
         episode,
         expandAll: true,
+        progress: progress,
+        readCache: round == 0,
         cancellationToken: token,
       );
       if (!active()) return const [];
@@ -1609,14 +1702,15 @@ final class PlaybackDiscoveryController {
             isOther(line) &&
             (penalty == null || ranker.autoplayPenalty(line) < penalty) &&
             (line.requiresClientProbe || line.cacheState == 'stale') &&
-            !attempted.contains(_backendRouteRequestKey(line)),
+            !attempted.contains(_backendProbeRequestKey(line)),
       );
       final probed = await probeSinglePlaybackBackupSequentially(
         ranker.fallbacksLast(_prioritizeProbeHosts(candidates)),
         maxCandidates: 3 - attempted.length,
+        catalogKey: subject.identityKey,
         cancellationToken: token,
         verify: (candidate) {
-          attempted.add(_backendRouteRequestKey(candidate));
+          attempted.add(_backendProbeRequestKey(candidate));
           return _verifyWithinBudget(
             candidate,
             parent: token,
@@ -1629,6 +1723,7 @@ final class PlaybackDiscoveryController {
       for (final verified in probed) {
         checked = _replaceBackendRouteProbe(checked, verified);
       }
+      checked = ReviewedRequests.view(checked, subject.identityKey);
       if (checked.any(
             (line) => ready(line) && !ranker.avoidForAutoplay(line),
           ) ||
@@ -1644,15 +1739,18 @@ final class PlaybackDiscoveryController {
     AnimeEpisode episode, {
     RulePlaybackCancellationToken? cancellationToken,
   }) async* {
-    final scope = _scope();
+    final scope = _scope.capture();
     final token = cancellationToken ?? RulePlaybackCancellationToken();
-    if (!_isCurrent(scope) || token.isCancelled) return;
-    final previous = _emptyQuickAttempt[token];
-    _emptyQuickAttempt[token] = null;
-    final skipQuick =
+    if (!_scope.isCurrent(scope) || token.isCancelled) return;
+    final previous = _coldQuickAttempt[token];
+    _coldQuickAttempt[token] = null;
+    final coldStart =
         previous != null &&
         previous.episode == _episodePrefetchKey(scope, subject, episode) &&
         previous.until.isAfter(_now());
+    final skipQuick = coldStart && previous.skipQuick;
+    final waitingForAnime = coldStart && usesAnimationSources(subject);
+    var qualify = waitingForAnime && _createStartupProbeClient != null;
     // Never serialize a full scan, private media or local rules behind a
     // second network round trip. Each producer can publish independently.
     final backendToken = RulePlaybackCancellationToken();
@@ -1665,13 +1763,22 @@ final class PlaybackDiscoveryController {
       var scheduledWebViewResolves = 0;
       var completed = 0;
       var discoveryPending = false;
-      final inFlightProbes = <Future<void>>{};
+      final withdrawnProbes = <PlaybackLine>{};
+      final inFlightProbes =
+          <
+            PlaybackLine,
+            (RulePlaybackCancellationToken, Future<PlaybackLine>)
+          >{};
       Future<PlaybackLine> verify(PlaybackLine line) async {
         while (inFlightProbes.length >= _maxBackgroundProbeConcurrency) {
-          await Future.any(inFlightProbes);
-          if (token.isCancelled || !_isCurrent(scope)) return line;
+          await Future.any(inFlightProbes.values.map((entry) => entry.$2));
+          if (token.isCancelled || !_scope.isCurrent(scope)) return line;
         }
-        if (token.isCancelled || !_isCurrent(scope)) return line;
+        if (token.isCancelled ||
+            !_scope.isCurrent(scope) ||
+            withdrawnProbes.contains(line)) {
+          return line;
+        }
         if (line.clientResolver != null &&
             checked
                     .where(
@@ -1683,18 +1790,20 @@ final class PlaybackDiscoveryController {
                 _skipBackgroundWebViewPlayableThreshold) {
           return line;
         }
-        final done = Completer<void>();
-        inFlightProbes.add(done.future);
+        final owner = RulePlaybackCancellationToken();
+        final release = token.register(owner.cancel);
+        final work = _verifyWithinBudget(
+          line,
+          parent: owner,
+          budget: _backgroundProbeTimeout,
+          enrichMetadata: true,
+        );
+        inFlightProbes[line] = (owner, work);
         try {
-          return await _verifyWithinBudget(
-            line,
-            parent: token,
-            budget: _backgroundProbeTimeout,
-            enrichMetadata: true,
-          );
+          return await work;
         } finally {
-          inFlightProbes.remove(done.future);
-          done.complete();
+          release();
+          inFlightProbes.remove(line);
         }
       }
 
@@ -1705,7 +1814,7 @@ final class PlaybackDiscoveryController {
         final httpCandidates = <PlaybackLine>[];
         final webViewCandidates = <PlaybackLine>[];
         for (final line in rawCandidates) {
-          final key = _backendRouteRequestKey(line);
+          final key = _backendProbeRequestKey(line);
           if (scheduled.containsKey(key)) continue;
           if (line.clientResolver != null) {
             webViewCandidates.add(line);
@@ -1725,7 +1834,7 @@ final class PlaybackDiscoveryController {
         );
         for (final line in ordered) {
           if (scheduledHttpProbes >= _maxBackgroundHttpProbes) break;
-          final key = _backendRouteRequestKey(line);
+          final key = _backendProbeRequestKey(line);
           if (scheduled.containsKey(key)) continue;
           scheduled[key] = line;
           scheduledHttpProbes++;
@@ -1736,7 +1845,7 @@ final class PlaybackDiscoveryController {
             if (scheduledWebViewResolves >= _maxBackgroundWebViewResolves) {
               break;
             }
-            final key = _backendRouteRequestKey(line);
+            final key = _backendProbeRequestKey(line);
             if (scheduled.containsKey(key)) continue;
             scheduled[key] = line;
             scheduledWebViewResolves++;
@@ -1753,6 +1862,10 @@ final class PlaybackDiscoveryController {
         }
       }
 
+      final progress = waitingForAnime
+          ? PlaybackScanProgress.early()
+          : PlaybackScanProgress();
+      var provisional = const <Object>{};
       Stream<(List<PlaybackLine>?, PlaybackLine?)> expandedEvents() async* {
         // A bounded HTTP response may precede the shared server scan finishing.
         // Keep collecting its snapshots; partial data is never a complete list.
@@ -1761,22 +1874,30 @@ final class PlaybackDiscoveryController {
           attempt < _backendFullRefreshAttempts;
           attempt++
         ) {
-          if (!_isCurrent(scope) || token.isCancelled) return;
+          if (!_scope.isCurrent(scope) || token.isCancelled) return;
           final expanded = await _backendLinesForEpisode(
             scope,
             subject,
             episode,
             expandAll: true,
+            progress: progress,
+            // A different reader's cached list has no snapshot or withdrawal
+            // receipt. Only a real continuation can finish a pending scan.
+            readCache: attempt == 0,
             cancellationToken: token,
           );
-          if (!_isCurrent(scope) || token.isCancelled) return;
+          if (!_scope.isCurrent(scope) || token.isCancelled) return;
           // A transport timeout is also returned as an empty list. It cannot
           // certify completion of a previously pending server scan.
-          if (expanded.isNotEmpty) {
-            discoveryPending = expanded.any(
-              (line) => line.cacheState == 'partial',
-            );
-            yield (expanded, null);
+          if (expanded.isNotEmpty ||
+              progress.pending ||
+              progress.provisional != null) {
+            discoveryPending =
+                progress.pending ||
+                expanded.any((line) => line.cacheState == 'partial');
+            if (expanded.isNotEmpty || progress.provisional != null) {
+              yield (expanded, null);
+            }
           }
           if (!discoveryPending || attempt + 1 == _backendFullRefreshAttempts) {
             break;
@@ -1788,7 +1909,7 @@ final class PlaybackDiscoveryController {
       Stream<(List<PlaybackLine>?, PlaybackLine?)>
       privateLibraryEvents() async* {
         await for (final line in _mediaLibrary!.lookup(subject, episode)) {
-          if (!_isCurrent(scope) || token.isCancelled) return;
+          if (!_scope.isCurrent(scope) || token.isCancelled) return;
           yield ([line], null);
         }
       }
@@ -1801,7 +1922,7 @@ final class PlaybackDiscoveryController {
           episode,
           cancellationToken: token,
         );
-        if (!_isCurrent(scope) || token.isCancelled) return;
+        if (!_scope.isCurrent(scope) || token.isCancelled) return;
         yield (mergePlaybackLines(quick), null);
       }
 
@@ -1821,20 +1942,113 @@ final class PlaybackDiscoveryController {
         while (next.isNotEmpty) {
           final (index, hasNext) = await Future.any(next.values);
           next.remove(index);
-          if (!_isCurrent(scope) || token.isCancelled) return;
+          if (!_scope.isCurrent(scope) || token.isCancelled) return;
           if (!hasNext) continue;
           final (discovered, verified) = iterators[index].current;
+          var withdrawn = const <PlaybackLine>[];
           if (discovered != null) {
+            // The provisional set belongs to this expanded scan. A server
+            // timeout or a sibling quick result is not a revocation.
+            final early = progress.provisional;
+            if (index == expandedIndex &&
+                early != null &&
+                (early.isNotEmpty || provisional.isNotEmpty)) {
+              final next = early.map(_backendProbeRequestKey).toSet();
+              final retired = provisional.difference(next);
+              for (final line in discovered) {
+                if (!early.contains(line) &&
+                    (line.available || line.requiresClientProbe)) {
+                  final key = _backendProbeRequestKey(line);
+                  next.remove(key);
+                  retired.remove(key);
+                  // A final server confirmation may legitimately promote
+                  // this exact URL from the public-only provisional policy.
+                  if (line.available &&
+                      line.serverVerified &&
+                      !line.requiresClientProbe &&
+                      line.cacheState != 'stale' &&
+                      !line.publicHttpOnly) {
+                    retired.remove((_backendRouteRequestKey(line), true));
+                  }
+                }
+              }
+              if (retired.isNotEmpty || next.isNotEmpty) {
+                final keep = <PlaybackLine>[];
+                withdrawn = [];
+                for (final line in checked) {
+                  final key = _backendProbeRequestKey(line);
+                  if (retired.contains(key)) {
+                    withdrawnProbes.add(line);
+                    inFlightProbes[line]?.$1.cancel();
+                    withdrawn.add(line);
+                  } else {
+                    // A later snapshot cannot borrow an existing quick
+                    // route and then remove it as if it were temporary.
+                    if (!provisional.contains(key)) next.remove(key);
+                    keep.add(line);
+                  }
+                }
+                if (withdrawn.isNotEmpty) checked = keep;
+              }
+              provisional = next;
+            }
             // A late shortlist may add a route, but cannot resurrect a
             // rejected request or overwrite fresher full-scan metadata.
             Iterable<PlaybackLine> incoming = discovered;
             if (index == quickIndex && checked.isNotEmpty) {
-              final existing = checked.map(_backendRouteRequestKey).toSet();
+              final existing = checked.map(_backendProbeRequestKey).toSet();
               incoming = discovered.where(
-                (line) => !existing.contains(_backendRouteRequestKey(line)),
+                (line) => !existing.contains(_backendProbeRequestKey(line)),
               );
             }
+            // The same stale snapshot cannot restore a request which this
+            // player just checked. A failed transfer still gets its normal
+            // background retry. A genuinely fresh result takes precedence.
+            if (waitingForAnime && previous.failed.isNotEmpty) {
+              final confirmed = <Object, PlaybackLine>{};
+              for (final line in incoming) {
+                if (!line.available && !line.requiresClientProbe) continue;
+                final key = _backendProbeRequestKey(line);
+                final old = previous.failed[key];
+                if (old == null || _samePendingEvidence(line, old)) continue;
+                previous.failed.remove(key);
+                if (line.available && !_needsDeviceCheck(line)) {
+                  confirmed[key] = line;
+                }
+                if (checked.contains(old)) {
+                  checked = _replaceBackendRouteProbe(checked, line);
+                }
+              }
+              incoming = incoming.map((line) {
+                if ((!line.available && !line.requiresClientProbe) ||
+                    !_needsDeviceCheck(line)) {
+                  return line;
+                }
+                final key = _backendProbeRequestKey(line);
+                return confirmed[key] ?? previous.failed[key] ?? line;
+              });
+            }
             checked = _mergeBackendRouteUpdates(checked, incoming);
+            if (qualify &&
+                checked.any(
+                  (line) =>
+                      line.available &&
+                      !LocalRouteRanker.instance.manualOnly(line),
+                )) {
+              qualify = false;
+              if (checked.any(
+                (line) => line.animeMirror && line.serverVerified,
+              )) {
+                checked = await _rankInteractiveCandidates(
+                  scope,
+                  checked,
+                  null,
+                  token,
+                  domesticOnly: true,
+                );
+                if (!_scope.isCurrent(scope) || token.isCancelled) return;
+              }
+            }
             if (index == expandedIndex || index == quickIndex) {
               // A partial reply can contain the first working alternative. Probe
               // it alongside the next poll, using the same request keys, total
@@ -1848,13 +2062,13 @@ final class PlaybackDiscoveryController {
             }
           }
           if (verified != null) {
-            final key = _backendRouteRequestKey(verified);
+            final key = _backendProbeRequestKey(verified);
             // An authoritative full response may have upgraded this request
             // while the quick candidate was in flight. Ignore that old probe,
             // even on success: it cannot downgrade or replace the new version.
             if (checked.any(
               (line) =>
-                  _backendRouteRequestKey(line) == key &&
+                  _backendProbeRequestKey(line) == key &&
                   identical(line, scheduled[key]),
             )) {
               checked = _replaceBackendRouteProbe(checked, verified);
@@ -1863,6 +2077,7 @@ final class PlaybackDiscoveryController {
           }
           yield PlaybackLineLookupUpdate(
             lines: checked,
+            withdrawn: withdrawn,
             completedRules: completed,
             totalRules:
                 scheduled.length + (next.containsKey(expandedIndex) ? 1 : 0),
@@ -1878,7 +2093,7 @@ final class PlaybackDiscoveryController {
         if (next.isNotEmpty) token.cancel();
         await Future.wait(iterators.map((iterator) => iterator.cancel()));
       }
-      if (!_isCurrent(scope) || token.isCancelled) return;
+      if (!_scope.isCurrent(scope) || token.isCancelled) return;
       yield PlaybackLineLookupUpdate(
         lines: checked,
         completedRules: scheduled.isEmpty ? 1 : scheduled.length,
@@ -1902,10 +2117,20 @@ final class PlaybackDiscoveryController {
     final backendIterator = StreamIterator<PlaybackLineLookupUpdate>(
       backendUpdates(backendToken),
     );
+    final repository = _ruleRepository(ruleState);
     final ruleIterator = StreamIterator<PlaybackLineLookupUpdate>(
-      _ruleRepository(
-        ruleState,
-      ).lineUpdatesForEpisode(subject, episode, cancellationToken: token),
+      skipQuick && repository is RulePlaybackSourceRepository
+          ? repository.lineUpdatesForEpisode(
+              subject,
+              episode,
+              cancellationToken: token,
+              startup: previous.rules,
+            )
+          : repository.lineUpdatesForEpisode(
+              subject,
+              episode,
+              cancellationToken: token,
+            ),
     );
     Future<bool>? backendNext = backendIterator.moveNext();
     Future<bool>? ruleNext = ruleIterator.moveNext();
@@ -1937,6 +2162,7 @@ final class PlaybackDiscoveryController {
           timedOut:
               (latestBackendUpdate?.timedOut ?? false) ||
               (latestRuleUpdate?.timedOut ?? false),
+          withdrawn: latestBackendUpdate?.withdrawn ?? const [],
           resolvedProviderId: latestRuleUpdate?.resolvedProviderId,
         );
 
@@ -1950,7 +2176,7 @@ final class PlaybackDiscoveryController {
           if (!ruleDone)
             ruleNext!.then((hasValue) => (kind: 'rules', hasValue: hasValue)),
         ]);
-        if (!_isCurrent(scope) || token.isCancelled) return;
+        if (!_scope.isCurrent(scope) || token.isCancelled) return;
         var changed = false;
         if (event.kind == 'backend') {
           if (!event.hasValue) {
@@ -1977,7 +2203,7 @@ final class PlaybackDiscoveryController {
       await backendIterator.cancel();
       await ruleIterator.cancel();
     }
-    if (!_isCurrent(scope) || token.isCancelled) return;
+    if (!_scope.isCurrent(scope) || token.isCancelled) return;
     yield combined(complete: true);
   }
 
@@ -2001,18 +2227,13 @@ final class PlaybackDiscoveryController {
   }
 
   void prefetchPlayback(AnimeSubject subject, List<AnimeEpisode> episodes) {
-    final scope = _scope();
+    final scope = _scope.capture();
     if (episodes.isEmpty || !_usesBackendPlayback(subject)) return;
-    final historyEpisode = _history
+    final history = _history
         .where((item) => sameSubjectIdentity(item.subject, subject))
-        .map((item) => item.episode)
-        .whereType<AnimeEpisode>()
         .firstOrNull;
-    final episode =
-        historyEpisode != null &&
-            episodes.any((item) => item.id == historyEpisode.id)
-        ? historyEpisode
-        : episodes.first;
+    final episode = episodeToStart(episodes, history);
+    if (episode == null) return;
     _startPrefetch(
       scope,
       subject,
@@ -2030,17 +2251,19 @@ final class PlaybackDiscoveryController {
     bool forceRefresh = false,
     RulePlaybackCancellationToken? cancellationToken,
   }) async {
-    final scope = _scope();
+    final scope = _scope.capture();
     if (cancellationToken?.isCancelled == true ||
         !_isPrefetchableSubject(subject)) {
       return;
     }
     final key = _prefetchJobKey(scope, subject, episode, episodeCache: true);
     if (forceRefresh) {
-      _prefetchTokens[key]?.cancel();
       _prefetches.remove(key);
-      _prefetchTokens.remove(key);
       _episodeWarmupCache.remove(_episodePrefetchKey(scope, subject, episode));
+      _prefetchTokens.remove(key)?.cancel();
+      if (!_scope.isCurrent(scope) || cancellationToken?.isCancelled == true) {
+        return;
+      }
     }
     final existing = _prefetches[key];
     if (existing != null) {
@@ -2105,13 +2328,12 @@ final class PlaybackDiscoveryController {
     _prefetchTokens[key] = token;
   }
 
-  void clearCaches() => _invalidateAsyncWork();
+  void clearCaches() => _invalidateAsyncWork(retireInventory: false);
 
   void dispose() {
-    if (_disposed) return;
-    _disposed = true;
-    _loaded = false;
-    _invalidateScope();
+    if (_scope.disposed) return;
+    _scope.dispose();
+    _retireAccount();
   }
 
   Future<void> _prefetchAndRankPlayback(
@@ -2128,9 +2350,9 @@ final class PlaybackDiscoveryController {
     );
     // Publish a verified primary as soon as it is ready. The bounded backup
     // lookup may continue, but must never hide a route at an early transition.
-    void publishReady(Iterable<PlaybackLine> lines) {
+    void publishReady(List<PlaybackLine> lines) {
       if (!cacheEpisode ||
-          !_isCurrent(scope) ||
+          !_scope.isCurrent(scope) ||
           cancellationToken.isCancelled) {
         return;
       }
@@ -2138,21 +2360,26 @@ final class PlaybackDiscoveryController {
         scope,
         subject,
         episode,
-        lines.where((line) => line.clientVerified),
+        ReviewedRequests.view(
+          lines,
+          subject.identityKey,
+        ).where((line) => line.clientVerified),
         preferredProviderId: preferred,
       );
     }
 
     final lines = cacheEpisode
-        ? await _linesForEpisodeWithPreference(
-            scope,
-            subject,
-            episode,
-            expandAll: false,
-            forceRefresh: forceRefresh,
-            preferredProviderId: preferred,
-            lookupIntent: PlaybackLookupIntent.warmup,
-            cancellationToken: cancellationToken,
+        ? await _verifiedShortlist(
+            _LookupRace(
+              this,
+              scope,
+              subject,
+              episode,
+              forceRefresh: forceRefresh,
+              caller: cancellationToken,
+            ),
+            preferred,
+            PlaybackLookupIntent.warmup,
             onVerifiedLines: publishReady,
           )
         : await linesForEpisode(
@@ -2162,10 +2389,11 @@ final class PlaybackDiscoveryController {
             preferredProviderId: preferred,
             cancellationToken: cancellationToken,
           );
-    if (!_isCurrent(scope) || cancellationToken.isCancelled) return;
+    if (!_scope.isCurrent(scope) || cancellationToken.isCancelled) return;
     var candidates = cacheEpisode
         ? lines.toList(growable: true)
         : lines
+              .where(_compatibleEdition(subject))
               .where(
                 (line) =>
                     line.providerId.startsWith('zeluna:') ||
@@ -2221,18 +2449,18 @@ final class PlaybackDiscoveryController {
         cancellationToken: cancellationToken,
       ),
     )) {
-      if (!_isCurrent(scope) || cancellationToken.isCancelled) return;
+      if (!_scope.isCurrent(scope) || cancellationToken.isCancelled) return;
       candidates = _replaceBackendRouteProbe(candidates, verified);
       publishReady(candidates);
     }
-    if (!_isCurrent(scope) || cancellationToken.isCancelled) return;
+    if (!_scope.isCurrent(scope) || cancellationToken.isCancelled) return;
     final ranked = rankPlaybackLinesForStartup(candidates);
     if (cacheEpisode) {
       _cacheEpisodeWarmup(
         scope,
         subject,
         episode,
-        ranked,
+        ReviewedRequests.view(ranked, subject.identityKey),
         preferredProviderId: preferred,
       );
     } else {
@@ -2248,8 +2476,16 @@ final class PlaybackDiscoveryController {
     required String? preferredProviderId,
   }) {
     final minExpiry = _now().add(const Duration(seconds: 15));
+    final vetoes = _cachedVetoes(scope, subject, episode);
     final ordered = _warmupShortlist(
-      lines.where((line) => _isVerifiedLookupLine(line, minExpiry)),
+      lines
+          .where(_compatibleEdition(subject))
+          .where(
+            (line) =>
+                line.episodeId == episode.id &&
+                vetoes?.contains(line) != true &&
+                _isVerifiedLookupLine(line, minExpiry),
+          ),
       preferredProviderId,
     );
     if (ordered.isEmpty) return;
@@ -2268,9 +2504,11 @@ final class PlaybackDiscoveryController {
     AnimeEpisode episode, {
     bool expandAll = false,
     bool forceRefresh = false,
+    PlaybackScanProgress? progress,
+    bool readCache = true,
     RulePlaybackCancellationToken? cancellationToken,
   }) {
-    if (!_isCurrent(scope) || cancellationToken?.isCancelled == true) {
+    if (!_scope.isCurrent(scope) || cancellationToken?.isCancelled == true) {
       return Future.value(const <PlaybackLine>[]);
     }
     final services = _services;
@@ -2282,24 +2520,52 @@ final class PlaybackDiscoveryController {
       expandAll: expandAll,
     );
     if (lookupKey == null) return Future.value(const <PlaybackLine>[]);
+    progress?.provisional = null;
+    // A long poll waiting for a later revision must never delay a newcomer.
+    final operationKey = progress == null
+        ? lookupKey
+        : '$lookupKey#${progress.revision}:${progress.earlyProbe}';
     if (forceRefresh) {
-      _backendLookups.remove(lookupKey)?.cancel();
+      _backendLookups.removeWhere((key, operation) {
+        if (key != lookupKey && !key.startsWith('$lookupKey#')) return false;
+        operation.cancel();
+        return true;
+      });
       _backendCache.remove(lookupKey);
     }
 
-    var operation = _backendLookups[lookupKey];
-    if (operation == null && !forceRefresh) {
+    var operation = _backendLookups[operationKey];
+    if (operation == null && readCache && !forceRefresh) {
       final cached = _backendCache.read(lookupKey);
-      if (cached != null) return Future.value(cached);
+      if (cached != null) {
+        return Future.value(
+          _cachedVetoes(scope, subject, episode)?.project(cached) ?? cached,
+        );
+      }
     }
     if (operation == null) {
       operation = _PlaybackLookupOperation();
-      _backendLookups[lookupKey] = operation;
+      _backendLookups[operationKey] = operation;
       final ownedOperation = operation;
+      if (progress != null) {
+        ownedOperation.scan = progress.earlyProbe
+            ? PlaybackScanProgress.early(progress.revision)
+            : PlaybackScanProgress(progress.revision);
+      }
       ownedOperation.future =
           Future<List<PlaybackLine>>.sync(() {
                 final repository = _backendRepository(services);
                 if (repository == null) return const <PlaybackLine>[];
+                if (repository is ZelunaBackendPlaybackRepository &&
+                    progress != null) {
+                  return repository.linesForEpisodeMode(
+                    subject,
+                    episode,
+                    expandAll: true,
+                    progress: ownedOperation.scan,
+                    cancellationToken: ownedOperation.token,
+                  );
+                }
                 return repository.linesForEpisodeMode(
                   subject,
                   episode,
@@ -2317,24 +2583,45 @@ final class PlaybackDiscoveryController {
               .onError((_, _) => const <PlaybackLine>[])
               .then((lines) {
                 ownedOperation.settled = true;
-                if (identical(_backendLookups[lookupKey], ownedOperation)) {
-                  _backendLookups.remove(lookupKey);
-                  if (_isCurrent(scope) && !ownedOperation.token.isCancelled) {
-                    if (!lines.any((line) => line.cacheState == 'partial')) {
-                      _backendCache.write(lookupKey, lines);
-                    }
+                if (identical(_backendLookups[operationKey], ownedOperation)) {
+                  _backendLookups.remove(operationKey);
+                  if (_scope.isCurrent(scope) &&
+                      !ownedOperation.token.isCancelled) {
+                    _cacheBackendPlaybackLines(
+                      scope,
+                      subject,
+                      episode,
+                      lines,
+                      expandAll: expandAll,
+                      lookupKey: lookupKey,
+                    );
+                    lines =
+                        _cachedVetoes(
+                          scope,
+                          subject,
+                          episode,
+                        )?.project(lines) ??
+                        lines;
                   }
                 }
                 return List<PlaybackLine>.unmodifiable(lines);
               });
     }
 
-    return _subscribeToLookup(
-      lookupKey,
+    final result = _subscribeToLookup(
+      operationKey,
       operation,
       lookups: _backendLookups,
       cancellationToken: cancellationToken,
     );
+    final scan = operation.scan;
+    if (progress == null || scan == null) return result;
+    return result.then((lines) {
+      progress.revision = scan.revision;
+      progress.pending = scan.pending;
+      progress.provisional = scan.provisional;
+      return lines;
+    });
   }
 
   Future<List<PlaybackLine>> _subscribeToLookup(
@@ -2381,42 +2668,61 @@ final class PlaybackDiscoveryController {
     _PlaybackDiscoveryScope scope,
     AnimeSubject subject,
     AnimeEpisode episode, {
-    bool expandAll = false,
-    String? preferredProviderId,
-    RulePlaybackCancellationToken? cancellationToken,
+    required bool expandAll,
+    required bool forceRefresh,
+    RuleStartupProgress? startup,
+    required RulePlaybackCancellationToken cancellationToken,
   }) async {
-    if (!_isCurrent(scope) || !_mayHaveRuleProviders(_ruleState)) {
+    if (!_scope.isCurrent(scope) || !_mayHaveRuleProviders(_ruleState)) {
       return const [];
     }
     final repository = _ruleRepository(_ruleState);
-    final preferred = preferredProviderId?.trim();
-    final preferredRepository = repository is PreferredPlaybackSourceRepository
-        ? repository as PreferredPlaybackSourceRepository
-        : null;
-    final lookup =
-        preferred == null || preferred.isEmpty || preferredRepository == null
-        ? repository.linesForEpisodeMode(
-            subject,
-            episode,
-            expandAll: expandAll,
-            cancellationToken: cancellationToken,
-          )
-        : preferredRepository.linesForEpisodeWithPreferredProvider(
-            subject,
-            episode,
-            preferredProviderId: preferred,
-            expandAll: expandAll,
-            cancellationToken: cancellationToken,
-          );
-    final lines = await lookup
-        .timeout(
-          const Duration(seconds: 12),
-          onTimeout: () => const <PlaybackLine>[],
-        )
-        .onError((_, _) => const <PlaybackLine>[]);
-    return _isCurrent(scope) && cancellationToken?.isCancelled != true
+    final lines = await _guardRuleLookup(
+      repository,
+      cancellationToken,
+      (token) => repository is RulePlaybackSourceRepository
+          ? repository.linesForEpisodeMode(
+              subject,
+              episode,
+              startup: startup,
+              expandAll: expandAll,
+              forceRefresh: forceRefresh,
+              cancellationToken: token,
+            )
+          : repository.linesForEpisodeMode(
+              subject,
+              episode,
+              expandAll: expandAll,
+              cancellationToken: token,
+            ),
+      expandAll: expandAll,
+    );
+    return _scope.isCurrent(scope) && !cancellationToken.isCancelled
         ? lines
-        : const <PlaybackLine>[];
+        : const [];
+  }
+
+  // The built-in scheduler owns the deadline and can return partially
+  // verified results. Only adapters without that scheduler need a watchdog.
+  static Future<List<PlaybackLine>> _guardRuleLookup(
+    PlaybackSourceRepository repository,
+    RulePlaybackCancellationToken parent,
+    Future<List<PlaybackLine>> Function(RulePlaybackCancellationToken) start, {
+    bool expandAll = false,
+  }) async {
+    if (parent.isCancelled) return const [];
+    if (repository is RulePlaybackSourceRepository) return start(parent);
+    final token = RulePlaybackCancellationToken();
+    final unlink = parent.register(token.cancel);
+    try {
+      final budget = expandAll
+          ? RulePlaybackSourceRepository.expandedLookupBudget
+          : const Duration(seconds: 12);
+      return await token.waitFor(start(token), budget) ?? const [];
+    } finally {
+      unlink();
+      token.cancel();
+    }
   }
 
   static bool _mayHaveRuleProviders(RulePluginState state) =>
@@ -2432,9 +2738,7 @@ final class PlaybackDiscoveryController {
   }) async {
     if (parent.isCancelled) return line;
     final child = RulePlaybackCancellationToken();
-    final cancelled = Completer<PlaybackLine>();
     final unlink = parent.register(child.cancel);
-    final unlinkChild = child.register(() => cancelled.complete(line));
     _activeLookupTokens.add(child);
     try {
       final work = verifyPlaybackLine(
@@ -2442,40 +2746,75 @@ final class PlaybackDiscoveryController {
         enrichMetadata: enrichMetadata,
         cancellationToken: child,
       );
-      return await Future.any([work, cancelled.future]).timeout(budget);
+      return await child.waitFor(work, budget) ?? line;
     } catch (error) {
       return _failedPlaybackProbe(line, timedOut: error is TimeoutException);
     } finally {
       unlink();
-      unlinkChild();
       child.cancel();
       _activeLookupTokens.remove(child);
     }
   }
 
+  static bool _preferredMirror(PlaybackLine line) =>
+      LocalRouteRanker.instance.isAnimationPrimary(line);
+
   Future<List<PlaybackLine>> _probeBackendClientCandidates(
     _PlaybackDiscoveryScope scope,
     List<PlaybackLine> lines, {
+    required bool anime,
+    required String catalogKey,
+    String? preferredProviderId,
     required RulePlaybackCancellationToken cancellationToken,
   }) async {
     final threshold = _now().add(const Duration(seconds: 15));
-    final eligible = lines.where((line) => _canProbeAtStartup(line, threshold));
+    final eligible = ReviewedRequests.view(
+      lines,
+      catalogKey,
+    ).where((line) => _canProbeAtStartup(line, threshold));
     final ranker = LocalRouteRanker.instance;
-    final candidates = ranker
-        .fallbacksLast(_prioritizeProbeHosts(eligible))
-        .take(_maxBackendClientProbeCandidates)
-        .toList(growable: false);
+    final ordered = ranker.fallbacksLast(_prioritizeProbeHosts(eligible));
+    final domestic = anime && ordered.any(_preferredMirror);
+    final remembered =
+        !domestic &&
+        preferredProviderId != null &&
+        ordered.any(
+          (line) =>
+              line.providerId == preferredProviderId &&
+              !ranker.avoidForAutoplay(line),
+        );
+    bool preferred(PlaybackLine line) => remembered
+        ? line.providerId == preferredProviderId &&
+              !ranker.avoidForAutoplay(line)
+        : anime && _preferredMirror(line);
+
+    // The first batch should still have a way out if every mirror is
+    // unreachable from this device. Keep exact requests and their headers.
+    const slots = 4;
+    final primary = ordered.where(preferred).take(slots - 1).toList();
+    final spare = primary.isEmpty
+        ? null
+        : ordered
+              .where((l) => !preferred(l) && !ranker.avoidForAutoplay(l))
+              .firstOrNull;
+    final candidates = [
+      ...primary,
+      ?spare,
+      ...ordered.where((l) => !primary.contains(l) && !identical(l, spare)),
+    ].take(_maxBackendClientProbeCandidates).toList(growable: false);
     if (candidates.isEmpty || cancellationToken.isCancelled) return const [];
     // A stuck first wave must leave time to try later hosts. Preserve the
     // whole startup allowance when the shortlist fits in a single wave.
-    const slots = 4;
     final waves = (candidates.length + slots - 1) ~/ slots;
     final perProbe = _interactiveProbeBudget ~/ waves;
     final checked = <PlaybackLine>[];
     final group = RulePlaybackCancellationToken();
     final unlink = cancellationToken.register(group.cancel);
     Timer? backupDeadline;
+    Timer? preferenceDeadline;
     PlaybackLine? backup;
+    PlaybackLine? ordinary;
+    ReviewedRequests? conflicts;
     try {
       await for (final line in probePlaybackLinesProgressively(
         candidates,
@@ -2488,13 +2827,36 @@ final class PlaybackDiscoveryController {
           enrichMetadata: false,
         ),
       )) {
-        if (!_isCurrent(scope) || cancellationToken.isCancelled) {
+        if (!_scope.isCurrent(scope) || cancellationToken.isCancelled) {
           return const [];
         }
         if (group.isCancelled) break;
         checked.add(line);
         if (line.available) {
-          if (!ranker.avoidForAutoplay(line)) return <PlaybackLine>[line];
+          // A confirmed but misfiled stream is still a manual choice. Do
+          // not let it cancel a real alternative already being checked.
+          if (line.reviewedHls?.conflictsWith(catalogKey) == true ||
+              conflicts?.contains(line) == true) {
+            conflicts = ReviewedRequests.collect(conflicts, line);
+            backupDeadline ??= Timer(
+              LocalRouteRanker.alternativeWait,
+              group.cancel,
+            );
+            continue;
+          }
+          if (!ranker.avoidForAutoplay(line)) {
+            if (primary.isEmpty || preferred(line)) {
+              return conflicts == null ? [line, ?ordinary] : checked;
+            }
+            ordinary ??= line;
+            // A verified alternate should not wait through a full timeout.
+            // Start only once. A second ordinary result cannot extend it.
+            preferenceDeadline ??= Timer(
+              domestic ? _mirrorSettleWindow : _rememberedSettleWindow,
+              group.cancel,
+            );
+            continue;
+          }
           backup = backup == null
               ? line
               : ranker.fallbacksLast([backup, line]).first;
@@ -2505,9 +2867,18 @@ final class PlaybackDiscoveryController {
           );
         }
       }
-      if (!_isCurrent(scope) || cancellationToken.isCancelled) return const [];
-      return backup == null ? checked : [backup];
+      if (!_scope.isCurrent(scope) || cancellationToken.isCancelled) {
+        return const [];
+      }
+      if (conflicts != null) return checked;
+      if (ordinary != null) return [ordinary];
+      // Keep completed failures alongside the chosen fallback. Otherwise
+      // the unverified server row reappears as playable before the next scan.
+      return backup == null
+          ? checked
+          : [backup, if (anime) ...checked.where((line) => !line.available)];
     } finally {
+      preferenceDeadline?.cancel();
       backupDeadline?.cancel();
       unlink();
       group.cancel();
@@ -2532,19 +2903,13 @@ final class PlaybackDiscoveryController {
         endpoint == null) {
       return null;
     }
-    return <Object?>[
-      scope.accountId,
-      scope.contextVersion,
-      scope.epoch,
-      endpoint,
+    return jsonEncode([
+      _episodePrefetchKey(scope, subject, episode),
+      endpoint.toString(),
       service.name,
       services.allowInsecurePlaybackBackend,
-      subject.source,
-      subject.id,
-      episode.id,
-      episode.number,
       expandAll,
-    ].join('|');
+    ]);
   }
 
   void _cacheBackendPlaybackLines(
@@ -2553,14 +2918,50 @@ final class PlaybackDiscoveryController {
     AnimeEpisode episode,
     Iterable<PlaybackLine> lines, {
     bool expandAll = false,
+    String? lookupKey,
   }) {
     // A verified playable route is not proof that every source was scanned.
     // Keep this guard at both raw and verified-result cache write boundaries.
-    if (!_isCurrent(scope) ||
-        lines.any((line) => line.cacheState == 'partial')) {
-      return;
+    if (!_scope.isCurrent(scope)) return;
+    var partial = false;
+    var changed = false;
+    ReviewedRequests? vetoes;
+    late final key = subject.identityKey;
+    for (final row in lines) {
+      partial |= row.cacheState == 'partial';
+      if (row.reviewedHls?.conflictsWith(key) == true) {
+        vetoes = ReviewedRequests.collect(vetoes, row, now: _now());
+      } else if (row.reviewedHls == ReviewedHls.other &&
+          ReviewedHls.hasConflictFor(key)) {
+        changed = true;
+      }
     }
-    final lookupKey = _backendPlaybackLookupKey(
+    if (vetoes != null) {
+      // Warmups can outlive both snapshots. Retire only affected slots.
+      _episodeWarmupCache.removeWhere(
+        _episodePrefetchKey(scope, subject, episode),
+        vetoes.contains,
+      );
+    }
+    if (partial) return;
+    if (changed) {
+      final other = _backendPlaybackLookupKey(
+        scope,
+        _services,
+        subject,
+        episode,
+        expandAll: !expandAll,
+      );
+      final corrections = ReviewedRequests.corrections(lines);
+      if (other != null && corrections != null) {
+        _backendCache.removeWhere(
+          other,
+          (line) =>
+              ReviewedRequests.flagged(line) && corrections.contains(line),
+        );
+      }
+    }
+    lookupKey ??= _backendPlaybackLookupKey(
       scope,
       _services,
       subject,
@@ -2575,27 +2976,20 @@ final class PlaybackDiscoveryController {
     AnimeSubject subject,
     AnimeEpisode episode, {
     bool episodeCache = false,
-  }) => <Object?>[
-    episodeCache ? 'next-prefetch' : 'detail-prefetch',
-    scope.accountId,
-    scope.contextVersion,
-    scope.epoch,
-    subject.identityKey,
-    episode.identityKey(subjectKey: subject.identityKey),
-  ].join('|');
+  }) =>
+      '${episodeCache ? 'next' : 'detail'}:${_episodePrefetchKey(scope, subject, episode)}';
 
   String _episodePrefetchKey(
     _PlaybackDiscoveryScope scope,
     AnimeSubject subject,
     AnimeEpisode episode,
-  ) => <Object?>[
-    'next-episode',
+  ) => jsonEncode([
     scope.accountId,
     scope.contextVersion,
     scope.epoch,
-    subject.identityKey,
-    episode.identityKey(subjectKey: subject.identityKey),
-  ].join('|');
+    subject.title,
+    ...playbackLookupContext(subject, episode),
+  ]);
 
   static bool _isPrefetchableSubject(AnimeSubject subject) {
     final source = subject.source.trim().toLowerCase();
@@ -2606,13 +3000,15 @@ final class PlaybackDiscoveryController {
   // timings. Give independent hosts a turn before checking more mirrors on a
   // single host. This only orders probes; request identities stay distinct.
   static Iterable<PlaybackLine> _prioritizeProbeHosts(
-    Iterable<PlaybackLine> candidates,
-  ) sync* {
+    Iterable<PlaybackLine> candidates, {
+    bool prioritizeAll = false,
+  }) sync* {
     final hosts = <String>{};
     final mirrors = <PlaybackLine>[];
     final timingOnly = <PlaybackLine>[];
     for (final line in candidates) {
-      if (line.available &&
+      if (!prioritizeAll &&
+          line.available &&
           !line.requiresClientProbe &&
           line.cacheState != 'stale') {
         timingOnly.add(line);
@@ -2654,8 +3050,7 @@ final class PlaybackDiscoveryController {
         .toList(growable: false);
   }
 
-  void _invalidateScope() {
-    _scopeEpoch++;
+  void _retireAccount() {
     _invalidateAsyncWork(incrementEpoch: false);
     _retireRuleRuntimeScope();
   }
@@ -2667,49 +3062,29 @@ final class PlaybackDiscoveryController {
     _clearRuleRuntimeCaches();
   }
 
-  void _invalidateAsyncWork({bool incrementEpoch = true}) {
-    if (incrementEpoch) _scopeEpoch++;
-    for (final token in _prefetchTokens.values) {
-      token.cancel();
-    }
+  void _invalidateAsyncWork({
+    bool incrementEpoch = true,
+    bool retireInventory = true,
+  }) {
+    if (retireInventory) _inventoryScope = Object();
+    if (incrementEpoch) _scope.invalidate();
+    // Detach the entire old generation before notifying anyone. A synchronous
+    // cancellation callback can start new work in the freshly cleared caches.
+    final tokens = [..._prefetchTokens.values, ..._activeLookupTokens];
+    final operations = [..._quickLookups.values, ..._backendLookups.values];
     _prefetchTokens.clear();
     _prefetches.clear();
-    for (final operation in _quickLookups.values.toList(growable: false)) {
-      operation.cancel();
-    }
     _quickLookups.clear();
-    for (final token in _activeLookupTokens.toList(growable: false)) {
-      token.cancel();
-    }
     _activeLookupTokens.clear();
-    for (final operation in _backendLookups.values.toList(growable: false)) {
-      operation.cancel();
-    }
     _backendLookups.clear();
     _backendCache.clear();
     _episodeWarmupCache.clear();
-  }
-
-  _PlaybackDiscoveryScope _scope() {
-    _ensureNotDisposed();
-    if (!_loaded) throw StateError('Playback discovery is not configured.');
-    return _PlaybackDiscoveryScope(
-      accountId: _accountId,
-      contextVersion: _contextVersion,
-      epoch: _scopeEpoch,
-    );
-  }
-
-  bool _isCurrent(_PlaybackDiscoveryScope scope) =>
-      !_disposed &&
-      _loaded &&
-      scope.accountId == _accountId &&
-      scope.contextVersion == _contextVersion &&
-      scope.epoch == _scopeEpoch &&
-      _isContextCurrent(scope.contextVersion);
-
-  void _ensureNotDisposed() {
-    if (_disposed) throw StateError('Playback discovery is disposed.');
+    for (final token in tokens) {
+      token.cancel();
+    }
+    for (final operation in operations) {
+      operation.cancel();
+    }
   }
 
   static bool _usesBackendPlayback(AnimeSubject subject) {
@@ -2726,104 +3101,116 @@ final class PlaybackDiscoveryController {
       ].join('|');
 }
 
-final _rejectedRequestDigests = Expando<String>();
+final _submittedProbeKeys = Expando<Object>();
 
 // Verification flags describe a version of one backend route, but are still
 // security distinctions between independent routes in mergePlaybackLines.
 Object _backendRouteRequestKey(PlaybackLine line) =>
-    line.clientResolver != null || line.id.startsWith('client-resolver:')
-    ? (line.providerId, line.episodeId, line.id)
-    : (
-        line.providerId,
-        line.episodeId,
-        line.id,
-        _rejectedRequestDigests[line] ?? stableDigest(line.url ?? ''),
-        stableHeaderFingerprint(line.headers),
-      );
+    _submittedProbeKeys[line] ?? playbackProbeKey(line);
+
+// Probe results, including failures, belong to the submitted access policy.
+Object _backendProbeRequestKey(PlaybackLine line) =>
+    (_backendRouteRequestKey(line), line.publicHttpOnly);
 
 List<PlaybackLine> _mergeBackendRouteUpdates(
   Iterable<PlaybackLine> previous,
   Iterable<PlaybackLine> updates,
 ) {
-  final versions = <PlaybackLine>[];
-  final indexes = <Object, int>{};
-  for (final line in [...previous, ...updates]) {
+  // Only a single previous policy can be upgraded by a later snapshot. If
+  // both were offered together, a faster device check must not hide its peer.
+  final prior = <Object, PlaybackLine?>{};
+  var reviewed = false;
+  for (final line in previous) {
     final key = _backendRouteRequestKey(line);
-    final index = indexes[key];
-    if (index == null) {
-      indexes[key] = versions.length;
-      versions.add(line);
-    } else if (!versions[index].available && line.available) {
-      // Upgrade in place; a later candidate must not downgrade a usable route.
-      versions[index] = line;
+    prior[key] = prior.containsKey(key) ? null : line;
+    reviewed |= ReviewedRequests.flagged(line);
+  }
+  if (reviewed) {
+    if (updates is! List<PlaybackLine>) updates = updates.toList();
+    final corrections = ReviewedRequests.corrections(updates);
+    if (corrections != null) {
+      previous = previous.map(
+        (row) => ReviewedRequests.flagged(row) ? corrections.apply(row) : row,
+      );
     }
   }
-  return mergePlaybackLines(versions);
+  bool confirmed(PlaybackLine line) =>
+      line.available &&
+      (line.clientVerified ||
+          line.serverVerified &&
+              !line.requiresClientProbe &&
+              line.cacheState != 'stale');
+  return mergePlaybackLines(
+    _usableVersions(previous.followedBy(updates), (line) {
+      final key = _backendRouteRequestKey(line);
+      final old = prior[key];
+      if (old != null &&
+          old.publicHttpOnly != line.publicHttpOnly &&
+          rejectedPlaybackProbeKey(old) == null &&
+          rejectedPlaybackProbeKey(line) == null &&
+          (confirmed(old) || confirmed(line))) {
+        // Keep the winning row intact. Never transfer its access policy.
+        return (key, old.publicHttpOnly);
+      }
+      return (key, line.publicHttpOnly);
+    }),
+  );
 }
 
 List<PlaybackLine> _replaceBackendRouteProbe(
   Iterable<PlaybackLine> lines,
   PlaybackLine probe,
 ) {
-  final key = _backendRouteRequestKey(probe);
+  final key = _backendProbeRequestKey(probe);
   return List<PlaybackLine>.unmodifiable([
     for (final line in lines)
-      _backendRouteRequestKey(line) == key ? probe : line,
+      line.id == probe.id && _backendProbeRequestKey(line) == key
+          ? probe
+          : line,
   ]);
 }
 
-List<PlaybackLine> mergePlaybackLines(Iterable<PlaybackLine> lines) {
-  final merged = <PlaybackLine>[];
-  final indexes = <Object, int>{};
+List<PlaybackLine> mergePlaybackLines(Iterable<PlaybackLine> lines) =>
+    List<PlaybackLine>.unmodifiable(
+      _usableVersions(lines, playbackInventoryKey),
+    );
+
+// Both inventories and probe results upgrade an unavailable row in place.
+// Only the caller knows which request and trust distinctions apply.
+Iterable<PlaybackLine> _usableVersions(
+  Iterable<PlaybackLine> lines,
+  Object Function(PlaybackLine) keyOf,
+) {
+  final merged = <Object, PlaybackLine>{};
+  ReviewedRequests? reviews;
   for (final line in lines) {
-    final url = line.url ?? '';
-    // A URL is playable only in its request and verification context. This
-    // ephemeral key must not normalize signed URLs or replace persistent IDs.
-    final Object key = line is MediaLibraryPlaybackLine
-        ? (MediaLibraryPlaybackLine, line.id)
-        : url.isNotEmpty
-        ? (
-            line.sourceInventoryId.isEmpty
-                ? ''
-                : (line.sourceInventoryId, line.id, line.queryLocation),
-            url,
-            stableHeaderFingerprint(line.headers),
-            line.publicHttpOnly,
-            line.serverVerified,
-            line.clientVerified,
-            line.requiresClientProbe,
-          )
-        : (line.providerId, line.id);
-    final previousIndex = indexes[key];
-    if (previousIndex == null) {
-      indexes[key] = merged.length;
-      merged.add(line);
-    } else if (!merged[previousIndex].available && line.available) {
-      merged[previousIndex] = line;
+    reviews = ReviewedRequests.collect(reviews, line);
+    final key = keyOf(line);
+    final previous = merged[key];
+    if (previous != null) {
+      if (previous.available || !line.available) continue;
+      // A repeated server snapshot cannot undo a terminal device rejection.
+      // A changed request has a distinct key. A new device check may win.
+      if (!line.clientVerified &&
+          previous.publicHttpOnly == line.publicHttpOnly &&
+          rejectedPlaybackProbeKey(previous) != null) {
+        continue;
+      }
     }
+    merged[key] = line;
   }
-  return List<PlaybackLine>.unmodifiable(merged);
+  return reviews == null ? merged.values : merged.values.map(reviews.apply);
 }
 
 List<PlaybackLine> replacePlaybackLine(
   Iterable<PlaybackLine> lines,
   PlaybackLine replacement,
-) {
-  var replaced = false;
-  final result = <PlaybackLine>[];
-  for (final line in lines) {
-    if (line.id == replacement.id) {
-      if (!replaced) result.add(replacement);
-      replaced = true;
-    } else {
-      result.add(line);
-    }
-  }
-  if (!replaced) result.add(replacement);
-  return List<PlaybackLine>.unmodifiable(result);
-}
+) => upsertPlaybackLine(lines, replacement);
 
 final class _PlaybackLookupOperation {
+  PlaybackScanProgress? scan;
+  List<PlaybackLine> probes = const [];
+  RuleStartupProgress? rules;
   final RulePlaybackCancellationToken token = RulePlaybackCancellationToken();
   final Completer<void> stopped = Completer<void>();
   late Future<List<PlaybackLine>> future;
@@ -2836,14 +3223,4 @@ final class _PlaybackLookupOperation {
   }
 }
 
-final class _PlaybackDiscoveryScope {
-  const _PlaybackDiscoveryScope({
-    required this.accountId,
-    required this.contextVersion,
-    required this.epoch,
-  });
-
-  final String? accountId;
-  final int contextVersion;
-  final int epoch;
-}
+typedef _PlaybackDiscoveryScope = AccountScope<PlaybackDiscoveryController>;

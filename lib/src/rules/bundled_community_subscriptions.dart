@@ -196,6 +196,7 @@ class BundledCommunitySubscriptionRepository {
   final Duration timeout;
   final String bootstrapPath;
   final Map<String, BundledCommunitySubscriptionSeed> _cachedByBaseUrl = {};
+  final Map<String, Object> _latestFetch = {};
 
   /// Whether [SourceController.loadForAccount] should wait on [loadSeed]
   /// even if the account already cached an earlier seed revision.
@@ -228,22 +229,31 @@ class BundledCommunitySubscriptionRepository {
         createNetworkHttpClient(
           NetworkRequestPolicy.forService(NetworkServiceKind.metadataApi),
         );
+    // A previous account's request may outlive a forced refresh. A late
+    // response must not replace even a same-version manual update.
+    final fetch = _latestFetch[normalizedBase] = Object();
     try {
-      final response = await activeClient
-          .get(uri, headers: const {'Accept': 'application/json'})
-          .timeout(timeout);
+      final response = await getPublicMetadata(
+        activeClient,
+        uri,
+        timeout,
+        sendAcceptHeader: true,
+      );
       if (response.statusCode < 200 || response.statusCode >= 300) {
         return const BundledCommunitySubscriptionSeed.empty();
       }
       final body = utf8.decode(response.bodyBytes, allowMalformed: false);
       final seed = await compute(_parseBundledCommunitySubscriptionSeed, body);
-      if (!seed.isEmpty) {
+      if (!seed.isEmpty && identical(_latestFetch[normalizedBase], fetch)) {
         _cachedByBaseUrl[normalizedBase] = seed;
       }
       return seed;
     } catch (_) {
       return const BundledCommunitySubscriptionSeed.empty();
     } finally {
+      if (identical(_latestFetch[normalizedBase], fetch)) {
+        _latestFetch.remove(normalizedBase);
+      }
       if (ownedClient) activeClient.close();
     }
   }

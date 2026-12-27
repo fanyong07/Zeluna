@@ -9,6 +9,21 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  test(
+    'Chinese synopses allow brief kana quotes but titles and Hangul stay strict',
+    () {
+      expect(isLikelyChineseText('${'汉' * 11}あ'), isFalse);
+      expect(isLikelyChineseText('${'汉' * 12}アイウ'), isTrue);
+      expect(isLikelyChineseText('${'汉' * 12}アイウエ'), isFalse);
+      expect(isLikelyChineseText('${'汉' * 16}アイウエ'), isTrue);
+      expect(isLikelyChineseText('${'汉' * 100}한'), isFalse);
+      expect(isLikelyChineseTitle('${'汉' * 100}あ'), isFalse);
+      expect(isLikelyChineseText('只有标点以外的中文。'), isTrue);
+      expect(isMetadataPlaceholder(' · 角色 资料待Bangumi返回！'), isTrue);
+      expect(isMetadataPlaceholder('——……'), isFalse);
+    },
+  );
+
   group('metadata placeholders', () {
     test('every placeholder is recognised regardless of punctuation', () {
       // The catalog used to gate blurbs on startsWith('暂无'), which let

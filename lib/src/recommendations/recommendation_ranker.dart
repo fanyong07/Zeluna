@@ -119,6 +119,12 @@ RecommendationRankingResult rankCatalog({
     excludeKnownWorks: excludeKnownWorks,
   );
   final featureIdf = _computeFeatureIdf(unique);
+  // Candidates are unique by work key for this batch. The same franchise
+  // governs both sibling replacement and exclusion across content types.
+  final franchises = {
+    for (final item in unique)
+      item.workKey: canonicalFranchiseKey(item.subject),
+  };
 
   final scoredByType = <SubjectContentType, List<RankedCatalogCandidate>>{};
   for (final type in SubjectContentType.values) {
@@ -143,6 +149,7 @@ RecommendationRankingResult rankCatalog({
           ..sort((a, b) => _compareRanked(a, b, seed));
     scoredByType[type] = _collapseByFranchise(
       scored,
+      franchises: franchises,
       sessionShownWorkKeys: sessionShownWorkKeys,
     );
   }
@@ -191,7 +198,7 @@ RecommendationRankingResult rankCatalog({
     final quota = targetQuotas[type] ?? 0;
     final pool = scoredByType[type]!
         .where((item) {
-          final franchise = canonicalFranchiseKey(item.candidate.subject);
+          final franchise = franchises[item.candidate.workKey];
           return franchise == null || !usedFranchises.contains(franchise);
         })
         .toList(growable: false);
@@ -203,7 +210,7 @@ RecommendationRankingResult rankCatalog({
       sessionShownWorkKeys: sessionShownWorkKeys,
     );
     for (final item in selected) {
-      final franchise = canonicalFranchiseKey(item.candidate.subject);
+      final franchise = franchises[item.candidate.workKey];
       if (franchise != null) usedFranchises.add(franchise);
     }
     byType[type] = selected;
@@ -436,13 +443,14 @@ Map<String, double> _smoothedChartScores(List<CatalogCandidate> candidates) {
 /// sequels do not both appear on the same screen.
 List<RankedCatalogCandidate> _collapseByFranchise(
   List<RankedCatalogCandidate> sorted, {
+  required Map<String, String?> franchises,
   required Set<String> sessionShownWorkKeys,
 }) {
   if (sorted.length <= 1) return sorted;
   final kept = <RankedCatalogCandidate>[];
   final franchiseIndex = <String, int>{};
   for (final item in sorted) {
-    final franchise = canonicalFranchiseKey(item.candidate.subject);
+    final franchise = franchises[item.candidate.workKey];
     if (franchise == null) {
       kept.add(item);
       continue;

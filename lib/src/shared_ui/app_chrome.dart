@@ -25,6 +25,7 @@ class AppChrome extends StatelessWidget {
     required this.active,
     required this.child,
     this.searchController,
+    this.searchScope,
     this.onSearch,
     this.trailing,
     this.compactAction,
@@ -40,6 +41,7 @@ class AppChrome extends StatelessWidget {
   final ChromeDestination active;
   final Widget child;
   final TextEditingController? searchController;
+  final SubjectContentType? searchScope;
   final ValueChanged<String>? onSearch;
   final Widget? trailing;
   final Widget? compactAction;
@@ -84,6 +86,7 @@ class AppChrome extends StatelessWidget {
                       children: [
                         _TopBar(
                           controller: searchController,
+                          searchScope: searchScope,
                           onSearch: onSearch,
                           title: title,
                           trailing: trailing,
@@ -1051,6 +1054,7 @@ List<ChromeDestination> _mobileDestinations(ChromeDestination active) {
 class _TopBar extends StatelessWidget {
   const _TopBar({
     required this.controller,
+    required this.searchScope,
     required this.onSearch,
     required this.title,
     required this.trailing,
@@ -1062,6 +1066,7 @@ class _TopBar extends StatelessWidget {
   });
 
   final TextEditingController? controller;
+  final SubjectContentType? searchScope;
   final ValueChanged<String>? onSearch;
   final String? title;
   final Widget? trailing;
@@ -1097,7 +1102,9 @@ class _TopBar extends StatelessWidget {
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 680),
                     child: _SearchField(
+                      key: ValueKey(searchScope),
                       controller: controller,
+                      scope: searchScope,
                       onSearch: onSearch,
                       onOpenSuggestion: onOpenSuggestion,
                     ),
@@ -1170,12 +1177,15 @@ class _TopBar extends StatelessWidget {
 
 class _SearchField extends ConsumerStatefulWidget {
   const _SearchField({
+    super.key,
     required this.controller,
+    required this.scope,
     required this.onSearch,
     required this.onOpenSuggestion,
   });
 
   final TextEditingController? controller;
+  final SubjectContentType? scope;
   final ValueChanged<String>? onSearch;
   final ValueChanged<AnimeSubject>? onOpenSuggestion;
 
@@ -1223,7 +1233,7 @@ class _SearchFieldState extends ConsumerState<_SearchField> {
   KeyEventResult _handleFieldKeyEvent(FocusNode node, KeyEvent event) {
     if (event is KeyDownEvent &&
         event.logicalKey == LogicalKeyboardKey.escape) {
-      _portal.hide();
+      _dismiss();
       _focus.unfocus();
       return KeyEventResult.handled;
     }
@@ -1261,21 +1271,25 @@ class _SearchFieldState extends ConsumerState<_SearchField> {
     return ctx.findAncestorWidgetOfExactType<EditableText>() != null;
   }
 
+  void _dismiss() {
+    _debounceTimer?.cancel();
+    _querySerial++;
+    _portal.hide();
+  }
+
   void _handleFocus() {
     if (_focus.hasFocus) {
       _refreshOverlay();
     } else {
-      _debounceTimer?.cancel();
-      _querySerial++;
-      _portal.hide();
+      _dismiss();
     }
   }
 
   Future<void> _refreshOverlay() async {
+    _dismiss();
+    final serial = _querySerial;
     final text = _controller.text.trim();
     if (text.isEmpty) {
-      _debounceTimer?.cancel();
-      final serial = ++_querySerial;
       final history = await ref
           .read(searchHistoryStoreProvider)
           .load(_accountId);
@@ -1292,29 +1306,37 @@ class _SearchFieldState extends ConsumerState<_SearchField> {
       history.isEmpty ? _portal.hide() : _portal.show();
       return;
     }
-    _queueSuggestions(text);
-  }
 
-  void _queueSuggestions(String text) {
-    _debounceTimer?.cancel();
-    final serial = ++_querySerial;
+    void showSuggestions(List<AnimeSubject> rows) {
+      setState(() {
+        _suggestions = rows;
+        _history = const [];
+      });
+      rows.isEmpty ? _portal.hide() : _portal.show();
+    }
+
+    final preview = previewSearchSubjects(
+      text,
+      ref.read(animeControllerProvider).value?.homeFeed,
+      scope: widget.scope,
+    );
+    if (preview.isNotEmpty) showSuggestions(preview);
     _debounceTimer = Timer(_debounce, () async {
       try {
         final results = await ref
             .read(animeControllerProvider.notifier)
-            .search(text);
+            .search(text, scope: widget.scope);
         if (!mounted || serial != _querySerial || !_focus.hasFocus) return;
-        final ranked = rankSearchSubjects(text, results)
+        final ranked = rankSearchSubjects(text, results, scope: widget.scope)
             .where((item) => !item.source.startsWith('m3u-channel:'))
             .take(6)
             .toList(growable: false);
-        setState(() {
-          _suggestions = ranked;
-          _history = const [];
-        });
-        ranked.isEmpty ? _portal.hide() : _portal.show();
-      } on Exception {
-        // Suggestions are best-effort; typing must never surface errors.
+        showSuggestions(ranked);
+      } catch (_) {
+        // Keep only a preview belonging to the current text and account.
+        if (mounted && serial == _querySerial && preview.isEmpty) {
+          _portal.hide();
+        }
       }
     });
   }
@@ -1322,14 +1344,14 @@ class _SearchFieldState extends ConsumerState<_SearchField> {
   void _submit(String keyword) {
     final text = keyword.trim();
     if (text.isEmpty) return;
-    _portal.hide();
+    _dismiss();
     _focus.unfocus();
     unawaited(ref.read(searchHistoryStoreProvider).add(_accountId, text));
     widget.onSearch?.call(text);
   }
 
   void _openSuggestion(AnimeSubject subject) {
-    _portal.hide();
+    _dismiss();
     _focus.unfocus();
     unawaited(
       ref.read(searchHistoryStoreProvider).add(_accountId, subject.title),
@@ -1343,16 +1365,27 @@ class _SearchFieldState extends ConsumerState<_SearchField> {
   }
 
   Future<void> _removeHistory(String term) async {
+    final serial = ++_querySerial;
     final next = await ref
         .read(searchHistoryStoreProvider)
         .remove(_accountId, term);
-    if (!mounted) return;
+    if (!mounted || serial != _querySerial) return;
     setState(() => _history = next);
     if (next.isEmpty && _suggestions.isEmpty) _portal.hide();
   }
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(
+      animeControllerProvider.select(
+        (value) => value.value?.accountSession.current?.id ?? '',
+      ),
+      (_, _) {
+        _dismiss();
+        _focus.unfocus();
+        _controller.clear();
+      },
+    );
     return Align(
       alignment: Alignment.centerLeft,
       child: ConstrainedBox(
@@ -1585,7 +1618,9 @@ class _ThemeModeButton extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final appearance = ref.watch(animeControllerProvider).value?.appearance;
+    final appearance = ref.watch(
+      animeControllerProvider.select((state) => state.value?.appearance),
+    );
     final dark = Theme.of(context).brightness == Brightness.dark;
     final scheme = Theme.of(context).colorScheme;
     final reduceMotion =

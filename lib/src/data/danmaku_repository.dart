@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:collection';
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
@@ -11,6 +10,7 @@ import 'package:xml/xml.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
+import '../domain/episode_matching.dart';
 import '../domain/subject_content_type.dart';
 import 'danmaku_response_decoder.dart';
 
@@ -87,8 +87,8 @@ class DanmakuRepository {
   final int _maxCachedTimelines;
   final int _maxCachedComments;
   // Insertion order is recency order: the first entry is the next eviction.
-  final LinkedHashMap<String, _TimedTimeline> _cache = LinkedHashMap();
-  final Map<String, Future<DanmakuTimeline>> _inFlight = {};
+  final _cache = <Record, _TimedTimeline>{};
+  final _inFlight = <Record, Future<DanmakuTimeline>>{};
   var _cachedCommentCount = 0;
   var _generation = 0;
   var _closed = false;
@@ -150,9 +150,9 @@ class DanmakuRepository {
       final result = await _searchBilibiliBangumi(query);
       final seen = <int>{};
       for (final item in result.items) {
-        final id = _intValue(item['season_id']);
+        final id = _bilibiliId(item['season_id']);
         final title = _plainText(item['title']);
-        if (id != null && id > 0 && title.isNotEmpty && seen.add(id)) {
+        if (id != null && title.isNotEmpty && seen.add(id)) {
           candidates.add(
             ManualDanmakuCandidate(
               title: title,
@@ -178,13 +178,14 @@ class DanmakuRepository {
     final number = episodeNumber ?? episode.number;
     if (query.isEmpty || number < 1) return const DanmakuTimeline();
     if (bilibiliSeasonId != null) {
-      if (!settings.bilibiliDanmakuEnabled) return const DanmakuTimeline();
+      if (!settings.bilibiliDanmakuEnabled || bilibiliSeasonId < 1) {
+        return const DanmakuTimeline();
+      }
       return _timelineFromResults([
         await _loadBilibili(
           subject,
           episode,
-          seasonId: bilibiliSeasonId,
-          exactNumber: number,
+          manual: (id: bilibiliSeasonId, number: number),
         ),
       ]);
     }
@@ -200,7 +201,7 @@ class DanmakuRepository {
     ]);
   }
 
-  void _cacheTimeline(String key, DanmakuTimeline timeline) {
+  void _cacheTimeline(Record key, DanmakuTimeline timeline) {
     final now = _now();
     _pruneExpiredTimelines(now);
     _removeCachedTimeline(key);
@@ -238,7 +239,7 @@ class DanmakuRepository {
     });
   }
 
-  void _removeCachedTimeline(String key) {
+  void _removeCachedTimeline(Record key) {
     final removed = _cache.remove(key);
     if (removed != null) {
       _cachedCommentCount -= removed.timeline.comments.length;
@@ -474,28 +475,35 @@ class DanmakuRepository {
   Future<_DanmakuSourceResult> _loadBilibili(
     AnimeSubject subject,
     AnimeEpisode episode, {
-    int? seasonId,
-    int? exactNumber,
+    ({int id, int number})? manual,
   }) async {
+    _DanmakuSourceResult unavailable(
+      String message, {
+      BilibiliEpisodeMatch? selected,
+      bool transient = false,
+    }) => _DanmakuSourceResult(
+      match: _unavailableMatch(
+        provider: 'Bilibili',
+        title: selected?.seasonTitle ?? subject.title,
+        episodeTitle: selected?.episodeTitle ?? episode.displayTitle,
+        episodeId: selected?.cid.toString() ?? '',
+        message: message,
+        transient: transient,
+      ),
+    );
     try {
-      final match = seasonId == null
-          ? await _findBilibiliEpisode(subject, episode)
-          : await _bilibiliSeasonEpisode(
-              seasonId,
-              subject,
-              episode,
-              exactNumber: exactNumber,
-            );
-      if (match == null) {
-        return _DanmakuSourceResult(
-          match: _unavailableMatch(
-            provider: 'Bilibili',
-            title: subject.title,
-            episodeTitle: episode.displayTitle,
-            message: '没有匹配到当前番剧与集数',
-          ),
-        );
-      }
+      final match = await resolveBilibiliEpisode(
+        subject,
+        episode,
+        manual == null ? await _bilibiliHits(subject) : const [],
+        (uri) => _get(
+          uri,
+          headers: const {'Accept': 'application/json'},
+          referer: 'https://www.bilibili.com/bangumi/play/',
+        ).timeout(_requestTimeout),
+        manual: manual,
+      );
+      if (match == null) return unavailable('没有匹配到当前番剧与集数');
       final response = await _get(
         Uri.parse(
           'https://api.bilibili.com/x/v1/dm/list.so',
@@ -504,15 +512,10 @@ class DanmakuRepository {
         referer: 'https://www.bilibili.com/bangumi/play/',
       ).timeout(_requestTimeout);
       if (response.statusCode != 200) {
-        return _DanmakuSourceResult(
-          match: _unavailableMatch(
-            provider: 'Bilibili',
-            title: match.seasonTitle,
-            episodeTitle: match.episodeTitle,
-            episodeId: '${match.cid}',
-            message: '弹幕读取失败：HTTP ${response.statusCode}',
-            transient: _transientHttpStatuses.contains(response.statusCode),
-          ),
+        return unavailable(
+          '弹幕读取失败：HTTP ${response.statusCode}',
+          selected: match,
+          transient: _transientHttpStatuses.contains(response.statusCode),
         );
       }
       final xmlSource = utf8.decode(
@@ -536,108 +539,32 @@ class DanmakuRepository {
         comments: comments,
       );
     } on _BilibiliLookupException catch (error) {
-      return _DanmakuSourceResult(
-        match: _unavailableMatch(
-          provider: 'Bilibili',
-          title: subject.title,
-          episodeTitle: episode.displayTitle,
-          message: error.message,
-        ),
-      );
+      return unavailable(error.message);
     } catch (error) {
-      return _DanmakuSourceResult(
-        match: _unavailableMatch(
-          provider: 'Bilibili',
-          title: subject.title,
-          episodeTitle: episode.displayTitle,
-          message: '弹幕源暂时无法访问',
-          transient: error is TimeoutException || error is http.ClientException,
-        ),
+      return unavailable(
+        '弹幕源暂时无法访问',
+        transient: error is TimeoutException || error is http.ClientException,
       );
     }
   }
 
-  Future<_BilibiliEpisode?> _findBilibiliEpisode(
-    AnimeSubject subject,
-    AnimeEpisode episode,
-  ) async {
+  Future<Iterable<Map>> _bilibiliHits(AnimeSubject subject) async {
     final keywords = <String>{
       subject.title.trim(),
       subject.originalTitle.trim(),
-    }.where((value) => value.length >= 2).take(2).toList(growable: false);
-    if (keywords.isEmpty) return null;
+    }.where((value) => value.length >= 2);
+    if (keywords.isEmpty) return const [];
 
     final batches = await Future.wait(keywords.map(_searchBilibiliBangumi));
-    if (batches.every((batch) => batch.items.isEmpty)) {
-      String? rejection;
-      for (final batch in batches) {
-        if (batch.rejectionMessage != null) {
-          rejection = batch.rejectionMessage;
-          break;
-        }
-      }
-      if (rejection != null) throw _BilibiliLookupException(rejection);
+    final hits = batches.expand((batch) => batch.items);
+    final rejection = batches
+        .map((batch) => batch.rejectionMessage)
+        .nonNulls
+        .firstOrNull;
+    if (hits.isEmpty && rejection != null) {
+      throw _BilibiliLookupException(rejection);
     }
-
-    final candidates = <int, Map<dynamic, dynamic>>{};
-    for (final item in batches.expand((batch) => batch.items)) {
-      final seasonId = _intValue(item['season_id']);
-      if (seasonId != null && seasonId > 0) candidates[seasonId] = item;
-    }
-    if (candidates.isEmpty) return null;
-
-    Map<dynamic, dynamic>? selected;
-    var bestScore = 0;
-    for (final item in candidates.values) {
-      final score = _bilibiliTitleScore(item, subject);
-      if (score > bestScore) {
-        bestScore = score;
-        selected = item;
-      }
-    }
-    if (selected == null || bestScore < 55) return null;
-    final seasonId = _intValue(selected['season_id']);
-    if (seasonId == null) return null;
-    return _bilibiliSeasonEpisode(seasonId, subject, episode);
-  }
-
-  Future<_BilibiliEpisode?> _bilibiliSeasonEpisode(
-    int seasonId,
-    AnimeSubject subject,
-    AnimeEpisode episode, {
-    int? exactNumber,
-  }) async {
-    final response = await _get(
-      Uri.parse(
-        'https://api.bilibili.com/pgc/view/web/season',
-      ).replace(queryParameters: {'season_id': '$seasonId'}),
-      headers: const {'Accept': 'application/json'},
-      referer: 'https://www.bilibili.com/bangumi/play/',
-    ).timeout(_requestTimeout);
-    if (response.statusCode != 200) return null;
-    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-    if (decoded is! Map || _intValue(decoded['code']) != 0) return null;
-    final result = decoded['result'];
-    if (result is! Map || result['episodes'] is! List) return null;
-    final episodes = (result['episodes'] as List).whereType<Map>().toList();
-    if (episodes.isEmpty) return null;
-    final selectedEpisode = _pickBilibiliEpisode(
-      episodes,
-      subject,
-      episode,
-      exactNumber: exactNumber,
-    );
-    if (selectedEpisode == null) return null;
-    final cid = _intValue(selectedEpisode['cid']) ?? 0;
-    if (cid <= 0) return null;
-    final longTitle = _plainText(selectedEpisode['long_title']);
-    return _BilibiliEpisode(
-      seasonTitle: _plainText(result['title']).isEmpty
-          ? subject.title
-          : _plainText(result['title']),
-      episodeTitle: longTitle.isEmpty ? episode.displayTitle : longTitle,
-      cid: cid,
-    );
+    return hits;
   }
 
   Future<_BilibiliSearchResult> _searchBilibiliBangumi(String keyword) async {
@@ -818,30 +745,6 @@ class DanmakuRepository {
     return url.pathSegments.last.split('.').first;
   }
 
-  Map<dynamic, dynamic>? _pickBilibiliEpisode(
-    List<Map<dynamic, dynamic>> episodes,
-    AnimeSubject subject,
-    AnimeEpisode episode, {
-    int? exactNumber,
-  }) {
-    if (exactNumber == null && subject.platform.toLowerCase() == 'movie') {
-      return episodes.first;
-    }
-    final number = exactNumber ?? episode.number;
-    for (final item in episodes) {
-      if (_episodeNumber(item['title']) == number ||
-          _episodeNumber(item['short_title']) == number) {
-        return item;
-      }
-    }
-    if (exactNumber != null) {
-      return null; // Never substitute a different episode for an explicit match.
-    }
-    final index = episode.number - 1;
-    if (index >= 0 && index < episodes.length) return episodes[index];
-    return null;
-  }
-
   Future<_DanmakuSourceResult> _loadCustom(
     String endpoint,
     AnimeSubject subject,
@@ -924,41 +827,30 @@ class DanmakuRepository {
     return _client.get(proxy, headers: proxyHeaders);
   }
 
-  int _bilibiliTitleScore(Map<dynamic, dynamic> item, AnimeSubject subject) {
-    final title = _plainText(item['title']);
-    final original = _plainText(item['org_title']);
-    return [
-      _titleScore(title, subject),
-      _titleScore(original, subject),
-    ].reduce((left, right) => left > right ? left : right);
-  }
-
-  int _titleScore(String value, AnimeSubject subject) {
-    final candidate = _normalizeTitle(value);
-    if (candidate.isEmpty) return 0;
-    var score = 0;
-    for (final rawTarget in [subject.title, subject.originalTitle]) {
-      final target = _normalizeTitle(rawTarget);
-      if (target.isEmpty) continue;
-      if (candidate == target) {
-        score = score < 120 ? 120 : score;
-      } else if (candidate.contains(target) || target.contains(candidate)) {
-        score = score < 75 ? 75 : score;
-      }
-    }
-    return score;
-  }
-
-  String _cacheKey(
+  // A main episode, a special and a later season can share the same number.
+  // Keep cache hits and in-flight joins on the same complete identity.
+  Record _cacheKey(
     AnimeSubject subject,
     AnimeEpisode episode,
     ExternalServiceSettings settings,
-  ) {
-    return '${subject.source}|${subject.id}|${subject.title}|${episode.number}|'
-        '${settings.bilibiliDanmakuEnabled}|'
-        '${settings.dandanplayDanmakuEnabled}|'
-        '${settings.customDanmakuEnabled}|${settings.customDanmakuEndpoint}';
-  }
+  ) => (
+    subject.source,
+    subject.id,
+    subject.identityKey,
+    subject.title,
+    subject.originalTitle,
+    subjectContentTypeOf(subject),
+    episode.identityKey(subjectKey: subject.identityKey),
+    episode.id,
+    episode.number,
+    episode.seasonNumber,
+    episode.displayNumber,
+    episode.title,
+    settings.bilibiliDanmakuEnabled,
+    settings.dandanplayDanmakuEnabled,
+    settings.customDanmakuEnabled,
+    settings.customDanmakuEndpoint,
+  );
 }
 
 List<DanmakuComment> parseBilibiliDanmakuXml(String source) {
@@ -1247,29 +1139,19 @@ DanmakuMatch _unavailableMatch({
   );
 }
 
-int? _episodeNumber(Object? value) {
-  final text = _plainText(value).trim();
-  final direct = double.tryParse(text);
-  if (direct != null && direct == direct.roundToDouble()) {
-    return direct.toInt();
-  }
-  final match = RegExp(
-    r'(?:第\s*|ep(?:isode)?\s*)?(\d+)(?:\s*[集话話]|\b)',
-    caseSensitive: false,
-  ).firstMatch(text);
-  return match == null ? null : int.tryParse(match.group(1)!);
-}
-
 String _normalizeTitle(String value) {
-  return _plainText(value)
+  return value
       .toLowerCase()
       .replaceAll(RegExp(r'[\s\-_·・:：,，.。!！?？\[\]【】()（）]'), '')
       .trim();
 }
 
+// Plain comments and numeric episode labels need no DOM. Keep HTML entity
+// decoding and HTML's CR / NUL normalization on the parser path.
+final _htmlSyntax = RegExp(r'[<&\r\x00]');
 String _plainText(Object? value) {
   final raw = value?.toString().trim() ?? '';
-  if (raw.isEmpty) return '';
+  if (!_htmlSyntax.hasMatch(raw)) return raw;
   return html_parser.parseFragment(raw).text?.trim() ?? '';
 }
 
@@ -1318,16 +1200,223 @@ class _DanmakuSourceResult {
   final List<DanmakuComment> comments;
 }
 
-class _BilibiliEpisode {
-  const _BilibiliEpisode({
-    required this.seasonTitle,
-    required this.episodeTitle,
-    required this.cid,
-  });
+int? _bilibiliId(Object? value) {
+  final id = value is num && value.isFinite && value == value.toInt()
+      ? value.toInt()
+      : int.tryParse('$value', radix: 10);
+  return id != null && id > 0 ? id : null;
+}
 
-  final String seasonTitle;
-  final String episodeTitle;
-  final int cid;
+typedef BilibiliEpisodeMatch = ({
+  String seasonTitle,
+  String episodeTitle,
+  int aid,
+  int cid,
+});
+typedef _BiliRow = ({int? cid, int aid, String label, String name});
+typedef _BiliTitles = ({Set<String> names, Set<int> seasons, Set<int> parts});
+
+final _edition = RegExp(
+  r'\s*[\[【(（]\s*(?:中配|中文配音|国配|国语|普通话|日语|原声|繁体|簡中|简中|繁中)(?:版)?\s*[\]】)）]$',
+);
+final _seasonSuffix = RegExp(
+  r'(?:第\s*[0-9０-９一二三四五六七八九十两兩]+\s*[季期]|(?:season|s|シーズン)\s*[0-9０-９]+)\s*$',
+  caseSensitive: false,
+);
+
+_BiliTitles _biliTitles(bool anime, Object? title, Object? original) {
+  final names = <String>{}, seasons = <int>{}, parts = <int>{};
+  for (final raw in [title, original]) {
+    final name = _plainText(raw).replaceFirst(_edition, '');
+    final split = anime ? animeBroadcastPart(name) : null;
+    if (split != null) parts.add(split.part);
+    final text = split?.title ?? name;
+    if (text.isEmpty) continue;
+    final season = seasonNumberInLabel(text, animeTitle: anime);
+    if (season != null) seasons.add(season);
+    final key = _normalizeTitle(
+      season == null ? text : text.replaceFirst(_seasonSuffix, ''),
+    );
+    if (key.isNotEmpty) names.add(key);
+  }
+  return (names: names, seasons: seasons, parts: parts);
+}
+
+final _fractional = RegExp(r'[0-9０-９][.．][0-9０-９]*[1-9１-９]');
+final _number = RegExp(r'^([0-9０-９]+)(?:\.0+)?$');
+({String label, int? number}) _episodeField(Object? value) {
+  final text = normalizeOrdinalDigits(_plainText(value));
+  final digits = _number.firstMatch(text)?[1];
+  return digits == null
+      ? (label: text, number: episodeLabelNumber(text))
+      : (label: '第$digits集', number: int.tryParse(digits, radix: 10));
+}
+
+List<_BiliRow> _biliRows(
+  List data,
+  bool film,
+  AnimeEpisode source,
+  AnimeEpisode lookup, {
+  required bool wholePart,
+}) {
+  final rows = <_BiliRow>{};
+  bool relevant(int n) => n == source.number || n == source.displayNumber;
+  for (final item in data.whereType<Map>()) {
+    final title = _episodeField(item['title']);
+    final a = title.number;
+    // No positional fallback. Keep every possible duplicate, skip other plain
+    // ordinals before parsing their captions. Film uniqueness needs every row.
+    if (!film && !wholePart && a != null && !relevant(a)) continue;
+    final short = _episodeField(item['short_title']);
+    if (_fractional.hasMatch(title.label) ||
+        _fractional.hasMatch(short.label)) {
+      continue;
+    }
+    final name = _plainText(item['long_title']);
+    var label = '${title.label} ${short.label} $name';
+    final b = short.number;
+    if (a != null && b != null && a != b) {
+      // Two numbers must describe this title's absolute/local pair.
+      if (!relevant(a) || !relevant(b)) continue;
+      final named = seasonNumberInLabel(label);
+      if (named != null && named != lookup.seasonNumber) continue;
+      label = '第${lookup.number}集 $name';
+    }
+    if (film &&
+        !isMainEpisode(AnimeEpisode.fromJson({'number': 1, 'title': label}))) {
+      continue;
+    }
+    rows.add((
+      cid: _bilibiliId(item['cid']),
+      aid: _bilibiliId(item['aid']) ?? 0,
+      label: label,
+      name: name,
+    ));
+  }
+  return rows.toList();
+}
+
+/// Shared by comments, preview and subtitles. Search order is never evidence.
+Future<BilibiliEpisodeMatch?> resolveBilibiliEpisode(
+  AnimeSubject subject,
+  AnimeEpisode episode,
+  Iterable<Map> hits,
+  Future<http.Response> Function(Uri) get, {
+  ({int id, int number})? manual,
+}) async {
+  final type = subjectContentTypeOf(subject);
+  final anime = type == SubjectContentType.anime;
+  final target = _biliTitles(anime, subject.title, subject.originalTitle);
+  final seasons = <int>{
+    ...target.seasons,
+    ?episode.seasonNumber,
+    ?seasonNumberInLabel(episode.title),
+  };
+  if (manual == null && (seasons.length > 1 || target.parts.length > 1)) {
+    return null;
+  }
+  final wanted = seasons.singleOrNull ?? 1;
+  final part = target.parts.singleOrNull;
+  bool contradicts(_BiliTitles value) =>
+      value.seasons.any((s) => s != wanted) ||
+      value.parts.any((p) => p != part);
+  bool named(_BiliTitles value) =>
+      part == null ? value.seasons.isNotEmpty : value.parts.isNotEmpty;
+  _BiliTitles titles(Map row) =>
+      _biliTitles(anime, row['title'], row['org_title']);
+  final exact = <int>{}, unmarked = <int>{}, conflicts = <int>{};
+  for (final hit in hits) {
+    final id = _bilibiliId(hit['season_id']);
+    if (id == null) continue;
+    final info = titles(hit);
+    if (contradicts(info)) {
+      conflicts.add(id);
+      continue;
+    }
+    if (!info.names.any(target.names.contains)) continue;
+    (named(info) ? exact : unmarked).add(id);
+  }
+  exact.removeAll(conflicts);
+  unmarked.removeAll(conflicts);
+  final id = manual?.id ?? (exact.isEmpty ? unmarked : exact).singleOrNull;
+  if (id == null) return null;
+  final response = await get(
+    Uri.https('api.bilibili.com', '/pgc/view/web/season', {'season_id': '$id'}),
+  );
+  if (response.statusCode != 200) return null;
+  final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+  if (decoded is! Map ||
+      (decoded['code'] != null && _intValue(decoded['code']) != 0)) {
+    return null;
+  }
+  final data = decoded['result'];
+  if (data is! Map || data['episodes'] is! List) return null;
+  if (data['season_id'] != null && _bilibiliId(data['season_id']) != id) {
+    return null;
+  }
+  final details = titles(data);
+  if (details.seasons.length > 1 || details.parts.length > 1) return null;
+  final season = details.seasons.singleOrNull;
+  if (manual == null) {
+    if (contradicts(details)) return null;
+    if (details.names.isNotEmpty && !details.names.any(target.names.contains)) {
+      return null;
+    }
+  }
+  // Explicitly selected or named seasons use local numbers. A bare catalog
+  // can match a later season only through SxxExx or a distinct absolute number.
+  final known = manual != null || named(details) || exact.isNotEmpty;
+  final broadcast = manual == null && part != null
+      ? (length: subject.totalEpisodes, named: known)
+      : null;
+  final lookup = AnimeEpisode.fromJson({
+    ...episode.toJson(),
+    'number':
+        manual?.number ??
+        (known && broadcast == null ? episode.displayNumber : episode.number),
+    'seasonNumber': manual == null ? wanted : season,
+    'seasonEpisodeNumber': manual?.number ?? episode.displayNumber,
+  });
+  final film = type == SubjectContentType.movie;
+  final rows = _biliRows(
+    data['episodes'],
+    film && isMainEpisode(lookup),
+    manual == null ? episode : lookup,
+    lookup,
+    wholePart: broadcast != null,
+  );
+  final row = matchingEpisodes(
+    rows,
+    lookup,
+    (e) => e.label,
+    ordered: false,
+    broadcast: broadcast,
+    movie: film,
+  ).singleOrNull;
+  if (row == null || row.cid == null) return null;
+  if (!known &&
+      (wanted > 1 || episode.displayNumber != episode.number) &&
+      seasonNumberInLabel(row.label) == null) {
+    final absolute = AnimeEpisode.fromJson({
+      ...episode.toJson(),
+      'seasonEpisodeNumber': null,
+    });
+    if (episode.number == episode.displayNumber ||
+        matchingEpisodes(
+          [row],
+          absolute,
+          (e) => e.label,
+          ordered: false,
+        ).isEmpty) {
+      return null;
+    }
+  }
+  return (
+    seasonTitle: _firstText([data['title'], subject.title]),
+    episodeTitle: row.name.isEmpty ? lookup.displayTitle : row.name,
+    aid: row.aid,
+    cid: row.cid!,
+  );
 }
 
 class _BilibiliSearchResult {

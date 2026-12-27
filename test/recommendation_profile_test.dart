@@ -257,6 +257,44 @@ void main() {
     },
   );
 
+  test('profile scales stay local while catalog frequencies change', () {
+    final now = DateTime.utc(2026, 8, 9);
+    final candidate = CatalogCandidate(
+      subject: _animeSubject(1, 'Sea'),
+      features: const {'tag:tv', 'tag:sea'},
+    );
+    final favorite = _event(
+      RecommendationEventType.favorite,
+      'one',
+      now,
+      features: const {'tag:tv', 'tag:sea'},
+    );
+    final following = _event(
+      RecommendationEventType.following,
+      'two',
+      now,
+      contentType: SubjectContentType.series,
+      features: const {'tag:tv'},
+    );
+    RecommendationProfile profile(List<RecommendationEvent> events) =>
+        RecommendationProfile.fromEvents(
+          behaviors: events,
+          served: const [],
+          now: now,
+        );
+    final mixed = profile([favorite, following]);
+    final single = profile([favorite]);
+    double score(RecommendationProfile profile, double weight) => profile
+        .personalizationScore(candidate, featureIdf: {'tag:sea': weight});
+
+    // The generic tag has weight 9 vs 4 for sea. Anime has weight 4 vs 5
+    // for series. Only the per-catalog frequency varies between calls.
+    expect(score(mixed, 0.5), closeTo(0.644, 1e-12));
+    expect(score(single, 0.5), closeTo(0.688, 1e-12));
+    expect(score(mixed, 0.1), closeTo(0.332, 1e-12));
+    expect(score(mixed, 0.5), closeTo(0.644, 1e-12));
+  });
+
   test('notInterested applies negative taste feedback to dismissed genres', () {
     final now = DateTime.utc(2026, 8, 9);
     final profile = RecommendationProfile.fromEvents(

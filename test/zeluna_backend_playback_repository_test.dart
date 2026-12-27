@@ -1,8 +1,12 @@
 import 'dart:convert';
 
+import 'package:anime/src/data/media_download_line_selector.dart';
 import 'package:anime/src/data/zeluna_backend_playback_repository.dart';
 import 'package:anime/src/core/network/network_security.dart';
 import 'package:anime/src/domain/anime_models.dart';
+import 'package:anime/src/playback/local_route_ranker.dart';
+import 'package:anime/src/player/lines/playback_line_controller.dart';
+import 'package:anime/src/player/playback_line_display.dart';
 import 'package:anime/src/rules/rule_playback_resolver.dart';
 import 'package:anime/src/playback/playback_discovery_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -35,6 +39,112 @@ void main() {
     duration: '',
     description: '',
   );
+
+  group('provisional public mirrors', () {
+    const candidate = <String, Object>{
+      'provider_id': 'crawler.anich',
+      'tag': '源A-3',
+      'early_probe': true,
+      'quick': true,
+      'url': 'https://a.byteimg.com/start.mp4',
+      'format': 'mp4',
+      'status': 'client_probe_required',
+      'available': false,
+      'discovery_pending': true,
+    };
+    for (final mode in [
+      'allowed',
+      'notRequested',
+      'selfHosted',
+      'drama',
+      'movie',
+      'noHeader',
+      'final',
+      'quick',
+    ]) {
+      test('source, consumer and snapshot guards for $mode', () async {
+        final queries = <Map<String, String>>[];
+        final repo = ZelunaBackendPlaybackRepository(
+          baseUrl: 'https://backend.example.com',
+          service: mode == 'selfHosted'
+              ? NetworkServiceKind.selfHostedPlaybackBackend
+              : NetworkServiceKind.officialPlaybackBackend,
+          client: MockClient((request) async {
+            queries.add(request.url.queryParameters);
+            return http.Response.bytes(
+              utf8.encode(
+                jsonEncode([
+                  candidate,
+                  for (final invalid in <Map<String, Object>>[
+                    {'available': true},
+                    {'status': 'server_verified'},
+                    {'provider_id': 'other'},
+                    {'quick': false},
+                    {'is_live': true},
+                    {
+                      'headers': {'Origin': 'https://extra.example'},
+                    },
+                    {'expires_at': 1},
+                    {'expires_at': 'invalid'},
+                    {'discovery_pending': false},
+                    {'client_resolver': {}},
+                    {'url': 'https://a.byteimg.com/index.html'},
+                    {'line_id': ' ', 'early_probe': 'yes'},
+                  ])
+                    {...candidate, ...invalid},
+                ]),
+              ),
+              200,
+              headers: {
+                if (mode != 'noHeader') 'x-zeluna-early-probe': 'snapshot',
+                if (mode != 'final') 'x-zeluna-discovery': 'pending',
+                'x-zeluna-progress': '1',
+              },
+            );
+          }),
+        );
+        addTearDown(repo.dispose);
+        final progress = mode == 'notRequested'
+            ? PlaybackScanProgress()
+            : PlaybackScanProgress.early();
+        final se = mode == 'drama' || mode == 'movie';
+        final item = !se
+            ? subject
+            : AnimeSubject.fromJson({
+                ...subject.toJson(),
+                'id': 15,
+                'source': mode == 'drama' ? 'tmdb:tv:15' : 'tmdb:movie:15',
+                'stableKey': null,
+                'platform': mode == 'drama' ? 'TV' : 'Movie',
+                'categories': const [],
+              });
+        final lines = await repo.linesForEpisodeMode(
+          item,
+          episode,
+          expandAll: mode != 'quick',
+          progress: progress,
+        );
+        expect(
+          queries.single['early_probe'],
+          ['allowed', 'noHeader', 'final'].contains(mode) ? '1' : null,
+        );
+        if (mode == 'allowed') {
+          final choice = lines.single;
+          expect(choice.providerName, '源A-3');
+          expect(choice.available, isFalse);
+          expect(choice.publicHttpOnly && choice.requiresClientProbe, isTrue);
+          expect(progress.provisional!.single, same(choice));
+        } else {
+          expect(lines, isEmpty);
+          if (mode == 'final') {
+            expect(progress.provisional, isEmpty);
+          } else {
+            expect(progress.provisional, isNull);
+          }
+        }
+      });
+    }
+  });
 
   AnimeEpisode ep(int n, {int? relative, int season = 2}) => AnimeEpisode(
     id: 1000 + n,
@@ -104,6 +214,184 @@ void main() {
     'format': 'mp4',
     'size_bytes': 412 * 1024 * 1024,
   };
+  group('reviewed HLS content', () {
+    const known =
+        'c66a90f1e1539a98a486d65164156fd7dae6cedf3d79dfaec47c25bfd15ed199';
+    const other =
+        'b66a90f1e1539a98a486d65164156fd7dae6cedf3d79dfaec47c25bfd15ed199';
+    final route = {
+      ...feature,
+      'tag': '源A-3',
+      'format': 'hls',
+      'url': 'https://cdn.example/video.m3u8',
+      'duration_seconds': 6739.983,
+    };
+    AnimeSubject film(String id) => AnimeSubject.fromJson({
+      ...subject.toJson(),
+      'id': int.parse(id.split(':').last),
+      'source': id.substring(0, id.lastIndexOf(':')),
+      'stableKey': id,
+      'title': '模拟电影',
+      'platform': 'Movie',
+      'totalEpisodes': 1,
+    });
+    Future<PlaybackLine> read(Map<String, Object> extra) async {
+      final repo = ZelunaBackendPlaybackRepository(
+        baseUrl: 'https://backend.example',
+        client: MockClient(
+          (r) async => _jsonResponse([
+            {...route, ...extra},
+          ]),
+        ),
+      );
+      addTearDown(repo.dispose);
+      return (await repo.linesForEpisode(
+        film('tmdb:movie:615453'),
+        episode,
+      )).single;
+    }
+
+    bool automatic(PlaybackLine line, String id) => automaticDownloadCandidates(
+      [line],
+      subject: film(id),
+      episode: episode,
+      now: DateTime.utc(2026),
+    ).isNotEmpty;
+
+    test(
+      'same verified bytes cannot autoplay as an unrelated feature',
+      () async {
+        final line = await read({'hls_content_sha256': known});
+        expect(line.serverVerified && line.available, isTrue);
+        expect(line.requiresClientProbe || line.captionAdRisk, isFalse);
+        for (final key in [
+          'tmdb:movie:615453',
+          'bangumi:231261',
+          'bangumi:311673',
+        ]) {
+          expect(automatic(line, key), isFalse, reason: key);
+        }
+        for (final key in ['tmdb:movie:568160', 'bangumi:269235']) {
+          expect(automatic(line, key), isTrue, reason: key);
+        }
+      },
+    );
+    test(
+      'a matching runtime alone can only request a public device check',
+      () async {
+        for (final row in <Map<String, Object>>[
+          {},
+          {'hls_content_sha256': 'bad'},
+          {'hls_content_sha256': 123},
+          {'stale': true, 'hls_content_sha256': known},
+        ]) {
+          final line = await read(row);
+          expect(line.requiresClientProbe && line.publicHttpOnly, isTrue);
+          expect(automatic(line, 'tmdb:movie:615453'), isFalse);
+          final ok = line.withEvidence(outcome: ClientProbeOutcome.passed);
+          expect(automatic(ok, 'tmdb:movie:615453'), isTrue);
+        }
+      },
+    );
+    test(
+      'same label, unrelated media and unverified metadata stay independent',
+      () async {
+        for (final row in <Map<String, Object>>[
+          {'hls_content_sha256': other},
+          {'duration_seconds': 6740.020},
+          {
+            'format': 'mp4',
+            'url': 'https://cdn.example/ok.mp4',
+            'hls_content_sha256': known,
+          },
+        ]) {
+          final ok = await read(row);
+          expect(ok.requiresClientProbe, isFalse);
+          expect(automatic(ok, 'tmdb:movie:615453'), isTrue);
+        }
+        final pending = await read({
+          'hls_content_sha256': known,
+          'status': 'client_probe_required',
+          'available': false,
+        });
+        expect(pending.requiresClientProbe, isTrue);
+        expect(pending.serverVerified || pending.clientVerified, isFalse);
+        expect(
+          automatic(
+            pending.withEvidence(outcome: ClientProbeOutcome.passed),
+            'tmdb:movie:615453',
+          ),
+          isTrue,
+        );
+      },
+    );
+  });
+  test(
+    'a contradictory season receipt cannot authorize same-number media',
+    () async {
+      for (final returnedSeason in ['1', 'broken', '2']) {
+        final repo = ZelunaBackendPlaybackRepository(
+          baseUrl: 'https://backend.example',
+          client: MockClient((r) async {
+            expect(r.url.queryParameters['season_number'], '2');
+            return http.Response(
+              jsonEncode([feature]),
+              200,
+              headers: {'x-zeluna-season-number': returnedSeason},
+            );
+          }),
+        );
+        addTearDown(repo.dispose);
+        final result = await repo.linesForEpisode(subject, ep(1, relative: 1));
+        expect(result.any((l) => l.available), returnedSeason == '2');
+      }
+    },
+  );
+  test(
+    'a season-aware server never triggers a second unscoped lookup',
+    () async {
+      var calls = 0;
+      final repo = ZelunaBackendPlaybackRepository(
+        baseUrl: 'https://backend.example',
+        client: MockClient((r) async {
+          calls++;
+          return http.Response(
+            jsonEncode([miss]),
+            200,
+            headers: {'x-zeluna-season-number': '2'},
+          );
+        }),
+      );
+      addTearDown(repo.dispose);
+      await repo.linesForEpisode(subject, ep(27, relative: 2));
+      expect(calls, 1);
+    },
+  );
+  test(
+    'a pending discovery header invalidates partial rows without a per-row flag',
+    () async {
+      final repo = ZelunaBackendPlaybackRepository(
+        baseUrl: 'https://backend.example',
+        client: MockClient(
+          (r) async => http.Response(
+            jsonEncode([feature]),
+            200,
+            headers: {
+              'x-zeluna-discovery': 'pending',
+              'x-zeluna-progress': '3',
+            },
+          ),
+        ),
+      );
+      addTearDown(repo.dispose);
+      final lines = await repo.linesForEpisodeMode(
+        subject,
+        episode,
+        expandAll: true,
+      );
+      expect(lines.single.cacheState, 'partial');
+    },
+  );
   test('backend playback drops adult and specialty providers', () async {
     final repo = ZelunaBackendPlaybackRepository(
       baseUrl: 'https://backend.example.com',
@@ -145,6 +433,78 @@ void main() {
     'source_inventory_entry': true,
     'available': false,
   };
+  test('catalogue minute units rule out 67s and 78s namesakes', () async {
+    const key = 'v1|tmdb:tv:215197|episode:season:1:episode:3';
+    final repo = ZelunaBackendPlaybackRepository(
+      baseUrl: 'https://backend.example',
+      client: MockClient(
+        (_) async => _jsonResponse([
+          for (final secs in [67, 78, 2716, 5820])
+            {
+              ...feature,
+              'url': 'https://cdn.example/$secs.m3u8',
+              'title': '$secs',
+              'duration_seconds': secs,
+              'format': 'hls',
+              'is_live': false,
+            },
+          for (final live in [true, null])
+            {
+              ...feature,
+              'url': 'https://cdn.example/other-$live.m3u8',
+              'title': 'other-$live',
+              'duration_seconds': 45,
+              'format': 'hls',
+              'is_live': ?live,
+            },
+        ]),
+      ),
+    );
+    addTearDown(repo.dispose);
+    for (final (identity, raw, reject) in [
+      (key, '45', true),
+      (key, '00:45:00', true),
+      (key, '2', false),
+      (key, '24:00', false),
+      ('bangumi:1:episode:3', '45', false),
+      ('bangumi:1:episode:3', '25min', true),
+      ('v1|bangumi:1|episode:3', '97m', true),
+      ('bangumi:1:episode:3', '24m', true),
+      ('bangumi:1:episode:3', '23m', true),
+      ('bangumi:1:episode:3', ' 25 min ', true),
+      ('bangumi:1:episode:3', '24:00', false),
+      ('bangumi:1:episode:3', '0min', false),
+      ('bangumi:1:episode:3', '2m', false),
+      ('bangumi:1:episode:3', '181min', false),
+      ('bangumi:1:episode:3', '2h25m', false),
+      ('bangumi:1:episode:3', '15min extra', false),
+      ('v1|archive:bangumi:1|episode:3', '25m', false),
+      ('bangumi:1:episode:bad', '25m', false),
+      ('v1|bangumi:1|episode:', '25m', false),
+      ('v1|archive:tmdb:tv:215197|episode:3', '45', false),
+      (key, '181', false),
+    ]) {
+      final item = AnimeEpisode.fromJson({
+        ...episode.toJson(),
+        'stableKey': identity,
+        'number': 3,
+        'duration': raw,
+      });
+      final lines = await repo.linesForEpisode(subject, item);
+      expect(
+        lines.where((l) => l.available).map((l) => l.title),
+        unorderedEquals([
+          if (!reject) ...['67', '78'],
+          if (raw != '97m') '2716',
+          '5820',
+          'other-true',
+          'other-null',
+        ]),
+        reason: '$identity [$raw]',
+      );
+      expect(item.toJson()['duration'], raw);
+    }
+  });
   test('short server MP4 never enters a known full episode warmup', () async {
     final repo = ZelunaBackendPlaybackRepository(
       baseUrl: 'https://backend.example',
@@ -1031,6 +1391,218 @@ void main() {
     expect(lines.single.url, 'https://cdn.example/media/opaque-token');
     expect(lines.single.serverVerified, isTrue);
   });
+
+  test(
+    'public anime mirrors retain the displayed tag and prefer a domestic CDN',
+    () async {
+      // The deployed API scrubs crawler names. Distinct mirror tags can be
+      // served from a single host, even on the very same episode.
+      final client = MockClient(
+        (request) async => _jsonResponse([
+          for (final (tag, group, host, ms) in [
+            ('普通', '其他', 'a.byteimg.com', 15),
+            ('源C', '聚合线路', 'a.byteimg.com', 94),
+            ('源D', '聚合线路', 'a.byteimg.com', 107),
+            ('源E', '聚合线路', 'a.byteimg.com.invalid', 7),
+          ])
+            {
+              'source': tag,
+              'tag': tag,
+              'catalog_source': group,
+              'provider_id': tag,
+              'provider_name': tag,
+              'url': 'https://$host/${Uri.encodeComponent(tag)}.mp4',
+              'source_latency_ms': ms,
+              'format': 'mp4',
+              'status': 'server_verified',
+            },
+        ]),
+      );
+      addTearDown(client.close);
+      final ranker = LocalRouteRanker.instance..resetForTesting();
+      addTearDown(ranker.resetForTesting);
+      final repository = ZelunaBackendPlaybackRepository(
+        baseUrl: 'https://backend.example.com',
+        client: client,
+      );
+      final lines = await repository.linesForEpisode(subject, episode);
+      expect(lines.map((l) => l.providerId), ['普通', '源C', '源D', '源E']);
+      expect(lines.map(playbackLineProviderLabel), ['普通', '源C', '源D', '源E']);
+      expect(lines.map((line) => line.animeMirror), [false, true, true, true]);
+      expect(LocalRouteRanker.domesticCdnFamily(lines.last), isNull);
+      final player = PlaybackLineController();
+      addTearDown(player.dispose);
+      expect(rankPlaybackLinesForStartup(lines).first.providerId, '源C');
+      expect(player.preferredPlayableLine(lines)?.providerId, '源C');
+      // Remembering an automatic fallback after a temporary outage must
+      // not demote the recovered primary on the next episode.
+      player.preferredProviderId = '普通';
+      expect(player.preferredPlayableLine(lines)?.providerId, '源C');
+      expect(player.preferredPlayableLine([lines.first])?.providerId, '普通');
+      player.preferredProviderId = null;
+      ranker.markLineAsAd(lines[1]);
+      expect(ranker.isAdDemoted(lines[2]), isFalse);
+      expect(player.preferredPlayableLine(lines)?.providerId, '源D');
+      ranker.markLineAsAd(lines[2]);
+      expect(player.preferredPlayableLine(lines)?.providerId, '普通');
+    },
+  );
+
+  test(
+    'legacy mirror metadata preserves custom route tags and identity',
+    () async {
+      final client = MockClient(
+        (request) async => _jsonResponse([
+          for (final (tag, provider, source) in [
+            ('源A', 'AniCh', '聚合线路'),
+            ('源B-3', 'AniCh · hb-10', '聚合线路 · hb-10'),
+            ('源C', '源C', '站点旧名'),
+            ('源D-12', '聚合线路', 'AniCh'),
+          ])
+            {
+              'source': 'crawler.anich',
+              'tag': tag,
+              'source_name': source,
+              'provider_id': 'site-$tag',
+              'provider_name': provider,
+              'line_id': 'id-$tag',
+              'url': 'https://a.byteimg.com/${Uri.encodeComponent(tag)}.mp4',
+              'format': 'mp4',
+              'status': 'server_verified',
+            },
+        ]),
+      );
+      addTearDown(client.close);
+      final repository = ZelunaBackendPlaybackRepository(
+        baseUrl: 'https://backend.example.com',
+        client: client,
+      );
+      final lines = await repository.linesForEpisode(subject, episode);
+      const tags = ['源A', '源B-3', '源C', '源D-12'];
+      expect(lines.map(playbackLineProviderLabel), tags);
+      expect(lines.map((l) => l.id), tags.map((t) => 'id-$t'));
+      expect(lines.map((l) => l.providerId), tags.map((t) => 'site-$t'));
+      expect(lines.first.sourceName, '聚合线路');
+    },
+  );
+
+  for (final type in ['tv', 'movie']) {
+    for (final expanded in [false, true]) {
+      test(
+        'exclude anime mirrors from $type (expanded=$expanded) including legacy caches',
+        () async {
+          final client = MockClient(
+            (request) async => _jsonResponse([
+              for (final (id, family) in [
+                ('源A-3', '聚合线路'),
+                ('源B', 'crawler.anich'),
+                ('crawler:anich:源C', ''),
+                ('源D', 'anich'),
+                ('普通', '其他'),
+              ])
+                {
+                  'provider_id': id,
+                  'catalog_source': family,
+                  'provider_name': id,
+                  'url': 'https://a.byteimg.com/${Uri.encodeComponent(id)}.mp4',
+                  'format': 'mp4',
+                  'status': 'server_verified',
+                  'cached': true,
+                },
+            ]),
+          );
+          addTearDown(client.close);
+          final repository = ZelunaBackendPlaybackRepository(
+            baseUrl: 'https://backend.example.com',
+            client: client,
+          );
+          final lines = await repository.linesForEpisodeMode(
+            subject.copyWith(source: 'tmdb:$type:1', categories: const []),
+            episode,
+            expandAll: expanded,
+          );
+          expect(lines.map(playbackLineProviderLabel), ['普通']);
+        },
+      );
+    }
+  }
+
+  for (final (source, platform, genres, expected) in [
+    ('bangumi', '剧场版', ['国产', '动画电影'], true),
+    ('bangumi', '劇場版', <String>[], true),
+    ('tmdb:movie:1', '电影', ['动画'], true),
+    ('tmdb:movie:1', '电影', ['Animation'], true),
+    ('tmdb:movie:1', '电影', ['动画电影'], true),
+    ('tmdb:movie:1', '电影', ['16'], true),
+    ('tmdb:movie:1', '电影', ['剧情', '动漫改编'], false),
+    ('tmdb:movie:1', '电影', ['日本电影'], false),
+    ('tmdb:movie:1', '电影', ['华语电影'], false),
+    ('tmdb:movie:1', '电影', <String>[], false),
+    ('tmdb:tv:1', 'TV', ['国漫'], true),
+    ('tmdb:tv:1', 'TV', ['日漫'], true),
+    ('tmdb:tv:1', 'TV', ['真人版'], false),
+  ]) {
+    test(
+      'animation source eligibility $source / $platform / $genres',
+      () async {
+        final queries = <Map<String, String>>[];
+        final repository = ZelunaBackendPlaybackRepository(
+          baseUrl: 'https://backend.example.com',
+          client: MockClient((request) async {
+            queries.add(request.url.queryParameters);
+            return _jsonResponse([
+              for (final id in ['源A-3', '独立来源'])
+                {
+                  'provider_id': id,
+                  'catalog_source': id == '独立来源' ? id : '聚合线路',
+                  'provider_name': id,
+                  'tag': id,
+                  'url': 'https://a.byteimg.com/${Uri.encodeComponent(id)}.mp4',
+                  'format': 'mp4',
+                  'status': 'server_verified',
+                  'cached': true,
+                },
+            ]);
+          }),
+        );
+        addTearDown(repository.dispose);
+        final item = AnimeSubject.fromJson({
+          ...subject.toJson(),
+          'source': source,
+          'platform': platform,
+          'stableKey': null,
+          'title': '动画电影同名作品',
+          'categories': [
+            for (final genre in genres) {'name': genre},
+          ],
+        });
+        for (final expanded in [false, true]) {
+          final lines = await repository.linesForEpisodeMode(
+            item,
+            episode,
+            expandAll: expanded,
+            progress: expanded ? PlaybackScanProgress.early() : null,
+          );
+          expect(
+            queries.last['content_type'],
+            platform != 'TV'
+                ? 'movie'
+                : expected
+                ? 'anime'
+                : 'tv',
+          );
+          expect(
+            queries.last['early_probe'],
+            expanded && expected ? '1' : null,
+          );
+          expect(
+            lines.map(playbackLineProviderLabel),
+            unorderedEquals([if (expected) '源A-3', '独立来源']),
+          );
+        }
+      },
+    );
+  }
 
   test('兼容 AniCh 风格包装响应并保留 tag、score 与源站地址', () async {
     final encoded = base64Encode(

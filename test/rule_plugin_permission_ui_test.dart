@@ -162,6 +162,7 @@ class _PermissionUiAnimeController extends AnimeController {
     required List<RulePlugin> rules,
     String sourceUrl = '',
     bool enable = false,
+    bool isComplete = true,
   }) async {
     if (enable) {
       confirmations++;

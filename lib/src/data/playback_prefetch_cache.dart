@@ -1,4 +1,5 @@
 import '../domain/anime_models.dart';
+import '../playback/playback_request_identity.dart';
 
 /// Keeps a small, short-lived copy of backend playback results so a detail-page
 /// prefetch can be handed directly to the player without another HTTP roundtrip.
@@ -71,6 +72,21 @@ class PlaybackPrefetchCache {
 
   void clear() => _entries.clear();
 
+  void removeWhere(String key, bool Function(PlaybackLine) reject) {
+    final entry = _entries[key];
+    if (entry == null) return;
+    final kept = entry.lines.where((line) => !reject(line)).toList();
+    if (kept.length == entry.lines.length) return;
+    if (kept.isEmpty) {
+      _entries.remove(key);
+    } else {
+      _entries[key] = _PlaybackPrefetchEntry(
+        lines: List.unmodifiable(kept),
+        expiresAt: entry.expiresAt,
+      );
+    }
+  }
+
   void remove(String key) => _entries.remove(key);
 
   int get length => _entries.length;
@@ -126,6 +142,7 @@ final class NextEpisodeWarmupBundle {
     required List<PlaybackLine> fallbacks,
     required this.preferredProviderId,
     required this.preparedAt,
+    required this.cacheUntil,
     required this.earliestExpiry,
   }) : fallbacks = List<PlaybackLine>.unmodifiable(fallbacks),
        allLines = List<PlaybackLine>.unmodifiable(<PlaybackLine>[
@@ -138,6 +155,7 @@ final class NextEpisodeWarmupBundle {
   final List<PlaybackLine> fallbacks;
   final String? preferredProviderId;
   final DateTime preparedAt;
+  final DateTime cacheUntil;
   final DateTime? earliestExpiry;
   final List<PlaybackLine> allLines;
 
@@ -162,8 +180,7 @@ final class NextEpisodeWarmupCache {
   final Duration ttl;
   final int maxEntries;
   final DateTime Function() _now;
-  final Map<String, _NextEpisodeWarmupEntry> _entries =
-      <String, _NextEpisodeWarmupEntry>{};
+  final _entries = <String, NextEpisodeWarmupBundle>{};
 
   NextEpisodeWarmupBundle? read(
     String key, {
@@ -172,37 +189,35 @@ final class NextEpisodeWarmupCache {
     assert(minValidity >= Duration.zero);
     final now = _now();
     _removeExpiredEntries(now);
-    final entry = _entries[key];
-    if (entry == null) return null;
-    final actuallyReusable = entry.bundle.allLines
-        .where((line) => _isVerifiedReusable(line, now, Duration.zero))
-        .take(2)
-        .toList(growable: false);
-    if (actuallyReusable.isEmpty) {
-      _entries.remove(key);
+    final bundle = _entries[key];
+    if (bundle == null) return null;
+    // Only time can change the eligibility of these verified rows.
+    final firstExpiry = bundle.earliestExpiry;
+    if (firstExpiry == null || firstExpiry.isAfter(now.add(minValidity))) {
+      return bundle;
+    }
+    // At most two routes. A strict preflight may temporarily exclude a
+    // still-playable route, so only persist the promotion after real expiry.
+    final expired = !firstExpiry.isAfter(now);
+    final threshold = expired ? now : now.add(minValidity);
+    final valid = bundle.allLines
+        .where((line) => line.expiresAt?.isAfter(threshold) ?? true)
+        .firstOrNull;
+    if (valid == null) {
+      if (expired) _entries.remove(key);
       return null;
     }
-    final stored = _bundle(
-      episodeIdentity: entry.bundle.episodeIdentity,
-      lines: actuallyReusable,
-      preferredProviderId: entry.bundle.preferredProviderId,
-      preparedAt: entry.bundle.preparedAt,
+    final fresh = _bundle(
+      episodeIdentity: bundle.episodeIdentity,
+      lines: [valid],
+      preferredProviderId: bundle.preferredProviderId,
+      preparedAt: bundle.preparedAt,
+      cacheUntil: bundle.cacheUntil,
     );
-    _entries[key] = _NextEpisodeWarmupEntry(
-      bundle: stored,
-      expiresAt: entry.expiresAt,
-    );
-    final reusable = stored.allLines
-        .where((line) => _isVerifiedReusable(line, now, minValidity))
-        .take(2)
-        .toList(growable: false);
-    if (reusable.isEmpty) return null;
-    return _bundle(
-      episodeIdentity: stored.episodeIdentity,
-      lines: reusable,
-      preferredProviderId: stored.preferredProviderId,
-      preparedAt: stored.preparedAt,
-    );
+    if (expired) _entries[key] = fresh;
+    return valid.expiresAt?.isAfter(now.add(minValidity)) == false
+        ? null
+        : fresh;
   }
 
   NextEpisodeWarmupBundle? write(
@@ -216,10 +231,19 @@ final class NextEpisodeWarmupCache {
   }) {
     final now = _now();
     final identity = episodeIdentity.trim();
-    final reusable = _verifiedDistinctLines(<PlaybackLine>[
-      primary,
-      ...fallbacks,
-    ], now);
+    final reusable = <PlaybackLine>[];
+    for (final line in [primary, ...fallbacks]) {
+      if (line.episodeId != primary.episodeId ||
+          !isVerifiedReusable(line, now)) {
+        continue;
+      }
+      if (reusable.isNotEmpty &&
+          playbackRepeatsMediaRequest(reusable.first, line)) {
+        continue;
+      }
+      reusable.add(line);
+      if (reusable.length == 2) break;
+    }
     if (identity.isEmpty || reusable.isEmpty) {
       _entries.remove(key);
       return null;
@@ -235,17 +259,33 @@ final class NextEpisodeWarmupCache {
       lines: reusable,
       preferredProviderId: preferredProviderId,
       preparedAt: effectivePreparedAt,
+      cacheUntil: expiresAt,
     );
     _removeExpiredEntries(now);
     _entries.remove(key);
     while (_entries.length >= maxEntries) {
       _entries.remove(_entries.keys.first);
     }
-    _entries[key] = _NextEpisodeWarmupEntry(
-      bundle: bundle,
-      expiresAt: expiresAt,
-    );
+    _entries[key] = bundle;
     return bundle;
+  }
+
+  void removeWhere(String key, bool Function(PlaybackLine) reject) {
+    final entry = _entries[key];
+    if (entry == null) return;
+    final kept = entry.allLines.where((line) => !reject(line)).toList();
+    if (kept.length == entry.allLines.length) return;
+    if (kept.isEmpty) {
+      _entries.remove(key);
+    } else {
+      _entries[key] = _bundle(
+        episodeIdentity: entry.episodeIdentity,
+        lines: kept,
+        preferredProviderId: entry.preferredProviderId,
+        preparedAt: entry.preparedAt,
+        cacheUntil: entry.cacheUntil,
+      );
+    }
   }
 
   void remove(String key) => _entries.remove(key);
@@ -255,46 +295,24 @@ final class NextEpisodeWarmupCache {
   int get length => _entries.length;
 
   void _removeExpiredEntries(DateTime now) {
-    _entries.removeWhere((_, entry) => !entry.expiresAt.isAfter(now));
+    _entries.removeWhere((_, entry) => !entry.cacheUntil.isAfter(now));
   }
 
-  static List<PlaybackLine> _verifiedDistinctLines(
-    Iterable<PlaybackLine> lines,
-    DateTime now,
-  ) {
-    final result = <PlaybackLine>[];
-    final ids = <String>{};
-    final urls = <String>{};
-    for (final line in lines) {
-      if (!_isVerifiedReusable(line, now, Duration.zero)) continue;
-      final url = line.url!.trim();
-      final id = line.id.trim();
-      if ((id.isNotEmpty && ids.contains(id)) || urls.contains(url)) continue;
-      if (id.isNotEmpty) ids.add(id);
-      urls.add(url);
-      result.add(line);
-      if (result.length == 2) break;
-    }
-    return List<PlaybackLine>.unmodifiable(result);
-  }
-
-  static bool _isVerifiedReusable(
-    PlaybackLine line,
-    DateTime now,
-    Duration minValidity,
-  ) {
-    if (!line.available || (!line.serverVerified && !line.clientVerified)) {
+  /// A stale server hit requires a new device check. Its URL remains in
+  /// the inventory, but neither the cache nor the fast path may autoplay it.
+  static bool isVerifiedReusable(PlaybackLine line, DateTime minExpiry) {
+    if (!line.available ||
+        (!line.clientVerified &&
+            (!line.serverVerified ||
+                line.requiresClientProbe ||
+                line.cacheState == 'stale')) ||
+        line.expiresAt?.isAfter(minExpiry) == false) {
       return false;
     }
-    final rawUrl = line.url?.trim() ?? '';
-    final uri = Uri.tryParse(rawUrl);
-    if (uri == null ||
-        !uri.hasAuthority ||
-        (uri.scheme != 'http' && uri.scheme != 'https')) {
-      return false;
-    }
-    final expiresAt = line.expiresAt;
-    return expiresAt == null || expiresAt.isAfter(now.add(minValidity));
+    final uri = Uri.tryParse(line.url?.trim() ?? '');
+    return uri != null &&
+        uri.host.isNotEmpty &&
+        (uri.scheme == 'http' || uri.scheme == 'https');
   }
 
   static NextEpisodeWarmupBundle _bundle({
@@ -302,6 +320,7 @@ final class NextEpisodeWarmupCache {
     required List<PlaybackLine> lines,
     required String? preferredProviderId,
     required DateTime preparedAt,
+    required DateTime cacheUntil,
   }) {
     final expiries = lines.map((line) => line.expiresAt).whereType<DateTime>();
     DateTime? earliestExpiry;
@@ -319,17 +338,8 @@ final class NextEpisodeWarmupCache {
           ? null
           : preferred,
       preparedAt: preparedAt,
+      cacheUntil: cacheUntil,
       earliestExpiry: earliestExpiry,
     );
   }
-}
-
-final class _NextEpisodeWarmupEntry {
-  const _NextEpisodeWarmupEntry({
-    required this.bundle,
-    required this.expiresAt,
-  });
-
-  final NextEpisodeWarmupBundle bundle;
-  final DateTime expiresAt;
 }

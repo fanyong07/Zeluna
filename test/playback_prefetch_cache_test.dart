@@ -14,6 +14,9 @@ void main() {
     required String id,
     required String url,
     String providerId = 'zeluna:site:test',
+    int episodeId = 1,
+    Map<String, String> headers = const {},
+    bool publicHttpOnly = false,
     bool available = true,
     bool serverVerified = true,
     bool clientVerified = false,
@@ -22,7 +25,9 @@ void main() {
   }) {
     return PlaybackLine(
       id: id,
-      episodeId: 1,
+      episodeId: episodeId,
+      headers: headers,
+      publicHttpOnly: publicHttpOnly,
       providerId: providerId,
       providerName: '在线服务 · test',
       title: id,
@@ -36,6 +41,69 @@ void main() {
       expiresAt: expiresAt,
     );
   }
+
+  test(
+    'retiring one alias promotes only its live backup without resetting the clock',
+    () {
+      final cache = NextEpisodeWarmupCache(
+        now: () => now,
+        ttl: const Duration(seconds: 10),
+      );
+      final first = line(id: 'first', url: 'https://media.invalid/first');
+      final second = line(id: 'second', url: 'https://media.invalid/second');
+      final old = cache.write(
+        'key',
+        episodeIdentity: 'one',
+        primary: first,
+        fallbacks: [second],
+      )!;
+      now = now.add(const Duration(seconds: 7));
+      cache.removeWhere('key', (row) => row.id == first.id);
+      final kept = cache.read('key')!;
+      expect(kept.allLines, [second]);
+      expect(kept.preparedAt, old.preparedAt);
+      expect(kept.cacheUntil, old.cacheUntil);
+      now = now.add(const Duration(seconds: 3));
+      expect(cache.read('key'), isNull);
+    },
+  );
+  test('warmup keeps independent same-link contexts only for this episode', () {
+    final cache = NextEpisodeWarmupCache(now: () => now);
+    const url = 'https://video.example/stream';
+    final primary = line(
+      id: 'slot',
+      url: url,
+      headers: {'Origin': 'https://one.example'},
+    );
+    final alias = line(
+      id: 'copy',
+      url: url,
+      headers: {'origin': 'https://one.example'},
+    );
+    final wrong = line(
+      id: 'episode-two',
+      url: 'https://video.example/2',
+      episodeId: 2,
+    );
+    for (final other in [
+      line(id: 'slot', url: url, headers: {'origin': 'https://two.example'}),
+      line(
+        id: 'slot',
+        url: url,
+        headers: primary.headers,
+        publicHttpOnly: true,
+      ),
+      line(id: 'slot', url: 'https://video.example/1'),
+    ]) {
+      final bundle = cache.write(
+        'episode-one',
+        episodeIdentity: 'episode-one',
+        primary: primary,
+        fallbacks: [alias, wrong, other],
+      );
+      expect(bundle?.allLines, [same(primary), same(other)]);
+    }
+  });
 
   test('detail prefetch remains reusable until the short memory TTL', () {
     final cache = PlaybackPrefetchCache(now: () => now);
@@ -166,6 +234,34 @@ void main() {
   });
 
   group('next-episode warmup bundles', () {
+    test('a fresh read shares the snapshot without extending its TTL', () {
+      final cache = NextEpisodeWarmupCache(now: () => now);
+      final initial = cache.write(
+        'next',
+        episodeIdentity: 'next',
+        primary: line(id: 'p', url: 'https://p.example/v.mp4'),
+        fallbacks: [
+          line(
+            id: 'f',
+            url: 'https://f.example/v.mp4',
+            expiresAt: now.add(const Duration(minutes: 2)),
+          ),
+        ],
+      );
+      expect(cache.read('next'), same(initial));
+      expect(
+        cache.read('next', minValidity: const Duration(minutes: 2))!.fallback,
+        isNull,
+      );
+      expect(cache.read('next'), same(initial));
+      now = now.add(const Duration(minutes: 2));
+      final promoted = cache.read('next')!;
+      expect(promoted.fallback, isNull);
+      expect(cache.read('next'), same(promoted));
+      now = now.add(const Duration(minutes: 43));
+      expect(cache.read('next'), isNull);
+    });
+
     test('only accepts available verified HTTP media lines', () {
       final cache = NextEpisodeWarmupCache(now: () => now);
       final probeOnly = line(

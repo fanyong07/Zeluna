@@ -11,11 +11,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  for (final metered in [false, true]) {
+  for (final (metered, pending) in [
+    (false, false),
+    (true, false),
+    (false, true),
+  ]) {
     testWidgets(
-      'remaining excludes watched, cached and active; metered=$metered',
+      'remaining excludes watched, cached and active; metered=$metered pending=$pending',
       (tester) async {
-        final controller = _Downloads();
+        final controller = _Downloads(pending: pending);
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
@@ -53,6 +57,7 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('打开'));
         await tester.pumpAndSettle();
+        expect(find.text(pending ? '待校验' : '已缓存'), findsOneWidget);
         await tester.tap(find.text('全选未缓存'));
         await tester.pump();
         expect(find.text('已选 3 集'), findsOneWidget);
@@ -132,7 +137,22 @@ void main() {
 }
 
 class _Downloads extends AnimeController {
+  _Downloads({this.pending = false});
+  final bool pending;
   final calls = <int>[];
+  @override
+  Future<int> queueOfflineBatch(
+    AnimeSubject subject,
+    List<AnimeEpisode> episodes, {
+    required int expectedAccountContextVersion,
+  }) async {
+    expect(isAccountContextCurrent(expectedAccountContextVersion), isTrue);
+    for (final episode in episodes) {
+      await queueOffline(subject, episode);
+    }
+    return episodes.length;
+  }
+
   @override
   Future<void> updateMisc(MiscSettings settings) async {
     state = AsyncData(state.requireValue.copyWith(misc: settings));
@@ -159,6 +179,7 @@ class _Downloads extends AnimeController {
               ? MediaDownloadTaskStatus.completed
               : MediaDownloadTaskStatus.downloading,
           localPath: n == 3 ? 'cached.mp4' : null,
+          verificationPending: n == 3 && pending,
         ),
     ],
   );

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:anime/src/catalog/catalog_query.dart';
@@ -33,6 +34,74 @@ Map<String, Object?> _raw(
 };
 
 void main() {
+  const taggedComedy = CatalogQuery(
+    contentType: SubjectContentType.anime,
+    genre: '喜剧',
+    language: '国语',
+    year: 2026,
+  );
+
+  test(
+    'catalogue tag fanout is bounded and returns provider order after out-of-order completions',
+    () async {
+      final blocked = [for (var i = 0; i < 3; i++) Completer<void>()];
+      int requests = 0, active = 0, peak = 0;
+      final repo = BangumiMetadataRepository(
+        clock: () => DateTime(2026, 12, 1),
+        client: MockClient((request) async {
+          final index = requests++;
+          active++;
+          if (active > peak) peak = active;
+          if (index >= 1 && index <= 3) await blocked[index - 1].future;
+          active--;
+          return _response({
+            'total': index == 3 ? 22 : 1,
+            'data': [_raw(index + 1, region: '中国')],
+          });
+        }),
+      );
+      addTearDown(repo.close);
+      final result = repo.queryCatalog(taggedComedy);
+      await pumpEventQueue();
+      final sent = requests;
+      for (final gate in blocked.reversed) {
+        gate.complete();
+        await pumpEventQueue();
+      }
+      final page = await result;
+      expect(sent, 4);
+      expect(peak, 3);
+      expect(requests, 10);
+      expect(page.subjects.map((s) => s.id), List.generate(10, (i) => i + 1));
+      expect(page.nextCursor, 'tagged:2026:20');
+    },
+  );
+
+  test(
+    'first 429 stops before parallel requests and a peer 429 takes precedence over 503',
+    () async {
+      for (final firstLimited in [true, false]) {
+        var calls = 0;
+        final repo = BangumiMetadataRepository(
+          client: MockClient((request) async {
+            calls++;
+            if (firstLimited || calls == 3) return http.Response('', 429);
+            if (calls == 2) return http.Response('', 503);
+            return _response({'data': []});
+          }),
+        );
+        addTearDown(repo.close);
+        for (var retry = 0; retry < 2; retry++) {
+          await expectLater(
+            repo.queryCatalog(taggedComedy),
+            throwsA(isA<BangumiRateLimitException>()),
+          );
+        }
+        expect(calls, firstLimited ? 1 : 4);
+      }
+    },
+  );
+
   test(
     'year and genre query the catalogue instead of the recommendation pool',
     () async {

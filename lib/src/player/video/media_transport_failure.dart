@@ -28,6 +28,15 @@ final class MediaTransportFailure {
     status: status,
     segmentBlocked: true,
   );
+  // The transport reports a failed decoder request only after its
+  // internal retry. Manifests and speculative reads have no such authority.
+  bool get mediaUnavailable =>
+      !manifest &&
+      kind == MediaTransportFailureKind.http &&
+      status != null &&
+      status! >= 500 &&
+      status! < 600;
+
   bool get denied =>
       kind == MediaTransportFailureKind.policy ||
       kind == MediaTransportFailureKind.tls ||

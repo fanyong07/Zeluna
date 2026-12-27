@@ -1,5 +1,10 @@
 part of 'native_media_transport_io.dart';
 
+double? _segmentSeconds(String inf) {
+  final seconds = double.tryParse(inf.substring(8).split(',').first);
+  return seconds != null && seconds.isFinite && seconds > 0 ? seconds : null;
+}
+
 // Use the final, cleaned VOD timeline. Never rewrite timestamps or rely on
 // target duration, which is a maximum and drifts over a long episode.
 int? _resumeSegmentIndex(String playlist, Duration position) {
@@ -8,8 +13,8 @@ int? _resumeSegmentIndex(String playlist, Duration position) {
   for (final raw in const LineSplitter().convert(playlist)) {
     final line = raw.trim();
     if (!line.startsWith('#EXTINF:')) continue;
-    final seconds = double.tryParse(line.substring(8).split(',').first);
-    if (seconds == null || !seconds.isFinite || seconds <= 0) return null;
+    final seconds = _segmentSeconds(line);
+    if (seconds == null) return null;
     elapsed += seconds * Duration.microsecondsPerSecond;
     if (!elapsed.isFinite) return null;
     if (elapsed.round() > position.inMicroseconds) {
@@ -20,7 +25,164 @@ int? _resumeSegmentIndex(String playlist, Duration position) {
   return null;
 }
 
+/// One cursor per media playlist. Interleaved audio must not reset the
+/// video decoder's continuity or evict its immediately following segment.
+final class _HlsCursor {
+  bool first = true;
+  bool waitForSelection = false;
+  bool coversReserve = false;
+  bool singleRendition = true;
+  bool bodyLimited = false;
+  int jump = 0;
+  _Resource? seekMate;
+  int demand = 0;
+  _Resource? following;
+  int _late = 0;
+  int _ready = 0;
+
+  bool needsExtraRead(bool? wasReady) {
+    if (wasReady == null) {
+      _late = _ready = 0;
+    } else if (wasReady) {
+      if (_late < 2 || ++_ready >= 6) _late = 0;
+    } else {
+      if (_late < 2) _late++;
+      _ready = 0;
+    }
+    return _late >= 2;
+  }
+}
+
+enum _SegmentHit { cold, waiting, prefix, complete }
+
+/// Only completed demand reads count. A complete hit has every byte ready
+/// before the decoder asks. A queued GET is not necessarily a cache hit.
+final class HlsDeliveryStats {
+  final _counts = List<int>.filled(_SegmentHit.values.length, 0);
+  int get complete => _counts[_SegmentHit.complete.index];
+  int get prefix => _counts[_SegmentHit.prefix.index];
+  int get waiting => _counts[_SegmentHit.waiting.index];
+  int get served => _counts.fold(0, (sum, n) => sum + n);
+  void _record(_SegmentHit hit) => _counts[hit.index]++;
+}
+
+// Only a completed check or one receiving bytes can shorten a real open.
+// Never put both a speculative timeout and a demand timeout on its path.
+final class _OpeningProof {
+  late final Future<String?> result;
+  _Transfer? active;
+
+  Future<String?> take() async {
+    final pending = active;
+    if (pending != null) await pending.joinOpening(result);
+    if (active == null) return result;
+    discard();
+    return null;
+  }
+
+  void discard() {
+    final transfer = active;
+    if (transfer != null) unawaited(transfer.cancel());
+  }
+}
+
 extension _PublicHlsSegments on NativeMediaBridge {
+  static const _maxPending = 3;
+
+  bool _openingRejected(
+    Uri uri,
+    http.StreamedResponse response, {
+    required bool manifest,
+  }) {
+    final failure = MediaTransportFailure(
+      MediaTransportFailureKind.http,
+      manifest: manifest,
+      status: response.statusCode,
+    );
+    final retry = response.headers['retry-after'];
+    if (!failure.denied && retry == null) return false;
+    _openingDenied = true;
+    _backoff.record(uri, failure, retryAfter: retry);
+    _prefetchDenials[uri.origin] = failure;
+    return true;
+  }
+
+  Future<void> _prepareHlsOpening(
+    Uri root,
+    String playlistId,
+    Map<String, String> headers,
+    VerifiedVodManifests plan,
+  ) async {
+    final transfer = _Transfer(_leaseClient(), _releaseClient);
+    _transfers.add(transfer);
+    VerifiedVodManifests? warmed;
+    final done = Completer<void>();
+    var requested = false;
+    _joinOpening = () async {
+      requested = true;
+      await transfer.joinOpening(done.future);
+      if (!done.isCompleted) unawaited(transfer.cancel());
+    };
+    try {
+      warmed = await plan
+          .refreshForOpening((uri, exact) async {
+            if (transfer.cancelled) throw const HttpException('Cancelled');
+            final response = await transfer.client.send(
+              http.Request('GET', uri)..headers.addAll(exact),
+            );
+            if (_disposed || transfer.cancelled) {
+              throw const HttpException('Cancelled');
+            }
+            _openingRejected(uri, response, manifest: true);
+            return response;
+          }, transfer.openingByte)
+          .timeout(_AheadRead.idle);
+      if (warmed != null && !transfer.cancelled && !_disposed) {
+        _verifiedVod = warmed;
+      }
+    } catch (_) {
+      return;
+    } finally {
+      _joinOpening = null;
+      done.complete();
+      if (warmed == null) {
+        await transfer.cancel();
+      } else {
+        await transfer.finish(reusable: true);
+      }
+      _transfers.remove(transfer);
+    }
+    if (_disposed || requested || transfer.cancelled || warmed == null) return;
+    final lead = warmed.opening;
+    if (lead == null || !_supportsReadAhead(lead.text, lead.media)) {
+      return;
+    }
+    final checks = openingBreakChecks(lead.text, lead.media);
+    if (checks == null) return;
+    if (checks.isNotEmpty) {
+      final proofs = _openingProofs = <Uri, _OpeningProof>{};
+      for (final target in checks) {
+        final proof = proofs[target] = _OpeningProof();
+        proof.result = _publicSegmentDigest(
+          lead.media,
+          target,
+          headers,
+          staging: proof,
+        );
+      }
+    }
+    final mediaId = lead.media == root
+        ? playlistId
+        : _register(lead.media, headers, playlist: true);
+    final key = _register(
+      lead.first,
+      headers,
+      track: _resources[mediaId]!.cursor,
+      occurrence: '$mediaId:0',
+    );
+    _queueAhead(_resources[key]!, 'bytes=0-', opening: true);
+  }
+
   // Only ordinary finite, independently addressable VOD segments. Leave the
   // existing direct path in charge of live, master, range, key and init URLs.
   bool _supportsReadAhead(String playlist, Uri base) {
@@ -64,13 +226,50 @@ extension _PublicHlsSegments on NativeMediaBridge {
     _Resource segment,
     String? range, {
     required bool claimed,
+    bool opening = false,
   }) {
     final transfer = _Transfer(_leaseClient(), _releaseClient);
     _transfers.add(transfer);
-    final read = _AheadRead(transfer, range);
+    final read = _AheadRead(transfer, range, opening: opening);
     if (claimed) read.claim();
-    read.ready = read.start(segment, _policy).whenComplete(() {
+    read.ready = read.start(segment, _policy, backoff: _backoff).then((
+      response,
+    ) {
+      if (!read.claimed && read.held != null && _pending[segment] == read) {
+        _dropAhead(_pending.remove(segment)!);
+        return null;
+      }
       read.settled = true;
+      if (opening &&
+          !read.claimed &&
+          !transfer.cancelled &&
+          !_disposed &&
+          response != null &&
+          read.prefix.isNotEmpty) {
+        final until = _verifiedVod?.openingExpiry;
+        if (until != null) _segmentEvents?.send((hlsReadyUntil: until));
+      }
+      if (!read.claimed &&
+          !_disposed &&
+          !transfer.cancelled &&
+          response?.statusCode != 200 &&
+          response?.statusCode != 206) {
+        final failure = read.asFailure(response);
+        final delay = response?.headers['retry-after'];
+        if (failure.denied || delay != null) {
+          _backoff.record(segment.uri, failure, retryAfter: delay);
+          final origin = segment.uri.origin;
+          _prefetchDenials[origin] = failure;
+          _forgetRecent();
+          for (final entry in _pending.entries.toList()) {
+            if (entry.key.uri.origin == origin) {
+              _pending.remove(entry.key);
+              _dropAhead(entry.value);
+            }
+          }
+        }
+      }
+      return response;
     });
     return read;
   }
@@ -90,20 +289,16 @@ extension _PublicHlsSegments on NativeMediaBridge {
     String? range, {
     required bool? wasReady,
     _Resource? resumeLead,
+    required bool deferTail,
   }) {
     if (!_backoff.canPrefetch(current.uri)) return;
-    if (wasReady == null) {
-      _lateSegments = _readySegments = 0;
-    } else if (wasReady) {
-      if (_lateSegments < 2 || ++_readySegments >= 6) _lateSegments = 0;
-    } else {
-      if (_lateSegments < 2) _lateSegments++;
-      _readySegments = 0;
-    }
+    final track = current.track!;
+    final extra = track.needsExtraRead(wasReady);
     final next = resumeLead ?? current.next;
     final following = next?.next;
-    final targets = [next, following, if (_lateSegments >= 2) following?.next];
+    final targets = [next, following, if (extra) following?.next];
     for (final entry in _pending.entries.toList()) {
+      if (entry.key.track != track) continue;
       if (!targets.contains(entry.key) || entry.value.range != range) {
         _pending.remove(entry.key);
         _dropAhead(entry.value);
@@ -117,25 +312,112 @@ extension _PublicHlsSegments on NativeMediaBridge {
           _transfers.length >= NativeMediaBridge.maxConcurrentRequests) {
         break;
       }
+      // A cold jump into long segments needs at most the next TS to
+      // rebuild the playback reserve. Let those two share the connection
+      // first. Keep any already queued reads and refill on the next GET.
+      if (deferTail && target != next) break;
       _queueAhead(target, range);
     }
   }
 
-  void _queueAhead(_Resource target, String? range) {
+  void _queueAhead(_Resource target, String? range, {bool opening = false}) {
     if (_pending.containsKey(target) || !_backoff.canPrefetch(target.uri)) {
       return;
     }
-    final read = _openSegment(target, range, claimed: false);
+    // Keep the same total cap as a single late video stream. A new track
+    // may borrow one slot from a peer's distant tail, never its first read.
+    if (_pending.length >= _maxPending) {
+      if (_pending.keys.any((item) => item.track == target.track)) return;
+      final victim = _pending.keys
+          .where((item) => item.track!.following != item)
+          .lastOrNull;
+      if (victim == null) return;
+      _dropAhead(_pending.remove(victim)!);
+    }
+    if (_pending.length >= _maxPending - 1) _forgetRecent();
+    final through = opening ? _verifiedVod?.openingExpiry : null;
+    if (opening && through == null) return;
+    final read = _openSegment(target, range, claimed: false, opening: opening);
     _pending[target] = read;
     // Slow 10-22s transfers used to evict the *following* completed
     // segment before the decoder could claim it. Bound paused sessions
     // while allowing one slow transfer plus the normal look-ahead window.
-    read.expiry = Timer(const Duration(seconds: 45), () {
-      if (_pending[target] == read) {
-        _pending.remove(target);
-        _dropAhead(read);
+    read.expiry = Timer(
+      through?.difference(DateTime.now()) ?? const Duration(seconds: 45),
+      () {
+        if (_pending[target] == read) {
+          _pending.remove(target);
+          _dropAhead(read);
+        }
+      },
+    );
+  }
+
+  static const _recentWindow = Duration(seconds: 1);
+
+  void _forgetRecent() {
+    _recent?.expiry.cancel();
+    _recent = null;
+  }
+
+  // The demuxer cannot seek into the final group of pictures until it has
+  // the next key frame. It can immediately reopen an already delivered TS.
+  // Keep one whole prefix in an unused read-ahead slot, without a lease.
+  void _rememberSegment(
+    _Resource resource,
+    _AheadRead read,
+    http.StreamedResponse response,
+  ) {
+    _forgetRecent();
+    final length = response.contentLength;
+    final mime = response.headers['content-type']?.split(';').first;
+    if (_disposed ||
+        _pausePrefetch ||
+        _pending.length >= _maxPending ||
+        !_backoff.canPrefetch(resource.uri) ||
+        resource.track != _singleTrack ||
+        _verifiedVod?.supportsOpening != true ||
+        read.opening ||
+        length == null ||
+        length < 188 * 3 ||
+        length > _AheadRead._completeLimit ||
+        length % 188 != 0 ||
+        response.request?.url != resource.uri ||
+        mime?.trim().toLowerCase() != 'video/mp2t' ||
+        !VerifiedVodManifests.isPlainResource(resource.uri, resource.headers) ||
+        response.headers['cache-control']?.contains('max-age=') != true ||
+        !VerifiedVodManifests.canStageBody(response) ||
+        (response.statusCode == 206
+            ? response.headers['content-range'] !=
+                  'bytes 0-${length - 1}/$length'
+            : response.headers.containsKey('content-range'))) {
+      return;
+    }
+    // An HTTP success can still contain a challenge page or a truncated
+    // payload. Check packet boundaries across chunks, without joining them.
+    var offset = 0;
+    for (final bytes in read.prefix) {
+      for (var i = (-offset) % 188; i < bytes.length; i += 188) {
+        if (bytes[i] != 0x47) return;
       }
-    });
+      offset += bytes.length;
+    }
+    if (offset != length) return;
+    _recent = (
+      resource: resource,
+      range: read.range,
+      response: http.StreamedResponse(
+        Stream.fromIterable(read.prefix),
+        response.statusCode,
+        headers: {
+          for (final name in NativeMediaBridge._mediaHeaders)
+            name: ?response.headers[name],
+        },
+        contentLength: length,
+      ),
+      since: Stopwatch()..start(),
+      expiry: Timer(_recentWindow, _forgetRecent),
+    );
   }
 
   Future<void> _serveSegment(
@@ -146,28 +428,108 @@ extension _PublicHlsSegments on NativeMediaBridge {
     // libmpv reads the header at zero before jumping to --start. Spend the
     // same two speculative slots on the keyframe lead and the requested
     // segment. A direct seek or a second open cannot inherit this hint.
-    final resumeLead = _firstSegment ? resource.resumeLead : null;
+    final track = resource.track!;
+    final demand = ++track.demand;
+    final resumeLead = track.first ? resource.resumeLead : null;
+    track.first = false;
     if (_firstSegment) {
       _firstSegment = false;
       _segmentEvents?.send((firstRange: range != null));
     }
+    final recent = _recent;
+    if (recent != null &&
+        (recent.resource.next != resource ||
+            track.following != resource ||
+            recent.range != range)) {
+      _forgetRecent();
+      if (recent.resource == resource &&
+          recent.range == range &&
+          track == _singleTrack &&
+          recent.since.elapsed < _recentWindow &&
+          _verifiedVod?.supportsOpening == true &&
+          !_pausePrefetch &&
+          _backoff.canPrefetch(resource.uri)) {
+        track.following = resource.next;
+        final out = request.response;
+        try {
+          out.headers.set('cache-control', 'no-store');
+          out.statusCode = recent.response.statusCode;
+          NativeMediaBridge._copyMediaHeaders(recent.response, out);
+          await out.addStream(recent.response.stream);
+          await out.close();
+          // Local delivery must not refresh the upstream progress timer.
+          deliveries._record(_SegmentHit.complete);
+          _segmentEvents?.send(_SegmentHit.complete);
+        } catch (_) {
+          // The decoder abandoned a local read. No origin failed.
+          await NativeMediaBridge._reject(request, 502);
+        }
+        return;
+      }
+    }
     var prepared = _pending.remove(resource);
     prepared?.expiry?.cancel();
-    if (prepared != null && prepared.range != range) {
+    if (prepared != null &&
+        (prepared.range != range ||
+            prepared.opening && _verifiedVod?.openingConsumed != true)) {
       _dropAhead(prepared);
       prepared = null;
     }
+    if (prepared != null && prepared.opening) {
+      if (!prepared.settled) {
+        prepared.claim();
+        await prepared.transfer.joinOpening(prepared.ready);
+      }
+      if (!prepared.settled ||
+          prepared.transfer.cancelled ||
+          _disposed ||
+          _verifiedVod?.openingConsumed != true) {
+        _dropAhead(prepared);
+        if (_disposed) return;
+        prepared = null;
+      } else {
+        _segmentEvents?.send((
+          openingBytes: prepared.prefix.fold<int>(0, (n, c) => n + c.length),
+        ));
+      }
+    }
     final wasReady = prepared?.settled;
+    final hit = switch (prepared) {
+      null => _SegmentHit.cold,
+      _AheadRead(ended: true) => _SegmentHit.complete,
+      _AheadRead(settled: true, prefix: final p) when p.isNotEmpty =>
+        _SegmentHit.prefix,
+      _ => _SegmentHit.waiting,
+    };
     final restoring = prepared == null && !_backoff.canPrefetch(resource.uri);
     // Never hold a cold start, a seek, or a low-buffer request. On an
     // uninterrupted forward read, a short wait can keep a truncated TS
     // away from FFmpeg and leave room for the existing one fresh GET.
+    // Windows probes each variant's first segment, even discarded ones.
+    // A repeated probe is not a selection. Only sequential demand or a
+    // known resume target should borrow bandwidth for this track.
+    final following = identical(track.following, resource);
+    if (following || resumeLead != null) track.waitForSelection = false;
     final protect =
-        identical(_followingSegment, resource) &&
+        following &&
         _healthyBuffer.isRunning &&
         _healthyBuffer.elapsed < const Duration(seconds: 5) &&
         (range == null || range == 'bytes=0-');
-    _followingSegment = resource.next;
+    // Windows can request two adjacent segments before a seek settles.
+    // Limit each to one speculative successor when earlier corrections
+    // competed for bandwidth. Neither decoder request ever waits here.
+    if (!following) track.jump = demand;
+    final second = following && prepared != null && track.seekMate == resource;
+    track.seekMate = null;
+    final timing =
+        _hadHlsCorrection &&
+            !following &&
+            prepared == null &&
+            resource.longPart &&
+            resource.next?.longPart == true
+        ? (Stopwatch()..start())
+        : null;
+    track.following = resource.next;
     final claimClock = protect ? (Stopwatch()..start()) : null;
     var read = prepared ?? _openSegment(resource, range, claimed: true);
     read.claim(claimClock);
@@ -201,7 +563,6 @@ extension _PublicHlsSegments on NativeMediaBridge {
           return;
         }
         _transfers.remove(read.transfer);
-        prepared = null;
         retried = true;
         _segmentEvents?.send('retry');
         read = _openSegment(resource, range, claimed: true);
@@ -209,13 +570,18 @@ extension _PublicHlsSegments on NativeMediaBridge {
         response = await read.ready;
         if (_disposed || disconnected || read.transfer.cancelled) return;
       }
+      final blocked = read.held ?? response?.request?.url;
+      if (blocked != null &&
+          blocked != resource.uri &&
+          (read.held != null || _backoff.isBlocked(blocked))) {
+        final denial = _prefetchDenials.remove(blocked.origin);
+        if (denial != null) _notifyFailure(denial.asBlockedSegment());
+        await _deferSegment(request);
+        return;
+      }
       if (response == null ||
           (response.statusCode != 200 && response.statusCode != 206)) {
-        final failure = MediaTransportFailure(
-          response == null ? read.failure : MediaTransportFailureKind.http,
-          manifest: false,
-          status: response?.statusCode,
-        );
+        final failure = read.asFailure(response);
         _reportFailure(
           resource,
           failure,
@@ -230,12 +596,32 @@ extension _PublicHlsSegments on NativeMediaBridge {
       }
       // Let the requested segment win the connection first. A cold CDN can
       // throttle all three handshakes if speculative work starts immediately.
-      if (!_pausePrefetch) {
+      // A slow reply from before a seek may still serve its own request,
+      // but it must not evict the new position's queue or open old segments.
+      final first = timing?.elapsedMilliseconds;
+      final measure =
+          first != null &&
+          !retried &&
+          (response.contentLength ?? 0) >= 512 * 1024 &&
+          response.contentLength! <= _AheadRead._completeLimit;
+      if (!_pausePrefetch &&
+          demand == track.demand &&
+          !track.waitForSelection) {
+        final pair = measure && demand > 1 && track.bodyLimited;
+        if (pair) track.seekMate = resource.next;
         _prime(
           resource,
           range,
           wasReady: retried ? null : wasReady,
           resumeLead: resumeLead,
+          deferTail:
+              pair ||
+              second ||
+              demand > 1 &&
+                  !following &&
+                  prepared == null &&
+                  track == _singleTrack &&
+                  track.coversReserve,
         );
       }
       out.headers.set('cache-control', 'no-store');
@@ -249,15 +635,32 @@ extension _PublicHlsSegments on NativeMediaBridge {
           response,
           read.prefix,
           segment: true,
+          comparisonEndpoint: read.comparisonEndpoint,
           exhausted: read.ended,
         ),
       );
       complete = true;
       if (!read.transfer.cancelled) {
-        _pausePrefetch = false;
+        if (measure && demand == track.jump) {
+          // Avoid deferring requests on small files or when starting
+          // the next connection costs more than finishing the body.
+          final body = timing!.elapsedMilliseconds - first;
+          track.bodyLimited = body >= max(500, first * 2);
+        }
+        _pauseReason = null;
         if (restoring) _backoff.recordSuccess(resource.uri);
+        if (read.restoring case final endpoint?
+            when response.request?.url == endpoint) {
+          _backoff.recordSuccess(endpoint);
+          _prefetchDenials.remove(endpoint.origin);
+        }
         if (retried) _segmentEvents?.send('recovered');
-        _segmentEvents?.send(prepared != null);
+        if (demand == track.demand && prepared == read && following) {
+          _rememberSegment(resource, read, response);
+        }
+        final result = retried ? _SegmentHit.cold : hit;
+        deliveries._record(result);
+        _segmentEvents?.send(result);
       }
     } catch (error) {
       if (!read.transfer.cancelled) {
@@ -274,11 +677,100 @@ extension _PublicHlsSegments on NativeMediaBridge {
   }
 }
 
+// A redirected GET is never an opening or replay proof. For a demanded
+// transfer only, remember whether every checked hop kept exactly the same
+// public page context. The existing policy client still owns every request.
+final class _SegmentHops extends http.BaseClient {
+  _SegmentHops(this._read, this._get, this._backoff, this._allowed);
+  final _AheadRead _read;
+  final http.Request _get;
+  final SegmentBackoff _backoff;
+  bool _allowed;
+
+  static bool matches(
+    http.BaseRequest? sent,
+    Uri endpoint,
+    Map<String, String> headers,
+  ) =>
+      sent != null &&
+      sent.method == 'GET' &&
+      sent.url == endpoint &&
+      sent.headers.length == headers.length &&
+      headers.entries.every((e) => sent.headers[e.key] == e.value);
+
+  static final _safeDirective = RegExp(
+    r'^(?:public|(?:s-maxage|max-age)=\d{1,10}|immutable)$',
+  );
+  static bool unrestricted(http.BaseResponse response) {
+    final h = response.headers;
+    return !h.keys.any(
+          (n) => n != n.toLowerCase() || isSensitiveNetworkHeader(n),
+        ) &&
+        !const [
+          'vary',
+          'pragma',
+          'content-encoding',
+          'www-authenticate',
+          'proxy-authenticate',
+          'retry-after',
+          'set-cookie2',
+        ].any(h.containsKey) &&
+        (h['cache-control']
+                ?.toLowerCase()
+                .split(',')
+                .every((s) => _safeDirective.hasMatch(s.trim())) ??
+            true);
+  }
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest hop) async {
+    // Cool down the responding origin only. A different public CDN behind
+    // the same playlist remains independently usable.
+    if (hop.url != _get.url && !_backoff.canPrefetch(hop.url)) {
+      if (!_read.claimed || _backoff.isBlocked(hop.url)) {
+        _read.held = hop.url;
+        throw const _SegmentOnHold();
+      }
+      _read.restoring = hop.url;
+    }
+    final response = await _read.transfer.client.send(hop);
+    _allowed =
+        _allowed &&
+        matches(response.request, hop.url, _get.headers) &&
+        VerifiedVodManifests.isPlainResource(hop.url, const {}) &&
+        unrestricted(response);
+    return response;
+  }
+
+  Uri? endpoint(http.StreamedResponse response) {
+    final url = response.request?.url;
+    if (!_allowed ||
+        response.isRedirect ||
+        url == _get.url ||
+        response.statusCode != 206 ||
+        response.headers.containsKey('location')) {
+      return null;
+    }
+    final range = VerifiedMediaRange.parse(response);
+    return range != null && range.first == 0 && range.last + 1 == range.total
+        ? url
+        : null;
+  }
+}
+
+final class _SegmentOnHold implements Exception {
+  const _SegmentOnHold();
+}
+
 /// The decoder can claim a pending read at any time. Only the current chunk
 /// must finish before streaming begins. Larger segments pause at the limit
 /// rather than being re-downloaded or accumulated as one unbounded response.
 final class _AheadRead {
-  _AheadRead(this.transfer, this.range);
+  _AheadRead(this.transfer, this.range, {this.opening = false});
+  final bool opening;
+  Uri? comparisonEndpoint;
+  Uri? held;
+  Uri? restoring;
   final _Transfer transfer;
   final String? range;
   late final Future<http.StreamedResponse?> ready;
@@ -298,36 +790,98 @@ final class _AheadRead {
   static const _partialLimit = 2 * 1024 * 1024;
   static const _completeLimit = 8 * 1024 * 1024;
 
+  MediaTransportFailure asFailure(http.StreamedResponse? response) =>
+      MediaTransportFailure(
+        response == null ? failure : MediaTransportFailureKind.http,
+        manifest: false,
+        status: response?.statusCode,
+      );
+
   bool canRetry(http.StreamedResponse? response) {
     if (response == null) {
       return failure == MediaTransportFailureKind.timeout ||
-          failure == MediaTransportFailureKind.connection;
+          failure == MediaTransportFailureKind.connection ||
+          opening && failure == MediaTransportFailureKind.manifest;
     }
     return !response.headers.containsKey('retry-after') &&
-        const {408, 500, 502, 503, 504}.contains(response.statusCode);
+        (const {408, 500, 502, 503, 504}.contains(response.statusCode) ||
+            opening &&
+                const {301, 302, 303, 307, 308}.contains(response.statusCode));
   }
 
   Future<http.StreamedResponse?> start(
     _Resource segment,
-    NetworkRequestPolicy policy,
-  ) async {
+    NetworkRequestPolicy policy, {
+    bool openingFile = false,
+    SegmentBackoff? backoff,
+  }) async {
     try {
-      final client = RedirectingNetworkHttpClient(
-        inner: transfer.client,
-        policy: policy,
-        ownsInner: false,
-      );
+      // File redirects must wait for the decoder and go through the same
+      // policy as any ordinary seek. Nothing is followed speculatively.
       final request = http.Request('GET', segment.uri)
         ..headers.addAll(segment.headers);
       request.headers['Accept-Encoding'] = 'identity';
       if (range != null) request.headers['Range'] = range!;
+      final hops = openingFile || opening
+          ? null
+          : _SegmentHops(
+              this,
+              request,
+              backoff!,
+              range == 'bytes=0-' &&
+                  segment.track?.singleRendition == true &&
+                  NativeMediaTransport._publicPageHeaders(
+                    segment.uri,
+                    segment.headers,
+                  ) &&
+                  VerifiedVodManifests.isPlainResource(segment.uri, {
+                    for (final e in segment.headers.entries)
+                      if (e.key.toLowerCase() != 'origin') e.key: e.value,
+                  }),
+            );
+      final client = hops == null
+          ? transfer.client
+          : RedirectingNetworkHttpClient(
+              inner: hops,
+              policy: policy,
+              ownsInner: false,
+            );
       final response = await client.send(request).timeout(idle);
+      comparisonEndpoint = hops?.endpoint(response);
       final reader = transfer.reader = StreamIterator(response.stream);
       if (transfer.cancelled) {
         await reader.cancel();
         return null;
       }
       if (response.statusCode != 200 && response.statusCode != 206) {
+        return response;
+      }
+      if (opening &&
+          (response.request?.url != segment.uri ||
+              (response.statusCode == 206
+                  ? !(response.headers['content-range'] ?? '').startsWith(
+                      'bytes 0-',
+                    )
+                  : response.headers.containsKey('content-range')))) {
+        throw const FormatException('Invalid opening segment range');
+      }
+      // Do not park a restricted GET or its socket until the transition.
+      if (opening && !VerifiedVodManifests.canStageBody(response)) {
+        await transfer.cancel();
+        return null;
+      }
+      if (openingFile &&
+          (response.headers['content-type']
+                      ?.split(';')
+                      .first
+                      .trim()
+                      .toLowerCase() !=
+                  'video/mp4' ||
+              response.headers.containsKey('set-cookie') ||
+              RegExp(
+                r'no-store|private',
+                caseSensitive: false,
+              ).hasMatch(response.headers['cache-control'] ?? ''))) {
         return response;
       }
       if (response.contentLength == 0) {
@@ -340,7 +894,11 @@ final class _AheadRead {
       // to honour its declared size when deciding whether to keep reading.
       final length = response.contentLength;
       final bounded = length != null && length > 0 && length <= _completeLimit;
-      final limit = bounded ? _completeLimit : _partialLimit;
+      final limit = openingFile
+          ? 384 * 1024
+          : !opening && bounded
+          ? _completeLimit
+          : _partialLimit;
       var bytes = 0;
       // A chunked 200 may be empty. Check the first bytes even if the
       // decoder claimed this read before the headers arrived.
@@ -363,6 +921,7 @@ final class _AheadRead {
         }
         if (reader.current.isEmpty) continue;
         bytes += reader.current.length;
+        if (opening) transfer.openingByte();
         prefix.add(reader.current);
       }
       return response;

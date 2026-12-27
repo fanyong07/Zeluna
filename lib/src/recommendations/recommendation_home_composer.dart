@@ -129,6 +129,7 @@ class RecommendationDailyRotationState {
 RecommendationEventType inferHistoryRecommendationEventType(
   LibraryEntry entry,
 ) {
+  if (entry.isFirstFrameOnly) return RecommendationEventType.firstFrame;
   final pos = entry.positionSeconds;
   final dur = entry.durationSeconds;
   if (dur > 0 && pos > 0) {

@@ -42,7 +42,7 @@ CatalogController _controller(
 }) => CatalogController(
   storage: storage,
   publishSnapshot: (_) {},
-  search: (_, _) async => [],
+  search: (_, _, _) async => [],
   loadHome: (_, _) async => [],
   loadDetail: (_, _) => throw UnimplementedError(),
   enrichDetail: (bundle, _) async => bundle,

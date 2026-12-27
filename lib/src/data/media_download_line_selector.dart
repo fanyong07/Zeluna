@@ -1,15 +1,50 @@
 import '../domain/anime_models.dart';
+import '../domain/subject_content_type.dart';
+import '../playback/catalog_short_clip.dart';
+import '../playback/local_route_ranker.dart';
+import '../playback/reviewed_playback_requests.dart';
+import 'media_download_kind.dart';
+
+/// Offline selection is automatic, even when the user chose the episode.
+/// A direct MP4 must never outrank a safer HLS rendition solely by format.
+List<PlaybackLine> automaticDownloadCandidates(
+  Iterable<PlaybackLine> lines, {
+  required AnimeSubject subject,
+  required AnimeEpisode episode,
+  required DateTime now,
+}) {
+  final ranker = LocalRouteRanker.instance;
+  final key = subject.identityKey;
+  final movie = subjectContentTypeOf(subject) == SubjectContentType.movie;
+  final allowFallback = LocalRouteRanker.allowsBurnedInFallbackFor(subject);
+  ReviewedRequests? vetoes;
+  final eligible = lines.where((line) {
+    if (line.reviewedHls?.conflictsWith(key) == true) {
+      vetoes = ReviewedRequests.collect(vetoes, line, now: now);
+    }
+    return line.episodeId == episode.id &&
+        !line.isLive &&
+        !catalogEditionConflict(line, movie: movie, catalogKey: key) &&
+        (!line.requiresClientProbe || line.clientVerified) &&
+        (line.expiresAt == null || line.expiresAt!.isAfter(now)) &&
+        !ranker.manualOnly(line, allowBurnedInFallback: allowFallback);
+  }).toList();
+  if (vetoes case final blocked?) eligible.removeWhere(blocked.contains);
+  final groups = List.generate(
+    RouteAdRisk.values.length,
+    (_) => <PlaybackLine>[],
+  );
+  for (final line in [
+    ...singleFileDownloadCandidates(eligible),
+    ...hlsDownloadCandidates(eligible),
+  ]) {
+    groups[ranker.adRisk(line).index].add(line);
+  }
+  return groups.expand((group) => group).toList(growable: false);
+}
 
 List<PlaybackLine> singleFileDownloadCandidates(Iterable<PlaybackLine> lines) {
-  final candidates = lines
-      .where(
-        (line) =>
-            line.available &&
-            line.url?.trim().isNotEmpty == true &&
-            !_isSegmentedLine(line) &&
-            !_isUnsupportedProtocol(line.url!),
-      )
-      .toList();
+  final candidates = _downloadable(lines, hls: false).toList();
   candidates.sort((left, right) {
     final score = _singleFileScore(left).compareTo(_singleFileScore(right));
     if (score != 0) return score;
@@ -22,20 +57,26 @@ List<PlaybackLine> singleFileDownloadCandidates(Iterable<PlaybackLine> lines) {
   return candidates;
 }
 
-List<PlaybackLine> hlsDownloadCandidates(Iterable<PlaybackLine> lines) {
-  return lines
-      .where(
-        (line) =>
-            line.available &&
-            line.url?.trim().isNotEmpty == true &&
-            _isHlsLine(line) &&
-            !_isUnsupportedProtocol(line.url!),
-      )
-      .toList(growable: false);
-}
+List<PlaybackLine> hlsDownloadCandidates(Iterable<PlaybackLine> lines) =>
+    _downloadable(lines, hls: true).toList(growable: false);
 
-bool isSegmentedDownloadLine(PlaybackLine line) => _isSegmentedLine(line);
-bool isHlsDownloadLine(PlaybackLine line) => _isHlsLine(line);
+Iterable<PlaybackLine> _downloadable(
+  Iterable<PlaybackLine> lines, {
+  required bool hls,
+}) sync* {
+  for (final line in lines) {
+    if (!line.available) continue;
+    final uri = Uri.tryParse(line.url?.trim() ?? '');
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      continue;
+    }
+    final kind = downloadMediaKind(uri, line.format);
+    if (kind != DownloadMediaKind.dash &&
+        (kind == DownloadMediaKind.hls) == hls) {
+      yield line;
+    }
+  }
+}
 
 int _singleFileScore(PlaybackLine line) {
   final url = line.url!.toLowerCase();
@@ -45,41 +86,21 @@ int _singleFileScore(PlaybackLine line) {
   return 2;
 }
 
-bool _isSegmentedLine(PlaybackLine line) {
-  final url = line.url?.toLowerCase() ?? '';
-  final format = line.format.toLowerCase();
-  if (_hasSingleFileExtension(url)) return false;
-  if (_isHlsLine(line)) return true;
-  if (_looksLikeManifestUrl(url)) return true;
-  if (_isKnownSingleFileFormat(format)) return false;
-  return format == 'dash' ||
-      format.contains('mpeg-dash') ||
-      format.contains('application/dash+xml');
-}
+DownloadMediaKind _kind(PlaybackLine line) =>
+    downloadMediaKind(Uri.tryParse(line.url?.trim() ?? ''), line.format);
 
-bool _isHlsLine(PlaybackLine line) {
-  final url = line.url?.toLowerCase() ?? '';
-  final format = line.format.toLowerCase();
-  if (_hasSingleFileExtension(url)) return false;
-  return RegExp(r'\.m3u8(?:$|[?#])').hasMatch(url) ||
-      url.contains('type=m3u8') ||
-      url.contains('format=m3u8') ||
-      format == 'hls' ||
-      format.contains('m3u8') ||
-      format.contains('mpegurl');
-}
+bool isSegmentedDownloadLine(PlaybackLine line) => switch (_kind(line)) {
+  DownloadMediaKind.hls || DownloadMediaKind.dash => true,
+  DownloadMediaKind.file || DownloadMediaKind.checkMp4 => false,
+};
+
+bool isHlsDownloadLine(PlaybackLine line) =>
+    _kind(line) == DownloadMediaKind.hls;
 
 bool _hasSingleFileExtension(String value) => RegExp(
   r'\.(?:mp4|webm|mkv|mov|m4v|flv)(?:$|[?#])',
   caseSensitive: false,
 ).hasMatch(value);
-
-bool _looksLikeManifestUrl(String value) =>
-    RegExp(r'\.(?:m3u8|mpd)(?:$|[?#])', caseSensitive: false).hasMatch(value) ||
-    value.contains('type=m3u8') ||
-    value.contains('format=m3u8') ||
-    value.contains('type=mpd') ||
-    value.contains('format=mpd');
 
 bool _isKnownSingleFileFormat(String value) =>
     value.contains('mp4') ||
@@ -89,9 +110,3 @@ bool _isKnownSingleFileFormat(String value) =>
     value == 'mov' ||
     value == 'm4v' ||
     value == 'flv';
-
-bool _isUnsupportedProtocol(String value) {
-  final uri = Uri.tryParse(value.trim());
-  if (uri == null) return true;
-  return uri.scheme != 'http' && uri.scheme != 'https';
-}

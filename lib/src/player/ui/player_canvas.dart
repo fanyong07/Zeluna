@@ -429,6 +429,9 @@ class _PlayerCanvas extends StatelessWidget {
   final ValueChanged<bool> onChromeHotZoneChanged;
   final ValueChanged<bool> onControlMenuChanged;
 
+  bool get _hasStream =>
+      line?.available == true && (line?.url?.trim().isNotEmpty ?? false);
+
   @override
   Widget build(BuildContext context) {
     final chromeVisible = !inPipMode && (controlsVisible || !autoHideChrome);
@@ -561,25 +564,7 @@ class _PlayerCanvas extends StatelessWidget {
                                 onLongPressStart: onTemporaryDoubleSpeedStart,
                                 onLongPressEnd: onTemporaryDoubleSpeedEnd,
                                 child: _StreamVideoSurface(
-                                  controller: controller,
-                                  webPlayerController: webPlayerController,
-                                  playbackGeneration: playbackGeneration,
-                                  line: line,
-                                  settings: settings,
-                                  superResolutionActive: superResolutionActive,
-                                  playing: playing,
-                                  volume: muted ? 0 : volume / 100,
-                                  position: position,
-                                  loading: loadingLine || lineLookupInProgress,
-                                  failed: playbackFailed,
-                                  message: playerMessage,
-                                  onWebReady: onWebReady,
-                                  onWebError: onWebError,
-                                  onWebPosition: onWebPosition,
-                                  onWebDuration: onWebDuration,
-                                  onWebPlaying: onWebPlaying,
-                                  onWebEnded: onWebEnded,
-                                  inPipMode: inPipMode,
+                                  this,
                                   poster: PosterArt(
                                     coverUrl: subject.bannerUrl,
                                     fallbackCoverUrl: subject.coverUrl,
@@ -652,6 +637,15 @@ class _PlayerCanvas extends StatelessWidget {
                                   position: position,
                                   controlsVisible: chromeVisible,
                                 ),
+                              if (!inPipMode &&
+                                  (!_hasStream ||
+                                      playbackFailed ||
+                                      loadingLine ||
+                                      lineLookupInProgress))
+                                _StreamStatus(
+                                  this,
+                                  short: constraints.maxHeight < 340,
+                                ),
                               if (!inPipMode)
                                 AnimatedOpacity(
                                   opacity: chromeVisible ? 1 : 0,
@@ -665,22 +659,7 @@ class _PlayerCanvas extends StatelessWidget {
                                           left: horizontalInset,
                                           right: horizontalInset,
                                           top: topInset,
-                                          child: _PlayerHeader(
-                                            sleepTimer: sleepTimer,
-                                            onPip: onPip,
-                                            miniWindowActive: miniWindowActive,
-                                            subject: subject,
-                                            episode: episode,
-                                            line: line,
-                                            onBack: onBack,
-                                            onReload: onReload,
-                                            onScreenshot: onScreenshot,
-                                            onTheaterMode: onTheaterMode,
-                                            theaterMode: theaterMode,
-                                            onCast: onCast,
-                                            onSettings: onSettingsPanel,
-                                            onSubtitles: onSubtitlePanel,
-                                          ),
+                                          child: _PlayerHeader(this),
                                         ),
                                         PlayerBottomBar(
                                           skipSegments: skipSegments,
@@ -1318,55 +1297,16 @@ class _PlayerGestureIndicator extends StatelessWidget {
 }
 
 class _StreamVideoSurface extends StatelessWidget {
-  const _StreamVideoSurface({
-    required this.controller,
-    required this.webPlayerController,
-    required this.playbackGeneration,
-    required this.line,
-    required this.settings,
-    required this.superResolutionActive,
-    required this.playing,
-    required this.volume,
-    required this.position,
-    required this.loading,
-    required this.failed,
-    required this.message,
-    required this.onWebReady,
-    required this.onWebError,
-    required this.onWebPosition,
-    required this.onWebDuration,
-    required this.onWebPlaying,
-    required this.onWebEnded,
-    required this.inPipMode,
-    required this.poster,
-  });
+  const _StreamVideoSurface(this.canvas, {required this.poster});
 
-  final VideoController controller;
-  final WebStreamPlayerController webPlayerController;
-  final int playbackGeneration;
-  final PlaybackLine? line;
-  final PlaybackSettings settings;
-  final bool superResolutionActive;
-  final bool playing;
-  final double volume;
-  final Duration position;
-  final bool loading;
-  final bool failed;
-  final String? message;
-  final VoidCallback onWebReady;
-  final VoidCallback onWebError;
-  final ValueChanged<Duration> onWebPosition;
-  final ValueChanged<Duration> onWebDuration;
-  final ValueChanged<bool> onWebPlaying;
-  final VoidCallback onWebEnded;
-  final bool inPipMode;
+  final _PlayerCanvas canvas;
   final Widget poster;
 
   @override
   Widget build(BuildContext context) {
-    final hasStream =
-        line?.available == true && (line?.url?.trim().isNotEmpty ?? false);
-    final shouldShowVideo = hasStream && !failed;
+    final line = canvas.line;
+    final volume = canvas.muted ? 0.0 : canvas.volume / 100;
+    final shouldShowVideo = canvas._hasStream && !canvas.playbackFailed;
     final url = line?.url?.trim() ?? '';
     final useWebPlayer = shouldUseWebStreamPlayer(url);
     final Widget video;
@@ -1374,94 +1314,123 @@ class _StreamVideoSurface extends StatelessWidget {
       video = const SizedBox.shrink();
     } else if (useWebPlayer) {
       video = WebStreamPlayer(
-        key: ValueKey<int>(playbackGeneration),
+        key: ValueKey<int>(canvas.playbackGeneration),
         url: url,
-        controller: webPlayerController,
-        playing: playing,
+        controller: canvas.webPlayerController,
+        playing: canvas.playing,
         volume: volume.clamp(0.0, 1.0),
-        position: position,
-        rate: settings.speed,
+        position: canvas.position,
+        rate: canvas.settings.speed,
         headers: line?.headers ?? const {},
         forceHls: _isHlsLine(line),
-        onReady: onWebReady,
-        onError: onWebError,
-        onPosition: onWebPosition,
-        onDuration: onWebDuration,
-        onPlaying: onWebPlaying,
-        onEnded: onWebEnded,
+        onReady: canvas.onWebReady,
+        onError: canvas.onWebError,
+        onPosition: canvas.onWebPosition,
+        onDuration: canvas.onWebDuration,
+        onPlaying: canvas.onWebPlaying,
+        onEnded: canvas.onWebEnded,
       );
     } else {
       video = Video(
-        controller: controller,
+        controller: canvas.controller,
         controls: null,
-        pauseUponEnteringBackgroundMode: !inPipMode,
-        fit: _fitForVideoScale(settings.videoScale),
-        filterQuality: superResolutionActive
+        pauseUponEnteringBackgroundMode: !canvas.inPipMode,
+        fit: _fitForVideoScale(canvas.settings.videoScale),
+        filterQuality: canvas.superResolutionActive
             ? FilterQuality.high
             : FilterQuality.low,
       );
     }
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        if (shouldShowVideo || inPipMode) video else poster,
-        if (!inPipMode && (!hasStream || failed || loading))
-          Center(
-            child: Column(
+    return shouldShowVideo || canvas.inPipMode ? video : poster;
+  }
+}
+
+// Paint legible feedback above the video scrim and outside the gesture
+// detector. Short players only have one row between title and timeline.
+class _StreamStatus extends StatelessWidget {
+  const _StreamStatus(this.canvas, {required this.short});
+
+  final _PlayerCanvas canvas;
+  final bool short;
+
+  @override
+  Widget build(BuildContext context) {
+    final message = canvas.playerMessage?.trim() ?? '';
+    final loading = canvas.loadingLine || canvas.lineLookupInProgress;
+    final symbol = loading
+        ? SizedBox.square(
+            dimension: short ? 16 : 38,
+            child: CircularProgressIndicator(strokeWidth: short ? 2 : 3),
+          )
+        : Icon(
+            canvas.playbackFailed
+                ? Icons.error_outline_rounded
+                : Icons.play_arrow_rounded,
+            color: AppColors.theaterInk,
+            size: short ? 18 : 48,
+          );
+    final label = Text(
+      message,
+      textAlign: TextAlign.center,
+      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+        color: AppColors.theaterInk,
+        fontSize: short ? 13 : null,
+        height: short ? 1.25 : null,
+      ),
+    );
+    final badge = Container(
+      constraints: const BoxConstraints(maxWidth: 460),
+      decoration: BoxDecoration(
+        color: AppOverlays.theaterBar(0.84),
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        border: Border.all(color: AppColors.theaterBorder),
+      ),
+      padding: EdgeInsets.symmetric(
+        horizontal: short ? 10 : 14,
+        vertical: short ? 4 : 10,
+      ),
+      child: short
+          ? Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: AppOverlays.theaterBar(0.72),
-                    shape: BoxShape.circle,
-                    border: Border.all(color: AppColors.theaterBorder),
-                  ),
-                  child: SizedBox(
-                    width: 82,
-                    height: 82,
-                    child: loading
-                        ? const Padding(
-                            padding: EdgeInsets.all(22),
-                            child: CircularProgressIndicator(strokeWidth: 3),
-                          )
-                        : Icon(
-                            failed
-                                ? Icons.error_outline_rounded
-                                : Icons.play_arrow_rounded,
-                            color: AppColors.theaterInk,
-                            size: 48,
-                          ),
-                  ),
-                ),
-                if ((message ?? '').trim().isNotEmpty) ...[
-                  const SizedBox(height: 14),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 460),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: AppOverlays.theaterBar(0.84),
-                        borderRadius: BorderRadius.circular(AppRadius.sm),
-                        border: Border.all(color: AppColors.theaterBorder),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 10,
-                        ),
-                        child: Text(
-                          message!,
-                          textAlign: TextAlign.center,
-                          style: Theme.of(context).textTheme.bodyMedium
-                              ?.copyWith(color: AppColors.theaterMuted),
-                        ),
-                      ),
-                    ),
-                  ),
+                symbol,
+                if (message.isNotEmpty) ...[
+                  const SizedBox(width: 8),
+                  Flexible(child: label),
                 ],
               ],
-            ),
-          ),
-      ],
+            )
+          : label,
+    );
+    return IgnorePointer(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Align(
+          alignment: short ? const Alignment(0, -0.2) : Alignment.center,
+          child: short
+              ? badge
+              : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 82,
+                      height: 82,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: AppOverlays.theaterBar(0.72),
+                        shape: BoxShape.circle,
+                        border: Border.all(color: AppColors.theaterBorder),
+                      ),
+                      child: symbol,
+                    ),
+                    if (message.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      badge,
+                    ],
+                  ],
+                ),
+        ),
+      ),
     );
   }
 }

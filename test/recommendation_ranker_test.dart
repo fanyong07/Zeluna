@@ -86,6 +86,39 @@ List<CatalogCandidate> _catalog({int perType = 16}) => [
 ];
 
 void main() {
+  test('generated and supplied candidate features are frozen once', () {
+    final tags = [
+      const AnimeTag(name: '  NIGHT\tSky  '),
+      const AnimeTag(name: 'night sky'),
+      const AnimeTag(name: '  '),
+    ];
+    final subject = _subject(
+      12,
+      SubjectContentType.anime,
+      category: ' SCI　 FI ',
+    ).copyWith(tags: tags);
+    final generated = CatalogCandidate(subject: subject);
+    final features = {' TAG:Moon   Rise ', 'tag:moon rise', ''};
+    final supplied = CatalogCandidate(subject: subject, features: features);
+    final merged = generated.merge(supplied);
+
+    tags.clear();
+    features.clear();
+    expect(generated.features, {
+      'category:sci fi',
+      'tag:night sky',
+      'language:ja',
+      'region:jp',
+      'platform:tv',
+      'year:2026',
+    });
+    expect(supplied.features, {'tag:moon rise'});
+    expect(merged.features, {...generated.features, ...supplied.features});
+    for (final item in [generated, supplied, merged]) {
+      expect(() => item.features.add('tag:other'), throwsUnsupportedError);
+    }
+  });
+
   test(
     'an exhausted pool does not restore dismissed picks from the raw feed',
     () {

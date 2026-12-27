@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
 import '../data/bangumi_credential_store.dart';
+import '../data/media_download_result.dart';
 import '../data/search_history_store.dart';
 import '../data/tmdb_credential_store.dart';
 import '../domain/anime_models.dart';
@@ -26,6 +27,8 @@ typedef AccountContextSelector =
     void Function(String? accountId, {required bool resetCredentialState});
 typedef AccountSessionPublisher = void Function(LocalAccountSession session);
 typedef AccountProfilePublisher = void Function(AccountProfileUpdate update);
+
+const historyCheckpointKey = 'historyCheckpoint.v1';
 
 final class AccountOwnedDownload {
   const AccountOwnedDownload({
@@ -132,6 +135,7 @@ final class AccountController {
   static const _accountLibraryKeys = [
     'favorites',
     'history',
+    historyCheckpointKey,
     'following',
     'offlineTasks',
     'imageFavorites',
@@ -570,8 +574,18 @@ final class AccountController {
     await attempt(
       () => _localRepository.deleteAccountRecord(pending.accountId),
     );
-    for (final path in pending.paths) {
-      await attempt(() => _deleteDownloadFile(path));
+    if (pending.paths.isNotEmpty) {
+      final owner = libraryKeyFor(pending.accountId, 'offlineTasks');
+      final retained = <String>{
+        for (final key in _library.keys.whereType<String>())
+          if (key != owner && isDownloadTaskKey(key))
+            ...storedDownloadKeys(_library.get(key)),
+      };
+      for (final path in pending.paths) {
+        if (!retained.contains(downloadStorageKey(path))) {
+          await attempt(() => _deleteDownloadFile(path));
+        }
+      }
     }
     for (final key in _accountSettingKeys) {
       await attempt(

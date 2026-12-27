@@ -103,6 +103,15 @@ and native memory. It is not a zero-cost readiness query. Calling frequency,
 in-flight suppression and timeout handling belong to the application. Timing
 out a caller's Future does not cancel the isolate or native command.
 
+## Raw frame layout
+
+`NativePlayer.screenshotWithLayout()` returns a worker-owned BGRA copy,
+width, height and stride from the same mpv result. The last row may omit
+padding. The public screenshot, native frame probe and Windows QA frame
+sampler now share the layout reader. The existing screenshot API still
+returns bytes. Only the raw paths copy BGRA data. Encoded screenshots
+convert to RGB while the native node is alive. The web stub returns null.
+
 ## Lock/lifecycle review (no lock rewrite)
 
 The upstream `screenshot` wraps its async callback in the same static

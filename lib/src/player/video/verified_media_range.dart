@@ -7,17 +7,23 @@ import 'package:http/http.dart' as http;
 final class MediaReadWindow {
   MediaReadWindow({required this.segment});
 
+  static const fileFloorKiB = 224;
   final bool segment;
   Duration _elapsed = Duration.zero;
   int _bytes = 0;
   bool _requested = false;
+
+  bool canCompare(int remaining) =>
+      !_requested && remaining >= (segment ? 384 : 8192) * 1024;
+
+  void requestComparison() => _requested = true;
 
   bool record({
     required Duration elapsed,
     required int bytes,
     required int remaining,
   }) {
-    if (_requested || remaining < (segment ? 384 : 8192) * 1024) return false;
+    if (!canCompare(remaining)) return false;
     _elapsed += elapsed;
     _bytes += bytes;
     if (_elapsed.inSeconds < (segment ? 6 : 4)) return false;
@@ -26,7 +32,7 @@ final class MediaReadWindow {
     // A long progressive download has no parallel segment queue. Even
     // 200 KiB/s failed to keep up with a 1080p episode's opening scene.
     final minimumKiB = !segment
-        ? 224
+        ? fileFloorKiB
         : remaining >= 2 * 1024 * 1024
         ? 96
         : 48;
@@ -106,6 +112,16 @@ final class VerifiedMediaRange {
     }
     return VerifiedMediaRange._(first, last, total, tag);
   }
+
+  // A local timing hint, never permission to cache, resume or replay bytes.
+  bool isIndexTail(String? requested, List<int> prefix) =>
+      first > 0 &&
+      last + 1 == total &&
+      (requested == 'bytes=$first-' || requested == 'bytes=$first-$last') &&
+      prefix.length >= 8 &&
+      String.fromCharCodes(prefix, 4, 8) == 'moov' &&
+      (prefix[0] << 24 | prefix[1] << 16 | prefix[2] << 8 | prefix[3]) ==
+          total - first;
 
   Map<String, String>? continuationHeaders(int sent) {
     if (sent <= 0 || sent > last - first) return null;

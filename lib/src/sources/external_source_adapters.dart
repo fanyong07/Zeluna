@@ -9,6 +9,8 @@ import 'package:http/http.dart' as http;
 
 import '../core/identity/stable_identity.dart';
 import '../core/network/network_http_client.dart';
+import '../core/network/source_host_policy.dart';
+import '../data/async_single_flight.dart';
 import '../domain/anime_models.dart';
 import 'source_catalog_models.dart';
 import 'source_proxy_uri.dart';
@@ -66,7 +68,7 @@ class SourceUriPolicy {
     if (uri.userInfo.isNotEmpty) return false;
 
     final host = _normalizedHost(uri.host);
-    if (host.isEmpty || _isBlockedHost(host)) return false;
+    if (host.isEmpty || isBlockedSourceHost(host)) return false;
     if (allowedHosts.isNotEmpty) {
       final normalizedAllowed = allowedHosts.map(_normalizedHost).toSet();
       if (!normalizedAllowed.contains(host)) return false;
@@ -346,38 +348,146 @@ class M3uPlaylistParser {
   }
 }
 
-class M3uSourceAdapter implements SourceSearchAdapter<M3uChannel> {
-  M3uSourceAdapter({
+abstract class _CachedSourceAdapter<T, V extends Object>
+    implements SourceSearchAdapter<T> {
+  _CachedSourceAdapter({
     http.Client? client,
-    this.timeout = const Duration(seconds: 12),
-    this.cacheTtl = const Duration(minutes: 20),
-    this.failureTtl = const Duration(seconds: 30),
-    this.maxPlaylistBytes = 5 * 1024 * 1024,
-    this.uriPolicy = const SourceUriPolicy(),
-    M3uPlaylistParser? parser,
     SourceAdapterClock? clock,
+    required int maxEntries,
+    required int maxBytes,
+    required this.cacheTtl,
+    this.timeout = const Duration(seconds: 12),
+    this.failureTtl = const Duration(seconds: 30),
+    this.uriPolicy = const SourceUriPolicy(),
   }) : _client =
            client ??
            createUntrustedSourceHttpClient(
-             maxResponseBytes: maxPlaylistBytes,
+             maxResponseBytes: maxBytes,
              timeout: timeout,
            ),
        _ownsClient = client == null,
-       _parser = parser ?? M3uPlaylistParser(uriPolicy: uriPolicy),
-       _cache = _TtlCache(clock: clock ?? DateTime.now, maxEntries: 48),
-       _failureCache = _TtlCache(clock: clock ?? DateTime.now, maxEntries: 48);
+       _cache = _TtlCache(clock: clock ?? DateTime.now, maxEntries: maxEntries),
+       _failures = _TtlCache(
+         clock: clock ?? DateTime.now,
+         maxEntries: maxEntries,
+       );
 
   final http.Client _client;
   final bool _ownsClient;
   final Duration timeout;
   final Duration cacheTtl;
   final Duration failureTtl;
-  final int maxPlaylistBytes;
   final SourceUriPolicy uriPolicy;
+  final _TtlCache<V> _cache;
+  final _TtlCache<String> _failures;
+  final _requests = AsyncSingleFlight<String, V>();
+  int _generation = 0;
+
+  _SafeTextFetcher get _fetcher =>
+      _SafeTextFetcher(client: _client, uriPolicy: uriPolicy);
+
+  Future<V> _fetch(VideoSource source, String keyword);
+
+  Future<V> _load(VideoSource source, String keyword) {
+    // Local search normalisation can conflate distinct remote requests.
+    final key = stableDigest(
+      jsonEncode([
+        source.id,
+        source.displayName,
+        source.baseUrl,
+        source.importUrl,
+        source.rawConfig['site']?.toString(),
+        source.endpoints['search'],
+        source.rawConfig['searchUrl']?.toString(),
+        SplayTreeMap.of(source.headers),
+        keyword,
+      ]),
+    );
+    final cached = _cache.get(key);
+    if (cached != null) return Future.value(cached);
+    final failed = _failures.get(key);
+    if (failed != null) return Future.error(SourceAdapterException(failed));
+
+    final generation = _generation;
+    return _requests.run(key, () async {
+      try {
+        final loaded = await _fetch(source, keyword);
+        if (generation == _generation) {
+          _cache.set(key, loaded, cacheTtl);
+          _failures.remove(key);
+        }
+        return loaded;
+      } catch (error) {
+        final message = _safeErrorMessage(error);
+        if (generation == _generation) _failures.set(key, message, failureTtl);
+        throw SourceAdapterException(message);
+      }
+    });
+  }
+
+  Future<SourceAdapterBatch<T>> _collect(
+    Iterable<VideoSource> sources,
+    String keyword,
+    Iterable<T> Function(List<V>) select,
+  ) async {
+    final generation = _generation;
+    final results = await Future.wait(
+      sources.map((source) async {
+        try {
+          return (await _load(source, keyword), null);
+        } catch (error) {
+          return (
+            null,
+            SourceAdapterFailure(
+              sourceId: source.id,
+              sourceName: source.displayName,
+              message: _safeErrorMessage(error),
+            ),
+          );
+        }
+      }),
+    );
+    if (generation != _generation || results.isEmpty) {
+      return SourceAdapterBatch<T>();
+    }
+    return SourceAdapterBatch(
+      items: List.unmodifiable(
+        select([for (final (value, _) in results) ?value]),
+      ),
+      failures: List.unmodifiable([for (final (_, error) in results) ?error]),
+    );
+  }
+
+  @override
+  void clearCache() {
+    _generation++;
+    _requests.clear();
+    _cache.clear();
+    _failures.clear();
+  }
+
+  @override
+  void close() {
+    clearCache();
+    if (_ownsClient) _client.close();
+  }
+}
+
+class M3uSourceAdapter extends _CachedSourceAdapter<M3uChannel, _M3uPlaylist> {
+  M3uSourceAdapter({
+    super.client,
+    super.timeout,
+    super.cacheTtl = const Duration(minutes: 20),
+    super.failureTtl,
+    this.maxPlaylistBytes = 5 * 1024 * 1024,
+    super.uriPolicy,
+    M3uPlaylistParser? parser,
+    super.clock,
+  }) : _parser = parser ?? M3uPlaylistParser(uriPolicy: uriPolicy),
+       super(maxEntries: 48, maxBytes: maxPlaylistBytes);
+
+  final int maxPlaylistBytes;
   final M3uPlaylistParser _parser;
-  final _TtlCache<String, List<M3uChannel>> _cache;
-  final _TtlCache<String, String> _failureCache;
-  final Map<String, Future<List<M3uChannel>>> _inFlight = {};
 
   @override
   bool supports(VideoSource source) => source.kind == VideoSourceKind.liveM3u;
@@ -387,65 +497,20 @@ class M3uSourceAdapter implements SourceSearchAdapter<M3uChannel> {
     required Iterable<VideoSource> sources,
     required String query,
     int limit = 60,
-  }) async {
-    final active = sources
-        .where((source) => source.enabled && supports(source))
-        .toList(growable: false);
-    if (active.isEmpty) return const SourceAdapterBatch<M3uChannel>();
-
-    final outcomes = await Future.wait([
-      for (final source in active) _loadOutcome(source),
-    ]);
-    final failures = <SourceAdapterFailure>[];
-    final scored = <_ScoredM3uChannel>[];
-    final normalizedQuery = _normalizeSearchText(query);
-    for (final outcome in outcomes) {
-      if (outcome.failure != null) {
-        failures.add(outcome.failure!);
-        continue;
-      }
-      for (final channel in outcome.channels) {
-        final score = _m3uSearchScore(channel, normalizedQuery);
-        if (score >= 0) scored.add(_ScoredM3uChannel(channel, score));
-      }
-    }
-    scored.sort((left, right) {
-      final score = right.score.compareTo(left.score);
-      if (score != 0) return score;
-      final source = left.channel.sourceName.compareTo(
-        right.channel.sourceName,
-      );
-      if (source != 0) return source;
-      return left.channel.name.compareTo(right.channel.name);
-    });
-    final safeLimit = limit.clamp(1, 500);
-    return SourceAdapterBatch(
-      items: List.unmodifiable(
-        scored.take(safeLimit).map((item) => item.channel),
-      ),
-      failures: List.unmodifiable(failures),
-    );
-  }
-
-  Future<_M3uLoadOutcome> _loadOutcome(VideoSource source) async {
-    try {
-      return _M3uLoadOutcome(source: source, channels: await _load(source));
-    } catch (error) {
-      return _M3uLoadOutcome(
-        source: source,
-        failure: SourceAdapterFailure(
-          sourceId: source.id,
-          sourceName: source.displayName,
-          message: _safeErrorMessage(error),
-        ),
-      );
-    }
-  }
+  }) => _collect(
+    sources.where((source) => source.enabled && supports(source)),
+    '',
+    (playlists) => _M3uPlaylist.search(
+      playlists,
+      _normalizeSearchText(query),
+    ).take(limit.clamp(1, 500)),
+  );
 
   Future<M3uChannel?> resolveSubject({
     required Iterable<VideoSource> sources,
     required AnimeSubject subject,
   }) async {
+    final generation = _generation;
     final marker = subject.source.trim();
     if (!marker.startsWith('m3u-channel:')) return null;
 
@@ -456,7 +521,8 @@ class M3uSourceAdapter implements SourceSearchAdapter<M3uChannel> {
       final channelId = marker.substring(prefix.length).trim();
       if (channelId.isEmpty) return null;
       try {
-        final channels = await _load(source);
+        final channels = (await _load(source, '')).channels;
+        if (generation != _generation) return null;
         for (final channel in channels) {
           if (channel.id == channelId && channel.subjectId == subject.id) {
             return channel;
@@ -469,49 +535,25 @@ class M3uSourceAdapter implements SourceSearchAdapter<M3uChannel> {
     return null;
   }
 
-  Future<List<M3uChannel>> _load(VideoSource source) {
-    final key = _sourceCacheKey(source);
-    final cached = _cache.get(key);
-    if (cached != null) return Future.value(cached);
-    final failed = _failureCache.get(key);
-    if (failed != null) {
-      return Future.error(SourceAdapterException(failed));
-    }
-    final existing = _inFlight[key];
-    if (existing != null) return existing;
-
-    late final Future<List<M3uChannel>> task;
-    task = (() async {
-      try {
-        final uri = _sourceUri(source);
-        uriPolicy.ensureAllowed(uri);
-        final fetched =
-            await _SafeTextFetcher(client: _client, uriPolicy: uriPolicy).get(
-              uri,
-              headers: _sanitizeHeaders(source.headers),
-              timeout: timeout,
-              maxBytes: maxPlaylistBytes,
-              accept:
-                  'application/vnd.apple.mpegurl,application/x-mpegURL,text/plain,*/*',
-            );
-        final channels = _parser.parse(
-          source: source,
-          playlistUri: fetched.finalUri,
-          text: fetched.text,
-        );
-        _cache.set(key, channels, cacheTtl);
-        _failureCache.remove(key);
-        return channels;
-      } catch (error) {
-        final message = _safeErrorMessage(error);
-        _failureCache.set(key, message, failureTtl);
-        throw SourceAdapterException(message);
-      } finally {
-        _inFlight.remove(key);
-      }
-    })();
-    _inFlight[key] = task;
-    return task;
+  @override
+  Future<_M3uPlaylist> _fetch(VideoSource source, String keyword) async {
+    final uri = _sourceUri(source);
+    uriPolicy.ensureAllowed(uri);
+    final fetched = await _fetcher.get(
+      uri,
+      headers: _sanitizeHeaders(source.headers),
+      timeout: timeout,
+      maxBytes: maxPlaylistBytes,
+      accept:
+          'application/vnd.apple.mpegurl,application/x-mpegURL,text/plain,*/*',
+    );
+    return _M3uPlaylist(
+      _parser.parse(
+        source: source,
+        playlistUri: fetched.finalUri,
+        text: fetched.text,
+      ),
+    );
   }
 
   Uri _sourceUri(VideoSource source) {
@@ -521,22 +563,6 @@ class M3uSourceAdapter implements SourceSearchAdapter<M3uChannel> {
     final uri = Uri.tryParse(value);
     if (uri == null) throw const SourceAdapterException('数据源地址格式不正确。');
     return uri;
-  }
-
-  String _sourceCacheKey(VideoSource source) {
-    return '${source.id}|${source.importUrl}|${source.baseUrl}|'
-        '${_headersCacheKey(source.headers)}';
-  }
-
-  @override
-  void clearCache() {
-    _cache.clear();
-    _failureCache.clear();
-  }
-
-  @override
-  void close() {
-    if (_ownsClient) _client.close();
   }
 }
 
@@ -604,38 +630,22 @@ class DmhySearchParser {
   }
 }
 
-class DmhySourceAdapter implements SourceSearchAdapter<TorrentResource> {
+class DmhySourceAdapter
+    extends _CachedSourceAdapter<TorrentResource, List<TorrentResource>> {
   DmhySourceAdapter({
-    http.Client? client,
-    this.timeout = const Duration(seconds: 12),
-    this.cacheTtl = const Duration(minutes: 3),
-    this.failureTtl = const Duration(seconds: 30),
+    super.client,
+    super.timeout,
+    super.cacheTtl = const Duration(minutes: 3),
+    super.failureTtl,
     this.maxResponseBytes = 4 * 1024 * 1024,
-    this.uriPolicy = const SourceUriPolicy(),
+    super.uriPolicy,
     DmhySearchParser? parser,
-    SourceAdapterClock? clock,
-  }) : _client =
-           client ??
-           createUntrustedSourceHttpClient(
-             maxResponseBytes: maxResponseBytes,
-             timeout: timeout,
-           ),
-       _ownsClient = client == null,
-       _parser = parser ?? DmhySearchParser(uriPolicy: uriPolicy),
-       _cache = _TtlCache(clock: clock ?? DateTime.now, maxEntries: 64),
-       _failureCache = _TtlCache(clock: clock ?? DateTime.now, maxEntries: 64);
+    super.clock,
+  }) : _parser = parser ?? DmhySearchParser(uriPolicy: uriPolicy),
+       super(maxEntries: 64, maxBytes: maxResponseBytes);
 
-  final http.Client _client;
-  final bool _ownsClient;
-  final Duration timeout;
-  final Duration cacheTtl;
-  final Duration failureTtl;
   final int maxResponseBytes;
-  final SourceUriPolicy uriPolicy;
   final DmhySearchParser _parser;
-  final _TtlCache<String, List<TorrentResource>> _cache;
-  final _TtlCache<String, String> _failureCache;
-  final Map<String, Future<List<TorrentResource>>> _inFlight = {};
 
   @override
   bool supports(VideoSource source) {
@@ -667,117 +677,49 @@ class DmhySourceAdapter implements SourceSearchAdapter<TorrentResource> {
       );
     }
 
-    final active = sources
-        .where(
-          (source) => source.enabled && source.kind == VideoSourceKind.torrent,
-        )
-        .toList(growable: false);
-    if (active.isEmpty) return const SourceAdapterBatch<TorrentResource>();
-
-    final outcomes = await Future.wait([
-      for (final source in active) _searchOutcome(source, keyword),
-    ]);
-    final failures = <SourceAdapterFailure>[];
-    final unique = <String, TorrentResource>{};
-    for (final outcome in outcomes) {
-      if (outcome.failure != null) {
-        failures.add(outcome.failure!);
-        continue;
-      }
-      for (final item in outcome.items) {
-        unique.putIfAbsent(item.infoHash, () => item);
-      }
-    }
-    final safeLimit = limit.clamp(1, 200);
-    return SourceAdapterBatch(
-      items: List.unmodifiable(unique.values.take(safeLimit)),
-      failures: List.unmodifiable(failures),
+    return _collect(
+      sources.where(
+        (source) => source.enabled && source.kind == VideoSourceKind.torrent,
+      ),
+      keyword,
+      (lists) {
+        final seen = <String>{};
+        return lists
+            .expand((items) => items)
+            .where((item) => seen.add(item.infoHash))
+            .take(limit.clamp(1, 200));
+      },
     );
   }
 
-  Future<_TorrentLoadOutcome> _searchOutcome(
+  @override
+  Future<List<TorrentResource>> _fetch(
     VideoSource source,
     String keyword,
   ) async {
     if (!supports(source)) {
-      return _TorrentLoadOutcome(
-        source: source,
-        failure: SourceAdapterFailure(
-          sourceId: source.id,
-          sourceName: source.displayName,
-          message: '当前适配器只支持动漫花园公开检索。',
-        ),
-      );
+      throw const SourceAdapterException('当前适配器只支持动漫花园公开检索。');
     }
-    try {
-      return _TorrentLoadOutcome(
-        source: source,
-        items: await _searchSource(source, keyword),
-      );
-    } catch (error) {
-      return _TorrentLoadOutcome(
-        source: source,
-        failure: SourceAdapterFailure(
-          sourceId: source.id,
-          sourceName: source.displayName,
-          message: _safeErrorMessage(error),
-        ),
-      );
-    }
-  }
-
-  Future<List<TorrentResource>> _searchSource(
-    VideoSource source,
-    String keyword,
-  ) {
-    final key = '${_sourceCacheKey(source)}|${_normalizeSearchText(keyword)}';
-    final cached = _cache.get(key);
-    if (cached != null) return Future.value(cached);
-    final failed = _failureCache.get(key);
-    if (failed != null) return Future.error(SourceAdapterException(failed));
-    final existing = _inFlight[key];
-    if (existing != null) return existing;
-
-    late final Future<List<TorrentResource>> task;
-    task = (() async {
-      try {
-        final uri = _dmhySearchUri(source, keyword);
-        uriPolicy.ensureAllowed(
-          uri,
-          allowedHosts: DmhySearchParser.allowedHosts,
-        );
-        final fetched =
-            await _SafeTextFetcher(client: _client, uriPolicy: uriPolicy).get(
-              uri,
-              allowedHosts: DmhySearchParser.allowedHosts,
-              headers: _sanitizeHeaders({
-                'User-Agent':
-                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-                    'AppleWebKit/537.36 Chrome/124 Safari/537.36',
-                ...source.headers,
-              }),
-              timeout: timeout,
-              maxBytes: maxResponseBytes,
-              accept: 'text/html,application/xhtml+xml',
-            );
-        final items = _parser.parse(
-          source: source,
-          searchUri: fetched.finalUri,
-          html: fetched.text,
-        );
-        _cache.set(key, items, cacheTtl);
-        _failureCache.remove(key);
-        return items;
-      } catch (error) {
-        final message = _safeErrorMessage(error);
-        _failureCache.set(key, message, failureTtl);
-        throw SourceAdapterException(message);
-      } finally {
-        _inFlight.remove(key);
-      }
-    })();
-    _inFlight[key] = task;
-    return task;
+    final uri = _dmhySearchUri(source, keyword);
+    uriPolicy.ensureAllowed(uri, allowedHosts: DmhySearchParser.allowedHosts);
+    final fetched = await _fetcher.get(
+      uri,
+      allowedHosts: DmhySearchParser.allowedHosts,
+      headers: _sanitizeHeaders({
+        'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+            'AppleWebKit/537.36 Chrome/124 Safari/537.36',
+        ...source.headers,
+      }),
+      timeout: timeout,
+      maxBytes: maxResponseBytes,
+      accept: 'text/html,application/xhtml+xml',
+    );
+    return _parser.parse(
+      source: source,
+      searchUri: fetched.finalUri,
+      html: fetched.text,
+    );
   }
 
   Uri _dmhySearchUri(VideoSource source, String keyword) {
@@ -800,22 +742,6 @@ class DmhySourceAdapter implements SourceSearchAdapter<TorrentResource> {
     return base.replace(
       queryParameters: {...base.queryParameters, 'keyword': keyword},
     );
-  }
-
-  String _sourceCacheKey(VideoSource source) {
-    return '${source.id}|${source.baseUrl}|${source.endpoints['search']}|'
-        '${_headersCacheKey(source.headers)}';
-  }
-
-  @override
-  void clearCache() {
-    _cache.clear();
-    _failureCache.clear();
-  }
-
-  @override
-  void close() {
-    if (_ownsClient) _client.close();
   }
 }
 
@@ -950,15 +876,15 @@ class _FetchedSourceText {
   final Uri finalUri;
 }
 
-class _TtlCache<K, V> {
+class _TtlCache<V> {
   _TtlCache({required SourceAdapterClock clock, required this.maxEntries})
     : _clock = clock;
 
   final SourceAdapterClock _clock;
   final int maxEntries;
-  final LinkedHashMap<K, _CacheEntry<V>> _entries = LinkedHashMap();
+  final _entries = <String, ({V value, DateTime expiresAt})>{};
 
-  V? get(K key) {
+  V? get(String key) {
     final entry = _entries.remove(key);
     if (entry == null) return null;
     if (!_clock().isBefore(entry.expiresAt)) return null;
@@ -966,24 +892,17 @@ class _TtlCache<K, V> {
     return entry.value;
   }
 
-  void set(K key, V value, Duration ttl) {
+  void set(String key, V value, Duration ttl) {
     _entries.remove(key);
-    _entries[key] = _CacheEntry(value, _clock().add(ttl));
+    _entries[key] = (value: value, expiresAt: _clock().add(ttl));
     while (_entries.length > maxEntries) {
       _entries.remove(_entries.keys.first);
     }
   }
 
-  void remove(K key) => _entries.remove(key);
+  void remove(String key) => _entries.remove(key);
 
   void clear() => _entries.clear();
-}
-
-class _CacheEntry<T> {
-  const _CacheEntry(this.value, this.expiresAt);
-
-  final T value;
-  final DateTime expiresAt;
 }
 
 class _PendingM3uEntry {
@@ -1013,35 +932,76 @@ class _ValidatedMagnet {
   final String infoHash;
 }
 
-class _M3uLoadOutcome {
-  const _M3uLoadOutcome({
-    required this.source,
-    this.channels = const [],
-    this.failure,
-  });
+class _M3uPlaylist {
+  _M3uPlaylist(this.channels);
 
-  final VideoSource source;
   final List<M3uChannel> channels;
-  final SourceAdapterFailure? failure;
-}
+  late final _fields = [
+    for (final channel in channels)
+      (
+        title: _normalizeSearchText(channel.name),
+        group: _normalizeSearchText(channel.group),
+        source: _normalizeSearchText(channel.sourceName),
+        tvgId: _normalizeSearchText(channel.tvgId),
+      ),
+  ];
 
-class _TorrentLoadOutcome {
-  const _TorrentLoadOutcome({
-    required this.source,
-    this.items = const [],
-    this.failure,
-  });
+  int _score(int index, String query) {
+    if (query.isEmpty) return 0;
+    final (:title, :group, :source, :tvgId) = _fields[index];
+    if (title == query) return 100;
+    if (title.startsWith(query)) return 85;
+    if (title.contains(query)) return 70;
+    if (group.contains(query)) return 40;
+    if (source.contains(query)) return 25;
+    if (tvgId.contains(query)) return 15;
+    return -1;
+  }
 
-  final VideoSource source;
-  final List<TorrentResource> items;
-  final SourceAdapterFailure? failure;
-}
+  int _compare(int a, int b) => _compareNames(channels[a], channels[b]);
 
-class _ScoredM3uChannel {
-  const _ScoredM3uChannel(this.channel, this.score);
+  static int _compareNames(M3uChannel a, M3uChannel b) {
+    final source = a.sourceName.compareTo(b.sourceName);
+    return source != 0 ? source : a.name.compareTo(b.name);
+  }
 
-  final M3uChannel channel;
-  final int score;
+  late final _ordered = _nameOrder();
+  List<int>? _nameOrder() {
+    final order = List.generate(channels.length, (i) => i)..sort(_compare);
+    // Preserve the existing sort's tie order for identically named stations.
+    for (var i = 1; i < order.length; i++) {
+      if (_compare(order[i - 1], order[i]) == 0) return null;
+    }
+    return order;
+  }
+
+  static Iterable<M3uChannel> search(List<_M3uPlaylist> lists, String query) {
+    final single = lists.length == 1 ? lists.single : null;
+    final order = single?._ordered;
+    if (single != null && order != null) {
+      if (query.isEmpty) return order.map((i) => single.channels[i]);
+      final buckets = <int, List<M3uChannel>>{};
+      for (final i in order) {
+        final score = single._score(i, query);
+        if (score >= 0) (buckets[score] ??= []).add(single.channels[i]);
+      }
+      final scores = buckets.keys.toList()..sort();
+      return scores.reversed.expand((score) => buckets[score]!);
+    }
+
+    final scored = <({M3uChannel channel, int score})>[];
+    for (final list in lists) {
+      for (var i = 0; i < list.channels.length; i++) {
+        final score = list._score(i, query);
+        if (score >= 0) scored.add((channel: list.channels[i], score: score));
+      }
+    }
+    scored.sort((left, right) {
+      final score = right.score.compareTo(left.score);
+      return score != 0 ? score : _compareNames(left.channel, right.channel);
+    });
+    return scored.map((item) => item.channel);
+  }
 }
 
 final RegExp _extInfAttributePattern = RegExp(
@@ -1249,34 +1209,22 @@ String _m3uChannelIdentity({
       'group:$normalizedGroup';
 }
 
-int _m3uSearchScore(M3uChannel channel, String query) {
-  if (query.isEmpty) return 0;
-  final title = _normalizeSearchText(channel.name);
-  final group = _normalizeSearchText(channel.group);
-  final source = _normalizeSearchText(channel.sourceName);
-  final tvgId = _normalizeSearchText(channel.tvgId);
-  if (title == query) return 100;
-  if (title.startsWith(query)) return 85;
-  if (title.contains(query)) return 70;
-  if (group.contains(query)) return 40;
-  if (source.contains(query)) return 25;
-  if (tvgId.contains(query)) return 15;
-  return -1;
-}
-
 final RegExp _searchTextStripPattern = RegExp(
   r'[\s\p{P}\p{S}]+',
   unicode: true,
 );
 
-final RegExp _numericOrHexHostPattern = RegExp(r'^(?:0x[0-9a-f]+|\d+)$');
-final RegExp _decimalOnlyPattern = RegExp(r'^\d+$');
-final RegExp _decimalOrHexOctetPattern = RegExp(r'^(?:\d+|0x[0-9a-f]+)$');
-final RegExp _hexGroupPattern = RegExp(r'^[0-9a-f]+$');
-final RegExp _decimalOctetPattern = RegExp(r'^\d{1,3}$');
+// Printable ASCII and basic Han account for most playlist titles. Keep the
+// Unicode categories for every other script, control character and symbol.
+final _basicLabel = RegExp(r'^[\x20-\x7e\u4e00-\u9fff]*$');
+final _basicStrip = RegExp(r'[^a-z0-9\u4e00-\u9fff]+');
 
 String _normalizeSearchText(String value) {
-  return value.trim().toLowerCase().replaceAll(_searchTextStripPattern, '');
+  final lower = value.trim().toLowerCase();
+  final strip = _basicLabel.hasMatch(lower)
+      ? _basicStrip
+      : _searchTextStripPattern;
+  return lower.replaceAll(strip, '');
 }
 
 _ValidatedMagnet? _validatedMagnet(String? value) {
@@ -1366,157 +1314,8 @@ String _safeErrorMessage(Object error) {
   return '数据源读取失败。';
 }
 
-String _headersCacheKey(Map<String, String> headers) {
-  final entries = headers.entries.toList(growable: false)
-    ..sort((left, right) => left.key.compareTo(right.key));
-  return entries.map((entry) => '${entry.key}:${entry.value}').join('|');
-}
-
 String _normalizedHost(String host) {
   return host.trim().toLowerCase().replaceFirst(RegExp(r'\.$'), '');
-}
-
-bool _isBlockedHost(String host) {
-  if (host == 'localhost' ||
-      host.endsWith('.localhost') ||
-      host.endsWith('.local') ||
-      host.endsWith('.internal') ||
-      host.endsWith('.lan') ||
-      host.endsWith('.home')) {
-    return true;
-  }
-  if (host.contains('%')) return true;
-  if (host.contains(':')) {
-    final bytes = _parseIpv6Bytes(host);
-    return bytes == null || _isBlockedIpv6(bytes);
-  }
-  if (_numericOrHexHostPattern.hasMatch(host)) return true;
-
-  final pieces = host.split('.');
-  final allNumeric = pieces.every(_decimalOnlyPattern.hasMatch);
-  final allNumericLike = pieces.every(_decimalOrHexOctetPattern.hasMatch);
-  if (allNumericLike && !allNumeric) return true;
-  if (allNumeric && pieces.length != 4) return true;
-  if (pieces.length != 4 || !allNumeric) return false;
-  if (pieces.any((piece) => piece.length > 1 && piece.startsWith('0'))) {
-    return true;
-  }
-  final values = pieces.map(int.tryParse).toList(growable: false);
-  if (values.any((value) => value == null || value < 0 || value > 255)) {
-    return true;
-  }
-  final first = values[0]!;
-  final second = values[1]!;
-  final third = values[2]!;
-  if (first == 0 || first == 10 || first == 127 || first >= 224) return true;
-  if (first == 100 && second >= 64 && second <= 127) return true;
-  if (first == 169 && second == 254) return true;
-  if (first == 172 && second >= 16 && second <= 31) return true;
-  if (first == 192 && second == 168) return true;
-  if (first == 192 && second == 0 && third == 0) return true;
-  if (first == 192 && second == 0 && third == 2) return true;
-  if (first == 198 && (second == 18 || second == 19)) return true;
-  if (first == 198 && second == 51 && third == 100) return true;
-  if (first == 203 && second == 0 && third == 113) return true;
-  return false;
-}
-
-List<int>? _parseIpv6Bytes(String host) {
-  var value = host.trim().toLowerCase();
-  if (value.startsWith('[') && value.endsWith(']')) {
-    value = value.substring(1, value.length - 1);
-  }
-  if (value.isEmpty || value.contains('%')) return null;
-  final compressionIndex = value.indexOf('::');
-  if (compressionIndex >= 0 && value.indexOf('::', compressionIndex + 2) >= 0) {
-    return null;
-  }
-
-  final hasCompression = compressionIndex >= 0;
-  final leftText = hasCompression
-      ? value.substring(0, compressionIndex)
-      : value;
-  final rightText = hasCompression ? value.substring(compressionIndex + 2) : '';
-  final left = _parseIpv6Groups(leftText);
-  final right = _parseIpv6Groups(rightText);
-  if (left == null || right == null) return null;
-
-  final missing = 8 - left.length - right.length;
-  if ((hasCompression && missing < 1) || (!hasCompression && missing != 0)) {
-    return null;
-  }
-  final groups = <int>[
-    ...left,
-    if (hasCompression) ...List<int>.filled(missing, 0),
-    ...right,
-  ];
-  if (groups.length != 8) return null;
-  return [
-    for (final group in groups) ...[(group >> 8) & 0xff, group & 0xff],
-  ];
-}
-
-List<int>? _parseIpv6Groups(String text) {
-  if (text.isEmpty) return const [];
-  final tokens = text.split(':');
-  final groups = <int>[];
-  for (var index = 0; index < tokens.length; index++) {
-    final token = tokens[index];
-    if (token.isEmpty) return null;
-    if (token.contains('.')) {
-      if (index != tokens.length - 1) return null;
-      final ipv4 = _parseIpv4Bytes(token);
-      if (ipv4 == null) return null;
-      groups
-        ..add((ipv4[0] << 8) | ipv4[1])
-        ..add((ipv4[2] << 8) | ipv4[3]);
-      continue;
-    }
-    if (token.length > 4 || !_hexGroupPattern.hasMatch(token)) {
-      return null;
-    }
-    final value = int.tryParse(token, radix: 16);
-    if (value == null || value < 0 || value > 0xffff) return null;
-    groups.add(value);
-  }
-  return groups;
-}
-
-List<int>? _parseIpv4Bytes(String host) {
-  final pieces = host.split('.');
-  if (pieces.length != 4) return null;
-  final values = <int>[];
-  for (final piece in pieces) {
-    if (!_decimalOctetPattern.hasMatch(piece)) return null;
-    final value = int.tryParse(piece);
-    if (value == null || value < 0 || value > 255) return null;
-    values.add(value);
-  }
-  return values;
-}
-
-bool _isBlockedIpv6(List<int> bytes) {
-  if (bytes.length != 16) return true;
-  final allZero = bytes.every((value) => value == 0);
-  if (allZero) return true;
-  final loopback =
-      bytes.take(15).every((value) => value == 0) && bytes[15] == 1;
-  if (loopback) return true;
-
-  // Unique local fc00::/7.
-  if ((bytes[0] & 0xfe) == 0xfc) return true;
-  // Link-local fe80::/10 and deprecated site-local fec0::/10.
-  if (bytes[0] == 0xfe && (bytes[1] & 0xc0) >= 0x80) return true;
-  // Multicast ff00::/8.
-  if (bytes[0] == 0xff) return true;
-  // IPv4-compatible and IPv4-mapped forms, including ::ffff:a.b.c.d.
-  if (bytes.take(12).every((value) => value == 0) ||
-      (bytes.take(10).every((value) => value == 0) &&
-          bytes[10] == 0xff &&
-          bytes[11] == 0xff)) {
-    return true;
-  }
-  return false;
 }
 
 String? _blankToNull(String value) {

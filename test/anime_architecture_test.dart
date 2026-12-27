@@ -112,8 +112,20 @@ void main() {
       final firstFrame = section(
         'void _recordFirstFrame(',
         'void _clearWarmupTransitionState()',
+      ).replaceAll(RegExp(r'\s+'), ' ');
+      expect(
+        firstFrame,
+        contains(
+          'current = !_retiredOpen && _inventoryCurrent && !_differentWork;',
+        ),
       );
-      expect(firstFrame, contains('if (_currentSettings.rememberLine)'));
+      expect(
+        firstFrame,
+        contains(
+          'if (current && _currentSettings.rememberLine && '
+          '!_lineController.hasEditionConflict(line))',
+        ),
+      );
       expect(firstFrame, contains('_scheduleNextEpisodePrefetch();'));
 
       final schedule = section(
@@ -130,7 +142,7 @@ void main() {
 
       final refresh = section(
         'void _maybeRefreshNextEpisodePrefetch()',
-        'void _cancelNextEpisodePrefetch()',
+        'void _cancelNextEpisodePrefetch(',
       );
       expect(
         refresh,
@@ -151,7 +163,22 @@ void main() {
         'void _selectEpisode(',
         'Future<void> _stopAndResolveSelectedEpisode(',
       );
-      expect(episodeChange, contains('_resetNextEpisodePrefetch();'));
+      expect(episodeChange, contains('_resetNextEpisodePrefetch('));
+      expect(
+        episodeChange,
+        contains('keepOpening: mayReuse && episode.id == _nextEpisode?.id'),
+      );
+      final reset = section(
+        'void _cancelNextEpisodePrefetch(',
+        'void _beginPlaybackRecovery(',
+      );
+      expect(
+        reset,
+        contains('if (!keepOpening) _nativeVideo.cancelNextOpening();'),
+      );
+      expect(reset, contains('_nativeVideo.cancelNextIndex();'));
+      expect(reset, contains('token.cancel();'));
+      expect(reset, contains('_nextEpisodeWarmupCoordinator.reset();'));
 
       final lineChange = section(
         'void _selectLine(',

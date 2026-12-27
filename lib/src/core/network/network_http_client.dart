@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:http/http.dart' as http;
 
+import 'connection_race.dart';
 import 'network_http_client_stub.dart'
     if (dart.library.io) 'network_http_client_io.dart'
     as platform;
@@ -7,6 +10,64 @@ import 'network_security.dart';
 
 http.Client createNetworkHttpClient(NetworkRequestPolicy policy) =>
     platform.createNetworkHttpClient(policy);
+
+/// Only the public, read-only catalogue and managed rule seed use this path.
+/// The TCP/TLS winner may still stop answering before the body is complete.
+/// Stagger one extra GET inside the same deadline. Neither attempt bypasses
+/// normal origin, redirect, size or TLS policy, or closes the shared client.
+Future<http.Response> getPublicMetadata(
+  http.Client client,
+  Uri uri,
+  Duration timeout, {
+  bool sendAcceptHeader = false,
+}) {
+  final headers = sendAcceptHeader
+      ? const {'Accept': 'application/json'}
+      : null;
+  if (client is! PolicyHttpClient ||
+      client.policy.service != NetworkServiceKind.officialPlaybackBackend) {
+    return client.get(uri, headers: headers).timeout(timeout);
+  }
+
+  Future<ConnectionAttempt<http.Response>> start({bool spare = false}) async {
+    final abort = Completer<void>();
+    final request = http.AbortableRequest(
+      'GET',
+      uri,
+      abortTrigger: abort.future,
+    );
+    if (headers != null) request.headers.addAll(headers);
+    Future<http.Response> read() async {
+      final response = await client.send(request);
+      // A response status is authoritative even if its error body stalls.
+      // No caller consumes non-200 metadata. Stop before a throttle retry.
+      if (response.statusCode != 200) {
+        // Some HTTP adapters complete cancellation only after peer close.
+        response.stream.listen(null).cancel().ignore();
+        if (spare && response.statusCode >= 500) {
+          throw http.ClientException('Metadata unavailable');
+        }
+        return http.Response('', response.statusCode);
+      }
+      return http.Response.fromStream(response);
+    }
+
+    return ConnectionAttempt(read(), abort.complete);
+  }
+
+  return raceConnections<http.Response>(
+    candidates: [
+      start,
+      if (timeout >= const Duration(seconds: 5)) () => start(spare: true),
+    ],
+    timeout: timeout,
+    stagger: const Duration(milliseconds: 2600),
+    retryable: (e) =>
+        e is TimeoutException ||
+        (e is http.ClientException && e is! http.RequestAbortedException),
+    close: (_) {},
+  ).value;
+}
 
 http.Client createUntrustedSourceHttpClient({
   int maxResponseBytes = 4 * 1024 * 1024,

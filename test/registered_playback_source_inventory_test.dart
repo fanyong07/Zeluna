@@ -75,7 +75,7 @@ void main() {
                   line('second', true, _inventoryId(1)),
                   line('unsupported', false, _inventoryId(2)),
                 ],
-                failedLineIds: const {},
+                failedRequests: const {},
                 scanning: false,
                 completedRules: 0,
                 totalRules: 0,
@@ -149,7 +149,7 @@ void main() {
               body: PlaybackSourcePanel(
                 selected: null,
                 lines: lines,
-                failedLineIds: const {},
+                failedRequests: const {},
                 scanning: false,
                 completedRules: 0,
                 totalRules: 0,

@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import '../core/network/network_http_client.dart';
 import 'media_download_backend.dart';
 import 'media_download_hls_io.dart';
+import 'media_download_kind.dart';
 import 'media_download_result.dart';
 import 'media_download_storage_io.dart';
 
@@ -41,28 +42,41 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
         message: '下载地址无效',
       );
     }
-    if (_looksLikeDashMedia(uri, request.format)) {
+    final kind = downloadMediaKind(uri, request.format);
+    if (kind == DownloadMediaKind.dash) {
       return const MediaDownloadResult(
         outcome: MediaDownloadOutcome.unsupported,
         message: '该线路不支持离线下载',
       );
     }
-    if (_looksLikeHlsMedia(uri, request.format)) {
-      return downloadHlsMedia(
-        request: request,
-        control: control,
-        onProgress: onProgress,
-        clientFactory: _clientFactory,
-        directoryProvider: _directoryProvider,
-        availableBytesProvider: _availableBytesProvider,
-      );
+    Future<MediaDownloadResult> asHls([HlsDownloadOpening? opening]) =>
+        downloadHlsMedia(
+          opening: opening,
+          request: request,
+          control: control,
+          onProgress: onProgress,
+          clientFactory: _clientFactory,
+          directoryProvider: _directoryProvider,
+          availableBytesProvider: _availableBytesProvider,
+        );
+    final conflict = kind == DownloadMediaKind.checkMp4;
+    final hasPaths =
+        request.temporaryPath != null || request.targetPath != null;
+    final resumeFile =
+        request.targetPath?.endsWith('.mp4') == true &&
+        request.temporaryPath?.endsWith('.part') == true &&
+        request.temporaryPath?.endsWith('.hls.part') == false;
+    if (kind == DownloadMediaKind.hls ||
+        (conflict && hasPaths && !resumeFile)) {
+      return asHls();
     }
-    final progressDispatcher = _DownloadProgressDispatcher(onProgress);
+    final progressClock = Stopwatch()..start();
+    int? publishedBytes;
 
     final directory = await _directoryProvider();
     await directory.create(recursive: true);
-    final safeId = _safeFileName(request.taskId, maxLength: 60);
-    final suppliedTemporary = await _managedFile(
+    final safeId = safeDownloadFileName(request.taskId, maxLength: 60);
+    final suppliedTemporary = await managedDownloadFile(
       directory,
       request.temporaryPath,
     );
@@ -70,10 +84,11 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
         suppliedTemporary ??
         File('${directory.path}${Platform.pathSeparator}$safeId.part');
     var existingBytes = await temporary.exists() ? await temporary.length() : 0;
+    if (conflict && !resumeFile && existingBytes > 0) return asHls();
     final client = _clientFactory();
     IOSink? sink;
     StreamIterator<List<int>>? iterator;
-    var target = await _managedFile(directory, request.targetPath);
+    var target = await managedDownloadFile(directory, request.targetPath);
     var totalBytes = 0;
     String? etag = request.etag;
     String? lastModified = request.lastModified;
@@ -86,7 +101,9 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
         outcome: outcome,
         message: outcome == MediaDownloadOutcome.cancelled ? '下载已取消' : '下载已暂停',
         path: target?.path,
-        temporaryPath: temporary.path,
+        temporaryPath: conflict && target == null && existingBytes == 0
+            ? null
+            : temporary.path,
         bytes: existingBytes,
         totalBytes: totalBytes,
         etag: etag,
@@ -95,7 +112,18 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
     }
 
     void emitProgress({bool force = false}) {
-      progressDispatcher.add(
+      if (!force) {
+        final elapsed = progressClock.elapsedMilliseconds;
+        if ((totalBytes > 0 && existingBytes >= totalBytes) ||
+            elapsed < 500 ||
+            (elapsed < 2000 &&
+                existingBytes - (publishedBytes ?? 0) < 32 * 1024)) {
+          return;
+        }
+      }
+      progressClock.reset();
+      publishedBytes = existingBytes;
+      onProgress(
         MediaDownloadProgress(
           downloadedBytes: existingBytes,
           totalBytes: totalBytes,
@@ -104,7 +132,6 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
           etag: etag,
           lastModified: lastModified,
         ),
-        force: force,
       );
     }
 
@@ -126,26 +153,64 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
       return stoppedResult();
     }
 
+    MediaDownloadResult failed(String message) => MediaDownloadResult(
+      outcome: MediaDownloadOutcome.failed,
+      message: message,
+      path: target?.path,
+      temporaryPath: temporary.path,
+      bytes: existingBytes,
+      totalBytes: totalBytes,
+      etag: etag,
+      lastModified: lastModified,
+    );
+
+    MediaDownloadResult wrongMedia() => MediaDownloadResult(
+      outcome: MediaDownloadOutcome.unsupported,
+      message: conflict ? '该线路返回的媒体格式与下载任务不符' : '该线路返回的是播放清单，无法作为单个视频保存',
+      path: conflict ? target?.path : null,
+      temporaryPath: temporary.path,
+      bytes: existingBytes,
+      etag: etag,
+      lastModified: lastModified,
+    );
+
+    final prefix = DownloadPrefix();
+    Future<MediaDownloadResult> commit(
+      File file, {
+      bool recovered = false,
+    }) async {
+      final stopped = await stoppedIfRequested();
+      if (stopped != null) return stopped;
+      await atomicReplaceFile(temporary, file);
+      if (recovered) emitProgress(force: true);
+      final after = await stoppedIfRequested(finalizedFile: file);
+      if (after != null) return after;
+      return MediaDownloadResult(
+        outcome: MediaDownloadOutcome.completed,
+        message: '下载完成',
+        path: file.path,
+        bytes: existingBytes,
+        totalBytes: existingBytes,
+        etag: etag,
+        lastModified: lastModified,
+      );
+    }
+
     try {
       final initiallyStopped = await stoppedIfRequested();
       if (initiallyStopped != null) return initiallyStopped;
 
-      final headers = _requestHeaders(request.headers);
+      final headers = downloadRequestHeaders(request.headers);
       if (existingBytes > 0) {
         headers['Range'] = 'bytes=$existingBytes-';
-        final validator = _ifRangeValidator(request.etag, request.lastModified);
-        if (validator != null && validator.trim().isNotEmpty) {
-          headers['If-Range'] = validator;
-        }
+        final validator = downloadIfRange(request.etag, request.lastModified);
+        if (validator != null) headers['If-Range'] = validator;
       }
       final httpRequest = http.Request('GET', uri)..headers.addAll(headers);
       final sendFuture = client
           .send(httpRequest)
           .timeout(const Duration(seconds: 30));
-      final responseOrStop = await Future.any<Object>([
-        sendFuture,
-        control.whenStopped,
-      ]);
+      final responseOrStop = await control.untilStopped(sendFuture);
       if (responseOrStop is MediaDownloadStopReason) {
         client.close();
         if (responseOrStop == MediaDownloadStopReason.cancel &&
@@ -156,6 +221,44 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
         return stoppedResult();
       }
       final response = responseOrStop as http.StreamedResponse;
+      List<int>? first;
+      // A 200 after Range starts a new representation. Validate it before
+      // opening the old partial for replacement, even for a known file task.
+      if (conflict && (existingBytes == 0 || response.statusCode == 200)) {
+        // A query can mention HLS on a verified MP4, or a real playlist can
+        // hide behind an MP4 path and MIME. Read the root once in either case.
+        iterator = StreamIterator(
+          response.stream.timeout(const Duration(seconds: 30)),
+        );
+        final type = response.headers['content-type']
+            ?.split(';')
+            .first
+            .trim()
+            .toLowerCase();
+        final reported = switch (response) {
+          http.BaseResponseWithUrl(:final url) => url,
+          _ => response.request?.url ?? uri,
+        };
+        if (reported == uri &&
+            (type == 'video/mp4' ||
+                (resumeFile &&
+                    existingBytes > 0 &&
+                    type == 'application/octet-stream')) &&
+            (response.statusCode == 200 || response.statusCode == 206)) {
+          first = await prefix.sample(iterator, control, mp4: true);
+          if (control.isStopped) return (await stoppedIfRequested())!;
+        }
+        final sample = first ?? const <int>[];
+        if (!hasMp4FileHeader(sample, sample.length)) {
+          if (resumeFile) return wrongMedia();
+          return await asHls((
+            client: client,
+            response: response,
+            reader: iterator,
+            prefix: sample,
+          ));
+        }
+      }
       final responseEtag = response.headers['etag'];
       final responseLastModified = response.headers['last-modified'];
       final validatorChanged =
@@ -167,8 +270,7 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
             responseEtag: responseEtag,
             responseLastModified: responseLastModified,
           );
-      etag = responseEtag ?? etag;
-      lastModified = responseLastModified ?? lastModified;
+      final sameRevision = downloadRevisionMatches(request.etag, responseEtag);
       if (validatorChanged) {
         if (await temporary.exists()) await temporary.delete();
         existingBytes = 0;
@@ -179,16 +281,41 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
           temporaryPath: temporary.path,
           bytes: 0,
           totalBytes: 0,
-          etag: etag,
-          lastModified: lastModified,
+          etag: responseEtag,
+          lastModified: responseLastModified,
         );
       }
 
-      if (response.statusCode == HttpStatus.requestedRangeNotSatisfiable &&
-          existingBytes > 0) {
-        final remoteLength = _unsatisfiedRangeLength(
-          response.headers['content-range'],
+      if (existingBytes > 0 &&
+          !sameRevision &&
+          (response.statusCode == HttpStatus.partialContent ||
+              response.statusCode == HttpStatus.requestedRangeNotSatisfiable)) {
+        await temporary.delete();
+        existingBytes = 0;
+        emitProgress(force: true);
+        client.close();
+        return download(
+          request: request,
+          control: control,
+          onProgress: onProgress,
         );
+      }
+
+      final remoteLength =
+          response.statusCode == HttpStatus.requestedRangeNotSatisfiable
+          ? downloadUnsatisfiedLength(response.headers['content-range'])
+          : null;
+      // A 206 continues this file. A matching 416 can commit it as-is.
+      if (existingBytes > 0 &&
+          (response.statusCode == HttpStatus.partialContent ||
+              remoteLength == existingBytes)) {
+        await prefix.load(temporary, existingBytes);
+        if (prefix.isPlaylist ||
+            conflict && !hasMp4FileHeader(prefix.bytes, existingBytes)) {
+          return wrongMedia();
+        }
+      }
+      if (remoteLength != null && existingBytes > 0) {
         if (remoteLength == existingBytes) {
           target ??= _targetFile(directory, request, uri, response.headers);
           await recoverInterruptedFileCommit(target);
@@ -204,28 +331,9 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
               lastModified: lastModified,
             );
           }
-          final stoppedBeforeFinalize = await stoppedIfRequested();
-          if (stoppedBeforeFinalize != null) return stoppedBeforeFinalize;
-          final stoppedBeforeRename = await stoppedIfRequested();
-          if (stoppedBeforeRename != null) return stoppedBeforeRename;
-          await atomicReplaceFile(temporary, target);
-          emitProgress(force: true);
-          final stoppedAfterFinalize = await stoppedIfRequested(
-            finalizedFile: target,
-          );
-          if (stoppedAfterFinalize != null) return stoppedAfterFinalize;
-          return MediaDownloadResult(
-            outcome: MediaDownloadOutcome.completed,
-            message: '下载完成',
-            path: target.path,
-            temporaryPath: null,
-            bytes: existingBytes,
-            totalBytes: existingBytes,
-            etag: etag,
-            lastModified: lastModified,
-          );
+          return await commit(target, recovered: true);
         }
-        if (remoteLength != null && remoteLength < existingBytes) {
+        if (remoteLength < existingBytes) {
           if (await temporary.exists()) await temporary.delete();
           existingBytes = 0;
           emitProgress(force: true);
@@ -242,16 +350,7 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
 
       if (response.statusCode != HttpStatus.ok &&
           response.statusCode != HttpStatus.partialContent) {
-        return MediaDownloadResult(
-          outcome: MediaDownloadOutcome.failed,
-          message: '下载失败：HTTP ${response.statusCode}',
-          path: target?.path,
-          temporaryPath: temporary.path,
-          bytes: existingBytes,
-          totalBytes: totalBytes,
-          etag: etag,
-          lastModified: lastModified,
-        );
+        return failed('下载失败：HTTP ${response.statusCode}');
       }
 
       final contentType = response.headers['content-type']?.toLowerCase() ?? '';
@@ -277,11 +376,14 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
       }
 
       final partialResponse = response.statusCode == HttpStatus.partialContent;
+      var bodyBytes = response.contentLength;
       if (partialResponse) {
-        final rangeStart = _satisfiedRangeStart(
+        bodyBytes = downloadRangeBytes(
           response.headers['content-range'],
+          offset: existingBytes,
+          contentLength: bodyBytes,
         );
-        if (rangeStart != existingBytes) {
+        if (bodyBytes == null) {
           return MediaDownloadResult(
             outcome: MediaDownloadOutcome.failed,
             message: '服务器返回的续传范围不正确，请重新下载',
@@ -292,35 +394,36 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
           );
         }
       }
-      var append = existingBytes > 0 && partialResponse;
-      if (!partialResponse && existingBytes > 0) {
-        existingBytes = 0;
-        append = false;
-      }
-
-      totalBytes = _responseTotalBytes(response, existingBytes);
+      final append = existingBytes > 0 && partialResponse;
+      totalBytes = (append ? existingBytes : 0) + (bodyBytes ?? 0);
       target ??= _targetFile(directory, request, uri, response.headers);
       await recoverInterruptedFileCommit(target);
       await ensureDownloadCapacity(
         directory: directory,
-        requiredBytes: totalBytes > 0
-            ? (totalBytes - existingBytes).clamp(0, totalBytes).toInt()
-            : 0,
+        requiredBytes: bodyBytes ?? 0,
         availableBytesProvider: _availableBytesProvider,
       );
+      iterator ??= StreamIterator<List<int>>(
+        response.stream.timeout(const Duration(seconds: 30)),
+      );
+      first ??= await prefix.sample(iterator, control, length: bodyBytes);
+      if (control.isStopped) return (await stoppedIfRequested())!;
+      if (prefix.isPlaylist) return wrongMedia();
+      if (!append && first == null) {
+        return failed('下载中断：文件大小不完整，可稍后继续');
+      }
+      if (!append) existingBytes = 0;
       final outputSink = temporary.openWrite(
         mode: append ? FileMode.append : FileMode.write,
       );
       sink = outputSink;
+      etag = responseEtag;
+      lastModified = responseLastModified;
       emitProgress(force: true);
-      iterator = StreamIterator<List<int>>(
-        response.stream.timeout(const Duration(seconds: 30)),
-      );
       while (true) {
-        final nextOrStop = await Future.any<Object>([
-          iterator.moveNext(),
-          control.whenStopped,
-        ]);
+        final nextOrStop = first == null
+            ? await control.untilStopped(iterator.moveNext())
+            : control.reason ?? true;
         if (nextOrStop is MediaDownloadStopReason) {
           await iterator.cancel();
           await outputSink.flush();
@@ -335,7 +438,8 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
           return stoppedResult();
         }
         if (nextOrStop == false) break;
-        final chunk = iterator.current;
+        final chunk = first ?? iterator.current;
+        first = null;
         outputSink.add(chunk);
         existingBytes += chunk.length;
         emitProgress();
@@ -360,59 +464,17 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
       final stoppedAfterStream = await stoppedIfRequested();
       if (stoppedAfterStream != null) return stoppedAfterStream;
 
-      if (totalBytes > 0 && existingBytes != totalBytes) {
-        return MediaDownloadResult(
-          outcome: MediaDownloadOutcome.failed,
-          message: '下载中断：文件大小不完整，可稍后继续',
-          path: target.path,
-          temporaryPath: temporary.path,
-          bytes: existingBytes,
-          totalBytes: totalBytes,
-          etag: etag,
-          lastModified: lastModified,
-        );
+      if (existingBytes == 0 ||
+          (bodyBytes != null && existingBytes != totalBytes)) {
+        return failed('下载中断：文件大小不完整，可稍后继续');
       }
-      final stoppedBeforeFinalize = await stoppedIfRequested();
-      if (stoppedBeforeFinalize != null) return stoppedBeforeFinalize;
-      final stoppedBeforeRename = await stoppedIfRequested();
-      if (stoppedBeforeRename != null) return stoppedBeforeRename;
-      await atomicReplaceFile(temporary, target);
-      final stoppedAfterFinalize = await stoppedIfRequested(
-        finalizedFile: target,
-      );
-      if (stoppedAfterFinalize != null) return stoppedAfterFinalize;
-      return MediaDownloadResult(
-        outcome: MediaDownloadOutcome.completed,
-        message: '下载完成',
-        path: target.path,
-        temporaryPath: null,
-        bytes: existingBytes,
-        totalBytes: totalBytes > 0 ? totalBytes : existingBytes,
-        etag: etag,
-        lastModified: lastModified,
-      );
+      return await commit(target);
     } on InsufficientDownloadSpace catch (error) {
-      return MediaDownloadResult(
-        outcome: MediaDownloadOutcome.failed,
-        message: '磁盘空间不足，至少需要 ${_sizeLabel(error.requiredBytes)} 可用空间',
-        path: target?.path,
-        temporaryPath: temporary.path,
-        bytes: existingBytes,
-        totalBytes: totalBytes,
-        etag: etag,
-        lastModified: lastModified,
+      return failed(
+        '磁盘空间不足，至少需要 ${downloadSizeLabel(error.requiredBytes)} 可用空间',
       );
     } on TimeoutException {
-      return MediaDownloadResult(
-        outcome: MediaDownloadOutcome.failed,
-        message: '下载连接超时，可稍后继续',
-        path: target?.path,
-        temporaryPath: temporary.path,
-        bytes: existingBytes,
-        totalBytes: totalBytes,
-        etag: etag,
-        lastModified: lastModified,
-      );
+      return failed('下载连接超时，可稍后继续');
     } catch (_) {
       if (control.reason == MediaDownloadStopReason.cancel) {
         if (await temporary.exists()) await temporary.delete();
@@ -422,18 +484,11 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
       if (control.reason == MediaDownloadStopReason.pause) {
         return stoppedResult();
       }
-      return MediaDownloadResult(
-        outcome: MediaDownloadOutcome.failed,
-        message: '下载连接失败，可稍后继续',
-        path: target?.path,
-        temporaryPath: temporary.path,
-        bytes: existingBytes,
-        totalBytes: totalBytes,
-        etag: etag,
-        lastModified: lastModified,
-      );
+      return failed('下载连接失败，可稍后继续');
     } finally {
-      progressDispatcher.flush();
+      if (publishedBytes != null && publishedBytes != existingBytes) {
+        emitProgress(force: true);
+      }
       await iterator?.cancel();
       await sink?.close();
       client.close();
@@ -443,7 +498,7 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
   @override
   Future<bool> fileExists(String path) async {
     final directory = await _directoryProvider();
-    final file = await _managedFile(directory, path);
+    final file = await managedDownloadFile(directory, path);
     if (file == null) return false;
     return await File(file.path).exists() ||
         await Directory(file.path).exists();
@@ -455,7 +510,7 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
     int? expectedBytes,
   }) async {
     final directory = await _directoryProvider();
-    final file = await _managedFile(directory, path);
+    final file = await managedDownloadFile(directory, path);
     if (file == null) {
       return const MediaDownloadVerification(
         status: MediaDownloadFileStatus.missing,
@@ -476,7 +531,7 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
       );
     }
     final bytes = isManifest || type == FileSystemEntityType.directory
-        ? await _directoryBytes(Directory(storagePath))
+        ? await downloadDirectoryBytes(storagePath)
         : type == FileSystemEntityType.file
         ? await file.length()
         : 0;
@@ -506,7 +561,7 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
         continue;
       }
       final bytes = type == FileSystemEntityType.directory
-          ? await _directoryBytes(Directory(entity.path))
+          ? await downloadDirectoryBytes(entity.path)
           : await File(entity.path).length();
       final modifiedAt = (await FileStat.stat(entity.path)).modified;
       entries.add(
@@ -524,7 +579,7 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
   @override
   Future<void> deleteFile(String path) async {
     final directory = await _directoryProvider();
-    final file = await _managedFile(directory, path);
+    final file = await managedDownloadFile(directory, path);
     if (file == null) return;
     final packageDirectory = file.parent.path.endsWith('.hls')
         ? file.parent
@@ -542,139 +597,9 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
   }
 }
 
-const _downloadProgressInterval = Duration(milliseconds: 500);
-
-class _DownloadProgressDispatcher {
-  _DownloadProgressDispatcher(this._onProgress);
-
-  final void Function(MediaDownloadProgress progress) _onProgress;
-  DateTime _lastPublishedAt = DateTime.fromMillisecondsSinceEpoch(0);
-  MediaDownloadProgress? _pending;
-
-  void add(MediaDownloadProgress progress, {bool force = false}) {
-    _pending = progress;
-    final now = DateTime.now();
-    if (!force &&
-        !_isTerminal(progress) &&
-        now.difference(_lastPublishedAt) < _downloadProgressInterval) {
-      return;
-    }
-    _publish(now);
-  }
-
-  void flush() {
-    if (_pending == null) return;
-    _publish(DateTime.now());
-  }
-
-  void _publish(DateTime now) {
-    final progress = _pending;
-    if (progress == null) return;
-    _pending = null;
-    _lastPublishedAt = now;
-    _onProgress(progress);
-  }
-
-  bool _isTerminal(MediaDownloadProgress progress) {
-    final bytesComplete =
-        progress.totalBytes > 0 &&
-        progress.downloadedBytes >= progress.totalBytes;
-    final unitsComplete =
-        progress.totalUnits > 0 &&
-        progress.completedUnits >= progress.totalUnits;
-    return bytesComplete || unitsComplete;
-  }
-}
-
 Future<Directory> _defaultDirectory() async {
   final root = await getApplicationDocumentsDirectory();
   return Directory('${root.path}${Platform.pathSeparator}anime_downloads');
-}
-
-Map<String, String> _requestHeaders(Map<String, String> source) {
-  final headers = <String, String>{};
-  var hasAcceptEncoding = false;
-  for (final entry in source.entries) {
-    final lower = entry.key.toLowerCase();
-    if (lower == 'range' || lower == 'if-range' || lower == 'content-length') {
-      continue;
-    }
-    if (lower == 'accept-encoding') hasAcceptEncoding = true;
-    headers[entry.key] = entry.value;
-  }
-  if (!hasAcceptEncoding) headers['Accept-Encoding'] = 'identity';
-  return headers;
-}
-
-Future<File?> _managedFile(Directory directory, String? path) async {
-  if (path == null || path.trim().isEmpty) return null;
-  if (_containsParentTraversal(path)) return null;
-  final rootPath = await _canonicalPath(directory.path);
-  final candidatePath = await _canonicalPath(path);
-  if (rootPath == null || candidatePath == null) return null;
-  var root = rootPath;
-  var candidate = candidatePath;
-  if (Platform.isWindows) {
-    root = root.toLowerCase();
-    candidate = candidate.toLowerCase();
-  }
-  if (candidate == root) return null;
-  final prefix = root.endsWith(Platform.pathSeparator)
-      ? root
-      : '$root${Platform.pathSeparator}';
-  return candidate.startsWith(prefix) ? File(candidatePath) : null;
-}
-
-bool _containsParentTraversal(String path) =>
-    path.split(RegExp(r'[\\/]+')).any((part) => part == '..');
-
-Future<String?> _canonicalPath(String path) async {
-  try {
-    var current = _normalizedAbsolutePath(path);
-    final missingParts = <String>[];
-    var type = await FileSystemEntity.type(current, followLinks: false);
-    while (type == FileSystemEntityType.notFound) {
-      final parent = FileSystemEntity.parentOf(current);
-      if (_samePath(parent, current)) return null;
-      missingParts.insert(0, _baseName(current));
-      current = parent;
-      type = await FileSystemEntity.type(current, followLinks: false);
-    }
-    final resolved = switch (type) {
-      FileSystemEntityType.directory => await Directory(
-        current,
-      ).resolveSymbolicLinks(),
-      FileSystemEntityType.file => await File(current).resolveSymbolicLinks(),
-      FileSystemEntityType.link => await Link(current).resolveSymbolicLinks(),
-      _ => null,
-    };
-    if (resolved == null) return null;
-    var result = _normalizedAbsolutePath(resolved);
-    for (final part in missingParts) {
-      result = '$result${Platform.pathSeparator}$part';
-    }
-    return _normalizedAbsolutePath(result);
-  } on FileSystemException {
-    return null;
-  } on ArgumentError {
-    return null;
-  }
-}
-
-String _normalizedAbsolutePath(String path) => File(
-  path,
-).absolute.uri.normalizePath().toFilePath(windows: Platform.isWindows);
-
-bool _samePath(String left, String right) => Platform.isWindows
-    ? left.toLowerCase() == right.toLowerCase()
-    : left == right;
-
-String _baseName(String path) {
-  final parent = FileSystemEntity.parentOf(path);
-  return path
-      .substring(parent.length)
-      .replaceFirst(RegExp(r'^[\\/]+'), '')
-      .replaceFirst(RegExp(r'[\\/]+$'), '');
 }
 
 File _targetFile(
@@ -688,38 +613,11 @@ File _targetFile(
     responseHeaders['content-type'],
     request.format,
   );
-  final safeTitle = _safeFileName(request.title, maxLength: 80);
-  final safeId = _safeFileName(request.taskId, maxLength: 60);
+  final safeTitle = safeDownloadFileName(request.title, maxLength: 80);
+  final safeId = safeDownloadFileName(request.taskId, maxLength: 60);
   return File(
     '${directory.path}${Platform.pathSeparator}${safeTitle}_$safeId$extension',
   );
-}
-
-Future<int> _directoryBytes(Directory directory) async {
-  var total = 0;
-  await for (final entity in directory.list(
-    recursive: true,
-    followLinks: false,
-  )) {
-    if (entity is File) total += await entity.length();
-  }
-  return total;
-}
-
-String _safeFileName(String value, {required int maxLength}) {
-  final cleaned = value.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
-  final safe = cleaned.isEmpty ? 'video' : cleaned;
-  return safe.length <= maxLength ? safe : safe.substring(0, maxLength);
-}
-
-String _sizeLabel(int bytes) {
-  if (bytes >= 1024 * 1024 * 1024) {
-    return '${(bytes / 1024 / 1024 / 1024).toStringAsFixed(1)} GB';
-  }
-  if (bytes >= 1024 * 1024) {
-    return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
-  }
-  return '${(bytes / 1024).ceil()} KB';
 }
 
 String _extensionOf(String path, String? contentType, String format) {
@@ -740,28 +638,6 @@ String _extensionOf(String path, String? contentType, String format) {
   return '.mp4';
 }
 
-bool _looksLikeHlsMedia(Uri uri, String format) {
-  final value = uri.toString().toLowerCase();
-  final lowerFormat = format.toLowerCase();
-  return RegExp(r'\.m3u8(?:$|[?#])').hasMatch(value) ||
-      value.contains('type=m3u8') ||
-      value.contains('format=m3u8') ||
-      lowerFormat == 'hls' ||
-      lowerFormat.contains('m3u8') ||
-      lowerFormat.contains('mpegurl');
-}
-
-bool _looksLikeDashMedia(Uri uri, String format) {
-  final value = uri.toString().toLowerCase();
-  final lowerFormat = format.toLowerCase();
-  return RegExp(r'\.mpd(?:$|[?#])').hasMatch(value) ||
-      value.contains('type=mpd') ||
-      value.contains('format=mpd') ||
-      lowerFormat == 'dash' ||
-      lowerFormat.contains('mpeg-dash') ||
-      lowerFormat.contains('application/dash+xml');
-}
-
 bool _isSegmentedContentType(String value) =>
     value.contains('mpegurl') ||
     value.contains('application/dash+xml') ||
@@ -771,40 +647,6 @@ bool _isUnexpectedDocument(String value) =>
     value.contains('text/html') ||
     value.contains('application/json') ||
     value.contains('text/plain');
-
-int _responseTotalBytes(http.StreamedResponse response, int existingBytes) {
-  final rangeTotal = _satisfiedRangeTotal(response.headers['content-range']);
-  if (rangeTotal != null) return rangeTotal;
-  final contentLength = response.contentLength ?? 0;
-  return contentLength <= 0 ? 0 : existingBytes + contentLength;
-}
-
-int? _satisfiedRangeStart(String? value) {
-  if (value == null) return null;
-  final match = RegExp(
-    r'^bytes\s+(\d+)-\d+/(?:\d+|\*)$',
-    caseSensitive: false,
-  ).firstMatch(value.trim());
-  return match == null ? null : int.tryParse(match.group(1)!);
-}
-
-int? _satisfiedRangeTotal(String? value) {
-  if (value == null) return null;
-  final match = RegExp(
-    r'^bytes\s+\d+-\d+/(\d+)$',
-    caseSensitive: false,
-  ).firstMatch(value.trim());
-  return match == null ? null : int.tryParse(match.group(1)!);
-}
-
-int? _unsatisfiedRangeLength(String? value) {
-  if (value == null) return null;
-  final match = RegExp(
-    r'^bytes\s+\*/(\d+)$',
-    caseSensitive: false,
-  ).firstMatch(value.trim());
-  return match == null ? null : int.tryParse(match.group(1)!);
-}
 
 bool _resumeValidatorChanged({
   required String? requestEtag,
@@ -822,14 +664,4 @@ bool _resumeValidatorChanged({
   return previousModified?.isNotEmpty == true &&
       currentModified?.isNotEmpty == true &&
       previousModified != currentModified;
-}
-
-String? _ifRangeValidator(String? etag, String? lastModified) {
-  final normalizedEtag = etag?.trim();
-  if (normalizedEtag?.isNotEmpty == true &&
-      !normalizedEtag!.toLowerCase().startsWith('w/')) {
-    return normalizedEtag;
-  }
-  final normalizedModified = lastModified?.trim();
-  return normalizedModified?.isNotEmpty == true ? normalizedModified : null;
 }

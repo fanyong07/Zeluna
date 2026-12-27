@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:anime/src/rules/animeko_webview_sniffer_base.dart';
 import 'package:anime/src/rules/animeko_webview_sniffer_io.dart';
@@ -215,6 +216,79 @@ void main() {
     },
   );
 
+  // The recording platform also exercises desktop ownership and teardown.
+  for (final step in ['getSettings', 'setSettings', 'setCookie']) {
+    test('desktop cancellation at $step never opens a page', () async {
+      spy.block = step;
+      final token = RulePlaybackCancellationToken();
+      final task = createWindowsAnimekoWebViewSnifferForTesting().sniff(
+        _request(token: token),
+      );
+      final id = await spy.nextCreated();
+      await spy.created(id);
+      await spy.waitFor(() => spy.blocked);
+      token.cancel();
+      spy.resume.complete();
+      await spy.finishDesktop(id);
+      expect(await task, isNull);
+      expect(spy.loads, isEmpty);
+      expect(spy.disposed, [id]);
+    });
+  }
+
+  for (final cancelInMatcher in [false, true]) {
+    test(
+      'desktop refuses a retired request, inside matcher: $cancelInMatcher',
+      () async {
+        spy.block = 'loadUrl';
+        final token = RulePlaybackCancellationToken();
+        final task = createWindowsAnimekoWebViewSnifferForTesting().sniff(
+          _request(
+            token: token,
+            matchVideo: (_, _) {
+              token.cancel();
+              return null;
+            },
+          ),
+        );
+        final id = await spy.nextCreated();
+        await spy.created(id);
+        await spy.waitFor(() => spy.blocked);
+        if (!cancelInMatcher) token.cancel();
+        final response = await spy.requestResource(id);
+        spy.resume.complete();
+        await spy.finishDesktop(id);
+        expect(await task, isNull);
+        expect(response, containsPair('statusCode', 403));
+      },
+    );
+  }
+
+  test('late DOM read cannot revive a failed desktop load', () async {
+    spy.block = 'loadUrl';
+    spy.failLoad = true;
+    var lateMatches = 0;
+    final task = createWindowsAnimekoWebViewSnifferForTesting().sniff(
+      _request(
+        matchVideo: (value, _) {
+          if (value == 'late') lateMatches++;
+          return null;
+        },
+      ),
+    );
+    final id = await spy.nextCreated();
+    await spy.created(id);
+    await spy.waitFor(() => spy.blocked);
+    await spy.event(id, 'onLoadStop', {'url': _video});
+    await spy.waitFor(() => spy.domStarted);
+    spy.resume.complete();
+    await spy.finishDesktop(id);
+    spy.domResult.complete();
+    expect(await task, isNull);
+    expect(lateMatches, 0);
+    expect(spy.disposed, [id]);
+  });
+
   // Last: intentionally quarantines the process-wide production queue.
   test('native dispose failure quarantines later instances', () async {
     final task = createAndroidAnimekoWebViewSnifferForTesting().sniff(
@@ -275,6 +349,26 @@ class _NativeSpy {
   int maxActive = 0, clearCalls = 0, cookieSeeds = 0, scriptCalls = 0;
   Completer<void>? clearGate, runGate, scriptGate;
   bool failScripts = false, failDispose = false;
+  String? block;
+  bool blocked = false, failLoad = false, domStarted = false;
+  final resume = Completer<void>(), domResult = Completer<void>();
+  final blankLoads = <String>{};
+
+  Future<void> finishDesktop(String id) async {
+    await waitFor(() => blankLoads.contains(id));
+    await event(id, 'onLoadStop', {'url': 'about:blank'});
+  }
+
+  Future<Object?> requestResource(String id) async {
+    Object? response;
+    await _send(
+      '$_controller$id',
+      'shouldInterceptRequest',
+      {'url': _video},
+      onReply: (value) => response = value,
+    );
+    return response;
+  }
 
   void install() {
     messenger.allMessagesHandler = (channel, handler, message) async {
@@ -283,6 +377,13 @@ class _NativeSpy {
       }
       final call = _codec.decodeMethodCall(message!);
       Object? result;
+      final blank =
+          call.method == 'loadUrl' &&
+          call.arguments['urlRequest']['url'] == 'about:blank';
+      if (call.method == block && !blank && !blocked) {
+        blocked = true;
+        await resume.future;
+      }
       if (channel == _headless && call.method == 'run') {
         final id = call.arguments['id'].toString();
         _newIds.add(id);
@@ -303,8 +404,27 @@ class _NativeSpy {
       } else if (call.method == 'deleteAllData') {
         clearCalls++;
         await clearGate?.future;
+      } else if (call.method == 'getSettings') {
+        result = settings.last;
       } else if (call.method == 'loadUrl') {
-        loads.add(channel.substring(_controller.length));
+        final id = channel.substring(_controller.length);
+        if (blank) {
+          blankLoads.add(id);
+        } else {
+          loads.add(id);
+          if (failLoad) {
+            return _codec.encodeErrorEnvelope(code: 'fixture_load_failure');
+          }
+        }
+      } else if (call.method == 'evaluateJavascript' && failLoad) {
+        domStarted = true;
+        await domResult.future;
+        // The plugin decodes the JavaScript result, then the sniffer parses it.
+        result = jsonEncode(
+          jsonEncode({
+            'urls': ['late'],
+          }),
+        );
       } else if (call.method == 'setCookie') {
         cookieSeeds++;
         result = true;
@@ -340,12 +460,20 @@ class _NativeSpy {
       _send('${_headless}_$id', 'onWebViewCreated', null);
   Future<void> event(String id, String method, Object? args) =>
       _send('$_controller$id', method, args);
-  Future<void> _send(String channel, String method, Object? args) async {
+  Future<void> _send(
+    String channel,
+    String method,
+    Object? args, {
+    void Function(Object?)? onReply,
+  }) async {
     final done = Completer<void>();
     messenger.handlePlatformMessage(
       channel,
       _codec.encodeMethodCall(MethodCall(method, args)),
-      (_) => done.complete(),
+      (data) {
+        onReply?.call(data == null ? null : _codec.decodeEnvelope(data));
+        done.complete();
+      },
     );
     await done.future;
   }

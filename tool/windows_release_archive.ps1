@@ -28,7 +28,8 @@ function New-ZelunaWindowsReleaseArchive(
     if (Test-Path -LiteralPath $StagingDirectory) {
         throw "Staging directory already exists: $StagingDirectory"
     }
-    foreach ($required in @('Zeluna.exe','flutter_windows.dll','data\app.so','data\icudtl.dat','data\flutter_assets\AssetManifest.bin')) {
+    foreach ($required in @('Zeluna.exe','flutter_windows.dll','jsf.dll','libwinpthread-1.dll',
+            'data\licenses\winpthreads\COPYING','data\app.so','data\icudtl.dat','data\flutter_assets\AssetManifest.bin')) {
         if (!(Test-Path -LiteralPath (Join-Path $ReleaseSource $required) -PathType Leaf)) {
             throw "Missing Windows runtime file: $required"
         }
@@ -154,7 +155,8 @@ function Assert-ZelunaWindowsPair($Files, $Version, $Commit, $RunId) {
     $archive = [IO.Compression.ZipFile]::OpenRead($zip[0].FullName)
     try {
         $names = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\','/') })
-        foreach ($name in @('Zeluna.exe','flutter_windows.dll','data/app.so','data/icudtl.dat',
+        foreach ($name in @('Zeluna.exe','flutter_windows.dll','jsf.dll','libwinpthread-1.dll',
+                'data/licenses/winpthreads/COPYING','data/app.so','data/icudtl.dat',
                 'data/flutter_assets/AssetManifest.bin','LICENSE','THIRD_PARTY_NOTICES.md','Zeluna-release-metadata.json')) {
             if (@($names -ceq $name).Count -ne 1) { throw "Missing or duplicate ZIP entry: $name" }
         }

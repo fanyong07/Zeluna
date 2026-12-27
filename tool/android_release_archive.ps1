@@ -37,7 +37,7 @@ function Get-ZelunaAndroidArchiveInfo([string]$Path, [string]$TargetPlatform) {
         }
         $abis = @($names | ForEach-Object {
             if ($_ -cmatch '^lib/([^/]+)/[^/]+\.so$') { $Matches[1] }
-        } | Sort-Object -Unique)
+        } | Sort-Object -CaseSensitive -Unique)
         if (($abis -join ',') -cne (($expected | Sort-Object) -join ',')) {
             throw "APK ABI mismatch: expected $($expected -join ','); found $($abis -join ',')."
         }
@@ -79,7 +79,7 @@ function Read-ZelunaAndroidBuildReceipt(
     if ([string]$receipt.sha256 -ne $actual.sha256 -or [long]$receipt.bytes -ne $actual.bytes) {
         throw 'APK bytes do not match its build receipt.'
     }
-    if ((@($receipt.native_abis | Sort-Object) -join ',') -ne ($actual.native_abis -join ',')) {
+    if ((@($receipt.native_abis | Sort-Object -CaseSensitive) -join ',') -cne ($actual.native_abis -join ',')) {
         throw 'APK ABI metadata does not match its contents.'
     }
     return $receipt

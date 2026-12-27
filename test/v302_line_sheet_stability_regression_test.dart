@@ -91,7 +91,7 @@ void main() {
               child: PlaybackSourcePanel(
                 lines: lines,
                 selected: lines.first,
-                failedLineIds: const {},
+                failedRequests: const {},
                 scanning: false,
                 completedRules: 24,
                 totalRules: 24,

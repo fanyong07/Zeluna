@@ -9,10 +9,54 @@ import 'package:http/http.dart' as http;
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
+import 'catalog_json.dart';
 import 'chinese_text.dart';
 
 extension _DateSeed on DateTime {
   int get dayOfYear => difference(DateTime(year)).inDays + 1;
+}
+
+class _HomeFacets {
+  final _counts = <String, int>{};
+  final _images = <String, List<String>>{};
+
+  void add(String name, String? image, {int? peak}) {
+    final count = _counts[name] ?? 0;
+    _counts[name] = peak == null ? count + 1 : max(count, peak);
+    if (image != null && image.trim().isNotEmpty) {
+      (_images[name] ??= []).add(image);
+    }
+  }
+
+  List<T> build<T>(
+    int limit,
+    T Function({
+      required String name,
+      required int count,
+      required String? imageUrl,
+    })
+    item,
+  ) {
+    final sorted = _counts.entries.toList()
+      ..sort((a, b) {
+        final diff = b.value.compareTo(a.value);
+        return diff != 0 ? diff : a.key.compareTo(b.key);
+      });
+    final used = <String>{};
+    String? pick(String name) {
+      final choices = _images[name];
+      if (choices == null) return null;
+      for (final image in choices) {
+        if (used.add(image)) return image;
+      }
+      return choices.first;
+    }
+
+    return [
+      for (final entry in sorted.take(limit))
+        item(name: entry.key, count: entry.value, imageUrl: pick(entry.key)),
+    ];
+  }
 }
 
 class _PagedResponse {
@@ -356,54 +400,41 @@ class BangumiMetadataRepository {
 
   Future<AnimeHomeFeed> homeFeed() async {
     try {
-      final recentFloor = _dateText(DateTime.now().subtract(_recentWindow));
+      final now = _clock();
+      final recentFloor = _dateText(now.subtract(_recentWindow));
       final batches = await Future.wait([
-        _searchSubjectPages(
-          keyword: '',
-          sort: 'heat',
-          filters: {
-            'type': const [2],
-            'air_date': ['>=$recentFloor'],
-          },
-          pageSize: 28,
-          pages: 3,
-        ),
-        _searchSubjectPages(
-          keyword: '',
-          sort: 'score',
-          filters: const {
-            'type': [2],
-          },
-          pageSize: 30,
-          pages: 3,
-        ),
-        _searchSubjectPages(
-          keyword: '',
-          sort: 'rank',
-          filters: const {
-            'type': [2],
-          },
-          pageSize: 42,
-          pages: 3,
-        ),
+        _searchSubjectPages('heat', recentFloor: recentFloor),
+        _searchSubjectPages('score'),
+        _searchSubjectPages('rank'),
       ]).timeout(const Duration(seconds: 20));
 
       if (batches.every((items) => items.isEmpty)) return _fallbackFeed;
+      List<AnimeSubject> batch(int i) =>
+          batches[i].isEmpty ? _fallbackSubjects : batches[i];
 
-      final recentCandidates = _rankHomeSubjects(
-        batches[0].isEmpty ? _fallbackSubjects : batches[0],
-      );
-      final recommendedCandidates = _rankHomeSubjects([
-        ...(batches[1].isEmpty ? _fallbackSubjects : batches[1]),
-        ...(batches[2].isEmpty ? _fallbackSubjects : batches[2]),
-      ]);
-      final index = _uniqueSubjects(
-        batches[2].isEmpty ? _fallbackSubjects : batches[2],
-      );
-      final hero = _rankHomeSubjects([
-        ...recentCandidates,
-        ...recommendedCandidates,
-      ]).firstOrNull;
+      final seed = now.year * 1000 + now.dayOfYear;
+      final scores = Map<AnimeSubject, ({int quality, int daily})>.identity();
+      List<AnimeSubject> rank(Iterable<AnimeSubject> items) {
+        final result = _uniqueSubjects(items);
+        for (final subject in result) {
+          scores[subject] ??= (
+            quality: _homeQualityScore(subject, now),
+            daily: _stableDailyScore(subject, seed),
+          );
+        }
+        return result..sort((a, b) {
+          final left = scores[a]!;
+          final right = scores[b]!;
+          final order = right.quality.compareTo(left.quality);
+          return order != 0 ? order : left.daily.compareTo(right.daily);
+        });
+      }
+
+      final recentCandidates = rank(batch(0));
+      final index = _uniqueSubjects(batch(2));
+      final recommendedCandidates = rank([...batch(1), ...index]);
+      final ranked = rank([...recentCandidates, ...recommendedCandidates]);
+      final hero = ranked.firstOrNull;
       if (hero == null) return _fallbackFeed;
 
       final recent = recentCandidates
@@ -425,18 +456,26 @@ class BangumiMetadataRepository {
                     subject.id != hero.id && reservedIds.contains(subject.id),
               ),
             ];
+      // These are the same first-by-id subjects as hero, recent, recommendations
+      // and index. Each facet is a subsequence of this quality ranking.
+      final categories = _HomeFacets();
+      final tags = _HomeFacets();
+      for (final subject in ranked) {
+        final image = subject.bannerUrl ?? subject.coverUrl;
+        for (final category in subject.categories) {
+          categories.add(category.name, image);
+        }
+        for (final tag in subject.tags) {
+          tags.add(tag.name, image, peak: tag.count);
+        }
+      }
       return AnimeHomeFeed(
         hero: hero,
         recent: recent,
         recommended: recommended,
         index: index,
-        categories: _buildCategories([
-          hero,
-          ...recent,
-          ...recommended,
-          ...index,
-        ]),
-        tags: _buildTags([hero, ...recent, ...recommended, ...index]),
+        categories: categories.build(60, AnimeCategory.new),
+        tags: tags.build(90, AnimeTag.new),
       );
     } on BangumiRateLimitException {
       rethrow;
@@ -445,52 +484,32 @@ class BangumiMetadataRepository {
     }
   }
 
-  Future<List<AnimeSubject>> subjectsByCategory(String categoryName) async {
-    final name = categoryName.trim();
-    if (name.isEmpty) return const [];
-    final queryNames = _bangumiQueryNames(name);
-    final results = await Future.wait([
-      for (final queryName in queryNames)
-        searchSubjects(
-          keyword: '',
-          sort: 'heat',
-          filters: {
-            'type': [2],
-            'tag': [queryName],
-          },
-          limit: 48,
-        ),
-      for (final queryName in queryNames)
-        searchSubjects(
-          keyword: '',
-          sort: 'heat',
-          filters: {
-            'type': [2],
-            'meta_tags': [queryName],
-          },
-          limit: 48,
-        ),
-      searchSubjects(keyword: name, sort: 'match', limit: 24),
-    ]).timeout(const Duration(seconds: 20), onTimeout: () => const []);
-    return _uniqueSubjects(results.expand((items) => items));
-  }
+  Future<List<AnimeSubject>> subjectsByCategory(String categoryName) =>
+      _subjectsByLabel(categoryName, category: true);
 
-  Future<List<AnimeSubject>> subjectsByTag(String tagName) async {
-    final name = tagName.trim();
+  Future<List<AnimeSubject>> subjectsByTag(String tagName) =>
+      _subjectsByLabel(tagName, category: false);
+
+  Future<List<AnimeSubject>> _subjectsByLabel(
+    String value, {
+    required bool category,
+  }) async {
+    final name = value.trim();
     if (name.isEmpty) return const [];
-    final queryNames = _bangumiQueryNames(name);
+    final aliases = _bangumiQueryNames(name);
     final results = await Future.wait([
-      for (final queryName in queryNames)
-        searchSubjects(
-          keyword: '',
-          sort: 'heat',
-          filters: {
-            'type': [2],
-            'tag': [queryName],
-          },
-          limit: 60,
-        ),
-      searchSubjects(keyword: name, sort: 'match', limit: 36),
+      for (final field in ['tag', if (category) 'meta_tags'])
+        for (final alias in aliases)
+          searchSubjects(
+            keyword: '',
+            sort: 'heat',
+            filters: {
+              'type': [2],
+              field: [alias],
+            },
+            limit: category ? 48 : 60,
+          ),
+      searchSubjects(keyword: name, sort: 'match', limit: category ? 24 : 36),
     ]).timeout(const Duration(seconds: 20), onTimeout: () => const []);
     return _uniqueSubjects(results.expand((items) => items));
   }
@@ -537,7 +556,7 @@ class BangumiMetadataRepository {
         headers: _headers,
       ).timeout(const Duration(seconds: 16));
       if (response.statusCode != 200) throw StateError('放送日历暂不可用');
-      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      final decoded = decodeCatalogJson(response);
       if (decoded is! List) throw const FormatException('Invalid calendar');
 
       final schedule = {
@@ -545,22 +564,21 @@ class BangumiMetadataRepository {
       };
       for (final rawGroup in decoded.whereType<Map>()) {
         final group = rawGroup.cast<String, dynamic>();
-        final weekday = _intValue(_map(group['weekday'])['id']);
+        final weekday = _intValue(catalogObject(group['weekday'])['id']);
         final items = group['items'];
         if (weekday == null || weekday < 1 || weekday > 7 || items is! List) {
           continue;
         }
         final day = weekday % 7;
-        schedule[day]!.addAll(
-          items
-              .whereType<Map>()
-              .map(
-                (item) =>
-                    _subjectFromCalendarJson(item.cast<String, dynamic>()),
-              )
-              .where((item) => item.id > 0 && item.title.trim().isNotEmpty)
-              .map((item) => item.copyWith(status: '连载中')),
-        );
+        for (final raw in items.whereType<Map>()) {
+          final item = _subjectFromJson(
+            raw.cast<String, dynamic>(),
+            calendar: true,
+          );
+          if (item.id > 0 && item.title.trim().isNotEmpty) {
+            schedule[day]!.add(item);
+          }
+        }
       }
       if (schedule.values.every((items) => items.isEmpty)) return const {};
       return {
@@ -622,8 +640,6 @@ class BangumiMetadataRepository {
     final maxScans = mode == 'tagged' ? 1 : 4;
     for (var scan = 0; scan < maxScans; scan++) {
       final pageSize = latest ? 100 : _subjectPageSize;
-      final rawItems = <Map<String, dynamic>>[];
-      var hasMore = false;
       // Search only accepts heat/rank/score, never a made-up "date" sort.
       // Date ordering comes from the browse endpoint, walking years backwards.
       final genres = query.genre == '全部' || query.genre == '动画'
@@ -637,17 +653,20 @@ class BangumiMetadataRepository {
               in mode == 'tagged' ? languageTags : <String?>[null])
             (genre, languageTag),
       ];
-      for (final (genre, languageTag) in combinations) {
-        final uri =
-            Uri.parse(
-              '$_publicCatalogBaseUrl/v0/${latest ? 'subjects' : 'search/subjects'}',
-            ).replace(
-              queryParameters: {
-                'limit': '$pageSize',
-                'offset': '$offset',
-                if (latest) ...{'type': '2', 'sort': 'date', 'year': '$year'},
-              },
-            );
+      final uri =
+          Uri.parse(
+            '$_publicCatalogBaseUrl/v0/${latest ? 'subjects' : 'search/subjects'}',
+          ).replace(
+            queryParameters: {
+              'limit': '$pageSize',
+              'offset': '$offset',
+              if (latest) ...{'type': '2', 'sort': 'date', 'year': '$year'},
+            },
+          );
+      Future<({List<dynamic> rows, bool hasMore})> fetch(
+        (String?, String?) pair,
+      ) async {
+        final (genre, languageTag) = pair;
         final response =
             await (latest
                     ? _sendGet(uri, headers: _headers)
@@ -677,23 +696,40 @@ class BangumiMetadataRepository {
                       ))
                 .timeout(const Duration(seconds: 16));
         if (response.statusCode != 200) throw StateError('片库暂不可用');
-        final json = _decodeResponse(response);
+        final json = catalogObject(decodeCatalogJson(response));
         final data = json['data'];
         if (data is! List) {
           throw const FormatException('Invalid catalogue page');
         }
-        rawItems.addAll(
-          data.whereType<Map>().map((item) => item.cast<String, dynamic>()),
-        );
         final total = _intValue(json['total']);
-        hasMore =
-            hasMore ||
-            (data.isNotEmpty &&
-                (total == null
-                    ? data.length >= pageSize
-                    : offset + data.length < total));
+        final more =
+            data.isNotEmpty &&
+            (total == null
+                ? data.length >= pageSize
+                : offset + data.length < total);
+        return (rows: data, hasMore: more);
       }
-      for (final raw in rawItems) {
+
+      // Check the first response before widening the request window. A 429
+      // must stop retries even when another request in the same window failed.
+      final pages = [await fetch(combinations.first)];
+      const width = 3;
+      for (var start = 1; start < combinations.length; start += width) {
+        final window = combinations.skip(start).take(width);
+        try {
+          pages.addAll(await window.map(fetch).wait);
+        } on ParallelWaitError<List<Object?>, List<AsyncError?>> catch (group) {
+          final errors = group.errors.nonNulls;
+          final first = errors.firstWhere(
+            (entry) => entry.error is BangumiRateLimitException,
+            orElse: () => errors.first,
+          );
+          Error.throwWithStackTrace(first.error, first.stackTrace);
+        }
+      }
+
+      for (final entry in pages.expand((page) => page.rows).whereType<Map>()) {
+        final raw = entry.cast<String, dynamic>();
         if (raw['nsfw'] == true) continue;
         final subject = _subjectFromJson(raw);
         if (subject.id <= 0 ||
@@ -719,7 +755,7 @@ class BangumiMetadataRepository {
         }
         result.add(subject);
       }
-      if (hasMore) {
+      if (pages.any((page) => page.hasMore)) {
         offset += pageSize;
         next = '$mode:$year:$offset';
       } else if (mode == 'tagged') {
@@ -747,33 +783,11 @@ class BangumiMetadataRepository {
 
   Future<List<AnimeSubject>> discoverySubjects() async {
     final batches = await Future.wait([
-      _searchSubjectPages(
-        keyword: '',
-        sort: 'heat',
-        filters: const {
-          'type': [2],
-        },
-        pageSize: 36,
-        pages: 4,
-      ).onError(_emptySubjectsOnRecoverableError),
-      _searchSubjectPages(
-        keyword: '',
-        sort: 'rank',
-        filters: const {
-          'type': [2],
-        },
-        pageSize: 36,
-        pages: 4,
-      ).onError(_emptySubjectsOnRecoverableError),
-      _searchSubjectPages(
-        keyword: '',
-        sort: 'score',
-        filters: const {
-          'type': [2],
-        },
-        pageSize: 36,
-        pages: 4,
-      ).onError(_emptySubjectsOnRecoverableError),
+      for (final sort in const ['heat', 'rank', 'score'])
+        _searchSubjectPages(
+          sort,
+          pages: 4,
+        ).onError(_emptySubjectsOnRecoverableError),
     ]).timeout(const Duration(seconds: 20), onTimeout: () => const []);
     return _uniqueSubjects(batches.expand((items) => items));
   }
@@ -807,26 +821,35 @@ class BangumiMetadataRepository {
         .toList();
   }
 
-  Future<List<AnimeSubject>> _searchSubjectPages({
-    required String keyword,
-    required String sort,
-    required Map<String, Object?> filters,
-    required int pageSize,
-    required int pages,
+  Future<List<AnimeSubject>> _searchSubjectPages(
+    String sort, {
+    int pages = 3,
+    String? recentFloor,
   }) async {
-    final requestPageSize = pageSize.clamp(1, _subjectPageSize).toInt();
+    final filters = <String, Object?>{
+      'type': const [2],
+      if (recentFloor != null) 'air_date': ['>=$recentFloor'],
+    };
     final batches = await Future.wait([
       for (var page = 0; page < pages; page++)
         searchSubjects(
-          keyword: keyword,
+          keyword: '',
           sort: sort,
           filters: filters,
-          limit: requestPageSize,
-          offset: page * requestPageSize,
+          limit: _subjectPageSize,
+          offset: page * _subjectPageSize,
         ).onError(_emptySubjectsOnRecoverableError),
     ]);
     return _uniqueSubjects(batches.expand((items) => items));
   }
+
+  List<T> _decodeRows<T extends Object>(
+    List rows,
+    T? Function(Map<String, dynamic>) decode,
+  ) => [
+    for (final item in rows.whereType<Map>())
+      ?decode(item.cast<String, dynamic>()),
+  ];
 
   Future<AnimeDetailBundle> enrichPublicDetail(AnimeDetailBundle base) async {
     Future<List<dynamic>> extras(String section) async {
@@ -840,7 +863,7 @@ class BangumiMetadataRepository {
           headers: _headers,
         ).timeout(const Duration(seconds: 8));
         if (response.statusCode != 200) return const [];
-        final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+        final decoded = decodeCatalogJson(response);
         return decoded is List ? decoded : const [];
       } on Exception {
         return const [];
@@ -856,19 +879,9 @@ class BangumiMetadataRepository {
     return AnimeDetailBundle(
       subject: base.subject,
       episodes: base.episodes,
-      characters: parts[0]
-          .whereType<Map>()
-          .map((raw) => _characterFromJson(raw.cast<String, dynamic>()))
-          .toList(),
-      staff: parts[1]
-          .whereType<Map>()
-          .map((raw) => _staffFromJson(raw.cast<String, dynamic>()))
-          .toList(),
-      recommendations: parts[2]
-          .whereType<Map>()
-          .map((raw) => _recommendationFromJson(raw.cast<String, dynamic>()))
-          .whereType<AnimeRecommendation>()
-          .toList(),
+      characters: _decodeRows(parts[0], _characterFromJson),
+      staff: _decodeRows(parts[1], _staffFromJson),
+      recommendations: _decodeRows(parts[2], _recommendationFromJson),
       watchLinks: base.watchLinks,
     );
   }
@@ -888,19 +901,12 @@ class BangumiMetadataRepository {
 
       final subject = _subjectFromJson(results[0] as Map<String, dynamic>);
       final episodes = _episodesFromRows(results[1] as List, subject);
-      final characters = (results[2] as List)
-          .whereType<Map>()
-          .map((item) => _characterFromJson(item.cast<String, dynamic>()))
-          .toList();
-      final staff = (results[3] as List)
-          .whereType<Map>()
-          .map((item) => _staffFromJson(item.cast<String, dynamic>()))
-          .toList();
-      final recommendations = (results[4] as List)
-          .whereType<Map>()
-          .map((item) => _recommendationFromJson(item.cast<String, dynamic>()))
-          .whereType<AnimeRecommendation>()
-          .toList();
+      final characters = _decodeRows(results[2] as List, _characterFromJson);
+      final staff = _decodeRows(results[3] as List, _staffFromJson);
+      final recommendations = _decodeRows(
+        results[4] as List,
+        _recommendationFromJson,
+      );
       final sourceTotal = episodes.fold<int>(
         0,
         (largest, episode) => max(largest, episode.number),
@@ -1163,8 +1169,11 @@ class BangumiMetadataRepository {
     return decoded is Map<String, dynamic> ? decoded : const {};
   }
 
-  AnimeSubject _subjectFromJson(Map<String, dynamic> json) {
-    final images = _map(json['images']);
+  AnimeSubject _subjectFromJson(
+    Map<String, dynamic> json, {
+    bool calendar = false,
+  }) {
+    final images = catalogObject(json['images']);
     final tags = _tagsFromJson(json['tags']);
     final metaTags = _stringList(json['meta_tags']);
     final countryTags = [
@@ -1174,16 +1183,18 @@ class BangumiMetadataRepository {
           (item) => '${item['name'] ?? ''}',
         ),
     ];
+    final rawPlatform = json['platform']?.toString();
+    final platform = _blankToNull(rawPlatform) ?? 'TV';
     final categories = _categoriesFrom(
       metaTags,
       tags,
-      json['platform']?.toString(),
+      calendar ? platform : rawPlatform,
     );
-    final rating = _map(json['rating']);
+    final rating = catalogObject(json['rating']);
     final title = _bestSubjectTitle(json);
     final originalTitle = json['name']?.toString() ?? title;
-    final date = _blankToNull(json['date']?.toString());
-    final platform = _blankToNull(json['platform']?.toString()) ?? 'TV';
+    final date = _blankToNull(json[calendar ? 'air_date' : 'date']?.toString());
+    final (language, region) = _origin(countryTags, originalTitle);
     final total =
         _intValue(json['total_episodes']) ?? _intValue(json['eps']) ?? 0;
     return AnimeSubject(
@@ -1198,26 +1209,22 @@ class BangumiMetadataRepository {
       bannerUrl: null,
       date: date,
       platform: platform,
-      language: _languageFrom(countryTags, originalTitle),
-      region: _regionFrom(countryTags, originalTitle),
-      status: total > 0 ? '全$total集' : '未确定',
+      language: language,
+      region: region,
+      status: calendar
+          ? '连载中'
+          : total > 0
+          ? '全$total集'
+          : '未确定',
       categories: categories,
       tags: tags,
       totalEpisodes: total,
-      ratingScore: double.tryParse('${rating['score']}'),
-      ratingRank: _intValue(rating['rank']),
+      ratingScore: finiteCatalogScore(rating['score']),
+      ratingRank: _intValue(
+        calendar ? json['rank'] ?? rating['rank'] : rating['rank'],
+      ),
       ratingTotal: _intValue(rating['total']),
     );
-  }
-
-  AnimeSubject _subjectFromCalendarJson(Map<String, dynamic> json) {
-    final rating = _map(json['rating']);
-    return _subjectFromJson({
-      ...json,
-      'date': json['air_date'],
-      'platform': _blankToNull(json['platform']?.toString()) ?? 'TV',
-      'rating': {...rating, if (json['rank'] != null) 'rank': json['rank']},
-    });
   }
 
   AnimeEpisode _episodeFromJson(
@@ -1244,7 +1251,7 @@ class BangumiMetadataRepository {
       duration:
           _blankToNull(json['duration']?.toString()) ??
           _formatSeconds(_intValue(json['duration_seconds']) ?? 0),
-      description: _cleanChineseDescription(json['desc']?.toString()),
+      description: _cleanChineseSummary(json['desc']?.toString(), fallback: ''),
       thumbnailUrl: subject.coverUrl,
       stableKey: stableKey,
       seasonEpisodeNumber: sort != null && ep != null && ep > 0 ? ep : null,
@@ -1341,67 +1348,10 @@ class BangumiMetadataRepository {
       if (item.contains('剧情')) names.add('剧情');
       if (item.contains('科幻')) names.add('科幻');
       if (item.contains('校园')) names.add('校园');
+      if (names.length >= 4) break;
     }
     if (names.isEmpty) names.add('动画');
     return names.take(4).map((name) => AnimeCategory(name: name)).toList();
-  }
-
-  List<AnimeCategory> _buildCategories(List<AnimeSubject> subjects) {
-    final uniqueSubjects = _uniqueSubjects(subjects);
-    final counts = <String, int>{};
-    final candidates = <String, List<AnimeSubject>>{};
-    for (final subject in uniqueSubjects) {
-      for (final category in subject.categories) {
-        counts[category.name] = (counts[category.name] ?? 0) + 1;
-        candidates.putIfAbsent(category.name, () => []).add(subject);
-      }
-    }
-    final entries = counts.entries.toList()
-      ..sort((a, b) {
-        final countOrder = b.value.compareTo(a.value);
-        return countOrder != 0 ? countOrder : a.key.compareTo(b.key);
-      });
-    final usedImages = <String>{};
-    return [
-      for (final entry in entries.take(60))
-        AnimeCategory(
-          name: entry.key,
-          count: entry.value,
-          imageUrl: _representativeImage(
-            candidates[entry.key] ?? const [],
-            usedImages,
-          ),
-        ),
-    ];
-  }
-
-  List<AnimeTag> _buildTags(List<AnimeSubject> subjects) {
-    final uniqueSubjects = _uniqueSubjects(subjects);
-    final counts = <String, int>{};
-    final candidates = <String, List<AnimeSubject>>{};
-    for (final subject in uniqueSubjects) {
-      for (final tag in subject.tags) {
-        counts[tag.name] = max(counts[tag.name] ?? 0, tag.count);
-        candidates.putIfAbsent(tag.name, () => []).add(subject);
-      }
-    }
-    final entries = counts.entries.toList()
-      ..sort((a, b) {
-        final countOrder = b.value.compareTo(a.value);
-        return countOrder != 0 ? countOrder : a.key.compareTo(b.key);
-      });
-    final usedImages = <String>{};
-    return [
-      for (final entry in entries.take(90))
-        AnimeTag(
-          name: entry.key,
-          count: entry.value,
-          imageUrl: _representativeImage(
-            candidates[entry.key] ?? const [],
-            usedImages,
-          ),
-        ),
-    ];
   }
 
   List<AnimeSubject> _uniqueSubjects(Iterable<AnimeSubject> subjects) {
@@ -1412,26 +1362,6 @@ class BangumiMetadataRepository {
       unique.add(subject);
     }
     return unique;
-  }
-
-  List<AnimeSubject> _rankHomeSubjects(Iterable<AnimeSubject> subjects) {
-    final unique = _uniqueSubjects(subjects);
-    if (unique.length <= 1) return unique;
-    final now = DateTime.now();
-    final seed = now.year * 1000 + now.dayOfYear;
-    final ranked =
-        [
-          for (final subject in unique)
-            MapEntry(_homeQualityScore(subject, now), subject),
-        ]..sort((a, b) {
-          final scoreOrder = b.key.compareTo(a.key);
-          if (scoreOrder != 0) return scoreOrder;
-          return _stableDailyScore(
-            a.value,
-            seed,
-          ).compareTo(_stableDailyScore(b.value, seed));
-        });
-    return ranked.map((entry) => entry.value).toList(growable: false);
   }
 
   int _homeQualityScore(AnimeSubject subject, DateTime now) {
@@ -1461,26 +1391,6 @@ class BangumiMetadataRepository {
     return score;
   }
 
-  String? _representativeImage(
-    Iterable<AnimeSubject> subjects,
-    Set<String> usedImages,
-  ) {
-    final images = _rankHomeSubjects(subjects)
-        .map((subject) => subject.bannerUrl ?? subject.coverUrl)
-        .whereType<String>()
-        .where((image) => image.trim().isNotEmpty)
-        .toList(growable: false);
-    for (final image in images) {
-      if (usedImages.add(image)) return image;
-    }
-    return images.firstOrNull;
-  }
-
-  Map<String, dynamic> _map(Object? value) {
-    if (value is Map) return value.cast<String, dynamic>();
-    return const {};
-  }
-
   List<String> _stringList(Object? value) {
     if (value is List) return value.map((item) => item.toString()).toList();
     if (value is String && value.isNotEmpty) return [value];
@@ -1488,7 +1398,7 @@ class BangumiMetadataRepository {
   }
 
   String? _imageFrom(Object? images) {
-    final map = _map(images);
+    final map = catalogObject(images);
     return _normalizeArtworkUrl(map['large']) ??
         _normalizeArtworkUrl(map['medium']) ??
         _normalizeArtworkUrl(map['grid']) ??
@@ -1532,34 +1442,19 @@ class BangumiMetadataRepository {
         if (!_isChineseTitleInfoboxKey(key)) continue;
         final baseScore = _chineseTitleKeyScore(key);
         final value = item['value'];
-        if (value is List) {
-          for (final rawAlias in value) {
-            if (rawAlias is Map) {
-              final aliasKey =
-                  rawAlias['k']?.toString().trim() ??
-                  rawAlias['key']?.toString().trim() ??
-                  '';
-              final aliasValue =
-                  rawAlias['v'] ?? rawAlias['value'] ?? rawAlias['name'];
-              addCandidate(
-                aliasValue,
-                baseScore + _chineseTitleKeyScore(aliasKey),
-              );
-            } else {
-              addCandidate(rawAlias, baseScore);
-            }
+        for (final alias in value is List ? value : [value]) {
+          if (alias is Map) {
+            final aliasKey =
+                alias['k']?.toString().trim() ??
+                alias['key']?.toString().trim() ??
+                '';
+            addCandidate(
+              alias['v'] ?? alias['value'] ?? alias['name'],
+              baseScore + _chineseTitleKeyScore(aliasKey),
+            );
+          } else {
+            addCandidate(alias, baseScore);
           }
-        } else if (value is Map) {
-          final aliasKey =
-              value['k']?.toString().trim() ??
-              value['key']?.toString().trim() ??
-              '';
-          addCandidate(
-            value['v'] ?? value['value'] ?? value['name'],
-            baseScore + _chineseTitleKeyScore(aliasKey),
-          );
-        } else {
-          addCandidate(value, baseScore);
         }
       }
     }
@@ -1623,17 +1518,10 @@ class BangumiMetadataRepository {
     return text;
   }
 
-  String _cleanChineseSummary(String? value) {
+  String _cleanChineseSummary(String? value, {String fallback = '暂无中文简介。'}) {
     final text = value?.trim();
-    if (text == null || text.isEmpty) return '暂无中文简介。';
-    final extracted = _extractChineseSummary(text);
-    return extracted ?? '暂无中文简介。';
-  }
-
-  String _cleanChineseDescription(String? value) {
-    final text = value?.trim();
-    if (text == null || text.isEmpty) return '';
-    return _extractChineseSummary(text) ?? '';
+    if (text == null || text.isEmpty) return fallback;
+    return _extractChineseSummary(text) ?? fallback;
   }
 
   String? _extractChineseSummary(String value) {
@@ -1673,8 +1561,8 @@ class BangumiMetadataRepository {
 
     void addGroup(List<String> blocks) {
       if (blocks.isEmpty) return;
-      final text = blocks.join(' ').replaceAll(RegExp(r'\s+'), ' ').trim();
-      if (isLikelyChineseText(text)) candidates.add(text);
+      final text = blocks.join(' ');
+      if (blocks.length == 1 || isLikelyChineseText(text)) candidates.add(text);
     }
 
     void collect(Iterable<String> rawBlocks) {
@@ -1706,11 +1594,10 @@ class BangumiMetadataRepository {
       sentences.add(value.substring(sentenceStart));
     }
     if (sentences.length > 1) collect(sentences);
-    final compact = value.replaceAll(RegExp(r'\s+'), ' ').trim();
-    if (candidates.isEmpty && isLikelyChineseText(compact)) {
-      candidates.add(compact);
+    if (candidates.isEmpty) {
+      final compact = value.replaceAll(RegExp(r'\s+'), ' ').trim();
+      return isLikelyChineseText(compact) ? compact : null;
     }
-    if (candidates.isEmpty) return null;
     candidates.sort((first, second) {
       final firstHan = RegExp(r'[\u3400-\u9fff]').allMatches(first).length;
       final secondHan = RegExp(r'[\u3400-\u9fff]').allMatches(second).length;
@@ -1733,32 +1620,31 @@ class BangumiMetadataRepository {
     return '${date.year}-$month-$day';
   }
 
-  String _languageFrom(List<String> tags, String originalTitle) {
+  (String, String) _origin(List<String> tags, String originalTitle) {
     final text = tags.join('/').toLowerCase();
-    if (['国产', '国创', '国漫', '中国', '台湾', '香港', 'chinese'].any(text.contains)) {
-      return '国语';
+    if (const [
+      '国产',
+      '国创',
+      '国漫',
+      '中国',
+      '台湾',
+      '香港',
+      'chinese',
+    ].any(text.contains)) {
+      return ('国语', '中国');
     }
-    if (['美国', '英国', '英语', 'english'].any(text.contains)) return '英语';
-    if (['韩国', 'korean'].any(text.contains)) return '韩语';
-    if (['法国', 'french'].any(text.contains)) return '法语';
-    if (['德国', 'german'].any(text.contains)) return '德语';
-    if (['日本', 'japanese'].any(text.contains) ||
+    if (const ['美国', '英国', '英语', 'english'].any(text.contains)) {
+      return ('英语', '欧美');
+    }
+    if (const ['韩国', 'korean'].any(text.contains)) return ('韩语', '韩国');
+    if (const ['法国', 'french'].any(text.contains)) return ('法语', '法国');
+    if (const ['德国', 'german'].any(text.contains)) return ('德语', '德国');
+    if (const ['日本', 'japanese'].any(text.contains) ||
         RegExp(r'[ぁ-ゟ゠-ヿ]').hasMatch(originalTitle)) {
-      return '日语';
+      return ('日语', '日本');
     }
-    return '未知';
+    return ('未知', '未知');
   }
-
-  String _regionFrom(List<String> tags, String originalTitle) =>
-      switch (_languageFrom(tags, originalTitle)) {
-        '国语' => '中国',
-        '英语' => '欧美',
-        '韩语' => '韩国',
-        '法语' => '法国',
-        '德语' => '德国',
-        '日语' => '日本',
-        _ => '未知',
-      };
 }
 
 const _bangumiTagTranslations = <String, String>{

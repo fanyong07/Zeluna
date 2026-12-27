@@ -8,6 +8,511 @@ import 'package:anime/src/recommendations/recommendations.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  group('catalog isolation', () {
+    late _MemoryCatalogStorage storage;
+    var clock = DateTime.utc(2026, 8, 2, 12);
+    Future<CatalogController> load({
+      CatalogSearchLoader? search,
+      CatalogHomeLoader? loadHome,
+      CatalogQueryLoader? query,
+    }) async {
+      final controller = _controller(
+        storage,
+        search: search,
+        now: () => clock,
+        loadHome: loadHome,
+        loadDetail: (subject, _) async => _detailForSubject(subject),
+        loadQuery: query,
+      );
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(
+        accountId: 'one',
+        contextVersion: 1,
+        services: const ExternalServiceSettings(),
+        fallbackHomeFeed: _feed,
+      );
+      return controller;
+    }
+
+    setUp(() => storage = _MemoryCatalogStorage());
+
+    test(
+      'repeated visits reuse decoded candidates until expiry or explicit invalidation',
+      () async {
+        var calls = 0;
+        final controller = await load(
+          loadHome: (type, _) async {
+            calls++;
+            return [calls == 1 ? _subject : _otherSubject];
+          },
+        );
+        final first = await controller.candidatesForType(
+          SubjectContentType.anime,
+          waitForRefresh: true,
+        );
+        expect(first.single.subject.id, _subject.id);
+        expect(() => first.clear(), throwsUnsupportedError);
+        final reads = storage.reads;
+        for (int i = 0; i < 20; i++) {
+          final again = await controller.candidatesForType(
+            SubjectContentType.anime,
+            waitForRefresh: true,
+          );
+          expect(again.single.subject.id, _subject.id);
+        }
+        expect(storage.reads, reads);
+        expect(calls, 1);
+        clock = clock.add(const Duration(minutes: 31));
+        expect(
+          (await controller.discoverSubjects(waitForRefresh: true)).single.id,
+          _otherSubject.id,
+        );
+        expect(calls, 2);
+        await controller.invalidateMetadataCache('anime');
+        await controller.discoverSubjects(waitForRefresh: true);
+        expect(calls, 3);
+        clock = clock.subtract(const Duration(hours: 1));
+        await controller.discoverSubjects(waitForRefresh: true);
+        expect(calls, 4);
+      },
+    );
+
+    test('invalidating a category revokes its outstanding request', () async {
+      final blocked = Completer<List<AnimeSubject>>();
+      var calls = 0;
+      final controller = await load(
+        loadHome: (type, _) async {
+          if (++calls == 1) return blocked.future;
+          return [_otherSubject];
+        },
+      );
+      final old = controller.discoverSubjects(waitForRefresh: true);
+      await controller.invalidateMetadataCache('anime');
+      final newer = controller.discoverSubjects(waitForRefresh: true);
+      blocked.complete([_subject]);
+      await old;
+      expect((await newer).single.id, _otherSubject.id);
+      expect(
+        controller.cachedCandidates(SubjectContentType.anime).single.subject.id,
+        _otherSubject.id,
+      );
+      expect(calls, 2);
+      final reader = await load();
+      expect(
+        reader.cachedCandidates(SubjectContentType.anime).single.subject.id,
+        _otherSubject.id,
+      );
+    });
+
+    test(
+      'cache write errors do not discard successful provider responses',
+      () async {
+        final controller = await load(
+          loadHome: (type, _) async => [_otherSubject],
+        );
+        storage.failWrites = true;
+        final result = await controller.discoverSubjects(waitForRefresh: true);
+        expect(result.single.id, _otherSubject.id);
+        expect(
+          controller
+              .cachedCandidates(SubjectContentType.anime)
+              .single
+              .subject
+              .id,
+          _otherSubject.id,
+        );
+        await controller.refreshHome();
+        expect(controller.snapshot.homeFeed.recent.single.id, _otherSubject.id);
+        expect(storage.values, isEmpty);
+      },
+    );
+
+    test(
+      'candidate caches belonging to a different server are not served',
+      () async {
+        final writer = await load(loadHome: (type, _) async => [_otherSubject]);
+        await writer.refreshHome();
+        final reader = await load();
+        await reader.loadForAccount(
+          accountId: 'two',
+          contextVersion: 2,
+          services: const ExternalServiceSettings().copyWith(
+            playbackBackendEndpoint: 'https://another.example',
+            playbackBackendSelfHosted: true,
+          ),
+          fallbackHomeFeed: _feed,
+        );
+        expect(
+          reader.cachedCandidates(SubjectContentType.anime).single.subject.id,
+          _subject.id,
+        );
+      },
+    );
+
+    test(
+      'suggestions are invalidated by scope, expiry, empty results or account',
+      () async {
+        var calls = 0;
+        final controller = await load(
+          search: (_, _, type) async {
+            calls++;
+            return type == SubjectContentType.anime ? [_subject] : const [];
+          },
+        );
+        Future<List<AnimeSubject>> find() =>
+            controller.search('X', scope: SubjectContentType.anime);
+        await find();
+        await find();
+        expect(calls, 1);
+        clock = clock.add(const Duration(seconds: 4));
+        await find();
+        await controller.search('X');
+        await controller.search('X');
+        expect(calls, 4);
+        await controller.loadForAccount(
+          accountId: 'two',
+          contextVersion: 2,
+          services: const ExternalServiceSettings(),
+          fallbackHomeFeed: _feed,
+        );
+        await find();
+        expect(calls, 5);
+      },
+    );
+
+    test(
+      'different stable IDs cannot share an in-flight or cached detail',
+      () async {
+        final controller = await load();
+        final a = _subject.copyWith(stableKey: 'provider:A');
+        final b = _subject.copyWith(stableKey: 'provider:B');
+        final rows = await Future.wait([
+          controller.detail(a),
+          controller.detail(b),
+        ]);
+        expect(rows.map((d) => d.subject.stableKey), [
+          'provider:A',
+          'provider:B',
+        ]);
+        expect((await controller.detail(b)).subject.stableKey, 'provider:B');
+      },
+    );
+
+    test(
+      'an older suggestion finishing late cannot evict the submitted term',
+      () async {
+        final old = Completer<List<AnimeSubject>>();
+        final queries = <String>[];
+        final controller = await load(
+          search: (query, _, _) {
+            queries.add(query);
+            return query == 'first'
+                ? old.future
+                : Future.value([_otherSubject]);
+          },
+        );
+        final pending = controller.search('first');
+        await controller.search('second');
+        old.complete([_subject]);
+        await pending;
+        expect((await controller.search('second')).single.id, _otherSubject.id);
+        expect(queries, ['first', 'second']);
+      },
+    );
+
+    test(
+      'identical pending suggestions and submissions share one lookup',
+      () async {
+        var calls = 0;
+        final pending = Completer<List<AnimeSubject>>();
+        final controller = await load(
+          search: (_, _, _) {
+            calls++;
+            return pending.future;
+          },
+        );
+        final list = Future.wait([
+          controller.search(' example '),
+          controller.search('example'),
+        ]);
+        pending.complete([_subject]);
+        expect((await list).map((s) => s.single.id), [1, 1]);
+        expect((await controller.search('example')).single.id, 1);
+        expect(calls, 1);
+      },
+    );
+
+    test(
+      'failed lookup stays retryable and is not reported as an empty success',
+      () async {
+        var calls = 0;
+        final controller = await load(
+          search: (_, _, _) async {
+            if (++calls == 1) throw TimeoutException('failed');
+            return [_subject];
+          },
+        );
+        await expectLater(
+          controller.search('example'),
+          throwsA(isA<TimeoutException>()),
+        );
+        expect((await controller.search('example')).single.id, 1);
+        expect(calls, 2);
+      },
+    );
+
+    test('a response from a replaced endpoint is rejected', () async {
+      final pending = Completer<List<AnimeSubject>>();
+      final controller = await load(search: (_, _, _) => pending.future);
+      final first = controller.search('example');
+      await controller.applyServices(
+        const ExternalServiceSettings().copyWith(
+          playbackBackendEndpoint: 'https://other.example',
+          playbackBackendSelfHosted: true,
+        ),
+        contextVersion: 1,
+      );
+      pending.complete([_subject]);
+      await expectLater(first, throwsA(isA<AccountException>()));
+    });
+
+    test(
+      'an expired previously successful home remains stale on total failure',
+      () async {
+        var offline = false;
+        final controller = await load(
+          loadHome: (type, _) async => offline
+              ? const []
+              : [
+                  switch (type) {
+                    SubjectContentType.anime => _otherSubject,
+                    SubjectContentType.series => _englishSeries,
+                    SubjectContentType.movie => _movieSubject,
+                  },
+                ],
+        );
+        await controller.refreshHome();
+        expect(controller.homeFresh, isTrue);
+        final feed = controller.snapshot.homeFeed;
+        final writes = storage.writeKeys.length;
+        offline = true;
+        clock = clock.add(const Duration(hours: 7));
+        await controller.refreshHome();
+        expect(controller.homeFresh, isFalse);
+        expect(controller.snapshot.homeFeed, same(feed));
+        expect(storage.writeKeys, hasLength(writes));
+        expect((await load()).homeFresh, isFalse);
+      },
+    );
+
+    test(
+      'changing endpoints in-place drops old server candidates and home content',
+      () async {
+        final controller = await load(
+          loadHome: (type, settings) async =>
+              settings.playbackBackendSelfHosted ? const [] : [_otherSubject],
+        );
+        await controller.refreshHome();
+        expect(
+          controller
+              .cachedCandidates(SubjectContentType.anime)
+              .single
+              .subject
+              .id,
+          _otherSubject.id,
+        );
+        await controller.applyServices(
+          const ExternalServiceSettings().copyWith(
+            playbackBackendEndpoint: 'https://another.example',
+            playbackBackendSelfHosted: true,
+          ),
+          contextVersion: 1,
+        );
+        await controller.refreshHome();
+        expect(
+          controller
+              .cachedCandidates(SubjectContentType.anime)
+              .single
+              .subject
+              .id,
+          _subject.id,
+        );
+        expect(controller.snapshot.homeFeed.recent.single.id, _subject.id);
+      },
+    );
+
+    test(
+      'a home refresh waiting on another category cannot reinstate an invalidated row',
+      () async {
+        final movie = Completer<List<AnimeSubject>>();
+        int versions = 0;
+        final controller = await load(
+          loadHome: (type, _) async {
+            if (type == SubjectContentType.movie) return movie.future;
+            if (type == SubjectContentType.series) return [_englishSeries];
+            return [++versions == 1 ? _subject : _otherSubject];
+          },
+        );
+        final first = controller.refreshHome();
+        await _flushAsync();
+        await controller.invalidateMetadataCache('anime');
+        expect(
+          (await controller.discoverSubjects(waitForRefresh: true)).single.id,
+          _otherSubject.id,
+        );
+        movie.complete([_movieSubject]);
+        await first;
+        expect(
+          controller
+              .cachedCandidates(SubjectContentType.anime)
+              .single
+              .subject
+              .id,
+          _otherSubject.id,
+        );
+        expect(controller.snapshot.homeFeed.recent.single.id, _otherSubject.id);
+        expect(
+          (await load()).snapshot.homeFeed.recent.single.id,
+          _otherSubject.id,
+        );
+      },
+    );
+
+    test(
+      'a total outage retains the last feed and its original expiry',
+      () async {
+        final controller = await load(
+          loadHome: (_, _) => throw TimeoutException('offline'),
+        );
+        final initial = controller.snapshot;
+        await controller.refreshHome();
+        expect(controller.homeFresh, isFalse);
+        expect(controller.snapshot, same(initial));
+        expect(storage.writeKeys, isEmpty);
+      },
+    );
+
+    test(
+      'partial refresh updates available rows without renewing a stale group',
+      () async {
+        final controller = await load(
+          loadHome: (type, _) async => switch (type) {
+            SubjectContentType.movie => [_movieSubject],
+            SubjectContentType.series => [_englishSeries],
+            SubjectContentType.anime => throw TimeoutException('offline'),
+          },
+        );
+        await controller.refreshHome();
+        expect(controller.homeFresh, isFalse);
+        final reboot = await load();
+        expect(reboot.homeFresh, isFalse);
+        expect(
+          reboot.snapshot.homeFeed.movieHighlights.single.id,
+          _movieSubject.id,
+        );
+        expect(reboot.snapshot.homeFeed.recent.single.id, _subject.id);
+        expect(storage.values[CatalogController.animeMetadataCacheKey], isNull);
+      },
+    );
+
+    test('home and category refreshes share provider work', () async {
+      final calls = <SubjectContentType, int>{};
+      final controller = await load(
+        loadHome: (type, _) async {
+          calls[type] = (calls[type] ?? 0) + 1;
+          return [
+            switch (type) {
+              SubjectContentType.movie => _movieSubject,
+              SubjectContentType.series => _englishSeries,
+              SubjectContentType.anime => _subject,
+            },
+          ];
+        },
+      );
+      await Future.wait([
+        controller.refreshHome(),
+        controller.refreshHome(),
+        controller.discoverSubjects(waitForRefresh: true),
+      ]);
+      expect(calls.values, everyElement(1));
+      expect(controller.homeFresh, isTrue);
+      expect(storage.writeKeys, hasLength(4));
+    });
+  });
+
+  test(
+    'a transient retry carries forward server metadata and corrected part totals',
+    () async {
+      var attempts = 0;
+      final subject = _subject.copyWith(totalEpisodes: 50);
+      final controller = _controller(
+        _MemoryCatalogStorage(),
+        loadDetail: (row, _) async => CatalogDetailPending(
+          ++attempts == 1
+              ? row.copyWith(totalEpisodes: 12, summary: '真实资料')
+              : row,
+        ),
+      );
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(
+        accountId: 'test',
+        contextVersion: 1,
+        services: const ExternalServiceSettings(),
+        fallbackHomeFeed: _feed,
+      );
+      await controller.detail(subject);
+      final retry = await controller.detail(subject);
+      expect(retry.subject.totalEpisodes, 12);
+      expect(retry.subject.summary, '真实资料');
+    },
+  );
+
+  test(
+    'pending episode metadata cannot seed playback or be replaced by guessed offline rows',
+    () async {
+      int attempts = 0, prefetches = 0, enrichments = 0;
+      final subject = _subject.copyWith(totalEpisodes: 12);
+      final controller = _controller(
+        _MemoryCatalogStorage(),
+        loadDetail: (_, _) async => switch (++attempts) {
+          1 => CatalogDetailPending(subject),
+          2 => CatalogOfflineDetail(subject),
+          _ => _detailForSubject(subject),
+        },
+        prefetchPlayback: (_, _) {
+          prefetches++;
+        },
+        enrichDetail: (base, _) async {
+          enrichments++;
+          return base;
+        },
+      );
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(
+        accountId: 'test',
+        contextVersion: 1,
+        services: const ExternalServiceSettings(),
+        fallbackHomeFeed: _feed,
+      );
+      expect(await controller.detail(subject), isA<CatalogDetailPending>());
+      expect(await controller.detail(subject), isA<CatalogDetailPending>());
+      expect(attempts, 2);
+      expect(prefetches, 0);
+      expect(enrichments, 0);
+      expect(
+        (await controller.detail(subject)).episodes.single.id,
+        _episode.id,
+      );
+      expect(prefetches, 1);
+      expect(enrichments, 1);
+      expect(
+        (await controller.detail(subject)).episodes.single.id,
+        _episode.id,
+      );
+      expect(attempts, 3);
+    },
+  );
+
   test('many concurrent details keep a bounded immutable cache', () async {
     final sizes = <int>[];
     final controller = _controller(
@@ -549,7 +1054,7 @@ void main() {
       final seenEndpoints = <String>[];
       final controller = _controller(
         storage,
-        search: (_, services) async {
+        search: (_, services, _) async {
           seenEndpoints.add(services.playbackBackendEndpoint);
           return const [];
         },
@@ -970,6 +1475,71 @@ void main() {
   });
 
   test(
+    'mixed aliases choose the earliest compatible year and never reuse displaced aliases',
+    () {
+      AnimeSubject row(
+        String key,
+        String title,
+        String original,
+        String? year,
+      ) => AnimeSubject.fromJson({
+        'source': key,
+        'stableKey': key,
+        'id': 1,
+        'title': title,
+        'originalTitle': original,
+        'platform': 'Movie',
+        'date': year,
+      });
+      final rows = [
+        row('tmdb:movie:1', '不同年份', 'Alpha', '2024'),
+        row('tmdb:movie:2', '早先作品', 'ＡＢ', '2026'),
+        row('tmdb:movie:3', '另一个', 'Alpha', '2026'),
+        row('archive:1', 'A-lpha', 'ＡＢ', '2026'),
+        row('tmdb:movie:4', 'A.lpha', '', null),
+        row('commons:5', 'A lpha', '', '2024'),
+        row('peertube:6', 'Ａ－Ｂ', '', null),
+      ];
+      final merged = uniqueCatalogSubjects(
+        rows.map((s) => s),
+        preferChinese: true,
+      );
+      expect(merged.map((s) => s.source), [
+        'commons:5',
+        'archive:1',
+        'tmdb:movie:3',
+        'tmdb:movie:4',
+        'peertube:6',
+      ]);
+      expect(merged[1].title, '早先作品');
+      expect(merged.first.title, '不同年份');
+    },
+  );
+
+  for (final animation in [true, false]) {
+    test(
+      'duplicate cards retain explicit animation=$animation for the same identity',
+      () {
+        final sparse = _subject.copyWith(source: 'tmdb:movie:7');
+        final full = sparse.copyWith(animation: animation);
+        for (final rows in [
+          [sparse, full],
+          [full, sparse],
+        ]) {
+          for (final chinese in [true, false]) {
+            final merged = uniqueCatalogSubjects(
+              rows,
+              preferChinese: chinese,
+            ).single;
+            expect(merged.animation, animation);
+            expect(merged.identityKey, sparse.identityKey);
+          }
+        }
+      },
+    );
+  }
+
+  test(
     'catalog dedup keeps direct identity and preferred Chinese metadata',
     () {
       const direct = AnimeSubject(
@@ -1083,6 +1653,7 @@ AnimeDetailBundle _detailForSubject(AnimeSubject subject) => AnimeDetailBundle(
 CatalogController _controller(
   _MemoryCatalogStorage storage, {
   CatalogSnapshotPublisher? publish,
+  DateTime Function()? now,
   CatalogSearchLoader? search,
   CatalogHomeLoader? loadHome,
   CatalogCandidateLoader? loadCandidates,
@@ -1094,7 +1665,7 @@ CatalogController _controller(
 }) => CatalogController(
   storage: storage,
   publishSnapshot: publish ?? (_) {},
-  search: search ?? (_, _) async => const [],
+  search: search ?? (_, _, _) async => const [],
   loadHome: loadHome ?? (_, _) async => const [],
   loadCandidates: loadCandidates,
   loadQuery: loadQuery,
@@ -1104,7 +1675,7 @@ CatalogController _controller(
   prefetchPlayback: prefetchPlayback ?? (_, _) {},
   fallbackSeries: const [],
   fallbackMovies: const [],
-  now: () => DateTime.utc(2026, 8, 2, 12),
+  now: now ?? () => DateTime.utc(2026, 8, 2, 12),
 );
 
 final class _MemoryCatalogStorage implements CatalogStorage {
@@ -1115,12 +1686,18 @@ final class _MemoryCatalogStorage implements CatalogStorage {
   Completer<void>? _activeGate;
   String? blockedKey;
 
+  int reads = 0;
+  bool failWrites = false;
   @override
-  Object? get(String key) => values[key];
+  Object? get(String key) {
+    reads++;
+    return values[key];
+  }
 
   @override
   Future<void> put(String key, Object? value) async {
     writeKeys.add(key);
+    if (failWrites) throw StateError('full');
     final gate = _nextGate;
     if (gate != null) {
       _nextGate = null;

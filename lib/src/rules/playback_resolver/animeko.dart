@@ -7,8 +7,7 @@ extension _AnimekoResolution on RulePlaybackResolver {
     http.Client client,
     RulePlugin rule,
     AnimeSubject subject,
-    AnimeEpisode episode,
-    Stopwatch started, {
+    AnimeEpisode episode, {
     required bool verifyPlayable,
   }) async {
     final config = rule.animeko;
@@ -17,28 +16,27 @@ extension _AnimekoResolution on RulePlaybackResolver {
     }
 
     final token = _activeRulePlaybackResolveContext?.cancellationToken;
-    final detailUrl = await _findAnimekoDetailUrl(
-      client,
-      rule,
-      config,
-      subject,
+    final query = _TitleQuery(subject, episode.seasonNumber);
+    final page = await _findDetail(
+      _animekoSearchKeywords(subject, config),
+      (word, index) =>
+          _searchAnimekoKeyword(client, rule, config, query, word, index),
     );
     if (token?.isCancelled == true) return const [];
-    if (detailUrl == null) {
+    if (page == null) {
       return [_unavailableLine(rule, subject, episode, '没有匹配到当前条目的详情页。')];
     }
 
     final detailHtml = await _get(
       client,
-      detailUrl,
+      page.url,
       _headers(rule: rule, referer: rule.baseUrl),
     );
     final episodeLinks = await parseRulePage(_parseAnimekoEpisodes, (
       detailHtml,
-      detailUrl.toString(),
+      page,
       config,
       episode,
-      subjectContentTypeOf(subject) == SubjectContentType.movie,
     ), cancellation: token);
     if (token?.isCancelled == true) return const [];
     if (episodeLinks == null) throw TimeoutException('Episode parsing failed');
@@ -55,10 +53,9 @@ extension _AnimekoResolution on RulePlaybackResolver {
             rule,
             config,
             episode,
-            detailUrl,
+            page.url,
             episodeLinks[index],
             index,
-            started,
             verifyPlayable: verifyPlayable,
             verifyExplicitMedia: verifyQuickCandidates,
           ),
@@ -82,9 +79,8 @@ extension _AnimekoResolution on RulePlaybackResolver {
     AnimekoWebSelectorConfig config,
     AnimeEpisode episode,
     Uri detailUrl,
-    _AnimekoEpisodeLink link,
-    int index,
-    Stopwatch started, {
+    _EpisodeLink link,
+    int index, {
     required bool verifyPlayable,
     bool verifyExplicitMedia = false,
   }) async {
@@ -137,30 +133,18 @@ extension _AnimekoResolution on RulePlaybackResolver {
         verifyPlayable: verifyPlayable,
         verifyExplicitMedia: verifyExplicitMedia,
       );
-      final title =
-          '${link.title.isEmpty ? episode.displayTitle : link.title} · 线路${index + 1}';
-      return probe.available
-          ? _availableLine(
-              rule,
-              episode,
-              url: playableUrl,
-              title: title,
-              probe: probe,
-              referer: referer,
-              quality: config.defaultResolution.trim().isEmpty
-                  ? null
-                  : config.defaultResolution.trim(),
-              headers: headers,
-            )
-          : _deadLine(
-              rule,
-              episode,
-              url: playableUrl,
-              title: title,
-              latency: probe.latency,
-              message: probe.message,
-              headers: headers,
-            );
+      final quality = config.defaultResolution.trim();
+      return _lineFromProbe(
+        rule,
+        episode,
+        probe,
+        url: playableUrl,
+        title:
+            '${link.title.isEmpty ? episode.displayTitle : link.title} · 线路${index + 1}',
+        referer: referer,
+        quality: quality.isEmpty ? null : quality,
+        headers: headers,
+      );
     } catch (_) {
       return null;
     }
@@ -251,36 +235,15 @@ extension _AnimekoResolution on RulePlaybackResolver {
     return (url: resolved, cookieHeader: result.cookieHeader);
   }
 
-  Future<Uri?> _findAnimekoDetailUrl(
+  Future<_RankedPage?> _searchAnimekoKeyword(
     http.Client client,
     RulePlugin rule,
     AnimekoWebSelectorConfig config,
-    AnimeSubject subject,
-  ) async {
-    final keywords = _animekoSearchKeywords(subject, config);
-    final best = await _firstConfidentResult([
-      for (var index = 0; index < keywords.length; index++)
-        _searchAnimekoKeyword(
-          client,
-          rule,
-          config,
-          subject,
-          keywords[index],
-          index,
-        ),
-    ]);
-    return best == null ? null : Uri.tryParse(best.url);
-  }
-
-  Future<_RankedResult<_SearchHit>?> _searchAnimekoKeyword(
-    http.Client client,
-    RulePlugin rule,
-    AnimekoWebSelectorConfig config,
-    AnimeSubject subject,
+    _TitleQuery query,
     String keyword,
     int preference,
   ) async {
-    final searchUri = Uri.parse(_animekoSearchUrl(config.searchUrl, keyword));
+    final searchUri = Uri.parse(_searchUrl(config.searchUrl, keyword));
     final searchHtml = await _get(
       client,
       searchUri,
@@ -298,7 +261,7 @@ extension _AnimekoResolution on RulePlaybackResolver {
             : searchUri.toString(),
         json,
         config,
-        subject,
+        query,
         preference,
       ),
       cancellation: _activeRulePlaybackResolveContext?.cancellationToken,
@@ -324,118 +287,129 @@ extension _AnimekoResolution on RulePlaybackResolver {
   }
 }
 
-_RankedResult<_SearchHit>? _parseAnimekoSearch(
-  (String, String, bool, AnimekoWebSelectorConfig, AnimeSubject, int) input,
+_RankedPage? _parseAnimekoSearch(
+  (String, String, bool, AnimekoWebSelectorConfig, _TitleQuery, int) input,
 ) {
-  final (html, base, json, config, subject, preference) = input;
-  final hits = json
-      ? _animekoJsonSearchHits(html, base, config)
-      : _animekoSearchHits(_documentRoot(html), base, config);
-  return _rankBestHit(hits, subject, preference);
-}
-
-class _AnimekoEpisodeLink {
-  const _AnimekoEpisodeLink({required this.title, required this.url});
-
-  final String title;
-  final String url;
-}
-
-List<_AnimekoEpisodeLink> _parseAnimekoEpisodes(
-  (String, String, AnimekoWebSelectorConfig, AnimeEpisode, bool) input,
-) {
-  final (html, base, config, episode, movie) = input;
-  // Channel and episode selectors can contain provider-supplied regexes too.
-  return _animekoEpisodeLinks(
-    _documentRoot(html),
-    base,
-    config,
-    episode,
-    movie,
-  );
-}
-
-List<_SearchHit> _animekoJsonSearchHits(
-  String body,
-  String baseUrl,
-  AnimekoWebSelectorConfig config,
-) {
-  Object? decoded;
-  try {
-    decoded = jsonDecode(body);
-  } catch (_) {
-    return const [];
-  }
-  final names = _jsonPathValues(
-    decoded,
-    config.subjectJsonPathIndexed.selectNames,
-  );
-  final links = _jsonPathValues(
-    decoded,
-    config.subjectJsonPathIndexed.selectLinks,
-  );
-  final linkTemplate = config.subjectJsonPathIndexed.linkTemplate.trim();
-  return [
-    for (final entry in names.entries)
-      if (links[entry.key] case final link?)
-        _SearchHit(
-          title: _cleanText(entry.value),
-          url: _absoluteUrl(
-            linkTemplate.isEmpty
-                ? link
-                : linkTemplate.replaceAll('{value}', link),
-            baseUrl,
-          ),
-        ),
-  ].where((item) => item.title.isNotEmpty && item.url.isNotEmpty).toList();
-}
-
-/// Minimal JSONPath reader that supports dotted `$.a.b[*].field`,
-/// bracketed `$.a.b[*]['field']` (including dotted keys), and numeric index
-/// `$.a[0].field` shapes used by Animeko `json-path-indexed` sources.
-/// Keys preserve every wildcard index, including outer groups. A missing
-/// field must never shift later titles onto another result's link.
-Map<String, String> _jsonPathValues(Object? root, String path) {
-  final trimmed = path.trim();
-  if (trimmed.isEmpty) return const {};
-  final tokens = _tokenizeJsonPath(trimmed);
-  if (tokens.isEmpty) return const {};
-
-  var current = <String, Object?>{'': root};
-  for (final token in tokens) {
-    final next = <String, Object?>{};
-    for (final entry in current.entries) {
-      final node = entry.value;
-      final row = entry.key;
-      if (token.wildcard && node is List) {
-        for (final (index, item) in node.indexed) {
-          next['$row/$index'] = item;
-        }
-      } else if (token.index != null && node is List) {
-        final index = token.index!;
-        if (index >= 0 && index < node.length) next[row] = node[index];
-      } else if (token.key != null && node is Map) {
-        next[row] = node[token.key];
-      }
+  final (html, base, json, config, query, preference) = input;
+  if (json) {
+    Object? decoded;
+    try {
+      decoded = jsonDecode(html);
+    } on FormatException {
+      return null;
     }
-    current = next;
-    if (current.isEmpty) return const {};
+    final selectors = config.subjectJsonPathIndexed;
+    final rows = _jsonPathPairs(
+      decoded,
+      selectors.selectNames,
+      selectors.selectLinks,
+    );
+    final template = selectors.linkTemplate.trim();
+    return _rankBestHit(
+      rows,
+      query,
+      preference,
+      base: base,
+      titleOf: (row) => _cleanText(row.$1),
+      linkOf: (row) =>
+          template.isEmpty ? row.$2 : template.replaceAll('{value}', row.$2),
+    );
   }
-
-  final result = <String, String>{};
-  for (final entry in current.entries) {
-    final value = entry.value;
-    if (value is! String && value is! num) continue;
-    final text = value.toString().trim();
-    if (text.isNotEmpty) result[entry.key] = text;
+  final root = _documentRoot(html);
+  if (config.subjectFormatId.trim().toLowerCase() == 'indexed') {
+    final selectors = config.subjectIndexed;
+    final names = _querySelectorAll(root, selectors.selectNames);
+    final links = _querySelectorAll(root, selectors.selectLinks);
+    return _rankBestHit(
+      names.take(links.length).indexed,
+      query,
+      preference,
+      base: base,
+      titleOf: (row) => _cleanText(row.$2.text),
+      linkOf: (row) => _elementHref(links[row.$1]),
+    );
   }
-  return result;
+  return _rankBestHit(
+    _querySelectorAll(root, config.subjectA.selectLists),
+    query,
+    preference,
+    base: base,
+    titleOf: (item) => _cleanText(
+      _attrFromElement(item, 'title') ??
+          _attrFromElement(item, 'alt') ??
+          item.text,
+    ),
+    linkOf: _elementHref,
+  );
 }
 
-List<({bool wildcard, int? index, String? key})> _tokenizeJsonPath(
-  String path,
+List<_EpisodeLink> _parseAnimekoEpisodes(
+  (String, _ChapterPage, AnimekoWebSelectorConfig, AnimeEpisode) input,
 ) {
-  final tokens = <({bool wildcard, int? index, String? key})>[];
+  final (html, page, config, episode) = input;
+  // Channel and episode selectors can contain provider-supplied regexes too.
+  return _animekoEpisodeLinks(_documentRoot(html), page, config, episode);
+}
+
+// Every [*] pairs two arrays by their original index. Split the paths at
+// wildcard boundaries so missing fields never shift titles onto other links.
+// Numeric indexes and dotted keys in brackets remain ordinary field steps.
+Iterable<(String, String)> _jsonPathPairs(
+  Object? root,
+  String namePath,
+  String linkPath,
+) sync* {
+  final names = _jsonPathSteps(namePath.trim());
+  final links = _jsonPathSteps(linkPath.trim());
+  if (names.isEmpty || names.length != links.length) return;
+  Iterable<(Object?, Object?)> rows = [(root, root)];
+  for (var i = 0; i < names.length - 1; i++) {
+    final pairs = _pairedChildren(rows, names[i], links[i]);
+    // Stream the final array. Materialize only intermediate levels to keep
+    // the call stack bounded even on deeply nested user-supplied paths.
+    rows = i == names.length - 2 ? pairs : pairs.toList();
+  }
+  for (final (row, target) in rows) {
+    final name = _jsonField(row, names.last);
+    final link = _jsonField(target, links.last);
+    if ((name is String || name is num) && (link is String || link is num)) {
+      final title = name.toString().trim();
+      final href = link.toString().trim();
+      if (title.isNotEmpty && href.isNotEmpty) yield (title, href);
+    }
+  }
+}
+
+Iterable<(Object?, Object?)> _pairedChildren(
+  Iterable<(Object?, Object?)> rows,
+  List<Object> names,
+  List<Object> links,
+) sync* {
+  for (final (row, target) in rows) {
+    final left = _jsonField(row, names);
+    final right = _jsonField(target, links);
+    if (left is! List || right is! List) continue;
+    for (var i = 0; i < left.length && i < right.length; i++) {
+      yield (left[i], right[i]);
+    }
+  }
+}
+
+Object? _jsonField(Object? node, List<Object> path) {
+  for (final key in path) {
+    if (key is int && node is List && key >= 0 && key < node.length) {
+      node = node[key];
+    } else if (key is String && node is Map) {
+      node = node[key];
+    } else {
+      return null;
+    }
+  }
+  return node;
+}
+
+List<List<Object>> _jsonPathSteps(String path) {
+  final levels = [<Object>[]];
   var cursor = 0;
   if (path.startsWith(r'$')) cursor = 1;
   while (cursor < path.length) {
@@ -450,23 +424,14 @@ List<({bool wildcard, int? index, String? key})> _tokenizeJsonPath(
       final inner = path.substring(cursor + 1, close).trim();
       cursor = close + 1;
       if (inner == '*') {
-        tokens.add((wildcard: true, index: null, key: null));
+        levels.add([]);
       } else if ((inner.startsWith("'") && inner.endsWith("'")) ||
           (inner.startsWith('"') && inner.endsWith('"'))) {
         if (inner.length >= 2) {
-          tokens.add((
-            wildcard: false,
-            index: null,
-            key: inner.substring(1, inner.length - 1),
-          ));
+          levels.last.add(inner.substring(1, inner.length - 1));
         }
-      } else {
-        final idx = int.tryParse(inner);
-        if (idx != null) {
-          tokens.add((wildcard: false, index: idx, key: null));
-        } else if (inner.isNotEmpty) {
-          tokens.add((wildcard: false, index: null, key: inner));
-        }
+      } else if (inner.isNotEmpty) {
+        levels.last.add(int.tryParse(inner) ?? inner);
       }
       continue;
     }
@@ -475,174 +440,84 @@ List<({bool wildcard, int? index, String? key})> _tokenizeJsonPath(
       end++;
     }
     final key = path.substring(cursor, end).trim();
-    if (key.isNotEmpty) {
-      tokens.add((wildcard: false, index: null, key: key));
-    }
+    if (key.isNotEmpty) levels.last.add(key);
     cursor = end;
   }
-  return tokens;
+  return levels.length == 1 && levels.single.isEmpty ? const [] : levels;
 }
 
-List<_SearchHit> _animekoSearchHits(
+List<_EpisodeLink> _animekoEpisodeLinks(
   dom.Element root,
-  String baseUrl,
-  AnimekoWebSelectorConfig config,
-) {
-  final format = config.subjectFormatId.trim().toLowerCase();
-  if (format == 'indexed') {
-    final names = _querySelectorAll(root, config.subjectIndexed.selectNames);
-    final links = _querySelectorAll(root, config.subjectIndexed.selectLinks);
-    final length = names.length < links.length ? names.length : links.length;
-    return [
-      for (var i = 0; i < length; i++)
-        _SearchHit(
-          title: _cleanText(names[i].text),
-          url: _absoluteUrl(_elementHref(links[i]), baseUrl),
-        ),
-    ].where((item) => item.title.isNotEmpty && item.url.isNotEmpty).toList();
-  }
-
-  return [
-    for (final item in _querySelectorAll(root, config.subjectA.selectLists))
-      _SearchHit(
-        title: _cleanText(
-          _attrFromElement(item, 'title') ??
-              _attrFromElement(item, 'alt') ??
-              item.text,
-        ),
-        url: _absoluteUrl(_elementHref(item), baseUrl),
-      ),
-  ].where((item) => item.title.isNotEmpty && item.url.isNotEmpty).toList();
-}
-
-List<_AnimekoEpisodeLink> _animekoEpisodeLinks(
-  dom.Element root,
-  String baseUrl,
+  _ChapterPage page,
   AnimekoWebSelectorConfig config,
   AnimeEpisode episode,
-  bool movie,
 ) {
-  final links = config.channelFormatId.trim().toLowerCase() == 'no-channel'
-      ? _animekoNoChannelEpisodeLinks(root, baseUrl, config, episode, movie)
-      : _animekoGroupedEpisodeLinks(root, baseUrl, config, episode, movie);
-  if (links.isNotEmpty) return links;
-
-  final fallback = [
-    for (final anchor in root.querySelectorAll('a'))
-      _AnimekoEpisodeLink(
-        title: _cleanText(anchor.text),
-        url: _absoluteUrl(_elementHref(anchor), baseUrl),
-      ),
-  ].where((item) => item.url.isNotEmpty).toList();
-  return _pickAnimekoEpisodes(
-    fallback,
-    episode,
-    config.channelFlattened.matchEpisodeSortFromName,
-    ordered: false,
-  );
-}
-
-List<_AnimekoEpisodeLink> _animekoGroupedEpisodeLinks(
-  dom.Element root,
-  String baseUrl,
-  AnimekoWebSelectorConfig config,
-  AnimeEpisode episode,
-  bool movie,
-) {
-  final channelConfig = config.channelFlattened;
-  final episodeLists = _querySelectorAll(
-    root,
-    channelConfig.selectEpisodeLists,
-  );
-  if (episodeLists.isEmpty) return const [];
-
-  final channelNames = _querySelectorAll(
-    root,
-    channelConfig.selectChannelNames,
-  );
-  final result = <_AnimekoEpisodeLink>[];
-  for (var i = 0; i < episodeLists.length; i++) {
-    if (i < channelNames.length &&
-        !_matchesOptionalPattern(
-          _cleanText(channelNames[i].text),
-          channelConfig.matchChannelName,
-        )) {
-      continue;
+  final baseUrl = page.url.toString();
+  // Keep placeholders for malformed nonempty links until after matching.
+  // Dropping a row earlier would shift every unnumbered episode after it.
+  List<_EpisodeLink> select(
+    List<dom.Element> nodes,
+    String selector,
+    RegExp? sort, {
+    bool ordered = true,
+  }) {
+    final candidates = <_EpisodeLink>[];
+    for (final node in nodes) {
+      final href = _animekoEpisodeHref(node, selector);
+      if (href.isNotEmpty) {
+        candidates.add(_EpisodeLink(title: _cleanText(node.text), url: href));
+      }
     }
-    final episodeNodes = _querySelectorAll(
-      episodeLists[i],
-      channelConfig.selectEpisodesFromList,
+    final matches = matchingEpisodes(
+      candidates,
+      episode,
+      (item) => item.title,
+      ordered: ordered,
+      movie: ordered && page.movie,
+      broadcast: page.broadcast,
+      ruleNumber: sort == null
+          ? null
+          : (title) => _animekoEpisodeSort(title, sort),
     );
-    final candidates = [
-      for (final item in episodeNodes)
-        _AnimekoEpisodeLink(
-          title: _cleanText(item.text),
-          url: _absoluteUrl(
-            _animekoEpisodeHref(item, channelConfig.selectEpisodeLinksFromList),
-            baseUrl,
-          ),
-        ),
-    ].where((item) => item.url.isNotEmpty).toList();
-    result.addAll(
-      _pickAnimekoEpisodes(
-        candidates,
-        episode,
-        channelConfig.matchEpisodeSortFromName,
-        movie: movie,
-      ),
+    return [
+      for (final match in matches)
+        if (_pageHref(match.url, baseUrl) case final url?)
+          _EpisodeLink(title: match.title, url: url),
+    ];
+  }
+
+  final groups = config.channelFlattened;
+  final sort = _optionalPattern(groups.matchEpisodeSortFromName);
+  if (config.channelFormatId.trim().toLowerCase() == 'no-channel') {
+    final single = config.channelNoChannel;
+    final links = select(
+      _querySelectorAll(root, single.selectEpisodes),
+      single.selectEpisodeLinks,
+      _optionalPattern(single.matchEpisodeSortFromName),
     );
+    if (links.isNotEmpty) return links;
+  } else {
+    final lists = _querySelectorAll(root, groups.selectEpisodeLists);
+    final names = _querySelectorAll(root, groups.selectChannelNames);
+    final pattern = _optionalPattern(groups.matchChannelName);
+    final seen = <String>{};
+    final result = <_EpisodeLink>[];
+    for (final (index, list) in lists.indexed) {
+      if (pattern != null &&
+          index < names.length &&
+          !pattern.hasMatch(_cleanText(names[index].text))) {
+        continue;
+      }
+      final links = select(
+        _querySelectorAll(list, groups.selectEpisodesFromList),
+        groups.selectEpisodeLinksFromList,
+        sort,
+      );
+      result.addAll(links.where((item) => seen.add(item.url)));
+    }
+    if (result.isNotEmpty) return result;
   }
-  return _uniqueEpisodeLinks(result);
-}
-
-List<_AnimekoEpisodeLink> _animekoNoChannelEpisodeLinks(
-  dom.Element root,
-  String baseUrl,
-  AnimekoWebSelectorConfig config,
-  AnimeEpisode episode,
-  bool movie,
-) {
-  final channelConfig = config.channelNoChannel;
-  final candidates = [
-    for (final item in _querySelectorAll(root, channelConfig.selectEpisodes))
-      _AnimekoEpisodeLink(
-        title: _cleanText(item.text),
-        url: _absoluteUrl(
-          _animekoEpisodeHref(item, channelConfig.selectEpisodeLinks),
-          baseUrl,
-        ),
-      ),
-  ].where((item) => item.url.isNotEmpty).toList();
-  return _pickAnimekoEpisodes(
-    candidates,
-    episode,
-    channelConfig.matchEpisodeSortFromName,
-    movie: movie,
-  );
-}
-
-List<_AnimekoEpisodeLink> _pickAnimekoEpisodes(
-  List<_AnimekoEpisodeLink> candidates,
-  AnimeEpisode episode,
-  String sortPattern, {
-  bool ordered = true,
-  bool movie = false,
-}) => matchingEpisodes(
-  candidates,
-  episode,
-  (item) => item.title,
-  ordered: ordered,
-  movie: movie,
-  ruleNumber: (title) => _animekoEpisodeSort(title, sortPattern),
-);
-
-List<_AnimekoEpisodeLink> _uniqueEpisodeLinks(List<_AnimekoEpisodeLink> links) {
-  final seen = <String>{};
-  final result = <_AnimekoEpisodeLink>[];
-  for (final link in links) {
-    if (seen.add(link.url)) result.add(link);
-  }
-  return result;
+  return select(root.querySelectorAll('a'), '', sort, ordered: false);
 }
 
 typedef _AnimekoPage = ({
@@ -903,9 +778,8 @@ String? _attrFromElement(dom.Element element, String name) {
 String _elementHref(dom.Element element) {
   final direct = _nodeHref(element);
   if (direct.isNotEmpty) return direct;
-  return element.querySelector('a') == null
-      ? ''
-      : _nodeHref(element.querySelector('a')!);
+  final anchor = element.querySelector('a');
+  return anchor == null ? '' : _nodeHref(anchor);
 }
 
 String _animekoEpisodeHref(dom.Element element, String linkSelector) {
@@ -920,59 +794,45 @@ String _animekoEpisodeHref(dom.Element element, String linkSelector) {
   return _elementHref(element);
 }
 
-bool _matchesOptionalPattern(String value, String pattern) {
-  if (pattern.trim().isEmpty) return true;
+RegExp? _optionalPattern(String pattern) {
+  if (pattern.trim().isEmpty) return null;
   try {
-    return RegExp(pattern, caseSensitive: false).hasMatch(value);
-  } catch (_) {
-    return true;
+    return RegExp(pattern, caseSensitive: false);
+  } on FormatException {
+    return null;
   }
 }
 
-int? _animekoEpisodeSort(String title, String pattern) {
-  final text = _cleanText(title);
-  if (text.isEmpty) return null;
-  if (pattern.trim().isNotEmpty) {
-    try {
-      final match = RegExp(pattern, caseSensitive: false).firstMatch(text);
-      if (match == null || match.groupCount == 0) return null;
-      final value = match.groupNames.contains('ep')
-          ? match.namedGroup('ep')
-          : match.group(1);
-      return int.tryParse(value ?? '');
-    } on FormatException {
-      return null;
-    }
-  }
-  return null;
+int? _animekoEpisodeSort(String title, RegExp pattern) {
+  if (title.isEmpty) return null;
+  final match = pattern.firstMatch(title);
+  if (match == null || match.groupCount == 0) return null;
+  final value = match.groupNames.contains('ep')
+      ? match.namedGroup('ep')
+      : match[1];
+  return int.tryParse(value ?? '');
 }
 
-String _animekoSearchUrl(String template, String keyword) {
-  return _searchUrl(template, keyword);
-}
+final _animekoSpecial = RegExp(r'[^\w\u4e00-\u9fffぁ-んァ-ン一-龥]+');
 
 List<String> _animekoSearchKeywords(
   AnimeSubject subject,
   AnimekoWebSelectorConfig config,
 ) {
-  final seen = <String>{};
-  return _searchKeywords(subject)
-      .map(
-        (item) => config.searchRemoveSpecial
-            ? item.replaceAll(RegExp(r'[^\w\u4e00-\u9fffぁ-んァ-ン一-龥]+'), ' ')
-            : item,
-      )
-      .map(
-        (item) => config.searchUseOnlyFirstWord
-            ? item.split(RegExp(r'\s+')).first
-            : item,
-      )
-      .map((item) => item.trim())
-      .where((item) {
-        final normalized = _normalizeTitle(item);
-        return normalized.isNotEmpty && seen.add(normalized);
-      })
-      .toList(growable: false);
+  final words = _searchKeywords(subject);
+  if (!config.searchRemoveSpecial && !config.searchUseOnlyFirstWord) {
+    return words;
+  }
+  return _distinctTitles(
+    words.map((word) {
+      final text = config.searchRemoveSpecial
+          ? word.replaceAll(_animekoSpecial, ' ').trim()
+          : word;
+      if (!config.searchUseOnlyFirstWord) return text;
+      final end = text.indexOf(_whitespacePattern);
+      return end < 0 ? text : text.substring(0, end);
+    }),
+  );
 }
 
 String _animekoVideoReferer(AnimekoWebSelectorConfig config, String fallback) {

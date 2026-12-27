@@ -245,35 +245,19 @@ class CatalogRankingEvidence {
 
 class CatalogCandidate {
   CatalogCandidate({
-    required AnimeSubject subject,
-    CatalogRankingEvidence evidence = const CatalogRankingEvidence(),
+    required this.subject,
+    this.evidence = const CatalogRankingEvidence(),
     SubjectContentType? contentType,
     String? workKey,
     Set<String>? features,
     Map<String, String> externalIds = const <String, String>{},
-  }) : this._(
-         subject: subject,
-         evidence: evidence,
-         contentType: contentType ?? subjectContentTypeOf(subject),
-         workKey: workKey?.trim().isNotEmpty == true
-             ? workKey!.trim()
-             : canonicalWorkKey(subject, externalIds: externalIds),
-         features: features ?? recommendationFeaturesForSubject(subject),
-         externalIds: externalIds,
-       );
-
-  CatalogCandidate._({
-    required this.subject,
-    required this.evidence,
-    required this.contentType,
-    required this.workKey,
-    required Set<String> features,
-    required Map<String, String> externalIds,
-  }) : features = Set<String>.unmodifiable(
-         features
-             .map(normalizeRecommendationFeature)
-             .where((item) => item.isNotEmpty),
-       ),
+  }) : contentType = contentType ?? subjectContentTypeOf(subject),
+       workKey = workKey?.trim().isNotEmpty == true
+           ? workKey!.trim()
+           : canonicalWorkKey(subject, externalIds: externalIds),
+       features = features == null
+           ? recommendationFeaturesForSubject(subject)
+           : _normalizedFeatures(features),
        externalIds = Map<String, String>.unmodifiable(externalIds);
 
   final AnimeSubject subject;
@@ -310,7 +294,7 @@ class CatalogCandidate {
                     other.subject.identityKey.compareTo(subject.identityKey) <
                         0)));
     final representative = keepOther ? other : this;
-    return CatalogCandidate._(
+    return CatalogCandidate(
       subject: representative.subject,
       evidence: evidence.merge(other.evidence),
       contentType: representative.contentType,
@@ -338,8 +322,17 @@ Set<String> recommendationFeaturesForSubject(AnimeSubject subject) =>
 String _prefixedFeature(String prefix, String value) =>
     '$prefix:${normalizeRecommendationFeature(value)}';
 
+final _featureWhitespace = RegExp(r'\s+');
+
 String normalizeRecommendationFeature(String value) =>
-    value.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+    value.trim().toLowerCase().replaceAll(_featureWhitespace, ' ');
+
+Set<String> _normalizedFeatures(Set<String> features) =>
+    Set<String>.unmodifiable(
+      features
+          .map(normalizeRecommendationFeature)
+          .where((item) => item.isNotEmpty),
+    );
 
 enum RecommendationEventType {
   following,
@@ -362,11 +355,7 @@ class RecommendationEvent {
     Set<String> features = const <String>{},
     this.sessionId,
   }) : workKey = _requireWorkKey(workKey),
-       features = Set<String>.unmodifiable(
-         features
-             .map(normalizeRecommendationFeature)
-             .where((item) => item.isNotEmpty),
-       ),
+       features = _normalizedFeatures(features),
        id = _eventId(id, type.name, workKey, occurredAt, sessionId);
 
   factory RecommendationEvent.forSubject({

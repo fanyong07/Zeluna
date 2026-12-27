@@ -109,6 +109,50 @@ class _PlaybackSheetState extends State<_PlaybackSheet> {
       ),
     );
 
+    const actionStyle = TextStyle(
+      color: AppColors.theaterInk,
+      fontWeight: FontWeight.w600,
+    );
+    const targetStyle = TextStyle(
+      color: AppColors.theaterInk,
+      fontWeight: FontWeight.w700,
+    );
+    const hintStyle = TextStyle(color: AppColors.theaterMuted, fontSize: 12);
+    const helpStyle = TextStyle(
+      color: AppColors.theaterMuted,
+      fontSize: 12,
+      height: 1.45,
+    );
+    const detailStyle = TextStyle(color: AppColors.theaterMuted, fontSize: 11);
+    const playerIcon = Icon(
+      Icons.play_circle_outline_rounded,
+      color: AppColors.theaterInk,
+    );
+
+    Widget actionTile({
+      required Widget leading,
+      required Widget title,
+      Widget? subtitle,
+      bool showChevron = true,
+      required VoidCallback onTap,
+    }) => ListTile(
+      dense: true,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.all(Radius.circular(8)),
+      ),
+      leading: leading,
+      title: title,
+      subtitle: subtitle,
+      trailing: showChevron
+          ? const Icon(
+              Icons.chevron_right_rounded,
+              color: AppColors.theaterMuted,
+            )
+          : null,
+      onTap: busy ? null : onTap,
+    );
+
     return SafeArea(
       child: ConstrainedBox(
         constraints: BoxConstraints(
@@ -131,10 +175,7 @@ class _PlaybackSheetState extends State<_PlaybackSheet> {
                 widget.title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: AppColors.theaterMuted,
-                  fontSize: 12,
-                ),
+                style: hintStyle,
               ),
             ],
             if (feedback.isNotEmpty) ...[
@@ -206,68 +247,33 @@ class _PlaybackSheetState extends State<_PlaybackSheet> {
                           child: LinearProgressIndicator(minHeight: 3),
                         )
                       else if (snapshot.hasError)
-                        const Text(
-                          '扫描失败，请检查本机局域网连接后重试。',
-                          style: TextStyle(
-                            color: AppColors.theaterMuted,
-                            fontSize: 12,
-                          ),
-                        )
+                        const Text('扫描失败，请检查本机局域网连接后重试。', style: hintStyle)
                       else if (snapshot.requireData.isEmpty)
                         const Text(
                           '未发现设备，请确认电视与本机在同一局域网，并已开启 DLNA。',
-                          style: TextStyle(
-                            color: AppColors.theaterMuted,
-                            fontSize: 12,
-                            height: 1.45,
-                          ),
+                          style: helpStyle,
                         )
                       else
                         for (final device in snapshot.requireData)
-                          ListTile(
-                            dense: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 4,
-                            ),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(8),
-                            ),
+                          actionTile(
                             leading: const Icon(
                               Icons.tv_rounded,
                               color: AppColors.theaterInk,
                             ),
-                            title: Text(
-                              device.name,
-                              style: const TextStyle(
-                                color: AppColors.theaterInk,
-                                fontWeight: FontWeight.w700,
-                              ),
+                            title: Text(device.name, style: targetStyle),
+                            subtitle: Text(device.host, style: detailStyle),
+                            onTap: () => perform(
+                              () async {
+                                await dlna.castMedia(
+                                  device,
+                                  mediaUrl: widget.url,
+                                  title: widget.title,
+                                );
+                                return true;
+                              },
+                              '已向 ${device.name} 发送播放请求',
+                              '投屏失败，请确认设备在线并支持当前播放地址。',
                             ),
-                            subtitle: Text(
-                              device.host,
-                              style: const TextStyle(
-                                color: AppColors.theaterMuted,
-                                fontSize: 11,
-                              ),
-                            ),
-                            trailing: const Icon(
-                              Icons.chevron_right_rounded,
-                              color: AppColors.theaterMuted,
-                            ),
-                            onTap: busy
-                                ? null
-                                : () => perform(
-                                    () async {
-                                      await dlna.castMedia(
-                                        device,
-                                        mediaUrl: widget.url,
-                                        title: widget.title,
-                                      );
-                                      return true;
-                                    },
-                                    '已向 ${device.name} 发送播放请求',
-                                    '投屏失败，请确认设备在线并支持当前播放地址。',
-                                  ),
                           ),
                     ],
                   );
@@ -280,37 +286,17 @@ class _PlaybackSheetState extends State<_PlaybackSheet> {
               title: '使用外部播放器打开',
               children: [
                 if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
-                  ListTile(
-                    dense: true,
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    leading: const Icon(
-                      Icons.play_circle_outline_rounded,
-                      color: AppColors.theaterInk,
-                    ),
-                    title: const Text(
-                      '选择本机视频播放器',
-                      style: TextStyle(
-                        color: AppColors.theaterInk,
-                        fontWeight: FontWeight.w600,
+                  actionTile(
+                    leading: playerIcon,
+                    title: const Text('选择本机视频播放器', style: actionStyle),
+                    onTap: () => perform(
+                      () => launchAndroidExternalPlayer(
+                        url: widget.url,
+                        title: widget.title,
                       ),
+                      '已打开播放器选择器',
+                      '无法打开播放器，请确认已安装视频播放器。',
                     ),
-                    trailing: const Icon(
-                      Icons.chevron_right_rounded,
-                      color: AppColors.theaterMuted,
-                    ),
-                    onTap: busy
-                        ? null
-                        : () => perform(
-                            () => launchAndroidExternalPlayer(
-                              url: widget.url,
-                              title: widget.title,
-                            ),
-                            '已打开播放器选择器',
-                            '无法打开播放器，请确认已安装视频播放器。',
-                          ),
                   )
                 else if (!kIsWeb &&
                     defaultTargetPlatform == TargetPlatform.windows)
@@ -324,73 +310,35 @@ class _PlaybackSheetState extends State<_PlaybackSheet> {
                         );
                       }
                       if (snapshot.hasError) {
-                        return const Text(
-                          '无法读取本机播放器列表。',
-                          style: TextStyle(
-                            color: AppColors.theaterMuted,
-                            fontSize: 12,
-                          ),
-                        );
+                        return const Text('无法读取本机播放器列表。', style: hintStyle);
                       }
                       if (snapshot.requireData.isEmpty) {
                         return const Text(
                           '未检测到 mpv、PotPlayer 或 VLC，可复制直链播放。',
-                          style: TextStyle(
-                            color: AppColors.theaterMuted,
-                            fontSize: 12,
-                            height: 1.45,
-                          ),
+                          style: helpStyle,
                         );
                       }
                       return Column(
                         children: [
                           for (final app in snapshot.requireData)
-                            ListTile(
-                              dense: true,
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 4,
-                              ),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              leading: const Icon(
-                                Icons.play_circle_outline_rounded,
-                                color: AppColors.theaterInk,
-                              ),
-                              title: Text(
-                                app.name,
-                                style: const TextStyle(
-                                  color: AppColors.theaterInk,
-                                  fontWeight: FontWeight.w700,
+                            actionTile(
+                              leading: playerIcon,
+                              title: Text(app.name, style: targetStyle),
+                              onTap: () => perform(
+                                () => launchWindowsExternalPlayer(
+                                  app,
+                                  url: widget.url,
                                 ),
+                                '已打开 ${app.name}',
+                                '无法启动 ${app.name}，请确认仍已安装。',
                               ),
-                              trailing: const Icon(
-                                Icons.chevron_right_rounded,
-                                color: AppColors.theaterMuted,
-                              ),
-                              onTap: busy
-                                  ? null
-                                  : () => perform(
-                                      () => launchWindowsExternalPlayer(
-                                        app,
-                                        url: widget.url,
-                                      ),
-                                      '已打开 ${app.name}',
-                                      '无法启动 ${app.name}，请确认仍已安装。',
-                                    ),
                             ),
                         ],
                       );
                     },
                   )
                 else
-                  const Text(
-                    '当前平台可复制播放地址后在播放器中打开。',
-                    style: TextStyle(
-                      color: AppColors.theaterMuted,
-                      fontSize: 12,
-                    ),
-                  ),
+                  const Text('当前平台可复制播放地址后在播放器中打开。', style: hintStyle),
               ],
             ),
             const SizedBox(height: 12),
@@ -398,44 +346,27 @@ class _PlaybackSheetState extends State<_PlaybackSheet> {
               icon: Icons.link_rounded,
               title: '播放直链',
               children: [
-                ListTile(
-                  dense: true,
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8),
-                  ),
+                actionTile(
                   leading: const Icon(
                     Icons.copy_rounded,
                     color: AppColors.theaterInk,
                   ),
-                  title: const Text(
-                    '复制播放直链',
-                    style: TextStyle(
-                      color: AppColors.theaterInk,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
+                  title: const Text('复制播放直链', style: actionStyle),
                   subtitle: Text(
                     widget.url,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: AppColors.theaterMuted,
-                      fontSize: 11,
-                    ),
+                    style: detailStyle,
                   ),
-                  onTap: busy
-                      ? null
-                      : () => perform(
-                          () async {
-                            await Clipboard.setData(
-                              ClipboardData(text: widget.url),
-                            );
-                            return true;
-                          },
-                          '已复制播放直链',
-                          '复制失败，请重试。',
-                        ),
+                  showChevron: false,
+                  onTap: () => perform(
+                    () async {
+                      await Clipboard.setData(ClipboardData(text: widget.url));
+                      return true;
+                    },
+                    '已复制播放直链',
+                    '复制失败，请重试。',
+                  ),
                 ),
               ],
             ),

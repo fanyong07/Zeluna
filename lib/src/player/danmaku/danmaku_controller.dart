@@ -33,6 +33,8 @@ final class DanmakuController extends ChangeNotifier {
 
   List<DanmakuComment> _remoteComments = const [];
   int _loadSerial = 0;
+  // A timeline started before a write was confirmed can still be in flight.
+  Map<(String, String), DanmakuComment?>? _edits;
   int? _requestedEpisodeId;
   int? _commentsEpisodeId;
   int _lastLocalCommentId = 0;
@@ -44,18 +46,30 @@ final class DanmakuController extends ChangeNotifier {
   int? get requestedEpisodeId => _requestedEpisodeId;
   bool get isDisposed => _disposed;
 
+  void _clearLocal() {
+    for (final timer in _localCommentTimers) {
+      timer.cancel();
+    }
+    _localCommentTimers.clear();
+    _localComments.clear();
+  }
+
   void changeEpisode() {
     if (_disposed) return;
     _loadSerial++;
+    _edits = null;
     _requestedEpisodeId = null;
     _commentsEpisodeId = null;
-    if (_remoteComments.isEmpty) return;
+    if (_remoteComments.isEmpty && _localComments.isEmpty) return;
+    _clearLocal();
     _remoteComments = const [];
     notifyListeners();
   }
 
   void applyManualTimeline(int episodeId, DanmakuTimeline timeline) {
+    if (_disposed) return;
     ++_loadSerial; // A pending automatic match must not replace the user's choice.
+    _edits = null;
     _requestedEpisodeId = _commentsEpisodeId = episodeId;
     _remoteComments = List.unmodifiable(timeline.comments);
     notifyListeners();
@@ -71,6 +85,7 @@ final class DanmakuController extends ChangeNotifier {
     }
     _requestedEpisodeId = episodeId;
     final serial = ++_loadSerial;
+    _edits = {};
 
     try {
       final timeline = await load();
@@ -79,18 +94,15 @@ final class DanmakuController extends ChangeNotifier {
           .whereType<TransientDanmakuFailure>()
           .map((source) => source.provider)
           .toSet();
-      final comments =
-          {
-            if (_commentsEpisodeId == episodeId)
-              for (final comment in _remoteComments)
-                if (failedProviders.contains(comment.provider))
-                  (comment.provider, comment.id): comment,
-            for (final comment in timeline.comments)
+      final comments = {
+        if (_commentsEpisodeId == episodeId)
+          for (final comment in _remoteComments)
+            if (failedProviders.contains(comment.provider))
               (comment.provider, comment.id): comment,
-          }.values.toList()..sort((left, right) {
-            final time = left.time.compareTo(right.time);
-            return time != 0 ? time : left.id.compareTo(right.id);
-          });
+        for (final comment in timeline.comments)
+          (comment.provider, comment.id): comment,
+        ...?_edits,
+      }.values.nonNulls.toList()..sort(_order);
       _commentsEpisodeId = episodeId;
       _remoteComments = List<DanmakuComment>.unmodifiable(comments);
       if (failedProviders.isNotEmpty) _requestedEpisodeId = null;
@@ -101,6 +113,8 @@ final class DanmakuController extends ChangeNotifier {
         episodeId,
         transient: error is TimeoutException || error is http.ClientException,
       );
+    } finally {
+      if (_loadSerial == serial) _edits = null;
     }
   }
 
@@ -109,8 +123,9 @@ final class DanmakuController extends ChangeNotifier {
     // next request to retry. Never carry comments over to a different episode.
     _requestedEpisodeId = null;
     if (!transient || _commentsEpisodeId != episodeId) {
-      _commentsEpisodeId = null;
-      _remoteComments = const [];
+      final confirmed = _edits?.values.nonNulls.toList() ?? <DanmakuComment>[];
+      _remoteComments = List.unmodifiable(confirmed..sort(_order));
+      _commentsEpisodeId = _remoteComments.isEmpty ? null : episodeId;
     }
     notifyListeners();
   }
@@ -148,24 +163,37 @@ final class DanmakuController extends ChangeNotifier {
     return LocalDanmakuSendResult.accepted;
   }
 
+  static int _order(DanmakuComment left, DanmakuComment right) {
+    final time = left.time.compareTo(right.time);
+    return time != 0 ? time : left.id.compareTo(right.id);
+  }
+
   void addRemoteComment(DanmakuComment comment) {
     if (_disposed) return;
-    final next =
-        _remoteComments.where((item) => item.id != comment.id).followedBy([
-          comment,
-        ]).toList()..sort((left, right) {
-          final byTime = left.time.compareTo(right.time);
-          return byTime != 0 ? byTime : left.id.compareTo(right.id);
-        });
+    final key = (comment.provider, comment.id);
+    _edits?[key] = comment;
+    final next = [
+      for (final item in _remoteComments)
+        if ((item.provider, item.id) != key) item,
+      comment,
+    ]..sort(_order);
     _remoteComments = List.unmodifiable(next);
     notifyListeners();
   }
 
-  void removeRemoteComment(String id) {
-    if (_disposed || !_remoteComments.any((item) => item.id == id)) return;
-    _remoteComments = List.unmodifiable(
-      _remoteComments.where((item) => item.id != id),
-    );
+  void removeRemoteComment(String id, {String? provider}) {
+    if (_disposed) return;
+    if (provider != null) _edits?[(provider, id)] = null;
+    final next = <DanmakuComment>[];
+    for (final item in _remoteComments) {
+      if (item.id != id || provider != null && item.provider != provider) {
+        next.add(item);
+      } else if (provider == null) {
+        _edits?[(item.provider, id)] = null;
+      }
+    }
+    if (next.length == _remoteComments.length) return;
+    _remoteComments = List.unmodifiable(next);
     notifyListeners();
   }
 
@@ -179,12 +207,10 @@ final class DanmakuController extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _edits = null;
     _loadSerial++;
     _requestedEpisodeId = null;
-    for (final timer in _localCommentTimers) {
-      timer.cancel();
-    }
-    _localCommentTimers.clear();
+    _clearLocal();
     input.dispose();
     super.dispose();
   }

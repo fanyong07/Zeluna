@@ -4,6 +4,7 @@ import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/domain/client_media_resolver.dart';
 import 'package:anime/src/player/playback_line_display.dart';
+import 'package:anime/src/playback/playback_request_identity.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -25,6 +26,195 @@ void main() {
     expect(merged.clientVerified, isFalse);
     expect(merged.requiresClientProbe, isTrue);
     expect(playbackLineCanStartImmediately(merged), isFalse);
+  });
+
+  test('a matching id cannot merge two request contexts into one card', () {
+    final first = _line(
+      'slot',
+      clientVerified: true,
+      latencyMs: 19,
+      headers: const {'Origin': 'https://one.example'},
+    );
+    final second = _line(
+      'slot',
+      requiresClientProbe: true,
+      headers: const {'Origin': 'https://two.example'},
+    );
+    final checked = _line(
+      'slot',
+      clientVerified: true,
+      headers: const {'origin': 'https://two.example'},
+    );
+    final merged = mergePlaybackLineSnapshot(
+      currentLines: [first],
+      snapshotLines: [second],
+    );
+    expect(merged, [same(first), same(second)]);
+    final updated = upsertPlaybackLine(merged, checked);
+    expect(updated, [same(first), same(checked)]);
+    expect(groupPlaybackLinesForDiagnostics(updated).primary, hasLength(2));
+    final refreshed = mergePlaybackLineSnapshot(
+      currentLines: updated,
+      snapshotLines: [second, first],
+      authoritative: true,
+    );
+    expect(refreshed.first.clientVerified, isTrue);
+    expect(refreshed.first.latency, isNull);
+    expect(refreshed.last.latency, const Duration(milliseconds: 19));
+  });
+
+  test(
+    'resolved chapter keys include URL and headers despite their id prefix',
+    () {
+      const id = 'client-resolver:shared';
+      final keys = {
+        playbackProbeKey(_line(id)),
+        playbackProbeKey(_line(id, url: 'https://other.example/episode.mp4')),
+        playbackProbeKey(
+          _line(id, headers: const {'Origin': 'https://s.example'}),
+        ),
+      };
+      expect(keys, hasLength(3));
+    },
+  );
+
+  test('snapshot indexing is equivalent to strict keys for every split', () {
+    final variants = [
+      for (final provider in ['one', 'two'])
+        for (final id in ['slot', 'sibling'])
+          for (final url in [
+            '',
+            'https://cdn.example/1',
+            'https://cdn.example/2',
+          ])
+            for (final fields in const <Map<String, String>>[
+              {},
+              {'Origin': '1', 'Range': 'bytes=0-'},
+              {'range': 'bytes=0-', 'origin': '1'},
+              {'Origin': '1', 'origin': '2'},
+              {'origin': '2', 'Origin': '1'},
+            ])
+              _line(id, providerId: provider, url: url, headers: fields),
+    ];
+    final keys = variants.map(playbackRouteKey).toList();
+    for (final (i, first) in variants.indexed) {
+      for (final (j, second) in variants.indexed) {
+        expect(samePlaybackRoute(first, second), keys[i] == keys[j]);
+        expect(
+          playbackRepeatsMediaRequest(first, second),
+          playbackMediaRequestKey(first) == playbackMediaRequestKey(second),
+        );
+      }
+    }
+    for (var i = 0; i <= variants.length; i++) {
+      final merged = mergePlaybackLineSnapshot(
+        currentLines: variants.take(i),
+        snapshotLines: variants.skip(i),
+      );
+      expect(merged.map(playbackRouteKey), orderedEquals(keys.toSet()));
+    }
+  });
+
+  test('partial snapshot replaces just its own pending resolver', () {
+    final descriptor = ClientMediaResolverDescriptor(
+      pageUrl: Uri.parse('https://chapter.example/play/1.html'),
+      referer: Uri.parse('https://chapter.example/'),
+      ruleId: 'source',
+      ruleName: '源A',
+      userAgent: '',
+      pageHosts: const ['chapter.example'],
+      mediaHosts: const ['cdn.example'],
+    );
+    final pending = _line(
+      'r',
+      url: '',
+      clientResolver: descriptor,
+      available: false,
+    );
+    final sibling = _line(
+      'r',
+      headers: const {'Origin': 'https://other.example'},
+    );
+    final other = _line(
+      'r',
+      providerId: 'other',
+      url: '',
+      clientResolver: descriptor,
+    );
+    final ready = _line('r', clientVerified: true);
+    final current = [pending, sibling, other];
+    final merged = mergePlaybackLineSnapshot(
+      currentLines: current,
+      snapshotLines: [ready],
+    );
+    expect(merged, [same(ready), same(sibling), same(other)]);
+    expect(merged, upsertPlaybackLine(current, ready));
+    expect(
+      mergePlaybackLineSnapshot(
+        currentLines: current,
+        snapshotLines: [ready, sibling],
+      ),
+      [same(ready), same(sibling), same(other)],
+    );
+    expect(
+      mergePlaybackLineSnapshot(currentLines: merged, snapshotLines: merged),
+      [same(ready), same(sibling), same(other)],
+    );
+  });
+
+  test('an explicit failed probe invalidates older positive checks', () {
+    final previous = _line('m', clientVerified: true);
+    final incoming = _line(
+      'm',
+      requiresClientProbe: true,
+      available: false,
+      diagnosticStatus: PlaybackDiscoveryStatus.routeUnavailable,
+      sourceErrorCategory: 'probe_timeout',
+    );
+    final line = preservePlaybackLineProbeMetadata(
+      previous: previous,
+      incoming: incoming,
+    );
+    expect(line.available, isFalse);
+    expect(line.requiresClientProbe, isTrue);
+    expect(line.clientVerified, isFalse);
+    expect(playbackLineCanStartImmediately(line), isFalse);
+  });
+
+  test('old checks cannot certify stale or explicitly unreachable media', () {
+    final previous = _line('m', clientVerified: true);
+    for (final incoming in [
+      _line('m', serverVerified: true, cacheState: 'stale'),
+      _line(
+        'm',
+        available: false,
+        requiresClientProbe: true,
+        sourceErrorCategory: 'media_unreachable',
+        diagnosticStatus: PlaybackDiscoveryStatus.clientProbeRequired,
+      ),
+    ]) {
+      final result = mergePlaybackLineSnapshot(
+        currentLines: [previous],
+        snapshotLines: [incoming],
+      ).single;
+      expect(result.clientVerified, isFalse);
+      expect(result.available, incoming.available);
+      expect(playbackLineCanStartImmediately(result), isFalse);
+    }
+    final recovered = preservePlaybackLineProbeMetadata(
+      previous: _line(
+        'm',
+        available: false,
+        clientVerified: true,
+        sourceErrorCategory: 'probe_error',
+        diagnosticStatus: PlaybackDiscoveryStatus.routeUnavailable,
+      ),
+      incoming: _line('m', serverVerified: true),
+    );
+    expect(recovered.available, isTrue);
+    expect(recovered.clientVerified, isFalse);
+    expect(recovered.sourceErrorCategory, isEmpty);
+    expect(recovered.diagnosticStatus, isEmpty);
   });
 
   test('a successful fresh probe can replace a failed recheck', () {
@@ -200,7 +390,7 @@ void main() {
 
       final display = selectablePlaybackLinesForDisplay(
         inventory,
-        failedLineIds: const {'runtime-failed'},
+        failedRequests: {playbackMediaRequestKey(inventory[2])},
       );
 
       expect(display.map((line) => line.id), ['fast-ready', 'slow-ready']);
@@ -452,7 +642,7 @@ void main() {
   );
 
   test('selecting a route keeps every alternative visible', () {
-    final groups = groupPlaybackLinesForDiagnostics([
+    final lines = [
       _line(
         'fast-route',
         providerId: 'aggregate.maccms',
@@ -469,7 +659,11 @@ void main() {
         serverVerified: true,
         latencyMs: 480,
       ),
-    ], selectedLineId: 'selected-route');
+    ];
+    final groups = groupPlaybackLinesForDiagnostics(
+      lines,
+      selectedLine: lines.last,
+    );
 
     expect(groups.primary.map((line) => line.id), [
       'fast-route',
@@ -1341,10 +1535,53 @@ void main() {
     );
   });
 
-  test('web play events need positive media progress before first frame', () {
-    expect(webPlaybackHasFirstFrame(position: Duration.zero), isFalse);
+  test('web progress and end require a picture from this exact open', () {
+    bool accepted(int? picture) => webPlaybackHasFirstFrame(
+      eventGeneration: 7,
+      presentedGeneration: picture,
+    );
+    expect(accepted(null), isFalse);
+    expect(accepted(6), isFalse);
+    expect(accepted(7), isTrue);
+    expect(accepted(8), isFalse);
+  });
+
+  test('a changed request cannot masquerade as the currently loaded line', () {
+    final current = _line(
+      'slot',
+      headers: const {'Origin': 'https://old.example'},
+    );
+    final other = _line(
+      'slot',
+      headers: const {'Origin': 'https://new.example'},
+    );
+    final refresh = _line(
+      'slot',
+      headers: const {'origin': 'https://old.example'},
+      latencyMs: 51,
+    );
+    PlaybackLineValidationDecision decision(List<PlaybackLine> lines) =>
+        decidePlaybackLineAfterValidation(
+          currentLine: current,
+          loadedUrl: current.url,
+          lines: lines,
+          failedRequests: const {},
+          playbackFailed: false,
+          autoplay: false,
+        );
+    expect(decision([other, refresh]).selectedLine, same(refresh));
+    final changed = decision([other]);
+    expect(changed.action, PlaybackLineValidationAction.open);
+    expect(changed.targetLine, same(other));
+    expect(changed.selectedLine, same(current));
     expect(
-      webPlaybackHasFirstFrame(position: const Duration(milliseconds: 1)),
+      shouldPreserveLoadedPlaybackLine(
+        currentLine: current,
+        replacementLine: other,
+        loadedUrl: current.url,
+        failedRequests: const {},
+        playbackFailed: false,
+      ),
       isTrue,
     );
   });
@@ -1377,7 +1614,7 @@ void main() {
         currentLine: current,
         replacementLine: unavailable,
         loadedUrl: current.url,
-        failedLineIds: const {},
+        failedRequests: const {},
         playbackFailed: false,
       ),
       isTrue,
@@ -1387,7 +1624,7 @@ void main() {
         currentLine: current,
         replacementLine: unavailable,
         loadedUrl: current.url,
-        failedLineIds: const {'current'},
+        failedRequests: {playbackMediaRequestKey(current)},
         playbackFailed: true,
       ),
       isFalse,
@@ -1405,7 +1642,7 @@ void main() {
         currentLine: current,
         loadedUrl: current.url,
         lines: [providerFirst, providerSecond],
-        failedLineIds: const {},
+        failedRequests: const {},
         playbackFailed: false,
         autoplay: false,
       );
@@ -1423,7 +1660,7 @@ void main() {
       currentLine: current,
       loadedUrl: current.url,
       lines: const [],
-      failedLineIds: const {},
+      failedRequests: const {},
       playbackFailed: false,
       autoplay: false,
     );
@@ -1441,7 +1678,7 @@ void main() {
       currentLine: current,
       loadedUrl: current.url,
       lines: [refreshed],
-      failedLineIds: const {},
+      failedRequests: const {},
       playbackFailed: false,
       autoplay: false,
     );
@@ -1460,7 +1697,7 @@ void main() {
         currentLine: current,
         loadedUrl: current.url,
         lines: [refreshed],
-        failedLineIds: const {},
+        failedRequests: const {},
         playbackFailed: false,
         autoplay: false,
       );

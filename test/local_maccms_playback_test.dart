@@ -112,6 +112,163 @@ RulePlaybackResolver _verifier(
 );
 
 void main() {
+  group('registered source respects selected season and chapter', () {
+    Future<void> check(
+      List<String> labels, {
+      String title = '测试作品 第一季',
+      String original = 'Test Show',
+      String? candidate,
+      int? season,
+      int number = 1,
+      int? local,
+      int? expected,
+      bool detail = false,
+      String? episodeTitle,
+    }) async {
+      final subject = AnimeSubject.fromJson({
+        ..._subject('TV').toJson(),
+        'title': title,
+        'originalTitle': original,
+      });
+      final episode = AnimeEpisode.fromJson({
+        ..._episode.toJson(),
+        'number': number,
+        'title': episodeTitle ?? '第${local ?? number}集',
+        'seasonEpisodeNumber': local,
+        'seasonNumber': season,
+      });
+      final probes = <Uri>[];
+      final routes = [
+        for (final (i, label) in labels.indexed)
+          '$label\$https://cdn.example/slot-$i.mp4',
+      ].join('#');
+      final adapter = LocalMacCmsPlayback(
+        client: MockClient(
+          (r) async => _json([
+            _item(
+              '日本动漫',
+              title: candidate ?? title,
+              routes: detail && !r.url.queryParameters.containsKey('ids')
+                  ? ''
+                  : routes,
+            ),
+          ]),
+        ),
+        verifier: _verifier(probes),
+      );
+      final lines = await adapter.lookup(
+        descriptor: _descriptor,
+        source: _source,
+        subject: subject,
+        episode: episode,
+      );
+      expect(probes.map((p) => p.path).toSet(), {
+        if (expected != null) '/slot-$expected.mp4',
+      });
+      expect(lines.single.episodeId, episode.id);
+      expect(lines.single.available, expected != null);
+      if (expected == null) {
+        expect(
+          lines.single.diagnosticStatus,
+          anyOf(
+            PlaybackDiscoveryStatus.searchMiss,
+            PlaybackDiscoveryStatus.matchedNoEpisode,
+          ),
+        );
+      }
+    }
+
+    test('single contradictory season never reaches the verifier', () async {
+      await check(['S02E01']);
+      await check(['第二季 第1集'], detail: true);
+      await check(['S01E01'], title: '测试作品', original: 'Test Show S02');
+    });
+    test('selected episode disambiguates catalogue aliases', () async {
+      const original = 'Test Show S02';
+      await check(['第1集'], original: original, season: 2);
+      await check(['第1集'], original: original, episodeTitle: 'S02E01');
+      await check(
+        ['第1集'],
+        original: original,
+        season: 2,
+        candidate: original,
+        expected: 0,
+      );
+    });
+    test(
+      'one exact chapter wins and adjacent chapters never substitute',
+      () async {
+        await check(['S02E01', 'S01E01'], expected: 1);
+        await check(['S02E01', 'S01E02']);
+        await check(['第1集'], expected: 0);
+      },
+    );
+    test('unknown season is not silently treated as the first', () async {
+      await check(['S02E01'], title: '测试作品', expected: 0);
+      await check(['S01E01', 'S02E01'], title: '测试作品');
+      await check(['S01E01', 'S02E01'], original: 'Test Show S02');
+    });
+    test(
+      'season-qualified ordinals are local, bare ones may be global',
+      () async {
+        const title = '测试作品 第二季';
+        await check(['S02E27'], title: title, number: 27, local: 2);
+        await check(
+          ['S02E27', 'S02E02'],
+          title: title,
+          number: 27,
+          local: 2,
+          expected: 1,
+        );
+        await check(
+          ['第2集', '第27集'],
+          title: title,
+          number: 27,
+          local: 2,
+          expected: 1,
+        );
+      },
+    );
+  });
+
+  test(
+    'registered split catalog never opens local 13 as absolute 13',
+    () async {
+      final subject = AnimeSubject.fromJson({
+        ..._subject('TV').toJson(),
+        'title': '测试作品 第2部分',
+        'totalEpisodes': 13,
+      });
+      for (final start in [1, 13]) {
+        final probes = <Uri>[];
+        final rows = [
+          for (var i = 0; i < 13; i++)
+            '第${i + start}集\$https://cdn.example.com/slot-$i.mp4',
+        ];
+        final adapter = LocalMacCmsPlayback(
+          client: MockClient(
+            (_) async => _json([
+              _item('日本动漫', title: subject.title, routes: rows.join('#')),
+            ]),
+          ),
+          verifier: _verifier(probes, fullSize: 412 * 1024 * 1024),
+        );
+        final result = await adapter.lookup(
+          descriptor: _descriptor,
+          source: _source,
+          subject: subject,
+          episode: AnimeEpisode.fromJson({
+            ..._episode.toJson(),
+            'number': 13,
+            'seasonEpisodeNumber': 1,
+          }),
+        );
+        expect(probes.map((p) => p.path).toSet(), {'/slot-0.mp4'});
+        expect(result.any((line) => line.available), isTrue);
+      }
+    },
+  );
+
   for (final (bytes, playable) in [
     (614400, false),
     (412 * 1024 * 1024, true),
@@ -379,6 +536,66 @@ void main() {
     expect(result.single.available, isFalse);
     expect(probes, isEmpty);
   });
+  test(
+    'MacCMS skips a namesake and retains a matching Japanese drama',
+    () async {
+      final probes = <Uri>[];
+      final adapter = LocalMacCmsPlayback(
+        client: MockClient(
+          (_) async => _json([
+            _item('短剧'),
+            _item('国产剧'),
+            _item('日剧', routes: r'第01集$https://cdn.example/full.mp4'),
+          ]),
+        ),
+        verifier: _verifier(probes),
+      );
+      final subject = AnimeSubject.fromJson({
+        ..._subject('电视剧').toJson(),
+        'region': 'JP',
+      });
+      final result = await adapter.lookup(
+        descriptor: _descriptor,
+        source: _source,
+        subject: subject,
+        episode: AnimeEpisode.fromJson({
+          ..._episode.toJson(),
+          'duration': '45',
+          'stableKey': 'v1|tmdb:tv:1|episode:1',
+        }),
+      );
+      expect(result.single.available, isTrue);
+      expect(probes.map((u) => u.path).toSet(), {'/full.mp4'});
+    },
+  );
+
+  test(
+    'MacCMS detail cannot replace the selected ID with a same-title entry',
+    () async {
+      final probes = <Uri>[];
+      final adapter = LocalMacCmsPlayback(
+        client: MockClient(
+          (r) async => _json(
+            r.url.queryParameters.containsKey('ids')
+                ? [
+                    {..._item('日剧'), 'vod_id': 2},
+                  ]
+                : [_item('日剧', routes: '')],
+          ),
+        ),
+        verifier: _verifier(probes),
+      );
+      final result = await adapter.lookup(
+        descriptor: _descriptor,
+        source: _source,
+        subject: _subject('电视剧'),
+        episode: _episode,
+      );
+      expect(result.single.available, isFalse);
+      expect(probes, isEmpty);
+    },
+  );
+
   test('detail-only result uses selected endpoint and exact episode', () async {
     final requests = <Uri>[];
     final probes = <Uri>[];

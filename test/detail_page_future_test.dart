@@ -1,13 +1,125 @@
+import 'dart:convert';
+
 import 'package:anime/src/catalog/catalog_page.dart';
+import 'package:anime/src/data/zeluna_backend_catalog_repository.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/bangumi_metadata_repository.dart';
 import 'package:anime/src/data/media_download_task.dart';
+import 'package:anime/src/catalog/catalog_controller.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets(
+    'pending details show the summary immediately and retry only once before manual retry',
+    (tester) async {
+      final controller = _PendingDetailController();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [animeControllerProvider.overrideWith(() => controller)],
+          child: const MaterialApp(home: DetailPage(subject: _subjectA)),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('分集准备中的作品介绍'), findsWidgets);
+      expect(find.textContaining('分集资料'), findsWidgets);
+      expect(find.text('暂无可播放集数'), findsWidgets);
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(controller.calls, 2);
+      expect(find.text('分集准备中的作品介绍'), findsWidgets);
+      await tester.pump(const Duration(seconds: 25));
+      expect(controller.calls, 2);
+      await tester.tap(find.text('重新加载'));
+      await tester.pumpAndSettle();
+      expect(controller.calls, 3);
+      expect(find.text('暂无可播放集数'), findsNothing);
+      expect(find.text('重新加载'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('leaving a pending detail cancels its automatic retry', (
+    tester,
+  ) async {
+    final controller = _PendingDetailController();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [animeControllerProvider.overrideWith(() => controller)],
+        child: const MaterialApp(home: DetailPage(subject: _subjectA)),
+      ),
+    );
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 3));
+    expect(controller.calls, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final width in [390.0, 1200.0]) {
+    testWidgets(
+      'bad detail disables playback and retries against the same identity on $width',
+      (tester) async {
+        tester.view.physicalSize = Size(width, 900);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        int calls = 0;
+        final client = MockClient((request) async {
+          expect(request.url.path, endsWith('/subject/bangumi:1'));
+          final valid = ++calls > 1;
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'stable_id': valid ? 'bangumi:1' : 'bangumi:2',
+                'title': valid ? '重新加载的作品' : '错误的作品',
+                'episodes': [
+                  {'number': 39, 'title': '第三十九集', 'source_episode_id': 77},
+                ],
+                'detail_complete': true,
+              }),
+            ),
+            200,
+          );
+        });
+        addTearDown(client.close);
+        final controller = _RepositoryDetailController(
+          ZelunaBackendCatalogRepository(
+            baseUrl: 'https://backend.example',
+            client: client,
+          ),
+        );
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [animeControllerProvider.overrideWith(() => controller)],
+            child: const MaterialApp(home: DetailPage(subject: _subjectA)),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          controller.requestedSubjectIds,
+          isEmpty,
+          reason: 'malformed data must not enter the offline fallback',
+        );
+        expect(find.text('错误的作品'), findsNothing);
+        expect(find.text('暂无可播放集数'), findsWidgets);
+        expect(find.text('作品或分集信息有误，暂时无法播放。'), findsOneWidget);
+        await tester.tap(find.text('重新加载'));
+        await tester.pumpAndSettle();
+        expect(calls, 2);
+        expect(find.text('重新加载的作品'), findsWidgets);
+        expect(find.text('暂无可播放集数'), findsNothing);
+        expect(find.text('重新加载'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
   testWidgets(
     'detail future survives unrelated state rebuilds and refreshes by identity',
     (tester) async {
@@ -86,6 +198,24 @@ class _DetailHarnessState extends State<_DetailHarness> {
   Widget build(BuildContext context) => DetailPage(subject: _subject);
 }
 
+class _PendingDetailController extends _DetailController {
+  int calls = 0;
+  @override
+  Future<AnimeDetailBundle> detail(AnimeSubject subject) async {
+    if (++calls > 2) return super.detail(subject);
+    return CatalogDetailPending(subject.copyWith(summary: '分集准备中的作品介绍'));
+  }
+}
+
+class _RepositoryDetailController extends _DetailController {
+  _RepositoryDetailController(this.repository);
+  final ZelunaBackendCatalogRepository repository;
+
+  @override
+  Future<AnimeDetailBundle> detail(AnimeSubject subject) async =>
+      await repository.detail(subject) ?? await super.detail(subject);
+}
+
 class _DetailController extends AnimeController {
   final requestedSubjectIds = <int>[];
 
@@ -117,7 +247,7 @@ class _DetailController extends AnimeController {
 
   void publishEnrichedDetail() {
     final current = state.value!;
-    final key = Object.hash(_subjectA.source, _subjectA.platform, _subjectA.id);
+    final key = catalogDetailKey(_subjectA);
     state = AsyncData(
       current.copyWith(
         selectedSubjects: {

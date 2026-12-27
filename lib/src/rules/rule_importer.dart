@@ -12,6 +12,15 @@ import '../core/network/network_security.dart';
 import 'csp_rule_support.dart';
 import 'rule_models.dart';
 
+final class _RuleHttpFailure extends FormatException {
+  _RuleHttpFailure(this.status) : super('仓库请求失败：HTTP $status');
+
+  final int status;
+  bool get missing => status == 404 || status == 410;
+  bool get retryable =>
+      status >= 500 || const {403, 408, 425, 429}.contains(status);
+}
+
 class RuleImporter {
   const RuleImporter({
     http.Client? client,
@@ -100,12 +109,8 @@ class RuleImporter {
     if (error is NetworkSecurityException) {
       return _isDnsSecurityError(error);
     }
-    if (error is FormatException) {
-      final message = error.message;
-      return message.contains('HTTP 5') ||
-          message.contains('HTTP 429') ||
-          message.contains('HTTP 403');
-    }
+    if (error is _RuleHttpFailure) return error.retryable;
+    if (error is FormatException) return false;
     return error is TimeoutException ||
         error is http.ClientException ||
         error is Exception;
@@ -184,7 +189,9 @@ class RuleImporter {
         primaryStack ??= stackTrace;
         final hasMore = i + 1 < candidates.length;
         if (!hasMore || !_shouldRetryWithMirror(error)) {
-          if (primaryError is NetworkSecurityException) {
+          // A lagging mirror's 404 cannot prove the origin removed a file.
+          if (primaryError is NetworkSecurityException ||
+              (i > 0 && error is _RuleHttpFailure && error.missing)) {
             Error.throwWithStackTrace(primaryError, primaryStack);
           }
           rethrow;
@@ -229,7 +236,7 @@ class RuleImporter {
     if (response.statusCode < 200 || response.statusCode >= 400) {
       final subscription = response.stream.listen(null);
       await subscription.cancel();
-      throw FormatException('仓库请求失败：HTTP ${response.statusCode}');
+      throw _RuleHttpFailure(response.statusCode);
     }
     _validateRuleResponseType(response.headers['content-type']);
     final declaredLength = int.tryParse(
@@ -286,6 +293,7 @@ class RuleImporter {
     const ruleLimit = 256 * 1024;
     final maxRuleBytes = maxFileBytes < ruleLimit ? maxFileBytes : ruleLimit;
     var transientFailures = 0;
+    var unreadable = false;
     for (var start = 0; start < names.length; start += 6) {
       final batch = await Future.wait(
         names.skip(start).take(6).map((name) async {
@@ -303,6 +311,7 @@ class RuleImporter {
             final decoded = fetched.decoded;
             if (decoded is! Map<String, dynamic> ||
                 !_looksLikeSingleRule(decoded)) {
+              unreadable = true;
               return null;
             }
             return {
@@ -315,13 +324,12 @@ class RuleImporter {
             };
           } on NetworkSecurityException {
             rethrow;
-          } on FormatException catch (error) {
-            // Skip missing (404) or malformed individual files so one stale
-            // index entry does not break an entire community repo, but track
-            // upstream server errors to avoid wiping a subscription on outages.
-            if (error.message.contains('HTTP 5')) {
-              transientFailures++;
-            }
+          } on _RuleHttpFailure catch (error) {
+            if (!error.missing) unreadable = true;
+            if (error.retryable) transientFailures++;
+            return null;
+          } on FormatException {
+            unreadable = true;
             return null;
           } catch (_) {
             transientFailures++;
@@ -333,12 +341,17 @@ class RuleImporter {
         if (item != null) rules.add(item);
       }
     }
-    // Protect existing subscriptions from accidental wipes during upstream outages.
+    // A usable partial preview may still be installed for the first time.
+    // Only a complete snapshot can replace an existing subscription.
     if (rules.isEmpty ||
         (transientFailures > 0 && transientFailures * 5 >= names.length)) {
       throw const FormatException('Kazumi 订阅拉取不完整，请稍后重试。');
     }
-    return _bundleFromJson({'name': 'Kazumi 规则订阅', 'rules': rules}, sourceUrl);
+    return _bundleFromJson(
+      {'name': 'Kazumi 规则订阅', 'rules': rules},
+      sourceUrl,
+      isComplete: !unreadable && transientFailures == 0,
+    );
   }
 
   RuleImportBundle importFromText(String text, {String sourceUrl = ''}) {
@@ -351,7 +364,11 @@ class RuleImporter {
     return _bundleFromJson(decoded, sourceUrl);
   }
 
-  RuleImportBundle _bundleFromJson(Object? decoded, String sourceUrl) {
+  RuleImportBundle _bundleFromJson(
+    Object? decoded,
+    String sourceUrl, {
+    bool isComplete = true,
+  }) {
     final name = _repositoryName(decoded, sourceUrl);
     final rules = _parseRules(decoded, sourceUrl)
         .where(
@@ -361,7 +378,12 @@ class RuleImporter {
     if (rules.isEmpty) {
       throw const FormatException('没有识别到可导入的规则。');
     }
-    return RuleImportBundle(name: name, rules: rules, sourceUrl: sourceUrl);
+    return RuleImportBundle(
+      name: name,
+      rules: rules,
+      sourceUrl: sourceUrl,
+      isComplete: isComplete,
+    );
   }
 
   String _repositoryName(Object? decoded, String sourceUrl) {

@@ -8,6 +8,9 @@ import '../core/identity/stable_identity.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
+import 'catalog_json.dart';
+import 'danmaku_repository.dart'
+    show BilibiliEpisodeMatch, resolveBilibiliEpisode;
 
 class TmdbTokenValidation {
   const TmdbTokenValidation._({required this.isValid, required this.message});
@@ -146,27 +149,18 @@ class ExternalServiceRepository {
     if (query.isEmpty) return const [];
     final safePage = page.clamp(1, 500).toInt();
     final groups = await Future.wait([
-      _tmdbSubjects(
-        path: '/search/movie',
-        type: 'movie',
-        queryParameters: {
-          'query': query,
-          'page': '$safePage',
-          'language': 'zh-CN',
-          'region': 'CN',
-          'include_adult': 'false',
-        },
-      ),
-      _tmdbSubjects(
-        path: '/search/tv',
-        type: 'tv',
-        queryParameters: {
-          'query': query,
-          'page': '$safePage',
-          'language': 'zh-CN',
-          'include_adult': 'false',
-        },
-      ),
+      for (final type in const ['movie', 'tv'])
+        _tmdbSubjects(
+          path: '/search/$type',
+          type: type,
+          queryParameters: {
+            'query': query,
+            'page': '$safePage',
+            'language': 'zh-CN',
+            if (type == 'movie') 'region': 'CN',
+            'include_adult': 'false',
+          },
+        ),
     ]);
     return _uniqueSubjects(_interleaveSubjectGroups(groups, limitPerRound: 6));
   }
@@ -189,15 +183,9 @@ class ExternalServiceRepository {
     if (detailedSubject.id <= 0 || detailedSubject.title.trim().isEmpty) {
       return null;
     }
-    final credits = json['credits'] is Map
-        ? (json['credits'] as Map).cast<String, dynamic>()
-        : const <String, dynamic>{};
-    final recommendations = json['recommendations'] is Map
-        ? (json['recommendations'] as Map).cast<String, dynamic>()
-        : const <String, dynamic>{};
-    final recommendationItems = recommendations['results'] is List
-        ? recommendations['results'] as List
-        : const [];
+    final credits = catalogObject(json['credits']);
+    final recommendations = catalogObject(json['recommendations']);
+    final recommendationItems = catalogList(recommendations['results']);
     return AnimeDetailBundle(
       subject: detailedSubject,
       episodes: identity.$1 == 'tv'
@@ -229,48 +217,18 @@ class ExternalServiceRepository {
   }
 
   Future<List<AnimeSubject>> tvMazeSearch(String keyword) async {
-    if (keyword.trim().isEmpty) return const [];
-    final response = await _client
-        .get(
-          Uri.parse(
-            'https://api.tvmaze.com/search/shows',
-          ).replace(queryParameters: {'q': keyword.trim()}),
-          headers: const {'Accept': 'application/json'},
-        )
-        .timeout(const Duration(seconds: 14));
-    if (response.statusCode != 200) return const [];
-    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-    final results = decoded is List ? decoded : null;
-    if (results == null) return const [];
-    return results
-        .whereType<Map>()
-        .map((item) => _subjectFromTvMaze(item.cast<String, dynamic>()))
-        .where((item) => item.title.trim().isNotEmpty)
-        .toList();
+    final query = keyword.trim();
+    if (query.isEmpty) return const [];
+    return _tvMaze('search/shows', {'q': query});
   }
 
-  Future<List<AnimeSubject>> tvMazeShows({int page = 0, int limit = 80}) async {
-    final safePage = page < 0 ? 0 : page;
-    final safeLimit = limit.clamp(1, 250).toInt();
-    final response = await _client
-        .get(
-          Uri.parse(
-            'https://api.tvmaze.com/shows',
-          ).replace(queryParameters: {'page': '$safePage'}),
-          headers: const {'Accept': 'application/json'},
-        )
-        .timeout(const Duration(seconds: 16));
-    if (response.statusCode != 200) return const [];
-    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-    final results = decoded is List ? decoded : null;
-    if (results == null) return const [];
-    return results
-        .whereType<Map>()
-        .map((item) => _subjectFromTvMaze(item.cast<String, dynamic>()))
-        .where((item) => item.title.trim().isNotEmpty)
-        .take(safeLimit)
-        .toList();
-  }
+  Future<List<AnimeSubject>> tvMazeShows({int page = 0, int limit = 80}) =>
+      _tvMaze(
+        'shows',
+        {'page': '${page < 0 ? 0 : page}'},
+        timeout: const Duration(seconds: 16),
+        limit: limit.clamp(1, 250),
+      );
 
   Future<List<AnimeSubject>> tvMazeShowsFeed({
     int pages = 3,
@@ -293,27 +251,33 @@ class ExternalServiceRepository {
   Future<List<AnimeSubject>> tvMazeSchedule({
     required String country,
     required DateTime date,
+  }) => _tvMaze('schedule', {'country': country, 'date': _dateString(date)});
+
+  Future<List<AnimeSubject>> _tvMaze(
+    String path,
+    Map<String, String> query, {
+    Duration timeout = const Duration(seconds: 14),
+    int? limit,
   }) async {
     final response = await _client
         .get(
-          Uri.parse('https://api.tvmaze.com/schedule').replace(
-            queryParameters: {'country': country, 'date': _dateString(date)},
-          ),
+          Uri.https('api.tvmaze.com', '/$path', query),
           headers: const {'Accept': 'application/json'},
         )
-        .timeout(const Duration(seconds: 14));
+        .timeout(timeout);
     if (response.statusCode != 200) return const [];
-    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-    final results = decoded is List ? decoded : null;
-    if (results == null) return const [];
-    return results
+    final decoded = decodeCatalogJson(response);
+    if (decoded is! List) return const [];
+    final shows = decoded
         .whereType<Map>()
-        .map((item) {
-          final show = item['show'] is Map ? item['show'] as Map : item;
+        .map((row) {
+          final show = path == 'schedule' && row['show'] is Map
+              ? row['show'] as Map
+              : row;
           return _subjectFromTvMaze(show.cast<String, dynamic>());
         })
-        .where((item) => item.title.trim().isNotEmpty)
-        .toList();
+        .where((item) => item.title.trim().isNotEmpty);
+    return (limit == null ? shows : shows.take(limit)).toList();
   }
 
   Future<List<AnimeSubject>> wikidataMovieSearch(String keyword) {
@@ -445,14 +409,10 @@ class ExternalServiceRepository {
       );
       if (custom.isNotEmpty) return custom;
     }
-    final results = <DanmakuMatch>[];
-    if (!settings.bilibiliDanmakuEnabled) {
-      return results;
-    }
+    if (!settings.bilibiliDanmakuEnabled) return [];
     final match = await _bilibiliEpisodeMatch(subject, episode);
     if (match == null) {
       return [
-        ...results,
         const DanmakuMatch(
           provider: 'Bilibili',
           title: '未匹配到 B 站番剧',
@@ -465,7 +425,6 @@ class ExternalServiceRepository {
     }
     final count = await _bilibiliDanmakuCount(match.cid);
     return [
-      ...results,
       DanmakuMatch(
         provider: 'Bilibili',
         title: match.seasonTitle,
@@ -528,77 +487,33 @@ class ExternalServiceRepository {
     }
   }
 
-  Future<_BilibiliEpisodeMatch?> _bilibiliEpisodeMatch(
+  Future<BilibiliEpisodeMatch?> _bilibiliEpisodeMatch(
     AnimeSubject subject,
     AnimeEpisode episode,
   ) async {
-    final seasonId = await _bilibiliSeasonId(subject);
-    if (seasonId == null) return null;
-    final response = await _client
-        .get(
-          Uri.parse(
-            'https://api.bilibili.com/pgc/view/web/season',
-          ).replace(queryParameters: {'season_id': '$seasonId'}),
-          headers: _browserHeaders,
-        )
+    Future<http.Response> get(Uri uri) => _client
+        .get(uri, headers: _browserHeaders)
         .timeout(const Duration(seconds: 14));
-    if (response.statusCode != 200) return null;
-    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-    final result = decoded is Map ? decoded['result'] as Map? : null;
-    final episodes = result?['episodes'] is List
-        ? result!['episodes'] as List
-        : const [];
-    if (episodes.isEmpty) return null;
-    final selected = episodes
-        .whereType<Map>()
-        .cast<Map<dynamic, dynamic>>()
-        .firstWhere(
-          (item) => _intValue(item['title']) == episode.number,
-          orElse: () => episodes
-              .whereType<Map>()
-              .cast<Map<dynamic, dynamic>>()
-              .elementAt((episode.number - 1).clamp(0, episodes.length - 1)),
-        );
-    final longTitle = _stripHtml(selected['long_title']?.toString() ?? '');
-    return _BilibiliEpisodeMatch(
-      seasonTitle: _stripHtml(result?['title']?.toString() ?? subject.title),
-      episodeTitle: longTitle.isEmpty ? '第${episode.number}集' : longTitle,
-      aid: _intValue(selected['aid']) ?? 0,
-      cid: _intValue(selected['cid']) ?? 0,
+    final response = await get(
+      Uri.https('api.bilibili.com', '/x/web-interface/search/type', {
+        'search_type': 'media_bangumi',
+        'keyword': subject.title,
+      }),
     );
-  }
-
-  Future<int?> _bilibiliSeasonId(AnimeSubject subject) async {
-    final response = await _client
-        .get(
-          Uri.parse(
-            'https://api.bilibili.com/x/web-interface/search/type',
-          ).replace(
-            queryParameters: {
-              'search_type': 'media_bangumi',
-              'keyword': subject.title,
-            },
-          ),
-          headers: _browserHeaders,
-        )
-        .timeout(const Duration(seconds: 14));
     if (response.statusCode != 200) return null;
     final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-    final data = decoded is Map ? decoded['data'] as Map? : null;
-    final result = data?['result'] is List ? data!['result'] as List : null;
-    if (result == null || result.isEmpty) return null;
-    final candidates = result.whereType<Map>().toList();
-    final exact = candidates.cast<Map<dynamic, dynamic>?>().firstWhere((item) {
-      final title = _stripHtml(item?['title']?.toString() ?? '');
-      final origin = _stripHtml(item?['org_title']?.toString() ?? '');
-      return title == subject.title || origin == subject.originalTitle;
-    }, orElse: () => null);
-    final selected = exact ?? candidates.first;
-    return _intValue(selected['season_id']);
+    if (decoded is! Map ||
+        (decoded['code'] != null && _intValue(decoded['code']) != 0)) {
+      return null;
+    }
+    final data = decoded['data'];
+    final hits = data is Map ? data['result'] : null;
+    if (hits is! List) return null;
+    return resolveBilibiliEpisode(subject, episode, hits.whereType<Map>(), get);
   }
 
   Future<List<SubtitleCandidate>> _bilibiliSubtitles(
-    _BilibiliEpisodeMatch match,
+    BilibiliEpisodeMatch match,
     ExternalServiceSettings settings,
   ) async {
     if (match.aid <= 0 || match.cid <= 0) return const [];
@@ -816,9 +731,7 @@ class ExternalServiceRepository {
         : 1;
     final categories = _tmdbCategories(json);
     final region = _tmdbRegion(json);
-    final companies = json['production_companies'] is List
-        ? json['production_companies'] as List
-        : const [];
+    final companies = catalogList(json['production_companies']);
     return AnimeSubject(
       id: id,
       title: title,
@@ -844,7 +757,7 @@ class ExternalServiceRepository {
             .map((name) => AnimeTag(name: name)),
       ],
       totalEpisodes: totalEpisodes,
-      ratingScore: (json['vote_average'] as num?)?.toDouble(),
+      ratingScore: finiteCatalogScore(json['vote_average']),
       ratingTotal: _intValue(json['vote_count']),
       source: 'tmdb:${isSeries ? 'series' : 'movie'}:$id',
     );
@@ -1151,18 +1064,13 @@ class ExternalServiceRepository {
 
   AnimeSubject _subjectFromTvMaze(Map<String, dynamic> json) {
     final showJson = json['show'] is Map ? json['show'] as Map : json;
-    final images = showJson['image'] is Map
-        ? showJson['image'] as Map
-        : const {};
-    final rating = showJson['rating'] is Map
-        ? showJson['rating'] as Map
-        : const {};
-    final genres = showJson['genres'] is List
-        ? showJson['genres'] as List
-        : const [];
-    final externals = showJson['externals'] is Map
-        ? showJson['externals'] as Map
-        : const {};
+    final images = catalogObject(showJson['image']);
+    final rating = catalogObject(showJson['rating']);
+    final genres = catalogList(showJson['genres']);
+    final externals = catalogObject(showJson['externals']);
+    final country = catalogObject(
+      catalogObject(showJson['network'])['country'],
+    );
     final imdbId = externals['imdb']?.toString().trim() ?? '';
     final title = showJson['name']?.toString() ?? '';
     return AnimeSubject(
@@ -1175,13 +1083,7 @@ class ExternalServiceRepository {
       date: showJson['premiered']?.toString(),
       platform: showJson['type']?.toString() ?? 'TV',
       language: showJson['language']?.toString() ?? '',
-      region: showJson['network'] is Map
-          ? ((showJson['network'] as Map)['country'] is Map
-                ? (((showJson['network'] as Map)['country'] as Map)['name']
-                          ?.toString() ??
-                      'TVMaze')
-                : 'TVMaze')
-          : 'TVMaze',
+      region: country['name']?.toString() ?? 'TVMaze',
       status: showJson['status']?.toString() ?? '剧集',
       categories: genres
           .map((item) => AnimeCategory(name: item.toString()))
@@ -1189,7 +1091,7 @@ class ExternalServiceRepository {
           .toList(),
       tags: const [AnimeTag(name: 'TVMaze')],
       totalEpisodes: 0,
-      ratingScore: (rating['average'] as num?)?.toDouble(),
+      ratingScore: finiteCatalogScore(rating['average']),
       source: imdbId.isEmpty ? 'tvmaze' : 'tvmaze:$imdbId',
     );
   }
@@ -1370,15 +1272,6 @@ LIMIT $limit
         .replaceAll(RegExp(r'\s+'), ' ');
   }
 
-  String _stripHtml(String value) {
-    return value
-        .replaceAll(RegExp(r'<[^>]*>'), '')
-        .replaceAll('&quot;', '"')
-        .replaceAll('&amp;', '&')
-        .replaceAll(RegExp(r'\s+'), ' ')
-        .trim();
-  }
-
   String _formatMinutes(int minutes) {
     if (minutes <= 0) return '未知';
     return '$minutes 分钟';
@@ -1408,26 +1301,19 @@ LIMIT $limit
     return result & 0x7fffffff;
   }
 
-  List<AnimeSubject> _interleaveSubjectGroups(
+  Iterable<AnimeSubject> _interleaveSubjectGroups(
     List<List<AnimeSubject>> groups, {
     int limitPerRound = 6,
-  }) {
-    final result = <AnimeSubject>[];
-    final offsets = List<int>.filled(groups.length, 0);
-    var added = true;
-    while (added) {
-      added = false;
-      for (var groupIndex = 0; groupIndex < groups.length; groupIndex++) {
-        final group = groups[groupIndex];
-        final start = offsets[groupIndex];
-        if (start >= group.length) continue;
-        final end = (start + limitPerRound).clamp(0, group.length);
-        result.addAll(group.sublist(start, end));
-        offsets[groupIndex] = end;
-        added = true;
+  }) sync* {
+    for (
+      var start = 0;
+      groups.any((items) => start < items.length);
+      start += limitPerRound
+    ) {
+      for (final group in groups) {
+        yield* group.skip(start).take(limitPerRound);
       }
     }
-    return result;
   }
 
   String _bindingValue(Object? value) {
@@ -1496,16 +1382,14 @@ LIMIT $limit
         }
       }
       if (existingIndex == null) {
-        final index = unique.length;
+        existingIndex = unique.length;
         unique.add(subject);
-        for (final key in keys) {
-          keyToIndex[key] = index;
-        }
+      } else if (_subjectQuality(subject) >
+          _subjectQuality(unique[existingIndex])) {
+        unique[existingIndex] = subject;
+      } else {
         continue;
       }
-      final existing = unique[existingIndex];
-      if (_subjectQuality(subject) <= _subjectQuality(existing)) continue;
-      unique[existingIndex] = subject;
       for (final key in keys) {
         keyToIndex[key] = existingIndex;
       }
@@ -1569,18 +1453,4 @@ String _archiveQuery(String value) {
       .where((item) => item.isNotEmpty)
       .map((item) => '"$item"')
       .join(' AND ');
-}
-
-class _BilibiliEpisodeMatch {
-  const _BilibiliEpisodeMatch({
-    required this.seasonTitle,
-    required this.episodeTitle,
-    required this.aid,
-    required this.cid,
-  });
-
-  final String seasonTitle;
-  final String episodeTitle;
-  final int aid;
-  final int cid;
 }

@@ -146,6 +146,31 @@ void main() {
     },
   );
 
+  test('only an exact MP4 index tail can inform startup timing', () {
+    final prefix = [0, 0, 4, 0, ...'moov'.codeUnits];
+    final tail = VerifiedMediaRange.parse(
+      response(range: 'bytes 4096-5119/5120'),
+    )!;
+    expect(tail.isIndexTail('bytes=4096-', prefix), isTrue);
+    expect(tail.isIndexTail('bytes=4096-5119', prefix), isTrue);
+    for (final request in [null, 'bytes=4095-', 'bytes=4096-5118']) {
+      expect(tail.isIndexTail(request, prefix), isFalse);
+    }
+    for (final header in [
+      prefix.sublist(0, 7),
+      [0, 0, 4, 1, ...'moov'.codeUnits],
+      [0, 0, 4, 0, ...'mdat'.codeUnits],
+    ]) {
+      expect(tail.isIndexTail('bytes=4096-', header), isFalse);
+    }
+    final middle = VerifiedMediaRange.parse(response())!;
+    expect(middle.isIndexTail('bytes=4096-', prefix), isFalse);
+    final head = VerifiedMediaRange.parse(
+      response(range: 'bytes 0-1023/1024'),
+    )!;
+    expect(head.isIndexTail('bytes=0-', prefix), isFalse);
+  });
+
   test(
     'an interrupted partial transfer must resume at its absolute offset',
     () {

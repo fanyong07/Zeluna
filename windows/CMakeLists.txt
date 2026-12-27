@@ -10,6 +10,18 @@ set(BINARY_NAME "Zeluna")
 # versions of CMake.
 cmake_policy(VERSION 3.14...3.25)
 
+# The VS install target assembles the runnable Flutter bundle. Establish this
+# before any fallible plugin configure step. On retry CMake retains the system
+# prefix but clears INITIALIZED_TO_DEFAULT. Repair old caches too, while
+# preserving explicitly selected staging directories.
+set(BUILD_BUNDLE_DIR "$<TARGET_FILE_DIR:${BINARY_NAME}>")
+file(TO_CMAKE_PATH "$ENV{ProgramFiles}/${BINARY_NAME}" SYSTEM_BUNDLE_DIR)
+if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT OR
+   CMAKE_INSTALL_PREFIX STREQUAL SYSTEM_BUNDLE_DIR OR
+   CMAKE_INSTALL_PREFIX MATCHES "^[A-Za-z]:/Program Files( [(]x86[)])?/${BINARY_NAME}$")
+  set(CMAKE_INSTALL_PREFIX "${BUILD_BUNDLE_DIR}" CACHE PATH "Flutter bundle path" FORCE)
+endif()
+
 # Define build configuration option.
 get_property(IS_MULTICONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 if(IS_MULTICONFIG)
@@ -62,12 +74,8 @@ include(flutter/generated_plugins.cmake)
 # Support files are copied into place next to the executable, so that it can
 # run in place. This is done instead of making a separate bundle (as on Linux)
 # so that building and running from within Visual Studio will work.
-set(BUILD_BUNDLE_DIR "$<TARGET_FILE_DIR:${BINARY_NAME}>")
 # Make the "install" step default, as it's required to run.
 set(CMAKE_VS_INCLUDE_INSTALL_TO_DEFAULT_BUILD 1)
-if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
-  set(CMAKE_INSTALL_PREFIX "${BUILD_BUNDLE_DIR}" CACHE PATH "..." FORCE)
-endif()
 
 set(INSTALL_BUNDLE_DATA_DIR "${CMAKE_INSTALL_PREFIX}/data")
 set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}")
@@ -80,6 +88,18 @@ install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}
 
 install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
+
+# jsf.dll from the locked plugin imports winpthreads, which its CMake
+# bundle omits. Pin the same UCRT64 runtime for Debug, Profile and Release.
+set(WINPTHREAD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/winpthreads")
+set(WINPTHREAD_DLL "${WINPTHREAD_DIR}/libwinpthread-1.dll")
+file(SHA256 "${WINPTHREAD_DLL}" WINPTHREAD_HASH)
+if(NOT WINPTHREAD_HASH STREQUAL "8aea76a1541fa76faf73b2c44eeb718dacd988d05c5c6970761a5c4ef94b776c")
+  message(FATAL_ERROR "Unexpected winpthreads runtime")
+endif()
+install(FILES "${WINPTHREAD_DLL}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
+install(FILES "${WINPTHREAD_DIR}/COPYING"
+  DESTINATION "${INSTALL_BUNDLE_DATA_DIR}/licenses/winpthreads" COMPONENT Runtime)
 
 if(PLUGIN_BUNDLED_LIBRARIES)
   install(FILES "${PLUGIN_BUNDLED_LIBRARIES}"

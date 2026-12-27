@@ -9,6 +9,7 @@ import '../core/network/network_security.dart';
 import '../domain/episode_matching.dart';
 import '../domain/anime_models.dart';
 import '../domain/subject_content_type.dart';
+import '../playback/catalog_entry_match.dart';
 import '../rules/rule_playback_resolver.dart';
 import '../sources/external_source_adapters.dart' show SourceUriPolicy;
 
@@ -101,6 +102,7 @@ class LocalMacCmsPlayback {
     bool cancelled() => cancellationToken.isCancelled;
     try {
       if (cancelled()) return const [];
+      final target = playbackChapterTarget(subject, episode);
       Map<String, dynamic>? matched;
       for (final title in {
         subject.title.trim(),
@@ -111,7 +113,7 @@ class LocalMacCmsPlayback {
         );
         if (cancelled()) return const [];
         for (final item in items) {
-          if (!_matches(item, subject)) continue;
+          if (!_matches(item, subject, target)) continue;
           matched = item;
           break;
         }
@@ -135,7 +137,12 @@ class LocalMacCmsPlayback {
           );
           if (cancelled()) return const [];
           matched =
-              details.where((i) => _matches(i, subject)).firstOrNull ?? matched;
+              details.where((i) {
+                final detailId = i['vod_id']?.toString().trim() ?? '';
+                return (detailId.isEmpty || detailId == id.trim()) &&
+                    _matches(i, subject, target);
+              }).firstOrNull ??
+              matched;
         }
       }
       final candidates = _candidates(
@@ -143,7 +150,7 @@ class LocalMacCmsPlayback {
         endpoint,
         source,
         subject,
-        episode,
+        target,
       );
       if (candidates.isEmpty) {
         return [
@@ -214,8 +221,13 @@ String _titleKey(String title) => title.toLowerCase().replaceAll(
   '',
 );
 
-bool _matches(Map<String, dynamic> item, AnimeSubject subject) {
-  final title = _titleKey(item['vod_name']?.toString() ?? '');
+bool _matches(
+  Map<String, dynamic> item,
+  AnimeSubject subject,
+  AnimeEpisode episode,
+) {
+  final name = item['vod_name']?.toString() ?? '';
+  final title = _titleKey(name);
   if (title.isEmpty ||
       !{
         _titleKey(subject.title),
@@ -229,6 +241,15 @@ bool _matches(Map<String, dynamic> item, AnimeSubject subject) {
     return false;
   }
   final type = (item['type_name']?.toString() ?? '').toLowerCase();
+  final target = subjectContentTypeOf(subject);
+  if (target != SubjectContentType.movie && (episode.seasonNumber ?? 0) > 0) {
+    final season = seasonNumberInLabel(
+      name,
+      animeTitle: target == SubjectContentType.anime,
+    );
+    if (season != null && season != episode.seasonNumber) return false;
+  }
+  if (catalogEntryConflicts(target, subject, episode, item, type)) return false;
   if (type.isEmpty) {
     return true; // Some APIs omit categories; title/year stay strict.
   }
@@ -244,7 +265,7 @@ bool _matches(Map<String, dynamic> item, AnimeSubject subject) {
       (type.contains('剧') && !type.contains('剧场')) ||
       type.contains('series') ||
       type.contains('drama');
-  return switch (subjectContentTypeOf(subject)) {
+  return switch (target) {
     SubjectContentType.anime => anime && !movie,
     SubjectContentType.series => series && !anime && !movie,
     SubjectContentType.movie => movie && !series,
@@ -260,6 +281,10 @@ List<PlaybackLine> _candidates(
 ) {
   final text = item['vod_play_url']?.toString() ?? '';
   if (text.length > 1024 * 1024) return const [];
+  final type = subjectContentTypeOf(subject);
+  final broadcast = type == SubjectContentType.anime
+      ? broadcastNumbering(subject, item['vod_name']?.toString() ?? '')
+      : null;
   final groups = text.split(r'$$$');
   final names = (item['vod_play_from']?.toString() ?? '').split(r'$$$');
   final lines = <PlaybackLine>[];
@@ -279,7 +304,8 @@ List<PlaybackLine> _candidates(
       episode,
       (e) => e.$1,
       ordered: false,
-      movie: subjectContentTypeOf(subject) == SubjectContentType.movie,
+      movie: type == SubjectContentType.movie,
+      broadcast: broadcast,
     ).firstOrNull;
     if (hit == null) continue;
     final (label, selected) = hit;
@@ -290,7 +316,7 @@ List<PlaybackLine> _candidates(
       PlaybackLine(
         id: 'local:${stableDigest('${source.sourceInventoryId}|${episode.id}|$i|$uri')}',
         episodeId: episode.id,
-        catalogRuntime: episode.duration,
+        catalogRuntime: episode.catalogRuntime,
         providerId: source.providerId,
         providerName: source.providerName,
         sourceName: source.sourceName,

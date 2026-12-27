@@ -63,6 +63,49 @@ ProviderContainer _container(BangumiMetadataRepository repo) {
 }
 
 void main() {
+  test(
+    'season-scoped synthetic IDs are resolved, never sent as official IDs',
+    () async {
+      final calls = <String>[];
+      final container = _container(
+        _repo((req) async {
+          calls.add(req.url.path);
+          return _json({'data': []});
+        }),
+      );
+      await container.read(animeControllerProvider.future);
+      final service = container.read(bangumiSyncServiceProvider);
+      final key = stableEpisodeKey(
+        subjectKey: 'bangumi:1',
+        normalizedNumber: 'season:2:episode:1',
+      );
+      final episode = AnimeEpisode.fromJson({
+        ..._ep(stableInt63(key), 39).toJson(),
+        'stableKey': key,
+        'seasonNumber': 2,
+        'seasonEpisodeNumber': 1,
+      });
+      expect(
+        await service.syncEpisodeWatchedIfEnabled(
+          enabled: true,
+          subject: _subject(1),
+          episode: episode,
+        ),
+        false,
+      );
+      expect(calls, ['/v0/episodes']);
+      expect(
+        await service.syncEpisodeWatchedIfEnabled(
+          enabled: true,
+          subject: _subject(2),
+          episode: _ep(72, 4),
+        ),
+        false,
+      );
+      expect(calls, ['/v0/episodes']);
+    },
+  );
+
   TestWidgetsFlutterBinding.ensureInitialized();
   test('misc opt-in round trips without changing legacy defaults', () {
     final old = MiscSettings.fromJson({'keepScreenOn': false});

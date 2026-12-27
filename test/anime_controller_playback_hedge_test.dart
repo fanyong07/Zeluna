@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:anime/src/catalog/catalog_detail.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/bangumi_credential_store.dart';
 import 'package:anime/src/data/bangumi_metadata_repository.dart';
@@ -27,48 +28,66 @@ void main() {
   setUp(RulePlaybackSourceRepository.clearRuntimeCaches);
   tearDown(RulePlaybackSourceRepository.clearRuntimeCaches);
 
-  test('cold playback actually queries the remembered rule first', () async {
-    const provider = 'test:remembered-route';
-    final harness = await _PlaybackHarness.create(
-      ruleId: provider,
-      playbackResponse: (_) async => http.Response(
-        jsonEncode([
-          {
-            'url': 'https://cdn.example/other.m3u8',
-            'source': 'maccms:other',
-            'status': 'server_verified',
-            'available': true,
-          },
-        ]),
-        200,
-      ),
+  for (final anime in [false, true]) {
+    final subject = anime
+        ? _subject
+        : _subject.copyWith(source: 'tmdb:tv:400602');
+    test(
+      'a remembered rule is queried first and only animation needs a simultaneous primary check (anime=$anime)',
+      () async {
+        const provider = 'test:remembered-route';
+        final harness = await _PlaybackHarness.create(
+          contentType: anime ? RuleContentType.anime : RuleContentType.series,
+          ruleId: provider,
+          playbackResponse: (_) async => http.Response(
+            jsonEncode([
+              {
+                'url': 'https://cdn.example/other.m3u8',
+                'source': 'maccms:other',
+                'status': 'server_verified',
+                'available': true,
+              },
+            ]),
+            200,
+          ),
+        );
+        addTearDown(harness.dispose);
+        await harness.controller.rememberPlaybackProvider(
+          subject: subject,
+          line: PlaybackLine(
+            id: 'previous',
+            episodeId: _episode.id,
+            providerId: provider,
+            providerName: 'Remembered',
+            title: 'Previous',
+            quality: '',
+            format: 'hls',
+            url: 'https://fallback.example/previous.m3u8',
+            available: true,
+            clientVerified: true,
+          ),
+          expectedAccountContextVersion:
+              harness.controller.accountContextVersion,
+        );
+        expect(
+          harness.controller.rememberedPlaybackProvider(subject),
+          provider,
+        );
+        final lines = await harness.controller.linesForEpisode(
+          subject,
+          _episode,
+        );
+        expect(
+          lines.first.providerId,
+          provider,
+          reason:
+              'persisted preference must reach discovery, not just UI sorting',
+        );
+        expect(harness.quickPlaybackRequests, anime ? 1 : 0);
+        expect(harness.resolver.readyCalls, 1);
+      },
     );
-    addTearDown(harness.dispose);
-    await harness.controller.rememberPlaybackProvider(
-      subject: _subject,
-      line: PlaybackLine(
-        id: 'previous',
-        episodeId: _episode.id,
-        providerId: provider,
-        providerName: 'Remembered',
-        title: 'Previous',
-        quality: '',
-        format: 'hls',
-        url: 'https://fallback.example/previous.m3u8',
-        available: true,
-        clientVerified: true,
-      ),
-      expectedAccountContextVersion: harness.controller.accountContextVersion,
-    );
-    expect(harness.controller.rememberedPlaybackProvider(_subject), provider);
-    final lines = await harness.controller.linesForEpisode(_subject, _episode);
-    expect(
-      lines.first.providerId,
-      provider,
-      reason: 'persisted preference must reach discovery, not just UI sorting',
-    );
-    expect(harness.quickPlaybackRequests, 0);
-  });
+  }
 
   test(
     'a fast empty backend starts rule fallback without wasting the hedge',
@@ -139,36 +158,51 @@ void main() {
     },
   );
 
-  test('a ready rule line wins after the slow backend head start', () async {
-    final backendResponse = Completer<http.Response>();
-    final harness = await _PlaybackHarness.create(
-      playbackResponse: (_) => backendResponse.future,
-      ruleId: 'test:slow-backend-fallback',
-    );
-    addTearDown(() async {
-      if (!backendResponse.isCompleted) {
-        backendResponse.complete(http.Response('[]', 200));
-      }
-      await harness.dispose();
-    });
+  for (final anime in [false, true]) {
+    final subject = anime
+        ? _subject
+        : _subject.copyWith(source: 'tmdb:tv:400602');
+    test(
+      'a ready rule wins when the relevant primary deadline expires (anime=$anime)',
+      () async {
+        final backendResponse = Completer<http.Response>();
+        final harness = await _PlaybackHarness.create(
+          contentType: anime ? RuleContentType.anime : RuleContentType.series,
+          playbackResponse: (_) => backendResponse.future,
+          ruleId: 'test:slow-backend-fallback',
+        );
+        addTearDown(() async {
+          if (!backendResponse.isCompleted) {
+            backendResponse.complete(http.Response('[]', 200));
+          }
+          await harness.dispose();
+        });
 
-    final stopwatch = Stopwatch()..start();
-    final lines = await harness.controller.linesForEpisodeMode(
-      _subject,
-      _episode,
-    );
-    stopwatch.stop();
+        final stopwatch = Stopwatch()..start();
+        final lines = await harness.controller.linesForEpisodeMode(
+          subject,
+          _episode,
+        );
+        stopwatch.stop();
 
-    expect(lines.where((line) => line.available), hasLength(1));
-    expect(lines.first.providerId, 'test:slow-backend-fallback');
-    expect(harness.resolver.readyCalls, 1);
-    expect(stopwatch.elapsed, greaterThan(const Duration(milliseconds: 700)));
-    expect(
-      stopwatch.elapsed,
-      lessThan(const Duration(seconds: 2)),
-      reason: 'the six-second backend timeout must not hold a ready rule line',
+        expect(lines.where((line) => line.available), hasLength(1));
+        expect(lines.first.providerId, 'test:slow-backend-fallback');
+        expect(harness.resolver.readyCalls, 1);
+        // Animation has a five-second priority window. A live-action rule
+        // only waits for the ordinary 300 ms head start.
+        expect(
+          stopwatch.elapsed,
+          greaterThan(Duration(milliseconds: anime ? 4800 : 250)),
+        );
+        expect(
+          stopwatch.elapsed,
+          lessThan(Duration(milliseconds: anime ? 5750 : 2000)),
+          reason:
+              'a backup must not start another wait after the original deadline',
+        );
+      },
     );
-  });
+  }
 
   test(
     'a verified backend response is cached and exposed to the detail page',
@@ -355,6 +389,22 @@ void main() {
     },
   );
 
+  test('an unidentified detail cannot start playback prefetch', () async {
+    final harness = await _PlaybackHarness.create(
+      playbackResponse: (_) async => http.Response('[]', 200),
+      detailResponse: http.Response('{}', 200),
+      ruleId: 'test:unidentified-detail',
+    );
+    addTearDown(harness.dispose);
+    await expectLater(
+      harness.controller.detail(_subject),
+      throwsA(isA<CatalogDetailFormatException>()),
+    );
+    expect(harness.quickPlaybackRequests, 0);
+    expect(harness.resolver.calls, 0);
+    expect(harness.resolver.verifyCalls, 0);
+  });
+
   test(
     'detail prefetch probes three quick lines once and caches the best startup',
     () async {
@@ -411,6 +461,8 @@ void main() {
       addTearDown(harness.dispose);
 
       final detail = await harness.controller.detail(_subject);
+      expect(detail.episodes.single.id, _episode.id);
+      expect(detail.episodes.single.stableKey, isNotEmpty);
       await _waitUntil(() {
         return harness.controller
                 .prefetchedLineForEpisode(detail.subject, detail.episodes.first)
@@ -500,6 +552,8 @@ class _PlaybackHarness {
     required FutureOr<http.Response> Function(http.Request request)
     playbackResponse,
     required String ruleId,
+    RuleContentType contentType = RuleContentType.anime,
+    http.Response? detailResponse,
     Map<String, ({Duration latency, String startupProfile})> probeResults =
         const {},
     Future<void>? verificationGate,
@@ -510,7 +564,7 @@ class _PlaybackHarness {
     );
     Hive.init(root.path);
     final settings = await Hive.openBox<dynamic>('anime.settings.v2');
-    final rule = _rule(ruleId);
+    final rule = _rule(ruleId, contentType);
     await settings.put('services', _services.toJson());
     await settings.put(
       'rulePlugins',
@@ -530,6 +584,28 @@ class _PlaybackHarness {
       if (request.url.pathSegments.contains('quick-playback')) {
         quickPlaybackRequests++;
         return playbackResponse(request);
+      }
+      if (request.url.pathSegments.contains('subject') &&
+          request.url.pathSegments.last == 'bangumi:${_subject.id}') {
+        if (detailResponse != null) return detailResponse;
+        // Prefetch starts only after the catalogue supplies an actual row.
+        return http.Response(
+          jsonEncode({
+            'stable_id': 'bangumi:${_subject.id}',
+            'title': _subject.title,
+            'total_episodes': _subject.totalEpisodes,
+            'episodes': [
+              {
+                'source_episode_id': _episode.id,
+                'number': _episode.number,
+                'title': _episode.title,
+                'duration': _episode.duration,
+              },
+            ],
+          }),
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        );
       }
       return http.Response('{}', 200);
     });
@@ -631,8 +707,15 @@ class _ReadyRuleResolver extends RulePlaybackResolver {
     return PlaybackLine(
       id: line.id,
       episodeId: line.episodeId,
+      catalogRuntime: line.catalogRuntime,
       providerId: line.providerId,
       providerName: line.providerName,
+      // Mirror the real verifier's source identity. Dropping a field here
+      // invents a second route, which must not share verification state.
+      sourceName: line.sourceName,
+      sourceInventoryId: line.sourceInventoryId,
+      animeMirror: line.animeMirror,
+      queryLocation: line.queryLocation,
       title: line.title,
       quality: line.quality,
       format: line.format,
@@ -766,12 +849,12 @@ Future<void> _waitUntil(bool Function() condition) async {
   }
 }
 
-RulePlugin _rule(String id) => RulePlugin(
+RulePlugin _rule(String id, RuleContentType contentType) => RulePlugin(
   id: id,
   name: id,
   version: '1.0.0',
   source: RuleSourceKind.custom,
-  contentType: RuleContentType.anime,
+  contentType: contentType,
   engine: 'aikanbot-api',
   updatedAt: DateTime.utc(2026, 8, 1),
   qualityScore: 100,

@@ -14,6 +14,27 @@ class MediaDownloadControl {
   MediaDownloadStopReason? get reason => _reason;
   Future<MediaDownloadStopReason> get whenStopped => _stopCompleter.future;
 
+  // The download may receive hundreds of thousands of chunks. Attaching a
+  // then() to a single unfinished whenStopped for each would keep all their
+  // callbacks alive until the user cancels. Retire the previous waiter on
+  // every path, including transport exceptions.
+  final _waiters = <Completer<Object>>{};
+
+  Future<Object> untilStopped(Future<Object> work) {
+    final waiter = Completer<Object>();
+    _waiters.add(waiter);
+    work.then(
+      (value) {
+        if (_waiters.remove(waiter)) waiter.complete(value);
+      },
+      onError: (Object error, StackTrace stack) {
+        if (_waiters.remove(waiter)) waiter.completeError(error, stack);
+      },
+    );
+    if (isStopped && _waiters.remove(waiter)) waiter.complete(_reason!);
+    return waiter.future;
+  }
+
   void pause() => _stop(MediaDownloadStopReason.pause);
 
   void cancel() => _stop(MediaDownloadStopReason.cancel);
@@ -21,6 +42,10 @@ class MediaDownloadControl {
   void _stop(MediaDownloadStopReason reason) {
     if (_reason != null) return;
     _reason = reason;
+    for (final waiter in _waiters) {
+      waiter.complete(reason);
+    }
+    _waiters.clear();
     _stopCompleter.complete(reason);
   }
 }

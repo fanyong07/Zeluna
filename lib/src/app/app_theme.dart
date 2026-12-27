@@ -294,7 +294,11 @@ class AnimeTheme {
         ),
         showCheckmark: false,
         labelStyle: textTheme.labelMedium?.copyWith(
-          color: colors.text,
+          // FilterChip keeps labelStyle when selected, even with a secondaryLabelStyle.
+          color: WidgetStateColor.resolveWith(
+            (states) =>
+                states.contains(WidgetState.selected) ? onPrimary : colors.text,
+          ),
           fontWeight: FontWeight.w600,
         ),
         secondaryLabelStyle: textTheme.labelMedium?.copyWith(

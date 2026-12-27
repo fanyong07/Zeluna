@@ -6,11 +6,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../accounts/local_account_repository.dart';
 import '../app/anime_app.dart';
 import '../core/identity/stable_identity.dart';
 import '../data/anime_controller.dart';
 import '../shared_ui/app_chrome.dart';
 import '../shared_ui/app_navigation.dart';
+import '../shared_ui/settings_navigation.dart';
 import '../sources/source_catalog_models.dart';
 import 'bundled_community_subscriptions.dart';
 import 'github_rule_repository_scanner.dart';
@@ -33,6 +35,70 @@ Color _surfaceBorder(BuildContext context) =>
 
 Color _accent(BuildContext context) => Theme.of(context).colorScheme.primary;
 
+/// One page owns one projection. Refresh it when the session or rule snapshot
+/// changes. Local expansion, health checks and tab changes reuse the same lists.
+class _RuleLists {
+  _RuleLists._(this._session, this._plugins);
+
+  factory _RuleLists.forState(AnimeState state, _RuleLists? previous) {
+    if (previous != null &&
+        identical(previous._session, state.accountSession) &&
+        identical(previous._plugins, state.rulePlugins)) {
+      return previous;
+    }
+    return _RuleLists._(state.accountSession, state.rulePlugins);
+  }
+
+  final LocalAccountSession _session;
+  final RulePluginState _plugins;
+  late final _repository = RulePluginRepository(
+    extraRules: _plugins.customRules,
+  );
+  late final repositories = visibleUserRuleRepositories(_plugins.repositories);
+
+  List<RulePlugin> _visible(List<RulePlugin> rules) =>
+      visibleUserRules(rules, repositories: _plugins.repositories);
+
+  late final installed = _visible(_repository.installedRules(_plugins));
+  late final executable = installed
+      .where((rule) => rule.canResolveNatively)
+      .toList(growable: false);
+  bool _enabled(RulePlugin rule) => _plugins.isEnabled(rule.id);
+  late final enabledCount = installed.where(_enabled).length;
+  late final playbackCount = executable
+      .where((rule) => rule.searchable && _enabled(rule))
+      .length;
+  late final allEnabled = executable.every(_enabled);
+  late final installedByType = {
+    for (final type in RuleContentType.values)
+      type: installed
+          .where((rule) => rule.contentType == type)
+          .toList(growable: false),
+  };
+
+  // Category support and the primary category used for sidebar counts differ.
+  final _byType = <RuleContentType, List<RulePlugin>>{};
+  List<RulePlugin> forType(RuleContentType type) =>
+      _byType.putIfAbsent(type, () => _visible(_repository.rulesFor(type)));
+
+  late final counts = _counts();
+  Map<RuleContentType, ({int installed, int total})> _counts() {
+    final counts = {
+      for (final type in RuleContentType.values) type: (installed: 0, total: 0),
+    };
+    for (final rule in _visible(_repository.allRules)) {
+      final previous = counts[rule.contentType]!;
+      counts[rule.contentType] = (
+        installed:
+            previous.installed +
+            (_plugins.installedIds.contains(rule.id) ? 1 : 0),
+        total: previous.total + 1,
+      );
+    }
+    return counts;
+  }
+}
+
 class RuleManagementPage extends ConsumerStatefulWidget {
   const RuleManagementPage({super.key});
 
@@ -41,21 +107,40 @@ class RuleManagementPage extends ConsumerStatefulWidget {
 }
 
 class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
+  _RuleLists? _lists;
+  LocalAccountSession? _updatingAll;
   final Set<RuleContentType> _expandedGroups = <RuleContentType>{};
   final Set<RuleContentType> _refreshingGroups = <RuleContentType>{};
   final Map<String, RuleHealthProbeResult> _healthResults =
       <String, RuleHealthProbeResult>{};
   String? _healthAccountId;
+  Object? _healthBatch;
   bool _checkingHealth = false;
+
+  void _retireHealthBatch() {
+    _healthBatch = null;
+    _checkingHealth = false;
+  }
 
   Future<void> _checkRuleHealth() async {
     if (_checkingHealth) return;
-    setState(() => _checkingHealth = true);
+    // Cancellation can finish with an empty list after a retry has started.
+    // Only this batch may update the rows, action or busy indicator.
+    final batch = Object();
+    bool isCurrent() =>
+        mounted &&
+        identical(batch, _healthBatch) &&
+        ref.read(animeControllerProvider).value?.accountSession.current?.id ==
+            _healthAccountId;
+    setState(() {
+      _healthBatch = batch;
+      _checkingHealth = true;
+    });
     try {
       final results = await ref
           .read(animeControllerProvider.notifier)
           .probeEnabledRulePlugins();
-      if (!mounted) return;
+      if (!isCurrent()) return;
       setState(() {
         _healthResults
           ..clear()
@@ -71,11 +156,11 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
             action: SnackBarAction(
               label: '禁用失效源',
               onPressed: () async {
-                if (!mounted) return;
-                await ref
+                if (!isCurrent()) return;
+                final disabled = await ref
                     .read(animeControllerProvider.notifier)
                     .disableFailedRulePlugins(failed);
-                if (mounted) {
+                if (disabled > 0 && isCurrent()) {
                   setState(() {
                     for (final result in failed) {
                       _healthResults.remove(result.ruleId);
@@ -88,13 +173,15 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
         );
       }
     } finally {
-      if (mounted) setState(() => _checkingHealth = false);
+      if (mounted && identical(_healthBatch, batch)) {
+        setState(() => _checkingHealth = false);
+      }
     }
   }
 
   void _cancelRuleHealth() {
     ref.read(animeControllerProvider.notifier).cancelRuleHealthProbe();
-    if (mounted) setState(() => _checkingHealth = false);
+    if (mounted) setState(_retireHealthBatch);
   }
 
   Future<void> _refreshGroup(RuleContentType type) async {
@@ -110,43 +197,19 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
   @override
   Widget build(BuildContext context) {
     return AsyncAnimeGate(
+      select: (state) =>
+          (state.accountSession, state.rulePlugins, state.sourceCatalog),
       builder: (context, state) {
         final accountId = state.accountSession.current?.id;
         if (_healthAccountId != accountId) {
           _healthAccountId = accountId;
+          _retireHealthBatch();
           _healthResults.clear();
         }
-        final repository = RulePluginRepository(
-          extraRules: state.rulePlugins.customRules,
-        );
-        final visibleAllRules = visibleUserRules(
-          repository.allRules,
-          repositories: state.rulePlugins.repositories,
-        );
-        final visibleRepositories = visibleUserRuleRepositories(
-          state.rulePlugins.repositories,
-        );
-        final installed = visibleUserRules(
-          repository.installedRules(state.rulePlugins),
-          repositories: state.rulePlugins.repositories,
-        );
-        final executableInstalled = installed
-            .where((rule) => rule.canResolveNatively)
-            .toList(growable: false);
-        final installedEnabledCount = installed
-            .where((rule) => state.rulePlugins.isEnabled(rule.id))
-            .length;
-        final installedPlaybackCount = installed
-            .where(
-              (rule) =>
-                  state.rulePlugins.isEnabled(rule.id) &&
-                  rule.searchable &&
-                  rule.canResolveNatively,
-            )
-            .length;
+        final lists = _lists = _RuleLists.forState(state, _lists);
+        final installed = lists.installed;
         final playbackCount =
-            installedPlaybackCount +
-            state.sourceCatalog.activePlaybackRuleCount;
+            lists.playbackCount + state.sourceCatalog.activePlaybackRuleCount;
         final catalogPlaybackSources = state.sourceCatalog.sources
             .where(
               (source) =>
@@ -157,17 +220,52 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
           state.sourceCatalog,
           catalogPlaybackSources,
         );
-        final allInstalledEnabled =
-            executableInstalled.isEmpty ||
-            executableInstalled.every(
-              (rule) => state.rulePlugins.isEnabled(rule.id),
-            );
-        final allCatalogEnabled =
-            catalogPlaybackSources.isEmpty ||
-            catalogPlaybackSources.every((source) => source.enabled);
+        final allCatalogEnabled = catalogPlaybackSources.every(
+          (source) => source.enabled,
+        );
         final noCatalogEnabled = catalogPlaybackSources.every(
           (source) => !source.enabled,
         );
+
+        final updatingAll = identical(_updatingAll, state.accountSession);
+        Future<void> setAllEnabled(bool enabled) async {
+          final controller = ref.read(animeControllerProvider.notifier);
+          final session = state.accountSession;
+          bool sameSession() => identical(
+            ref.read(animeControllerProvider).value?.accountSession,
+            session,
+          );
+          if (identical(_updatingAll, session) || !sameSession()) return;
+          setState(() => _updatingAll = session);
+          try {
+            final rules = enabled ? lists.executable : installed;
+            await controller.setInstalledRulePluginsEnabled(
+              rules.map((rule) => rule.id),
+              enabled,
+            );
+            // Starting a second mutation after a switch would target the new account.
+            if (!context.mounted || !sameSession()) return;
+            final ids = [
+              for (final source in catalogPlaybackSources)
+                if (source.enabled != enabled) source.id,
+            ];
+            if (ids.isNotEmpty) {
+              await controller.setVideoSourcesEnabled(ids, enabled);
+            }
+            if (context.mounted && sameSession()) {
+              _showSnack(context, enabled ? '已启用全部扩展来源' : '已关闭全部扩展来源');
+            }
+          } catch (_) {
+            if (context.mounted && sameSession()) {
+              _showSnack(context, '未能更新全部扩展来源，请稍后重试');
+            }
+          } finally {
+            if (mounted && identical(_updatingAll, session)) {
+              setState(() => _updatingAll = null);
+            }
+          }
+        }
+
         final compact = MediaQuery.sizeOf(context).width < 760;
         final horizontalPadding = compact
             ? const EdgeInsets.symmetric(horizontal: 14)
@@ -178,12 +276,7 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
           onHealth: _checkingHealth ? _cancelRuleHealth : _checkRuleHealth,
           checkingHealth: _checkingHealth,
         );
-        final rulesByType = <RuleContentType, List<RulePlugin>>{
-          for (final type in RuleContentType.values)
-            type: installed
-                .where((rule) => rule.contentType == type)
-                .toList(growable: false),
-        };
+        final rulesByType = lists.installedByType;
         return AppChrome(
           active: ChromeDestination.favorite,
           showSearch: false,
@@ -191,10 +284,7 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
           onBack: () => safeNavigateBack(context, fallbackRoute: '/profile'),
           trailing: topActions,
           compactAction: topActions,
-          rightRail: _RuleStatsRail(
-            rules: visibleAllRules,
-            state: state.rulePlugins,
-          ),
+          rightRail: _RuleStatsRail(lists),
           child: CustomScrollView(
             slivers: [
               SliverPadding(
@@ -213,59 +303,24 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
                             installed.length +
                             state.sourceCatalog.availablePlaybackRuleCount,
                         enabledCount:
-                            installedEnabledCount +
+                            lists.enabledCount +
                             state.sourceCatalog.activePlaybackRuleCount,
                         playbackCount: playbackCount,
                         catalogPlaybackCount:
                             state.sourceCatalog.activePlaybackRuleCount,
-                        repositoryCount: visibleRepositories.length + 1,
+                        repositoryCount: lists.repositories.length + 1,
                         onOpenRepository: () =>
                             context.push('/profile/rules/repository'),
-                        onEnableAll: allInstalledEnabled && allCatalogEnabled
+                        onEnableAll:
+                            updatingAll ||
+                                (lists.allEnabled && allCatalogEnabled)
                             ? null
-                            : () async {
-                                final controller = ref.read(
-                                  animeControllerProvider.notifier,
-                                );
-                                await controller.setInstalledRulePluginsEnabled(
-                                  executableInstalled.map((rule) => rule.id),
-                                  true,
-                                );
-                                for (final source in catalogPlaybackSources) {
-                                  if (!source.enabled) {
-                                    await controller.toggleVideoSource(
-                                      source.id,
-                                      true,
-                                    );
-                                  }
-                                }
-                                if (context.mounted) {
-                                  _showSnack(context, '已启用全部扩展来源');
-                                }
-                              },
+                            : () => setAllEnabled(true),
                         onDisableAll:
-                            installedEnabledCount == 0 && noCatalogEnabled
+                            updatingAll ||
+                                (lists.enabledCount == 0 && noCatalogEnabled)
                             ? null
-                            : () async {
-                                final controller = ref.read(
-                                  animeControllerProvider.notifier,
-                                );
-                                await controller.setInstalledRulePluginsEnabled(
-                                  installed.map((rule) => rule.id),
-                                  false,
-                                );
-                                for (final source in catalogPlaybackSources) {
-                                  if (source.enabled) {
-                                    await controller.toggleVideoSource(
-                                      source.id,
-                                      false,
-                                    );
-                                  }
-                                }
-                                if (context.mounted) {
-                                  _showSnack(context, '已关闭全部扩展来源');
-                                }
-                              },
+                            : () => setAllEnabled(false),
                         onReset: () => ref
                             .read(animeControllerProvider.notifier)
                             .resetRulePlugins(),
@@ -393,26 +448,16 @@ class RuleRepositoryPage extends ConsumerStatefulWidget {
 }
 
 class _RuleRepositoryPageState extends ConsumerState<RuleRepositoryPage> {
+  _RuleLists? _lists;
   RuleContentType _type = RuleContentType.anime;
 
   @override
   Widget build(BuildContext context) {
     return AsyncAnimeGate(
+      select: (state) => (state.accountSession, state.rulePlugins),
       builder: (context, state) {
-        final repository = RulePluginRepository(
-          extraRules: state.rulePlugins.customRules,
-        );
-        final visibleAllRules = visibleUserRules(
-          repository.allRules,
-          repositories: state.rulePlugins.repositories,
-        );
-        final visibleRepositories = visibleUserRuleRepositories(
-          state.rulePlugins.repositories,
-        );
-        final rules = visibleUserRules(
-          repository.rulesFor(_type),
-          repositories: state.rulePlugins.repositories,
-        );
+        final lists = _lists = _RuleLists.forState(state, _lists);
+        final rules = lists.forType(_type);
         final compact = MediaQuery.sizeOf(context).width < 760;
         final topActions = _RuleTopActions(
           onAdd: () => _showImportSheet(context, ref),
@@ -426,7 +471,7 @@ class _RuleRepositoryPageState extends ConsumerState<RuleRepositoryPage> {
           trailing: topActions,
           compactAction: topActions,
           rightRail: _RepositoryRail(
-            rules: visibleAllRules,
+            lists: lists,
             selected: _type,
             onSelected: (value) => setState(() => _type = value),
           ),
@@ -442,7 +487,7 @@ class _RuleRepositoryPageState extends ConsumerState<RuleRepositoryPage> {
                     children: [
                       _RepositoryHeader(
                         selected: _type,
-                        repositories: visibleRepositories,
+                        repositories: lists.repositories,
                         onSelected: (value) => setState(() => _type = value),
                         onImport: () => _showRepositoryUrlDialog(context, ref),
                         onReviewSubscription: (url) =>
@@ -565,13 +610,12 @@ class _RuleHero extends StatelessWidget {
                 '${catalogPlaybackCount > 0 ? ' · 已自动启用 $catalogPlaybackCount 个来源' : ''}',
           ),
           const SizedBox(height: 16),
-          Row(
-            children: [
-              _RuleMetric(label: '已安装', value: '$installedCount'),
-              const SizedBox(width: 10),
-              _RuleMetric(label: '已启用', value: '$enabledCount'),
-              const SizedBox(width: 10),
-              _RuleMetric(label: '用于找线路', value: '$playbackCount'),
+          SettingsMetricRow(
+            boxKey: (label) => ValueKey('ruleMetric:$label'),
+            items: [
+              ('已安装', installedCount),
+              ('已启用', enabledCount),
+              ('用于找线路', playbackCount),
             ],
           ),
           const SizedBox(height: 16),
@@ -602,48 +646,6 @@ class _RuleHero extends StatelessWidget {
             ],
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _RuleMetric extends StatelessWidget {
-  const _RuleMetric({required this.label, required this.value});
-
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) {
-    return Expanded(
-      child: DecoratedBox(
-        key: ValueKey('ruleMetric:$label'),
-        decoration: BoxDecoration(
-          color: _surfaceHigh(context),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: _surfaceBorder(context)),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 14),
-          child: Column(
-            children: [
-              Text(
-                value,
-                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                  color: _surfaceText(context),
-                  fontWeight: FontWeight.w900,
-                ),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                label,
-                style: Theme.of(
-                  context,
-                ).textTheme.bodySmall?.copyWith(color: _surfaceMuted(context)),
-              ),
-            ],
-          ),
-        ),
       ),
     );
   }
@@ -1549,50 +1551,28 @@ class _RuleEmpty extends StatelessWidget {
 }
 
 class _RuleStatsRail extends StatelessWidget {
-  const _RuleStatsRail({required this.rules, required this.state});
-
-  final List<RulePlugin> rules;
-  final RulePluginState state;
+  const _RuleStatsRail(this.lists);
+  final _RuleLists lists;
 
   @override
   Widget build(BuildContext context) {
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(0, 6, 20, 24),
-      children: [
-        AppPanel(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SectionTitle(title: '规则状态', subtitle: '番剧、电视剧、电影分开管理'),
-              const SizedBox(height: 14),
-              for (final type in RuleContentType.values)
-                _RailRuleTypeLine(
-                  type: type,
-                  installed: rules
-                      .where(
-                        (rule) =>
-                            rule.contentType == type &&
-                            state.installedIds.contains(rule.id),
-                      )
-                      .length,
-                  total: rules.where((rule) => rule.contentType == type).length,
-                ),
-            ],
+    final counts = lists.counts;
+    return SettingsStatusRail(
+      title: '规则状态',
+      subtitle: '番剧、电视剧、电影分开管理',
+      values: [
+        for (final type in RuleContentType.values)
+          (
+            _iconForType(type),
+            type.label,
+            '${counts[type]!.installed}/${counts[type]!.total}',
           ),
-        ),
-        const SizedBox(height: 14),
-        const AppPanel(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SectionTitle(title: '筛选原则'),
-              SizedBox(height: 12),
-              _RailNote(text: '只收信息齐全、能搜索、分类清楚的来源'),
-              _RailNote(text: '不收直播、教育，以及要登录网盘或走本地代理的来源'),
-              _RailNote(text: '番剧、电视剧、电影分别安装和启停'),
-            ],
-          ),
-        ),
+      ],
+      noteTitle: '筛选原则',
+      notes: const [
+        '只收信息齐全、能搜索、分类清楚的来源',
+        '不收直播、教育，以及要登录网盘或走本地代理的来源',
+        '番剧、电视剧、电影分别安装和启停',
       ],
     );
   }
@@ -1600,12 +1580,12 @@ class _RuleStatsRail extends StatelessWidget {
 
 class _RepositoryRail extends StatelessWidget {
   const _RepositoryRail({
-    required this.rules,
+    required this.lists,
     required this.selected,
     required this.onSelected,
   });
 
-  final List<RulePlugin> rules;
+  final _RuleLists lists;
   final RuleContentType selected;
   final ValueChanged<RuleContentType> onSelected;
 
@@ -1621,123 +1601,17 @@ class _RepositoryRail extends StatelessWidget {
               const SectionTitle(title: '仓库分组'),
               const SizedBox(height: 12),
               for (final type in RuleContentType.values)
-                _RailSelectLine(
+                SettingsRailRow(
                   key: ValueKey('ruleRepositoryRail:${type.name}'),
-                  label: type.label,
-                  value:
-                      '${rules.where((rule) => rule.contentType == type).length}',
-                  active: type == selected,
+                  title: type.label,
+                  value: '${lists.counts[type]!.total}',
+                  selected: type == selected,
                   onTap: () => onSelected(type),
                 ),
             ],
           ),
         ),
       ],
-    );
-  }
-}
-
-class _RailRuleTypeLine extends StatelessWidget {
-  const _RailRuleTypeLine({
-    required this.type,
-    required this.installed,
-    required this.total,
-  });
-
-  final RuleContentType type;
-  final int installed;
-  final int total;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Row(
-        children: [
-          Icon(_iconForType(type), color: _accent(context), size: 18),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              type.label,
-              style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                color: _surfaceText(context),
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-          ),
-          SmallBadge(label: '$installed/$total'),
-        ],
-      ),
-    );
-  }
-}
-
-class _RailSelectLine extends StatelessWidget {
-  const _RailSelectLine({
-    super.key,
-    required this.label,
-    required this.value,
-    required this.active,
-    required this.onTap,
-  });
-
-  final String label;
-  final String value;
-  final bool active;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(8),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        child: Row(
-          children: [
-            Expanded(
-              child: Text(
-                label,
-                style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                  color: active
-                      ? _surfaceText(context)
-                      : _surfaceMuted(context),
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-            ),
-            SmallBadge(label: value, active: active),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _RailNote extends StatelessWidget {
-  const _RailNote({required this.text});
-
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(Icons.check_circle_outline, size: 16, color: _accent(context)),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              text,
-              style: Theme.of(
-                context,
-              ).textTheme.bodySmall?.copyWith(color: _surfaceMuted(context)),
-            ),
-          ),
-        ],
-      ),
     );
   }
 }
@@ -2135,6 +2009,7 @@ Future<void> _showRuleSelectionDialog(
               }
               final result = await controller.importSelectedRulePlugins(
                 repositoryName: bundle.name,
+                isComplete: bundle.isComplete,
                 rules: enable
                     ? bundle.rules
                     : bundle.rules

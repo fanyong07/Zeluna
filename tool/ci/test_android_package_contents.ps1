@@ -38,6 +38,17 @@ if (($info.native_abis -join ',') -ne 'arm64-v8a' -or $info.bytes -le 0) { throw
 Assert-Rejected { Get-ZelunaAndroidArchiveInfo $apk 'universal' } 'ABI mismatch'
 Assert-Rejected { Get-ZelunaAndroidArchiveInfo $apk 'android-x64' } 'ABI mismatch'
 Assert-Rejected { Get-ZelunaAndroidAbis 'unknown' } 'Unsupported Android target'
+foreach ($reverse in @($false, $true)) {
+    $ambiguousAbi = Join-Path $testRoot "mixed-abi-$reverse.apk"
+    $zip = [IO.Compression.ZipFile]::Open($ambiguousAbi, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $entries = @('AndroidManifest.xml', 'lib/arm64-v8a/libapp.so', 'lib/arm64-v8a/libflutter.so', 'lib/ARM64-V8A/libflutter.so')
+        if ($reverse) { [Array]::Reverse($entries) }
+        foreach ($name in $entries) { $null = $zip.CreateEntry($name) }
+    } finally { $zip.Dispose() }
+    try { Assert-Rejected { Get-ZelunaAndroidArchiveInfo $ambiguousAbi 'android-arm64' } 'ABI mismatch' }
+    finally { [IO.File]::Delete($ambiguousAbi) }
+}
 $receiptPath = "$apk.build.json"
 $sha = 'a' * 40
 $version = '2.0.0+100'
@@ -58,6 +69,8 @@ Assert-Rejected { Read-ZelunaAndroidBuildReceipt $apk $receiptPath $sha $version
 $receipt.sha256 = '0' * 64; Write-Receipt
 Assert-Rejected { Read-ZelunaAndroidBuildReceipt $apk $receiptPath $sha $version 'android-arm64' } 'bytes do not match'
 $receipt.sha256 = $info.sha256; $receipt.native_abis = @('x86_64'); Write-Receipt
+Assert-Rejected { Read-ZelunaAndroidBuildReceipt $apk $receiptPath $sha $version 'android-arm64' } 'ABI metadata'
+$receipt.native_abis = @('ARM64-V8A'); Write-Receipt
 Assert-Rejected { Read-ZelunaAndroidBuildReceipt $apk $receiptPath $sha $version 'android-arm64' } 'ABI metadata'
 $receipt.native_abis = @('arm64-v8a'); $receipt.build_mode = 'profile'; Write-Receipt
 Assert-Rejected { Read-ZelunaAndroidBuildReceipt $apk $receiptPath $sha $version 'android-arm64' } 'not a release build'
@@ -109,4 +122,4 @@ Assert-Rejected { Get-ZelunaAndroidArchiveInfo $wrongLibraryCase 'android-arm64'
 [IO.File]::Delete($wrongManifestCase)
 [IO.File]::Delete($wrongLibraryCase)
 [IO.Directory]::Delete($testRoot, $false)
-Write-Output 'Android package contents and provenance checks passed (19 cases).'
+Write-Output 'Android package contents and provenance checks passed.'

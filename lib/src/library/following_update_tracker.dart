@@ -14,26 +14,35 @@ class FollowingUpdateStatus {
     required this.latestAiredEpisode,
     required this.watchedEpisode,
     this.watchingEpisode,
+    this.watchedCount,
   });
 
   final int latestAiredEpisode;
   final int watchedEpisode;
   final int? watchingEpisode;
+  final int? watchedCount;
 
   @override
   bool operator ==(Object other) =>
       other is FollowingUpdateStatus &&
       latestAiredEpisode == other.latestAiredEpisode &&
       watchedEpisode == other.watchedEpisode &&
+      watchedCount == other.watchedCount &&
       watchingEpisode == other.watchingEpisode;
 
   @override
-  int get hashCode =>
-      Object.hash(latestAiredEpisode, watchedEpisode, watchingEpisode);
+  int get hashCode => Object.hash(
+    latestAiredEpisode,
+    watchedEpisode,
+    watchingEpisode,
+    watchedCount,
+  );
 
-  int get unwatchedCount => latestAiredEpisode > watchedEpisode
-      ? latestAiredEpisode - watchedEpisode
-      : 0;
+  int get unwatchedCount {
+    final count = watchedCount ?? watchedEpisode;
+    return latestAiredEpisode > count ? latestAiredEpisode - count : 0;
+  }
+
   bool get hasUpdates => unwatchedCount > 0;
 
   String get detailLabel {
@@ -90,8 +99,26 @@ FollowingUpdateStatus computeFollowingUpdateStatus({
   final source = historyEntry ?? followingEntry;
   final number = source.episode?.number ?? 0;
   final progress = source.playbackProgress;
-  final inProgress = progress != null && progress < episodeWatchedThreshold;
+  final inProgress =
+      source.isFirstFrameOnly ||
+      source.watchStage == EpisodeWatchStage.watching ||
+      (progress != null && progress < episodeWatchedThreshold);
+  // Only old snapshots and explicit imports infer a contiguous watched prefix.
+  // Starting the last episode of a new series must not mark all earlier ones.
+  final exact =
+      source.watchStage != null &&
+      source.watchStage != EpisodeWatchStage.imported &&
+      source.previousEpisodes.values.every(
+        (point) =>
+            point.stage != null && point.stage != EpisodeWatchStage.imported,
+      );
   return FollowingUpdateStatus(
+    watchedCount: exact
+        ? source.previousEpisodes.values
+                  .where((point) => point.watched)
+                  .length +
+              (source.checkpoint.watched ? 1 : 0)
+        : null,
     latestAiredEpisode:
         latestAiredEpisodeOverride ?? followingEntry.subject.totalEpisodes,
     watchedEpisode: inProgress ? (number - 1).clamp(0, 9999) : number,

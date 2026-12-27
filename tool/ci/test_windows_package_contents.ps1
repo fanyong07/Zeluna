@@ -41,6 +41,9 @@ try {
     foreach ($relative in @(
         'Zeluna.exe',
         'flutter_windows.dll',
+        'jsf.dll',
+        'libwinpthread-1.dll',
+        'data\licenses\winpthreads\COPYING',
         'data\app.so',
         'LICENSE',
         'THIRD_PARTY_NOTICES.md',

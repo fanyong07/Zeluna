@@ -1,7 +1,10 @@
 import '../domain/anime_models.dart';
 import '../playback/local_route_ranker.dart';
 import '../playback/playback_request_identity.dart';
+import '../playback/reviewed_playback_requests.dart';
 import '../sources/media_library_adapter.dart';
+
+export '../playback/playback_request_identity.dart' show upsertPlaybackLine;
 
 enum PlaybackLineValidationAction { keep, open, stop }
 
@@ -169,26 +172,6 @@ Future<List<PlaybackLine>> verifyPlaybackLinesBeforeDisplay(
   return List<PlaybackLine>.unmodifiable(verified);
 }
 
-List<PlaybackLine> upsertPlaybackLine(
-  Iterable<PlaybackLine> lines,
-  PlaybackLine replacement,
-) {
-  var replaced = false;
-  final result = <PlaybackLine>[];
-  for (final line in lines) {
-    if (line.id != replacement.id) {
-      result.add(line);
-      continue;
-    }
-    if (!replaced) {
-      result.add(replacement);
-      replaced = true;
-    }
-  }
-  if (!replaced) result.add(replacement);
-  return List<PlaybackLine>.unmodifiable(result);
-}
-
 List<PlaybackLine> playablePlaybackLinesInSourceOrder(
   Iterable<PlaybackLine> lines,
 ) {
@@ -199,16 +182,28 @@ List<PlaybackLine> playablePlaybackLinesInSourceOrder(
   );
 }
 
+Iterable<PlaybackLine> selectablePlaybackLines(
+  Iterable<PlaybackLine> lines,
+  Set<PlaybackRequestKey> failedRequests,
+) => lines.where(
+  (line) =>
+      line.available &&
+      line.url?.trim().isNotEmpty == true &&
+      !playbackRequestFailed(line, failedRequests),
+);
+
 List<PlaybackLine> selectablePlaybackLinesForDisplay(
   Iterable<PlaybackLine> lines, {
-  Set<String> failedLineIds = const <String>{},
-}) {
-  return sortPlaybackLinesForDisplay(
-    playablePlaybackLinesInSourceOrder(
-      lines,
-    ).where((line) => !failedLineIds.contains(line.id)),
-  );
-}
+  Set<PlaybackRequestKey> failedRequests = const {},
+}) =>
+    sortPlaybackLinesForDisplay(selectablePlaybackLines(lines, failedRequests));
+
+List<PlaybackLine> withSelectedPlaybackLine(
+  List<PlaybackLine> lines,
+  PlaybackLine? selected,
+) => selected == null || lines.any((line) => samePlaybackRoute(line, selected))
+    ? lines
+    : [selected, ...lines];
 
 List<PlaybackLine> allPlaybackLinesForDisplay(Iterable<PlaybackLine> lines) {
   return sortPlaybackLinesForDisplay(lines);
@@ -305,12 +300,12 @@ class PlaybackLineDiagnosticGroups {
 
 PlaybackLineDiagnosticGroups groupPlaybackLinesForDiagnostics(
   Iterable<PlaybackLine> lines, {
-  String? selectedLineId,
+  PlaybackLine? selectedLine,
 }) {
   final ordered = allPlaybackLinesForDisplay(lines);
   final sourceCards = _playbackSourceCardsForDisplay(
     ordered,
-    selectedLineId: selectedLineId,
+    selectedLine: selectedLine,
   );
   final indexedPrimary = <(int, int, PlaybackLine)>[];
   final other = <PlaybackLine>[];
@@ -337,7 +332,7 @@ PlaybackLineDiagnosticGroups groupPlaybackLinesForDiagnostics(
 
 List<PlaybackLine> _playbackSourceCardsForDisplay(
   Iterable<PlaybackLine> lines, {
-  String? selectedLineId,
+  PlaybackLine? selectedLine,
 }) {
   final grouped = <String, List<PlaybackLine>>{};
   for (final line in lines) {
@@ -350,14 +345,14 @@ List<PlaybackLine> _playbackSourceCardsForDisplay(
     // A pending chapter resolver and a failed matched candidate still describe
     // distinct routes, even before they have a media URL. Collapse only source
     // inventory placeholders; never hide those candidates behind another route.
-    final routes = <String, PlaybackLine>{
+    final routes = <Object, PlaybackLine>{
       for (final line in candidates)
         if (line.url?.trim().isNotEmpty == true ||
             line.clientResolver != null ||
             line.diagnosticStatus ==
                 PlaybackDiscoveryStatus.clientResolverRequired ||
             line.diagnosticStatus == PlaybackDiscoveryStatus.routeUnavailable)
-          line.id: line,
+          playbackRouteKey(line): line,
     };
     if (routes.isNotEmpty) {
       cards.addAll(routes.values);
@@ -365,8 +360,8 @@ List<PlaybackLine> _playbackSourceCardsForDisplay(
     }
     var best = candidates.first;
     for (final line in candidates.skip(1)) {
-      if (_playbackSourceCardPriority(line, selectedLineId: selectedLineId) >
-          _playbackSourceCardPriority(best, selectedLineId: selectedLineId)) {
+      if (_playbackSourceCardPriority(line, selectedLine: selectedLine) >
+          _playbackSourceCardPriority(best, selectedLine: selectedLine)) {
         best = line;
       }
     }
@@ -386,8 +381,11 @@ String _playbackSourceCardIdentityKey(PlaybackLine line) {
   return '$providerId|$sourceName';
 }
 
-int _playbackSourceCardPriority(PlaybackLine line, {String? selectedLineId}) {
-  if (selectedLineId != null && line.id == selectedLineId) return 2000;
+int _playbackSourceCardPriority(
+  PlaybackLine line, {
+  PlaybackLine? selectedLine,
+}) {
+  if (samePlaybackRoute(line, selectedLine)) return 2000;
   if (line.available && (line.url?.trim().isNotEmpty ?? false)) return 1000;
   if (line.serverVerified) return 950;
   if (line.requiresClientProbe) return 850;
@@ -428,75 +426,135 @@ List<PlaybackLine> mergePlaybackLineSnapshot({
   String? replacedProviderId,
   bool authoritative = false,
 }) {
-  final currentById = <String, PlaybackLine>{
-    for (final line in currentLines) line.id: line,
-  };
-  final snapshot = snapshotLines.toList(growable: false);
-  final enrichedSnapshot = snapshot
-      .map(
-        (line) => preservePlaybackLineProbeMetadata(
-          previous: currentById[line.id],
-          incoming: line,
-        ),
-      )
-      .toList(growable: false);
-  if (authoritative) {
-    return List<PlaybackLine>.unmodifiable(enrichedSnapshot);
+  final updates = <Object, PlaybackLine>{};
+  final retained = <Object, PlaybackLine>{};
+  // Use the id only as a bucket. On collision compare the entire request
+  // before updating it. Distinct siblings get their own strict keys.
+  Object keyOf(PlaybackLine line) {
+    final first = updates[line.id] ?? retained[line.id];
+    return first == null || samePlaybackRoute(first, line)
+        ? line.id
+        : playbackRouteKey(line);
   }
 
-  final merged = <String, PlaybackLine>{
-    for (final line in currentLines)
-      if (replacedProviderId == null || line.providerId != replacedProviderId)
-        line.id: line,
-    for (final line in enrichedSnapshot) line.id: line,
+  Map<String, Set<Object>>? rejected;
+  ReviewedRequests? reviews;
+  for (final line in snapshotLines) {
+    reviews = ReviewedRequests.collect(reviews, line);
+    final key = rejectedPlaybackProbeKey(line);
+    if (key != null) {
+      ((rejected ??= {})[line.id] ??= {}).add((line.publicHttpOnly, key));
+    }
+    updates[keyOf(line)] = line;
+  }
+
+  // Only build the secondary index when a partial scan actually resolves
+  // a URL-less task. Already resolved rows keep their own request keys.
+  late final resolved = {
+    // The first candidate in source order takes the old placeholder's spot.
+    for (final entry in updates.entries.toList(growable: false).reversed)
+      if (entry.value.url?.trim().isNotEmpty == true)
+        playbackSourceSlot(entry.value): entry.key,
   };
-  return List<PlaybackLine>.unmodifiable(merged.values);
+  late final corrections = ReviewedRequests.corrections(updates.values);
+  for (var previous in currentLines) {
+    if (ReviewedRequests.flagged(previous)) {
+      previous = corrections?.apply(previous) ?? previous;
+    }
+    final key = keyOf(previous);
+    final incoming = updates[key];
+    if (incoming != null && !identical(previous, incoming)) {
+      updates[key] = _mergeProbeMetadata(previous, incoming);
+    }
+    if (previous.reviewedHls != null && incoming?.reviewedHls?.active != true) {
+      reviews = ReviewedRequests.collect(reviews, updates[key] ?? previous);
+    }
+    if (!authoritative && previous.providerId != replacedProviderId) {
+      // A partial update can retire a URL without naming it in the result.
+      final removed = rejected?[previous.id];
+      if (removed != null &&
+          !previous.clientVerified &&
+          removed.contains((
+            previous.publicHttpOnly,
+            playbackProbeKey(previous),
+          ))) {
+        continue;
+      }
+      final next = isPendingPlaybackResolver(previous)
+          ? resolved[playbackSourceSlot(previous)]
+          : null;
+      retained[next ?? key] = previous;
+    }
+  }
+  if (!authoritative) retained.addAll(updates);
+  final rows = authoritative ? updates.values : retained.values;
+  return List<PlaybackLine>.unmodifiable(
+    reviews == null ? rows : rows.map(reviews.apply),
+  );
 }
 
 PlaybackLine preservePlaybackLineProbeMetadata({
   required PlaybackLine? previous,
   required PlaybackLine incoming,
 }) {
-  if (previous == null ||
-      previous.url?.trim() != incoming.url?.trim() ||
-      previous.episodeId != incoming.episodeId ||
-      previous.publicHttpOnly != incoming.publicHttpOnly ||
-      !samePlaybackLineHeaders(previous.headers, incoming.headers) ||
+  if (previous == null || !samePlaybackRoute(previous, incoming)) {
+    return incoming;
+  }
+  return _mergeProbeMetadata(previous, incoming);
+}
+
+PlaybackLine _mergeProbeMetadata(PlaybackLine previous, PlaybackLine incoming) {
+  if (identical(previous, incoming) ||
+      incoming is MediaLibraryPlaybackLine ||
       incoming.url?.trim().isEmpty != false) {
     return incoming;
   }
-  final preserveCheck = previous.clientVerified && !incoming.clientVerified;
-  return PlaybackLine(
-    id: incoming.id,
-    episodeId: incoming.episodeId,
-    providerId: incoming.providerId,
-    providerName: incoming.providerName,
-    title: incoming.title,
-    quality: incoming.quality,
-    format: incoming.format,
-    url: incoming.url,
-    clientResolver: incoming.clientResolver,
-    headers: incoming.headers,
-    latency: incoming.latency ?? previous.latency,
+  // Live and on-demand checks cannot confer eligibility on each other.
+  // A server echo or a content tag alone cannot turn a live session into
+  // a downloadable file. A new device measurement can replace it.
+  if (previous.isLive != incoming.isLive) {
+    if (incoming.isLive || !incoming.available) return incoming;
+    final seconds = incoming.vodSeconds;
+    if (incoming.clientVerified &&
+        seconds != null &&
+        seconds.isFinite &&
+        seconds > 0) {
+      return incoming;
+    }
+    if (incoming.reviewedHls?.active == true) {
+      return incoming.withEvidence(outcome: ClientProbeOutcome.retryable);
+    }
+    return incoming.withEvidence(isLive: true);
+  }
+  final preserveCheck =
+      previous.available &&
+      previous.clientVerified &&
+      !incoming.clientVerified &&
+      incoming.cacheState != 'stale' &&
+      (incoming.available || incoming.sourceErrorCategory.isEmpty) &&
+      incoming.diagnosticStatus != PlaybackDiscoveryStatus.routeUnavailable;
+  return incoming.withEvidence(
+    outcome: preserveCheck ? ClientProbeOutcome.passed : null,
+    // A later server timing belongs to a different network. Do not label
+    // it as a device measurement or use it to demote a working backup.
+    latency: preserveCheck
+        ? previous.latency
+        : incoming.latency ?? previous.latency,
     sizeLabel: incoming.sizeLabel ?? previous.sizeLabel,
     sizeBytes: incoming.sizeBytes ?? previous.sizeBytes,
-    sizeEstimated: incoming.sizeBytes == null
-        ? previous.sizeEstimated
-        : incoming.sizeEstimated,
+    sizeEstimated: incoming.sizeBytes == null ? previous.sizeEstimated : null,
     videoWidth: incoming.videoWidth ?? previous.videoWidth,
     videoHeight: incoming.videoHeight ?? previous.videoHeight,
     bitrate: incoming.bitrate ?? previous.bitrate,
     codecs: incoming.codecs ?? previous.codecs,
-    isLive: incoming.isLive || previous.isLive,
-    adaptive: incoming.adaptive || previous.adaptive,
-    publicHttpOnly: incoming.publicHttpOnly,
-    serverVerified: incoming.serverVerified,
-    requiresClientProbe: preserveCheck ? false : incoming.requiresClientProbe,
-    clientVerified: incoming.clientVerified || previous.clientVerified,
-    captionAdRisk: incoming.captionAdRisk || previous.captionAdRisk,
-    adFallback:
-        incoming.adFallback ||
-        (incoming.providerId == previous.providerId && previous.adFallback),
+    adaptive: previous.adaptive,
+    reviewedHls:
+        ReviewedRequests.observation(incoming) ??
+        (incoming.cacheState == 'stale' || ReviewedRequests.reselected(incoming)
+            ? null
+            : ReviewedRequests.observation(previous)),
+    captionEvidence: previous.captionEvidence,
+    adFallback: previous.adFallback,
     vodSeconds: incoming.vodSeconds ?? previous.vodSeconds,
     catalogRuntime: incoming.catalogRuntime.isEmpty
         ? previous.catalogRuntime
@@ -507,25 +565,16 @@ PlaybackLine preservePlaybackLineProbeMetadata({
     cacheState: incoming.cacheState == 'unknown'
         ? previous.cacheState
         : incoming.cacheState,
-    sourceErrorCategory:
-        incoming.sourceErrorCategory.isEmpty && !incoming.clientVerified
+    sourceErrorCategory: incoming.sourceErrorCategory.isEmpty && preserveCheck
         ? previous.sourceErrorCategory
         : incoming.sourceErrorCategory,
-    sourceName: incoming.sourceName.isEmpty
-        ? previous.sourceName
-        : incoming.sourceName,
-    sourceInventoryId: incoming.sourceInventoryId.isEmpty
-        ? previous.sourceInventoryId
-        : incoming.sourceInventoryId,
-    clientQuerySupported:
-        incoming.clientQuerySupported || previous.clientQuerySupported,
-    queryLocation: incoming.queryLocation.isEmpty
-        ? previous.queryLocation
-        : incoming.queryLocation,
+    clientQuerySupported: previous.clientQuerySupported,
     sourceAddress: incoming.sourceAddress.isEmpty
         ? previous.sourceAddress
         : incoming.sourceAddress,
-    diagnosticStatus: incoming.diagnosticStatus.isEmpty
+    diagnosticStatus:
+        incoming.diagnosticStatus.isEmpty &&
+            previous.available == incoming.available
         ? previous.diagnosticStatus
         : incoming.diagnosticStatus,
     queried: incoming.queried ?? previous.queried,
@@ -536,8 +585,7 @@ PlaybackLine preservePlaybackLineProbeMetadata({
     episodeFound: incoming.episodeFound ?? previous.episodeFound,
     discoveryElapsed: incoming.discoveryElapsed ?? previous.discoveryElapsed,
     expiresAt: incoming.expiresAt ?? previous.expiresAt,
-    available: preserveCheck ? previous.available : incoming.available,
-    message: preserveCheck ? previous.message : incoming.message,
+    message: previous.message,
   );
 }
 
@@ -550,7 +598,9 @@ PlaybackLine mergePlaybackLineMediaMetadata({
   required PlaybackLine metadata,
 }) {
   final currentUrl = current.url?.trim() ?? '';
-  if (currentUrl.isEmpty ||
+  if (current is MediaLibraryPlaybackLine ||
+      metadata is MediaLibraryPlaybackLine ||
+      currentUrl.isEmpty ||
       currentUrl != metadata.url?.trim() ||
       !samePlaybackLineHeaders(current.headers, metadata.headers)) {
     return current;
@@ -575,17 +625,20 @@ PlaybackLine mergePlaybackLineMediaMetadata({
   String measuredText(String value, String fallback) =>
       _unknownPlaybackMetadata(value) ? fallback : value;
 
-  return PlaybackLine(
-    id: current.id,
-    episodeId: current.episodeId,
-    providerId: current.providerId,
-    providerName: current.providerName,
-    title: current.title,
+  final sameRequest = ReviewedRequests.same(current, metadata);
+  if (current.isLive != metadata.isLive) {
+    return sameRequest &&
+            metadata.isLive &&
+            metadata.available &&
+            (current.reviewedHls == null || metadata.clientVerified)
+        ? current.withEvidence(isLive: true)
+        : current;
+  }
+  final sameDevice =
+      metadata.available && metadata.clientVerified && sameRequest;
+  return current.withEvidence(
     quality: measuredText(metadata.quality, current.quality),
     format: measuredText(metadata.format, current.format),
-    url: current.url,
-    clientResolver: current.clientResolver,
-    headers: current.headers,
     latency: metadata.latency != null && metadata.latency! >= Duration.zero
         ? metadata.latency
         : current.latency,
@@ -604,46 +657,14 @@ PlaybackLine mergePlaybackLineMediaMetadata({
     codecs: _unknownPlaybackMetadata(metadata.codecs ?? '')
         ? current.codecs
         : metadata.codecs,
-    isLive: current.isLive || metadata.isLive,
-    adaptive: current.adaptive || metadata.adaptive,
-    publicHttpOnly: current.publicHttpOnly,
-    serverVerified: current.serverVerified,
-    requiresClientProbe: current.requiresClientProbe,
-    clientVerified: current.clientVerified,
-    startupProfile: current.startupProfile,
-    vodSeconds:
-        metadata.available &&
-            metadata.clientVerified &&
-            metadata.publicHttpOnly == current.publicHttpOnly
+    adaptive: metadata.adaptive,
+    reviewedHls: sameDevice ? ReviewedRequests.observation(metadata) : null,
+    vodSeconds: sameDevice
         ? metadata.vodSeconds ?? current.vodSeconds
         : current.vodSeconds,
-    // This flag belongs to the rule, not the bytes at a shared URL.
-    adFallback: current.adFallback,
-    captionAdRisk:
-        current.captionAdRisk ||
-        (metadata.available &&
-            metadata.clientVerified &&
-            metadata.publicHttpOnly == current.publicHttpOnly &&
-            metadata.captionAdRisk),
-    cacheState: current.cacheState,
-    sourceErrorCategory: current.sourceErrorCategory,
-    sourceName: current.sourceName,
-    sourceInventoryId: current.sourceInventoryId,
-    catalogRuntime: current.catalogRuntime,
-    clientQuerySupported: current.clientQuerySupported,
-    queryLocation: current.queryLocation,
-    sourceAddress: current.sourceAddress,
-    diagnosticStatus: current.diagnosticStatus,
-    queried: current.queried,
-    aliasesAttempted: current.aliasesAttempted,
-    searchHitCount: current.searchHitCount,
-    bestMatchScore: current.bestMatchScore,
-    matched: current.matched,
-    episodeFound: current.episodeFound,
-    discoveryElapsed: current.discoveryElapsed,
-    expiresAt: current.expiresAt,
-    available: current.available,
-    message: current.message,
+    captionEvidence: sameDevice
+        ? metadata.captionEvidence
+        : RouteAdRisk.unknown,
   );
 }
 
@@ -717,29 +738,30 @@ bool webPlaybackShouldApplyPlayingUpdate({
   return playing || !loading;
 }
 
-bool webPlaybackHasFirstFrame({required Duration position}) {
-  // HTMLMediaElement.onPlay only confirms command acceptance. Advancing media
-  // time is the portable signal that playback has produced content.
-  return position > Duration.zero;
-}
+// A seek or audio can advance the clock before the video paints. Only the
+// renderer can acknowledge the first picture for this media generation.
+bool webPlaybackHasFirstFrame({
+  required int eventGeneration,
+  required int? presentedGeneration,
+}) => eventGeneration == presentedGeneration;
 
 bool shouldPreserveLoadedPlaybackLine({
   required PlaybackLine? currentLine,
   required PlaybackLine? replacementLine,
   required String? loadedUrl,
-  required Set<String> failedLineIds,
+  required Set<PlaybackRequestKey> failedRequests,
   required bool playbackFailed,
 }) {
   if (currentLine == null ||
       !currentLine.available ||
       currentLine.url?.trim().isEmpty != false ||
       playbackFailed ||
-      failedLineIds.contains(currentLine.id) ||
+      playbackRequestFailed(currentLine, failedRequests) ||
       loadedUrl?.trim() != currentLine.url?.trim()) {
     return false;
   }
   if (replacementLine == null || !replacementLine.available) return true;
-  return replacementLine.url?.trim() != currentLine.url?.trim();
+  return !samePlaybackRoute(currentLine, replacementLine);
 }
 
 bool shouldExpandPlaybackLookupAfterQuickLines(Iterable<PlaybackLine> lines) {
@@ -750,56 +772,40 @@ PlaybackLineValidationDecision decidePlaybackLineAfterValidation({
   required PlaybackLine? currentLine,
   required String? loadedUrl,
   required Iterable<PlaybackLine> lines,
-  required Set<String> failedLineIds,
+  required Set<PlaybackRequestKey> failedRequests,
   required bool playbackFailed,
   required bool autoplay,
 }) {
-  final available = playablePlaybackLinesInSourceOrder(lines);
+  final available = playablePlaybackLinesInSourceOrder(lines).where(
+    (line) =>
+        !playbackRequestFailed(line, failedRequests) &&
+        (currentLine == null || currentLine.episodeId == line.episodeId),
+  );
   final currentFailed =
       playbackFailed ||
-      (currentLine != null && failedLineIds.contains(currentLine.id));
-  PlaybackLine? validatedCurrent;
-  if (!currentFailed && currentLine != null) {
-    for (final candidate in available) {
-      if (candidate.id == currentLine.id) {
-        validatedCurrent = candidate;
-        break;
-      }
-    }
-  }
+      (currentLine != null &&
+          playbackRequestFailed(currentLine, failedRequests));
+  final confirmed = currentFailed || currentLine == null
+      ? null
+      : available
+            .where((line) => samePlaybackRoute(currentLine, line))
+            .firstOrNull;
+  final targetLine = confirmed ?? available.firstOrNull;
   final currentLineRemoved =
-      currentLine != null && !currentFailed && validatedCurrent == null;
-  PlaybackLine? targetLine = validatedCurrent;
-  if (currentFailed || targetLine == null) {
-    targetLine = null;
-    for (final candidate in available) {
-      if (failedLineIds.contains(candidate.id)) continue;
-      targetLine = candidate;
-      break;
-    }
-  }
-
-  final normalizedLoadedUrl = loadedUrl?.trim();
-  final targetUrl = targetLine?.url?.trim();
-  final currentMediaUpdated =
-      !currentFailed &&
-      currentLine != null &&
-      targetLine != null &&
-      targetLine.id == currentLine.id &&
-      normalizedLoadedUrl != null &&
-      normalizedLoadedUrl.isNotEmpty &&
-      targetUrl != null &&
-      targetUrl.isNotEmpty &&
-      normalizedLoadedUrl != targetUrl;
+      currentLine != null && !currentFailed && confirmed == null;
+  final loaded = loadedUrl?.trim();
+  final hasLoadedMedia = loaded != null && loaded.isNotEmpty;
   final shouldOpen =
       targetLine != null &&
       (currentLineRemoved ||
-          currentMediaUpdated ||
+          (confirmed != null &&
+              hasLoadedMedia &&
+              loaded != confirmed.url?.trim()) ||
           (autoplay &&
               (currentFailed ||
                   currentLine == null ||
                   !currentLine.available ||
-                  (currentLine.url?.trim().isEmpty ?? true))));
+                  currentLine.url?.trim().isNotEmpty != true)));
   final shouldStop = currentLineRemoved && targetLine == null;
   if (shouldOpen) {
     return PlaybackLineValidationDecision(
@@ -816,9 +822,7 @@ PlaybackLineValidationDecision decidePlaybackLineAfterValidation({
     );
   }
   final targetMatchesLoadedMedia =
-      normalizedLoadedUrl != null &&
-      normalizedLoadedUrl.isNotEmpty &&
-      normalizedLoadedUrl == targetUrl;
+      confirmed != null && hasLoadedMedia && loaded == confirmed.url?.trim();
   return PlaybackLineValidationDecision(
     action: PlaybackLineValidationAction.keep,
     targetLine: targetLine,
@@ -836,7 +840,7 @@ List<PlaybackLine> sortPlaybackLinesForDisplay(Iterable<PlaybackLine> lines) {
             line: line,
             rank: _availabilityRank(line),
             risk: line.available ? ranker.adRisk(line).index : 0,
-            networkTier: ranker.networkPriorityTierOf(line),
+            networkTier: ranker.networkOrder(line),
             tier: line.available ? ranker.cleanlinessTierOf(line).index : 0,
             latencyUs: (ranker.predictedLatency(line.url) ?? line.latency)
                 ?.inMicroseconds,
@@ -920,7 +924,7 @@ final _playbackAggregatorPrefix = RegExp(
   caseSensitive: false,
 );
 final _playbackServicePrefix = RegExp(
-  r'^(?:在线服务|聚合服务|聚合器)(?:[\s·•:：/|\\_\-]+|$)',
+  r'^(?:在线服务|聚合服务|聚合线路|聚合器)(?:[\s·•:：/|\\_\-]+|$)',
 );
 final _playbackBracketedAggregator = RegExp(
   r'^[\[【(（]\s*(?:anich|kazumi|animeko)\s*[\]】)）]\s*',
@@ -939,7 +943,11 @@ String playbackLineTitleLabel(PlaybackLine line) =>
 String playbackLineProviderLabel(PlaybackLine line) {
   final provider = _playbackSourceLabel(line.providerName);
   final source = _playbackSourceLabel(line.sourceName);
-  // An AniCh tag such as hb-10 or yhdm-cn-10 names a distinct real route.
+  if (line.animeMirror) {
+    if (PlaybackLine.isPublicRouteTag(provider)) return provider;
+    if (PlaybackLine.isPublicRouteTag(source)) return source;
+  }
+  // Numbered tags such as hb-10 or yhdm-cn-10 name distinct routes.
   if (_playbackNumberedRoute.hasMatch(provider)) return provider;
   if (_playbackNumberedRoute.hasMatch(source)) return source;
   if (source.isNotEmpty) return source;

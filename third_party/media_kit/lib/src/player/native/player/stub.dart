@@ -3,6 +3,8 @@
 /// Copyright © 2021 & onwards, Hitesh Kumar Saini <saini123hitesh@gmail.com>.
 /// All rights reserved.
 /// Use of this source code is governed by MIT license that can be found in the LICENSE file.
+import 'dart:typed_data';
+
 import 'package:meta/meta.dart';
 
 import 'package:media_kit/src/player/platform_player.dart';
@@ -14,6 +16,9 @@ class NativePlayer extends PlatformPlayer {
 
   /// Local native-only decoded-frame probe; web has no native frame to inspect.
   Future<bool> hasDecodedVideoFrame({bool synchronized = true}) async => false;
+
+  Future<({Uint8List bytes, int width, int height, int stride})?>
+      screenshotWithLayout() async => null;
 
   /// Whether the [NativePlayer] is initialized for unit-testing.
   @visibleForTesting

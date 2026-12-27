@@ -3,6 +3,7 @@ import 'package:anime/src/catalog/catalog_page.dart';
 import 'package:anime/src/catalog/catalog_controller.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/domain/anime_models.dart';
+import 'package:anime/src/domain/subject_content_type.dart';
 import 'package:anime/src/profile/profile_page.dart';
 import 'package:anime/src/shared_ui/app_chrome.dart';
 import 'package:anime/src/shared_ui/poster_card.dart';
@@ -270,7 +271,10 @@ class _ReviewController extends AnimeController {
         recommendations: const [],
       );
   @override
-  Future<List<AnimeSubject>> search(String keyword) async {
+  Future<List<AnimeSubject>> search(
+    String keyword, {
+    SubjectContentType? scope,
+  }) async {
     lastSearch = keyword;
     return [_subject];
   }

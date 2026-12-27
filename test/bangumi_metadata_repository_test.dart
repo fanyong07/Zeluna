@@ -6,6 +6,85 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  test(
+    'a malformed score cannot hide an otherwise valid Bangumi item',
+    () async {
+      final repository = BangumiMetadataRepository(
+        client: MockClient(
+          (_) async => _jsonResponse({
+            'data': [
+              {
+                ..._subjectJson(31, '正常标题', '2026-01-01', '动画', '解谜', score: 8),
+                'rating': {'score': 'NaN'},
+              },
+            ],
+          }),
+        ),
+      );
+      final items = await repository.searchSubjects(keyword: '正常标题');
+      expect(items.single.ratingScore, isNull);
+      expect(jsonDecode(jsonEncode(items)), hasLength(1));
+    },
+  );
+
+  test(
+    'home uses one calendar snapshot and ranks each distinct item before building facets',
+    () async {
+      final now = DateTime(2032, 1, 2, 12);
+      final floors = <String>[];
+      final pages = <String>[];
+      Map<String, Object?> row(int id, String date, int count, double score) =>
+          {
+            ..._subjectJson(id, '标题$id', date, 'Fantasy', '日常', score: score),
+            'tags': [
+              {'name': '家庭', 'count': count},
+              {'name': '科幻', 'count': 3},
+            ],
+          };
+      final repository = BangumiMetadataRepository(
+        clock: () => now,
+        client: MockClient((request) async {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          final sort = body['sort'];
+          final filter = body['filter'] as Map;
+          if (filter['air_date'] case [String floor]) floors.add(floor);
+          final offset = request.url.queryParameters['offset'];
+          pages.add('$sort/$offset/${request.url.queryParameters['limit']}');
+          return _jsonResponse({
+            'data': offset != '0'
+                ? []
+                : switch (sort) {
+                    'heat' => [row(11, '2032-01-01', 10, 7)],
+                    'score' => [
+                      row(12, '2031-04-01', 20, 9),
+                      row(11, '2031-02-01', 100, 10),
+                    ],
+                    _ => [row(12, '2031-03-01', 200, 10)],
+                  },
+          });
+        }),
+      );
+      final feed = await repository.homeFeed();
+      final floor = _dateText(now.subtract(const Duration(days: 180)));
+      expect(floors, List.filled(3, '>=$floor'));
+      expect(
+        pages,
+        unorderedEquals([
+          for (final sort in ['heat', 'score', 'rank'])
+            for (final offset in [0, 20, 40]) '$sort/$offset/20',
+        ]),
+      );
+      expect(feed.hero.id, 11);
+      expect(feed.categories.first.count, 2);
+      expect(feed.tags.first.name, '家庭');
+      expect(feed.tags.first.count, 20);
+      expect(feed.tags.first.imageUrl, endsWith('/11.jpg'));
+      expect(feed.tags.last.imageUrl, endsWith('/12.jpg'));
+      expect(feed.categories.first.imageUrl, feed.tags.first.imageUrl);
+      expect(feed.categories.last.imageUrl, feed.hero.coverUrl);
+    },
+  );
+
   test('public search and calendar never receive the personal token', () async {
     const token = 'public_endpoint_test_token_abcdefghijklmnopqrstuvwxyz';
     final requests = <http.Request>[];

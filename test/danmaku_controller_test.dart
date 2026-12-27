@@ -258,6 +258,35 @@ void main() {
     expect(DanmakuSettings.fromJson({'enabled': false}).enabled, isFalse);
   });
 
+  test('older refresh cannot undo confirmed danmaku writes', () async {
+    final controller = DanmakuController();
+    addTearDown(controller.dispose);
+    final removed = _comment('removed').copyWithForTest(isMine: true);
+    await controller.loadEpisode(
+      episodeId: 7,
+      load: () async => DanmakuTimeline(comments: [removed]),
+    );
+    final pending = Completer<DanmakuTimeline>();
+    final refresh = controller.loadEpisode(
+      episodeId: 7,
+      forceRefresh: true,
+      load: () => pending.future,
+    );
+    controller.addRemoteComment(
+      _comment('posted').copyWithForTest(isMine: true),
+    );
+    controller.removeRemoteComment(removed.id);
+    pending.complete(DanmakuTimeline(comments: [removed, _comment('fresh')]));
+    await refresh;
+    expect(controller.remoteComments.map((c) => c.text), ['fresh', 'posted']);
+    await controller.loadEpisode(
+      episodeId: 7,
+      forceRefresh: true,
+      load: () async => DanmakuTimeline(comments: [_comment('next')]),
+    );
+    expect(controller.remoteComments.single.text, 'next');
+  });
+
   test('episode changes reject stale parallel danmaku results', () async {
     final controller = DanmakuController();
     addTearDown(controller.dispose);

@@ -40,6 +40,12 @@ final class CloudSyncUnavailableException extends CloudSyncException {
     : super('Cloud synchronization is temporarily unavailable.');
 }
 
+/// A page can exceed the normal response budget even when every row is valid.
+final class CloudSyncPageTooLarge extends CloudSyncException {
+  const CloudSyncPageTooLarge()
+    : super('Cloud sync page exceeds the response budget.');
+}
+
 final class CloudSyncProtocolException extends CloudSyncException {
   const CloudSyncProtocolException()
     : super('Cloud synchronization returned an invalid response.');
@@ -61,6 +67,7 @@ final class CloudSyncMutation {
     required this.recordId,
     required this.payload,
     required this.deleted,
+    required this.episodeContext,
   });
 
   factory CloudSyncMutation.library({
@@ -80,6 +87,9 @@ final class CloudSyncMutation {
       recordId: entry.subject.identityKey,
       payload: _libraryPayload(entry),
       deleted: deleted,
+      episodeContext: !deleted && type == CloudSyncRecordType.history
+          ? _episodeContext(entry)
+          : null,
     );
   }
 
@@ -111,6 +121,7 @@ final class CloudSyncMutation {
         'completed': completed,
       },
       deleted: false,
+      episodeContext: _episodeContext(entry),
     );
   }
 
@@ -146,6 +157,9 @@ final class CloudSyncMutation {
           json['payload'],
         ),
         deleted: json['deleted'] as bool? ?? false,
+        episodeContext: json['episodeContext'] == null
+            ? null
+            : _coordinates(_stringMap(json['episodeContext'])),
       );
 
   factory CloudSyncMutation._checked({
@@ -154,15 +168,26 @@ final class CloudSyncMutation {
     required String recordId,
     required Map<String, dynamic> payload,
     required bool deleted,
+    Map<String, dynamic>? episodeContext,
   }) {
     _validateMutationId(mutationId);
     _validateRecordIdentity(type, recordId, payload);
+    if (episodeContext != null &&
+        (deleted ||
+            payload['episode'] == null ||
+            (type != CloudSyncRecordType.history &&
+                type != CloudSyncRecordType.playbackPosition))) {
+      throw const FormatException('Unexpected episode context.');
+    }
     return CloudSyncMutation._(
       mutationId: mutationId,
       type: type,
       recordId: recordId,
       payload: Map<String, dynamic>.unmodifiable(payload),
       deleted: deleted,
+      episodeContext: episodeContext == null || episodeContext.isEmpty
+          ? null
+          : Map.unmodifiable(episodeContext),
     );
   }
 
@@ -171,14 +196,65 @@ final class CloudSyncMutation {
   final String recordId;
   final Map<String, dynamic> payload;
   final bool deleted;
+  final Map<String, dynamic>? episodeContext;
 
-  Map<String, dynamic> toJson() => {
+  /// A pending clear must reach the server before a subsequent rewatch.
+  /// A shared v1 record ID alone cannot prove two season positions coincide.
+  bool supersedes(CloudSyncMutation previous) {
+    if (previous.type != type || previous.recordId != recordId) return false;
+    if (type == CloudSyncRecordType.history) {
+      return deleted || !previous.deleted;
+    }
+    if (type != CloudSyncRecordType.playbackPosition) return true;
+    return previous.episodeContext?['seasonNumber'] ==
+            episodeContext?['seasonNumber'] &&
+        previous.episodeContext?['seasonEpisodeNumber'] ==
+            episodeContext?['seasonEpisodeNumber'];
+  }
+
+  /// The v1 server rejects unknown fields. Retain newer settings in the local
+  /// journal, but project them to the allowlisted contract at the HTTP seam.
+  Map<String, dynamic> toWireJson() {
+    if (type != CloudSyncRecordType.playbackSettings) {
+      return _json(payload)..remove('episodeContext');
+    }
+    final legacy = Map.of(payload)
+      ..remove('superResolutionMode')
+      ..removeWhere((key, _) => key.toLowerCase().contains('skip'));
+    legacy['superResolutionProfile'] = legacy.remove('superResolutionTier');
+    return _json(legacy);
+  }
+
+  // Only the durable outbox uses decimal strings for large IDs. Its reader
+  // rebuilds the typed payload before a retry, preserving the original HTTP
+  // payload and mutation ID even after a process restart.
+  Map<String, dynamic> toJson() {
+    if (payload['subject'] == null) return _json(payload);
+    return _json({
+      ...payload,
+      for (final key in ['subject', 'episode'])
+        if (payload[key] case final Map row)
+          key: {
+            ...row,
+            for (final k in ['id', 'subjectId', 'legacyId'])
+              if (row[k] case final int value) k: storedMediaId(value),
+            if (row['legacyIds'] case final List ids)
+              'legacyIds': ids
+                  .cast<int>()
+                  .map(storedMediaId)
+                  .toList(growable: false),
+          },
+    });
+  }
+
+  Map<String, dynamic> _json(Map<String, dynamic> body) => {
     'mutationId': mutationId,
     'type': type.wireName,
     'recordId': recordId,
     'schemaVersion': 1,
     'deleted': deleted,
-    'payload': payload,
+    'payload': body,
+    if (episodeContext != null) 'episodeContext': episodeContext,
   };
 }
 
@@ -196,6 +272,20 @@ final class CloudSyncRecord {
     final type = CloudSyncRecordType.parse(json['type']);
     final recordId = json['record_id']?.toString() ?? '';
     final payload = _sanitizePayload(type, json['payload']);
+    if (json['episode_context'] != null) {
+      _attachContext(type, payload, _stringMap(json['episode_context']));
+    }
+    if (type == CloudSyncRecordType.playbackSettings) {
+      // Keep absence distinct from a deliberate reset. Older servers have no
+      // knowledge of local skip settings or the newer resolution mode.
+      final source = _stringMap(json['payload']);
+      payload.removeWhere(
+        (key, _) =>
+            !source.containsKey(key) &&
+            !(key == 'superResolutionTier' &&
+                source.containsKey('superResolutionProfile')),
+      );
+    }
     _validateRecordIdentity(type, recordId, payload);
     final revision = _boundedInt(json['server_revision'], min: 1);
     final mutationId = json['client_mutation_id']?.toString() ?? '';
@@ -216,6 +306,13 @@ final class CloudSyncRecord {
   final bool deleted;
   final String clientMutationId;
   final int serverRevision;
+
+  PlaybackSettings playbackSettingsOver(PlaybackSettings local) {
+    if (type != CloudSyncRecordType.playbackSettings) {
+      throw const FormatException('Expected playback settings.');
+    }
+    return PlaybackSettings.fromJson({...local.toJson(), ...payload});
+  }
 }
 
 final class CloudSyncPushResult {
@@ -245,6 +342,7 @@ final class CloudSyncPullResult {
   const CloudSyncPullResult({
     required this.records,
     required this.nextRevision,
+    this.hasMore,
   });
 
   factory CloudSyncPullResult.fromJson(Map<String, dynamic> json) {
@@ -253,6 +351,7 @@ final class CloudSyncPullResult {
       throw const FormatException('Invalid cloud sync record list.');
     }
     return CloudSyncPullResult(
+      hasMore: json['has_more'] is bool ? json['has_more'] as bool : null,
       records: List<CloudSyncRecord>.unmodifiable(
         raw.map((item) => CloudSyncRecord.fromJson(_stringMap(item))),
       ),
@@ -261,6 +360,7 @@ final class CloudSyncPullResult {
   }
 
   final List<CloudSyncRecord> records;
+  final bool? hasMore;
   final int nextRevision;
 }
 
@@ -376,6 +476,96 @@ Map<String, dynamic> _episodePayload(AnimeEpisode episode, String subjectKey) {
   };
 }
 
+// Local checkpoints never leave this device as a bulk export. Only the active
+// episode's coordinates and stage can accompany its existing mutation.
+Map<String, dynamic>? _episodeContext(LibraryEntry entry) {
+  final episode = entry.episode;
+  if (episode == null) return null;
+  bool valid(int? value) => value != null && value > 0 && value <= 100000;
+  final stage = switch (entry.watchStage) {
+    EpisodeWatchStage.imported
+        when episode.id <= 0 && entry.subject.source == 'bangumi' =>
+      'imported',
+    EpisodeWatchStage.firstFrame
+        when entry.positionSeconds == 0 && entry.durationSeconds == 0 =>
+      'firstFrame',
+    EpisodeWatchStage.completed
+        when entry.positionSeconds == 0 && entry.durationSeconds > 0 =>
+      'completed',
+    EpisodeWatchStage.watched || EpisodeWatchStage.watching
+        when entry.positionSeconds > 0 =>
+      entry.watchStage!.name,
+    _ => null,
+  };
+  return {
+    if (valid(episode.seasonNumber)) 'seasonNumber': episode.seasonNumber,
+    if (valid(episode.seasonEpisodeNumber))
+      'seasonEpisodeNumber': episode.seasonEpisodeNumber,
+    'watchStage': ?stage,
+  };
+}
+
+Map<String, dynamic> _coordinates(Map<String, dynamic> context) {
+  final result = <String, dynamic>{};
+  for (final key in ['seasonNumber', 'seasonEpisodeNumber']) {
+    if (context[key] == null) continue;
+    final n = _boundedInt(context[key], min: 1);
+    if (n > 100000) throw const FormatException('Invalid episode coordinate.');
+    result[key] = n;
+  }
+  final stage = context['watchStage'];
+  if (stage != null) {
+    if (!EpisodeWatchStage.values.any((s) => s.name == stage)) {
+      throw const FormatException('Invalid watch stage.');
+    }
+    result['watchStage'] = stage;
+  }
+  return result;
+}
+
+void _attachContext(
+  CloudSyncRecordType type,
+  Map<String, dynamic> payload,
+  Map<String, dynamic> context,
+) {
+  if (type != CloudSyncRecordType.history &&
+      type != CloudSyncRecordType.playbackPosition) {
+    throw const FormatException('Unexpected record context.');
+  }
+  final coords = _coordinates(context);
+  payload['watchStage'] = coords.remove('watchStage');
+  final episode = _stringMap(payload['episode']);
+  payload['episode'] = {...episode, ...coords};
+  final points = context['previous'];
+  if (points == null) return;
+  if (points is! List || type != CloudSyncRecordType.playbackPosition) {
+    throw const FormatException('Invalid episode checkpoint list.');
+  }
+  final entry = LibraryEntry.fromJson(payload);
+  final saved = <String, List<Object?>>{};
+  for (final item in points) {
+    final row = _stringMap(item);
+    final fields = _coordinates(row);
+    final stage = fields.remove('watchStage');
+    final other = AnimeEpisode.fromJson({...episode, ...fields});
+    final key = entry.checkpointKey(other);
+    final time = DateTime.tryParse(row['updatedAt']?.toString() ?? '');
+    if (time == null ||
+        other.seasonNumber == null ||
+        key == entry.checkpointKey(entry.episode!) ||
+        saved.containsKey(key)) {
+      throw const FormatException('Unbound episode checkpoint.');
+    }
+    saved[key] = EpisodeCheckpoint(
+      _boundedInt(row['positionSeconds'], min: 0),
+      _boundedInt(row['durationSeconds'], min: 0),
+      stage == null ? null : EpisodeWatchStage.values.byName(stage as String),
+      time,
+    ).toJson();
+  }
+  payload['previousEpisodes'] = saved;
+}
+
 Map<String, dynamic> _namedImagePayload(
   String name,
   int count,
@@ -472,8 +662,15 @@ int _boundedInt(Object? value, {required int min}) {
   return integer;
 }
 
-String _boundedString(String value, int maxLength) =>
-    value.length <= maxLength ? value : value.substring(0, maxLength);
+String _boundedString(String value, int maxLength) {
+  if (value.length <= maxLength) return value;
+  // Never send half a UTF-16 pair to the JSON decoder at the size boundary.
+  final last = value.codeUnitAt(maxLength - 1);
+  return value.substring(
+    0,
+    last >= 0xd800 && last <= 0xdbff ? maxLength - 1 : maxLength,
+  );
+}
 
 String? _nullableBoundedString(String? value, int maxLength) =>
     value == null ? null : _boundedString(value, maxLength);

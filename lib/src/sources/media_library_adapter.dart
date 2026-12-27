@@ -140,6 +140,9 @@ final class MediaLibraryPlaybackLine extends PlaybackLine {
 
   final String _libraryId;
 
+  @override
+  bool get acceptsPublicProbe => false;
+
   static String _provider(MediaLibraryConfig library) =>
       'private-library:${library.kind.name}:${library.id}';
 }

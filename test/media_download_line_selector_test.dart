@@ -3,6 +3,97 @@ import 'package:anime/src/domain/anime_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  final slot = AnimeEpisode.fromJson({
+    'id': 8,
+    'subjectId': 12,
+    'number': 8,
+    'title': '风沙将至',
+    'duration': '00:20:26',
+  });
+  PlaybackLine version(
+    String name,
+    double? seconds, {
+    String runtime = '00:20:26',
+    String format = 'hls',
+    bool live = false,
+  }) => PlaybackLine(
+    id: name,
+    episodeId: slot.id,
+    providerId: 'inventory',
+    providerName: '源A',
+    title: name,
+    format: format,
+    quality: '1080p',
+    catalogRuntime: runtime,
+    serverVerified: true,
+    available: true,
+    isLive: live,
+    vodSeconds: seconds,
+    url: 'https://media.example/$name.${format == 'hls' ? 'm3u8' : 'mp4'}',
+  );
+  List<String> choices(List<PlaybackLine> lines, {bool film = false}) =>
+      automaticDownloadCandidates(
+        lines,
+        subject: AnimeSubject.fromJson({
+          'id': 12,
+          'source': 'bangumi',
+          'title': '作品',
+          'platform': film ? '剧场版' : 'TV',
+          'totalEpisodes': film ? 1 : 15,
+        }),
+        episode: slot,
+        now: DateTime.utc(2026),
+      ).map((line) => line.id).toList();
+
+  test('a suspicious long substitute cannot win an automatic download', () {
+    final substitute = version('wrong', 6739.983, format: 'mp4');
+    final normal = version('correct', 1227);
+    expect(choices([substitute, normal]), ['correct']);
+    expect(choices([substitute, version('wrong-hls', 6739.983)]), isEmpty);
+    expect(
+      choices([
+        normal,
+        version('credits', 1605),
+        version('unknown', null),
+        version('placeholder', 6739.983, runtime: '24:00'),
+        version('live', 1227, live: true),
+      ]),
+      ['correct', 'credits', 'unknown', 'placeholder'],
+    );
+    expect(substitute.available, isTrue);
+  });
+  test('feature mismatches stay out of automatic downloads', () {
+    const runtime = '02:12:00';
+    expect(
+      choices([
+        version('other', 6739.983, runtime: runtime),
+        version('feature', 7900, runtime: runtime),
+      ], film: true),
+      ['feature'],
+    );
+  });
+  test('a query filename cannot hide a playlist or enable DASH', () {
+    PlaybackLine line(String path, String format) => PlaybackLine(
+      id: 'download',
+      episodeId: 1,
+      providerId: 'one',
+      providerName: 'One',
+      title: 'Example',
+      quality: 'auto',
+      format: format,
+      url: 'https://media.example/$path',
+      available: true,
+    );
+
+    final hls = line('list.m3u8?name=movie.mp4', 'HLS');
+    final dash = line('movie.mp4?format=mpd', 'MP4');
+    final actualFile = line('movie.mp4?type=m3u8', 'MP4');
+    final lines = [hls, dash, actualFile];
+    expect(singleFileDownloadCandidates(lines), [actualFile]);
+    expect(hlsDownloadCandidates(lines), [hls]);
+    expect(isSegmentedDownloadLine(dash), isTrue);
+  });
+
   test('extensionless MPEGURL streams enter only the HLS queue', () {
     const line = PlaybackLine(
       id: 'hls',

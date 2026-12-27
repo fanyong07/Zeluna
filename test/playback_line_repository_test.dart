@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:anime/src/data/playback_source_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
+import 'package:anime/src/domain/reviewed_hls.dart';
 import 'package:anime/src/playback/local_route_ranker.dart';
 import 'package:anime/src/player/lines/playback_line_controller.dart';
 import 'package:anime/src/player/lines/playback_line_repository.dart';
@@ -11,6 +12,95 @@ import 'package:anime/src/rules/rule_plugin_repository.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'first inventory, parser, reserves and UI share one reviewed view',
+    () async {
+      final controller = PlaybackLineController(catalogKey: 'bangumi:311673');
+      addTearDown(controller.dispose);
+      final alias = _line('alias', clientVerified: true);
+      final owner = PlaybackLine(
+        id: 'owner',
+        episodeId: alias.episodeId,
+        providerId: 'other',
+        providerName: 'Other',
+        title: 'Other',
+        quality: '1080p',
+        format: 'HLS',
+        url: alias.url,
+        available: true,
+        serverVerified: true,
+        reviewedHls: ReviewedHls.byContent(
+          'c66a90f1e1539a98a486d65164156fd7dae6cedf3d79dfaec47c25bfd15ed199',
+        ),
+      );
+      final rows = [alias, owner];
+      final repository = _repository(
+        review: controller.reviewedLines,
+        initialLines: rows,
+        loadQuickLines: (_, _, _) async => rows,
+      );
+      addTearDown(repository.dispose);
+      expect(controller.differentWork(repository.lines.first), isTrue);
+      expect(repository.lines.first.clientVerified, isTrue);
+      expect(alias.reviewedHls, isNull);
+      expect(repository.lines.clear, throwsUnsupportedError);
+      repository.replaceLines([alias]);
+      expect(controller.differentWork(repository.lines.first), isFalse);
+      final quick = await repository.lookupQuick(
+        subject: _subject,
+        episode: _episode,
+        progressive: true,
+      );
+      expect(quick!.lines, same(repository.lines));
+      expect(quick.playableLines, isNotEmpty);
+      expect(quick.playableLines.every(controller.differentWork), isTrue);
+      repository.resetForEpisode(
+        episodeId: _episode.id,
+        initialLines: [alias],
+        lookupInProgress: false,
+      );
+      expect(repository.lines.single, same(alias));
+    },
+  );
+
+  test(
+    'an interim revocation affects the exact request while scanning continues',
+    () async {
+      final old = _line('shared', host: 'a.example', clientVerified: true);
+      final peer = _line('shared', host: 'b.example', clientVerified: true);
+      final updates = StreamController<PlaybackLineLookupUpdate>();
+      final seen = Completer<void>();
+      final repository = _repository(
+        initialLines: [old, peer],
+        loadExpandedLines: (_, _, _) => updates.stream,
+      );
+      addTearDown(() async {
+        await repository.dispose();
+        await updates.close();
+      });
+      repository.startExpandedLookup(
+        subject: _subject,
+        episode: _episode,
+        hasActivePlayableLine: false,
+        preserveLoadedLine: (rows) => rows,
+        onUpdate: (_) => seen.complete(),
+        onError: (_, _) {},
+        onDone: () {},
+      );
+      updates.add(
+        PlaybackLineLookupUpdate(
+          lines: const [],
+          completedRules: 1,
+          totalRules: 2,
+          phase: PlaybackLineLookupPhase.discovery,
+          withdrawn: [old],
+        ),
+      );
+      await seen.future;
+      expect(repository.lines, [peer]);
+      expect(repository.scanInProgress, isTrue);
+    },
+  );
   testWidgets(
     'movie backup keeps the original verification budget for a normal peer',
     (tester) async {
@@ -549,6 +639,7 @@ void main() {
 }
 
 PlaybackLineRepository _repository({
+  PlaybackInventoryReview? review,
   QuickPlaybackLineLoader? loadQuickLines,
   PlaybackLineVerifier? verifyLine,
   ExpandedPlaybackLineLoader? loadExpandedLines,
@@ -556,6 +647,7 @@ PlaybackLineRepository _repository({
   Iterable<PlaybackLine> initialLines = const <PlaybackLine>[],
 }) {
   return PlaybackLineRepository(
+    review: review,
     loadQuickLines: loadQuickLines ?? (_, _, _) async => const [],
     verifyLine: verifyLine ?? (line, _) async => line,
     loadExpandedLines: loadExpandedLines ?? (_, _, _) => const Stream.empty(),

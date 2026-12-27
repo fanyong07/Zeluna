@@ -1,7 +1,54 @@
+import 'dart:convert';
+
 import 'package:anime/src/player/playback_performance_trace.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'diagnostics retain recovery and exact totals after the emission budget runs out',
+    () {
+      final emitted = <Map<String, Object?>>[];
+      final trace = PlaybackPerformanceTrace(sink: emitted.add, maxEvents: 8);
+      trace.record('play_requested');
+      trace.record('first_frame');
+      for (var i = 0; i < 500; i++) {
+        trace.record(
+          'media_request_failed',
+          fields: {'reason_code': i.isEven ? 'http' : 'tls'},
+        );
+      }
+      trace.record('runtime_failure');
+      trace.record(
+        'playback_recovered',
+        fields: const {'url': 'https://private.invalid'},
+      );
+      final report = jsonDecode(trace.diagnosticReport()) as Map;
+      expect(emitted, hasLength(8));
+      expect(report['media_failures'], 500);
+      final events = report['events'] as List;
+      expect(events, hasLength(8));
+      expect(events.first['event'], 'play_requested');
+      expect(events.last['event'], 'playback_recovered');
+      expect(events.last, isNot(contains('url')));
+    },
+  );
+  test(
+    'clock corrections cannot turn a buffer wait into negative elapsed time',
+    () {
+      var now = DateTime.utc(2026);
+      final emitted = <Map<String, Object?>>[];
+      final trace = PlaybackPerformanceTrace(
+        sink: emitted.add,
+        clock: () => now,
+      );
+      now = now.add(const Duration(seconds: 2));
+      trace.recordBufferingChanged(buffering: true);
+      now = now.subtract(const Duration(minutes: 10));
+      trace.recordBufferingChanged(buffering: false);
+      expect(emitted.last['elapsed_ms'], greaterThanOrEqualTo(2000));
+      expect(emitted.last['buffering_ms'], greaterThanOrEqualTo(0));
+    },
+  );
   test('a burst of media denials leaves space for the real recovery', () {
     final events = <Map<String, Object?>>[];
     final trace = PlaybackPerformanceTrace(sink: events.add);

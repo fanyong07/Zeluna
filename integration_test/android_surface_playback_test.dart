@@ -162,15 +162,17 @@ void main() {
         expect(opened, play);
       }
 
+      final samples = <Map<String, Object?>>[];
       try {
+        final opening = Stopwatch()..start();
         await open(play: true);
         await spinUntil(
           () => controller.hasDecodedFrame,
           'actual video image, not audio clock',
         );
+        evidence['initial_frame_ms'] = opening.elapsedMilliseconds;
         expect(firstFrames, 1);
         expect(timeouts, isEmpty);
-        final samples = <Map<String, Object?>>[];
         for (var second = 0; second <= 10; second++) {
           if (surface is NativeAndroidSurfaceController) {
             expect(await surface.readFrame(serial: serial), isTrue);
@@ -231,11 +233,13 @@ void main() {
           expect(fresh?.epoch == oldEpoch && fresh != null, isFalse);
         }
         controller.cancelFirstFrameWatchdog();
+        opening.reset();
         await open(play: true);
         await spinUntil(
           () => controller.hasDecodedFrame,
           'replacement media own image',
         );
+        evidence['reopen_frame_ms'] = opening.elapsedMilliseconds;
         expect(firstFrames, 2);
         if (surface is NativeAndroidSurfaceController) {
           expect(surface.lastFrame?.openSerial, serial);
@@ -250,6 +254,24 @@ void main() {
         evidence['first_frame_count'] = firstFrames;
         evidence['timeouts'] = timeouts;
         evidence['last_probe'] = controller.frameDiagnostics;
+        // Keep the timing receipt below Android's single-entry log limit.
+        final receipt = {
+          for (final field in const [
+            'fixture_sha256',
+            'actual_output',
+            'requested_output',
+            'initial_frame_ms',
+            'reopen_frame_ms',
+            'first_frame_count',
+            'pause_stable',
+            'fresh_open_generations',
+            'passed',
+            'timeouts',
+          ])
+            field: evidence[field],
+          'positions_ms': [for (final sample in samples) sample['position_ms']],
+        };
+        debugPrint('ANDROID_SURFACE_TIMING ${jsonEncode(receipt)}');
         debugPrint('ANDROID_SURFACE_QA ${jsonEncode(evidence)}');
       }
     },

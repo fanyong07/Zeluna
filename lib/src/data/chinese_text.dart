@@ -20,12 +20,22 @@ const _metadataPlaceholders = <String>{
   '角色资料待bangumi返回',
 };
 
-bool isMetadataPlaceholder(String value) {
-  final normalized = value.trim().toLowerCase().replaceAll(
+final _placeholderInitials = {
+  for (final placeholder in _metadataPlaceholders) placeholder.codeUnitAt(0),
+};
+
+bool isMetadataPlaceholder(String input) {
+  final value = input.trim();
+  final first = _placeholderPunctuationPattern.matchAsPrefix(value)?.end ?? 0;
+  if (first == value.length) return true;
+  // Every placeholder starts with Han, so the first significant character
+  // can exclude real text without allocating a copy of an entire synopsis.
+  if (!_placeholderInitials.contains(value.codeUnitAt(first))) return false;
+  final normalized = value.toLowerCase().replaceAll(
     _placeholderPunctuationPattern,
     '',
   );
-  return normalized.isEmpty || _metadataPlaceholders.contains(normalized);
+  return _metadataPlaceholders.contains(normalized);
 }
 
 /// Whether [value] is suitable for a Chinese title field.
@@ -50,10 +60,13 @@ bool isLikelyChineseTitle(String value) {
 bool isLikelyChineseText(String value) {
   final text = value.trim();
   if (text.isEmpty || isMetadataPlaceholder(text)) return false;
+  if (!_hanTextPattern.hasMatch(text) || _hangulTextPattern.hasMatch(text)) {
+    return false;
+  }
+  if (!_kanaTextPattern.hasMatch(text)) return true;
   final hanCount = _hanTextPattern.allMatches(text).length;
-  if (hanCount == 0 || _hangulTextPattern.hasMatch(text)) return false;
   final kanaCount = _kanaTextPattern.allMatches(text).length;
-  return kanaCount == 0 || (hanCount >= 12 && hanCount >= kanaCount * 4);
+  return hanCount >= 12 && hanCount >= kanaCount * 4;
 }
 
 String? verifiedChineseText(String? value, {bool title = false}) {

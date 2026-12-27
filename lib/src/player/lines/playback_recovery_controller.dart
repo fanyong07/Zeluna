@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 
 import '../playback_line_display.dart';
 
@@ -22,8 +23,13 @@ final class PlaybackRecoveryController {
   DateTime? _stallSuppressedUntil;
   DateTime? _timelineResetAt;
   bool _readFailure = false;
+  DateTime? _lastUnavailable;
+  bool _repeatedUnavailable = false;
+  Duration? _starvedAt;
   bool _backupRefreshClaimed = false;
+  bool _backupSearchClaimed = false;
   ({Duration target, DateTime until})? _nativeSeek;
+  DateTime? _lastSeekAt;
   final _bufferSamples = Queue<({DateTime end, Duration blocked})>();
   final _bufferEpisodes = Queue<DateTime>();
   DateTime? _bufferObservationStarted;
@@ -37,33 +43,163 @@ final class PlaybackRecoveryController {
   Duration? _pendingAutoSwitchResumePosition;
   bool _disposed = false;
 
+  DateTime? _nativeFrameAt;
+  Duration? _seekEcho;
+  Object? _pendingDrain;
+  Timer? _drainDeadline;
+  ({Object key, DateTime since, DateTime at})? _drain;
+
+  // Defer a generic “switch manually” hint only while consecutive native
+  // samples agree. Any progress or missing sample restores ordinary handling.
+  bool get confirmingNativeUnderrun => _drain?.since != _drain?.at;
+
+  void noteNativeFrame() {
+    clearNativeUnderrun();
+    _nativeFrameAt = _now();
+  }
+
+  void clearNativeUnderrun() {
+    _drainDeadline?.cancel();
+    _drainDeadline = null;
+    _pendingDrain = _drain = null;
+  }
+
+  // mpv can retain its last positive input rate while a network read hangs.
+  // Require an empty packet queue and an unchanged demuxer at every tick.
+  Future<bool> observeNativeUnderrun({
+    required Duration position,
+    required Duration buffer,
+    required Future<String> Function() readCache,
+    void Function()? onDeadline,
+  }) async {
+    if (_pendingDrain != null) return false;
+    final previous = _drain;
+    final frame = _nativeFrameAt;
+    if (_disposed ||
+        frame == null ||
+        _nativeSeek != null ||
+        _seekEcho != null ||
+        hasTimelineReset) {
+      clearNativeUnderrun();
+      return false;
+    }
+    final token = _pendingDrain = Object();
+    Object? state;
+    try {
+      state = jsonDecode(
+        await readCache().timeout(const Duration(milliseconds: 300)),
+      );
+    } catch (_) {
+      // Missing, stale or unsupported data leaves ordinary buffering alone.
+    }
+    if (_disposed || _pendingDrain != token) return false;
+    _pendingDrain = _drain = null;
+    if (state case {
+      'underrun': true,
+      'idle': false,
+      'eof': false,
+      'fw-bytes': 0,
+      'cache-duration': 0,
+      'total-bytes': int bytes && > 0,
+      'cache-end': num end && >= 0,
+      'reader-pts': num reader && >= 0,
+    } when end.isFinite && reader.isFinite) {
+      final now = _now();
+      final key = (position, buffer, bytes, end, reader);
+      final continuous =
+          previous != null &&
+          previous.key == key &&
+          !now.isBefore(previous.at) &&
+          now.difference(previous.at) <= const Duration(milliseconds: 1500);
+      final since = continuous ? previous.since : now;
+      if (now.difference(since) >= playbackStallDetectionWindow &&
+          now.difference(frame) >= playbackStallRecoveryCooldown) {
+        return true;
+      }
+      _drain = (key: key, since: since, at: now);
+      // An edge sample anchors one final check. Regular samples keep their
+      // original phase so explicit HTTP failures cannot be delayed.
+      if (onDeadline != null) {
+        _drainDeadline?.cancel();
+        _drainDeadline = Timer(playbackStallDetectionWindow, () {
+          if (!_disposed && _drain?.since == since) onDeadline();
+        });
+      }
+    }
+    return false;
+  }
+
   Timer? get backupLookupTimer => _backupLookupTimer;
   bool get isDisposed => _disposed;
   bool get isAutoSwitching => _autoSwitching;
   bool get hasTimelineReset => _timelineResetAt != null;
 
+  // An unacknowledged seek can outlive a key repeat. Stop accumulating
+  // once playback advances or the input burst goes quiet.
+  bool get hasRecentNativeSeek {
+    final started = _lastSeekAt;
+    return (_nativeSeek != null || _seekEcho != null) &&
+        started != null &&
+        _now().difference(started).abs() < const Duration(seconds: 1);
+  }
+
   void resetNativeTimeline() {
     _timelineResetAt = null;
     _nativeSeek = null;
-    _readFailure = _backupRefreshClaimed = false;
+    _seekEcho = null;
+    _readFailure = _backupRefreshClaimed = _backupSearchClaimed = false;
+    clearMediaLoss();
   }
 
   void expectNativeSeek(Duration target) {
     resetNativeTimeline();
-    _nativeSeek = (
-      target: target,
-      until: _now().add(const Duration(seconds: 15)),
-    );
+    final now = _now();
+    _lastSeekAt = now;
+    _nativeSeek = (target: target, until: now.add(const Duration(seconds: 15)));
   }
 
-  void noteReadFailure() {
-    if (!_disposed) _readFailure = true;
+  void noteReadFailure({bool unavailable = false, bool blocked = false}) {
+    if (_disposed) return;
+    _readFailure = true;
+    if (!unavailable && !blocked) return;
+    final now = _now();
+    _repeatedUnavailable = blocked || _recentLoss(now);
+    _lastUnavailable = now;
+  }
+
+  void clearMediaLoss() {
+    clearNativeUnderrun();
+    _lastUnavailable = null;
+    _starvedAt = null;
+    _repeatedUnavailable = false;
+  }
+
+  bool _recentLoss(DateTime now) =>
+      _lastUnavailable != null &&
+      now.difference(_lastUnavailable!) <= const Duration(seconds: 8);
+
+  // A speculative failure, a single missing segment or buffering alone
+  // never proves media loss. Sample the decoded clock on two watchdog
+  // ticks after exhausted demand reads, while the available cache is empty.
+  bool mediaUnavailable({required bool starved, required Duration position}) {
+    if (_disposed ||
+        !_repeatedUnavailable ||
+        !starved ||
+        !_recentLoss(_now())) {
+      _starvedAt = null;
+      return false;
+    }
+    final last = _starvedAt;
+    _starvedAt = position;
+    return last != null && position == last;
   }
 
   /// A failed read can precede decoder starvation by several minutes. Save
   /// the one fresh device check for the final seconds of the buffered run.
   /// A healthy download never loses playback to a speculative alternative.
   bool claimBackupRefresh({
+    bool Function()? needsLookup,
+    bool Function()? readyAfterLookup,
     required Duration position,
     required Duration buffer,
     required bool receivingMedia,
@@ -76,6 +212,14 @@ final class PlaybackRecoveryController {
         playbackBufferedAhead(position: position, buffer: buffer) >
             const Duration(seconds: 8)) {
       return false;
+    }
+    // Starting or joining discovery is not a device check. Keep one
+    // verification for a later result, only while media loss is confirmed.
+    if (_backupSearchClaimed) {
+      if (readyAfterLookup?.call() != true) return false;
+    } else if (needsLookup?.call() == true) {
+      _backupSearchClaimed = true;
+      return true;
     }
     _backupRefreshClaimed = true;
     return true;
@@ -95,8 +239,12 @@ final class PlaybackRecoveryController {
     if (seek != null) {
       if (!now.isBefore(seek.until)) {
         _nativeSeek = null;
+        _seekEcho = incoming;
       } else if ((incoming - seek.target).abs() < const Duration(seconds: 5)) {
         resetNativeTimeline();
+        // A seek target can be echoed while mpv still reports the previous
+        // empty queue. Wait for movement on the new playback clock.
+        _seekEcho = incoming > seek.target ? incoming : seek.target;
         return true;
       }
     }
@@ -105,6 +253,10 @@ final class PlaybackRecoveryController {
         previous - incoming >= const Duration(seconds: 15)) {
       _timelineResetAt ??= now;
       return false;
+    }
+    final echo = _seekEcho;
+    if (echo != null && incoming - echo >= const Duration(milliseconds: 250)) {
+      _seekEcho = null;
     }
     _timelineResetAt = null;
     return true;
@@ -428,6 +580,7 @@ final class PlaybackRecoveryController {
     _disposed = true;
     _stallWatchdogTimer?.cancel();
     _stallWatchdogTimer = null;
+    clearNativeUnderrun();
     cancelBackupLookup();
     cancelCurrentLineRetry();
     cancelNativeErrorObservation();

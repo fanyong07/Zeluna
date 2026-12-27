@@ -65,7 +65,7 @@ void main() {
           );
         }),
       );
-      Future<List<PlaybackLine>> resolve(String expected) =>
+      Future<List<PlaybackLine>> resolve(String expected, {String? key}) =>
           resolver.resolveRule(
             rule: _jsonApiRule,
             subject: _subject,
@@ -73,10 +73,15 @@ void main() {
             episode: AnimeEpisode.fromJson({
               ..._episode.toJson(),
               'duration': expected,
+              'stableKey': ?key,
             }),
           );
       final lines = await resolve('00:24:00');
       expect(lines.where((l) => l.available).map((l) => l.url), [
+        'https://cdn.example.com/full.m3u8',
+      ]);
+      final numeric = await resolve('24', key: 'v1|tmdb:tv:7|episode:2');
+      expect(numeric.where((l) => l.available).map((l) => l.url), [
         'https://cdn.example.com/full.m3u8',
       ]);
       if (!quick) {
@@ -117,20 +122,34 @@ void main() {
       List<Map<String, String>> items, {
       String region = 'CN',
       String date = '2023-01-15',
+      String title = '三体',
+      String duration = '',
+      int seconds = 2716,
+      Map<String, String>? detail,
     }) async {
       final probes = <String>{};
       final resolver = RulePlaybackResolver(
         client: MockClient((request) async {
           if (request.url.host == 'api.example.com') {
             return http.Response(
-              jsonEncode({'list': items}),
+              jsonEncode({
+                'list':
+                    detail != null &&
+                        request.url.queryParameters.containsKey('ids')
+                    ? [detail]
+                    : items,
+              }),
               200,
               headers: {'content-type': 'application/json; charset=utf-8'},
             );
           }
           if (request.url.path.endsWith('.m3u8')) {
             probes.add(request.url.path);
-            return _playableHls();
+            return http.Response(
+              '#EXTM3U\n#EXTINF:$seconds,\nsegment.ts\n#EXT-X-ENDLIST\n',
+              200,
+              headers: {'content-type': 'application/vnd.apple.mpegurl'},
+            );
           }
           return _playableSegment();
         }),
@@ -140,8 +159,8 @@ void main() {
         rule: _jsonApiRule.copyWith(contentType: RuleContentType.series),
         subject: AnimeSubject.fromJson({
           ..._videoSubject(RuleContentType.series).toJson(),
-          'title': '三体',
-          'originalTitle': '三体',
+          'title': title,
+          'originalTitle': title,
           'region': region,
           'date': date,
           'totalEpisodes': 30,
@@ -150,11 +169,174 @@ void main() {
           ..._firstEpisode.toJson(),
           'seasonNumber': 1,
           'seasonEpisodeNumber': 1,
+          'stableKey': 'v1|tmdb:tv:7|episode:season:1:episode:1',
+          'duration': duration,
         }),
         verifyPlayable: false,
       );
       return probes;
     }
+
+    const detailHit = {
+      'vod_id': '7',
+      'vod_name': '重启人生',
+      'type_name': '日本剧',
+      'vod_year': '2023',
+    };
+    for (final (extra, allowed) in [
+      (const {'type': '短剧'}, false),
+      (const {'type_name': '', 'type': '国产剧'}, false),
+      (const {'year': '2012'}, false),
+      (const {'vod_year': '', 'year': '2012'}, false),
+      (const {'type_name': '', 'vod_year': ''}, true),
+    ]) {
+      test('detail identity fields $extra override search aliases', () async {
+        final probes = await resolve(
+          [detailHit],
+          title: '重启人生',
+          region: 'JP',
+          duration: '45',
+          detail: {
+            'vod_id': '7',
+            'vod_play_url': domestic['vod_play_url']!,
+            ...extra,
+          },
+        );
+        expect(
+          probes,
+          allowed ? {'/domestic.m3u8'} : isEmpty,
+          reason: '$extra',
+        );
+      });
+    }
+
+    test('重启人生 avoids a same-title vertical drama before probing', () async {
+      final entry = {
+        ...domestic,
+        'vod_name': '重启人生',
+        'vod_area': '',
+        'type_name': '短剧',
+      };
+      for (final runtime in ['45', '00:45:00']) {
+        expect(
+          await resolve(
+            [entry],
+            title: '重启人生',
+            region: 'JP',
+            duration: runtime,
+          ),
+          isEmpty,
+        );
+      }
+      // Unknown metadata and a real short-form programme stay eligible.
+      for (final runtime in ['', '2', '00:01:30', '24:00']) {
+        expect(
+          await resolve(
+            [entry],
+            title: '重启人生',
+            region: 'JP',
+            duration: runtime,
+            seconds: 78,
+          ),
+          {'/domestic.m3u8'},
+        );
+      }
+    });
+    test('explicit East Asian region conflicts are symmetric', () async {
+      for (final (locale, category) in [
+        ('JP', '日剧'),
+        ('日本', '日本剧'),
+        ('KR', '韩国剧'),
+        ('韓國', '韓劇'),
+        ('TW', '台剧'),
+        ('HK', '港剧'),
+      ]) {
+        final other = {
+          ...remake,
+          'vod_name': '三体',
+          'type_name': category,
+          'vod_area': '',
+          'vod_year': '2023',
+        };
+        expect(await resolve([domestic, other], region: locale), {
+          '/remake.m3u8',
+        }, reason: locale);
+        expect(await resolve([other]), isEmpty, reason: category);
+        expect(
+          await resolve([
+            {...domestic, 'type_name': '电视剧'},
+          ], region: locale),
+          isEmpty,
+        );
+      }
+      expect(
+        await resolve([
+          {...domestic, 'type_name': '电视剧', 'vod_area': '日本 / 中国大陆'},
+        ], region: 'JP'),
+        {'/domestic.m3u8'},
+      );
+    });
+    for (final (name, actual) in [
+      ('重启人生', '回复术士的重启人生（回复术士的重来人生）【日语】'),
+      ('长夜', '漫长夜色'),
+      ('漫长夜色', '长夜'),
+      ('庆余年', '庆余年外传'),
+      ('赤道', '赤道风暴【国语】'),
+      ('星海', '星海剧场版'),
+    ]) {
+      test('a title fragment cannot identify $name as $actual', () async {
+        expect(
+          await resolve(
+            [
+              {...domestic, 'vod_name': actual},
+            ],
+            title: name,
+            region: '',
+          ),
+          isEmpty,
+        );
+      });
+    }
+
+    test(
+      'a matching search ID cannot override an unrelated detail title',
+      () async {
+        expect(
+          await resolve(
+            [detailHit],
+            title: '重启人生',
+            region: 'JP',
+            detail: {
+              ...detailHit,
+              'vod_name': '回复术士的重启人生（回复术士的重来人生）【日语】',
+              'vod_play_url': r'第1集$https://cdn.example.com/other.m3u8',
+            },
+          ),
+          isEmpty,
+        );
+      },
+    );
+    test('complete aliases, versions and seasons remain usable', () async {
+      for (final name in [
+        '三体 第一季',
+        '三体 S01',
+        '三体（2023）',
+        '三体（国语）',
+        '三体【中文字幕】',
+        '三体 / Three Body',
+        'Three Body（三体）',
+        '三体（Three Body）【国语】',
+        '三体 第一季（国语）',
+      ]) {
+        expect(
+          await resolve([
+            {...domestic, 'vod_name': name},
+          ]),
+          {'/domestic.m3u8'},
+          reason: name,
+        );
+      }
+    });
 
     test('an inferred first season cannot outrank the exact title', () async {
       expect(await resolve([remake, domestic], region: ''), {'/domestic.m3u8'});
@@ -244,6 +426,7 @@ void main() {
           ..._subject.toJson(),
           'title': '远星',
           'originalTitle': 'Far Stars',
+          'region': 'US',
           'source': 'tmdb:tv:1',
           'platform': '电视剧',
           'totalEpisodes': total,
@@ -328,8 +511,14 @@ void main() {
     const root = 'https://cdn.example.com/master.m3u8';
     const master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nvod.m3u8\n';
     const vod = '#EXTM3U\n#EXTINF:10.0,\nfirst.ts\n#EXT-X-ENDLIST\n';
+    final fallback = master.replaceFirst(
+      '#EXTM3U\n',
+      '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000\ndead.m3u8\n',
+    );
     Future<(RulePlaybackResolver, PlaybackLine)> resolve({
       String body = vod,
+      String rootText = master,
+      Map<String, String> rootHeaders = const {},
       Map<String, String> responseHeaders = const {},
       bool quick = false,
       bool direct = false,
@@ -351,7 +540,15 @@ void main() {
           );
         }
         if (request.url.path == '/master.m3u8' && !direct) {
-          return http.Response(master, 200, request: request);
+          return http.Response(
+            rootText,
+            200,
+            request: request,
+            headers: rootHeaders,
+          );
+        }
+        if (request.url.path == '/dead.m3u8') {
+          return http.Response('missing', 404, request: request);
         }
         if (request.url.path.endsWith('.m3u8')) {
           if (redirect && request.url.path == '/vod.m3u8') {
@@ -378,6 +575,73 @@ void main() {
       );
       return (resolver, lines.single);
     }
+
+    test(
+      'the only surviving plain rendition can hand off its exact two playlists once',
+      () async {
+        final (owner, line) = await resolve(rootText: fallback);
+        final uri = Uri.parse(root);
+        final headers = line.headers;
+        final hint = owner.vodForNativeOpen(line, allowBody: false);
+        expect(hint, isNotNull);
+        expect(hint!.take(uri, headers), isNull);
+        final start = owner.takeVerifiedVod(line);
+        expect(start, isNotNull);
+        final open = start!.move(uri, headers, fromStart: true)!;
+        expect(open.take(uri, headers), master);
+        expect(open.takeOpeningSegment(), isNull);
+        expect(open.take(uri.resolve('vod.m3u8'), headers), vod);
+        expect(open.takeOpeningSegment(), uri.resolve('first.ts'));
+        expect(owner.takeVerifiedVod(line), isNull);
+        final next = owner.vodForNativeOpen(line)!;
+        expect(next.take(uri, headers), isNull);
+        expect(
+          next.selectVariants(uri, headers, utf8.encode(fallback), fallback),
+          master,
+        );
+      },
+    );
+
+    test(
+      'even discarded references and root cache policy constrain reuse',
+      () async {
+        for (final text in [
+          fallback.replaceFirst('dead.m3u8', 'dead.m3u8?private'),
+          fallback.replaceFirst(
+            'dead.m3u8',
+            'https://other.example.com/dead.m3u8',
+          ),
+          fallback.replaceFirst(
+            '#EXTM3U',
+            '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI="track.m3u8"',
+          ),
+          '$fallback#EXT-X-STREAM-INF:BANDWIDTH=100000\nother.m3u8\n',
+        ]) {
+          final (owner, line) = await resolve(rootText: text);
+          expect(line.available, isTrue);
+          expect(owner.takeVerifiedVod(line), isNull);
+        }
+        final (owner, line) = await resolve(
+          rootText: fallback,
+          rootHeaders: {'cache-control': 'no-store'},
+        );
+        expect(owner.takeVerifiedVod(line), isNull);
+        expect(owner.vodForNativeOpen(line, allowBody: false), isNotNull);
+      },
+    );
+
+    test('Android only receives a fresh-root choice after fallback', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final (owner, line) = await resolve(rootText: fallback);
+      expect(owner.takeVerifiedVod(line), isNull);
+      final next = owner.vodForNativeOpen(line, allowBody: false)!;
+      final uri = Uri.parse(root);
+      expect(next.take(uri, line.headers), isNull);
+      expect(
+        next.selectVariants(uri, line.headers, utf8.encode(fallback), fallback),
+        master,
+      );
+    });
 
     test(
       'returning to a verified master always requires fresh bytes',

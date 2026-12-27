@@ -1,6 +1,17 @@
+import 'dart:collection';
+
 import '../core/identity/stable_identity.dart';
 import '../player/skip/skip_segment.dart';
 import 'client_media_resolver.dart';
+import 'reviewed_hls.dart';
+import 'route_ad_risk.dart';
+
+/// Hive stores integers as doubles. Older readers already accept decimal
+/// strings for IDs. Keep small IDs numeric, and keep HTTP payloads typed.
+Object storedMediaId(int value) =>
+    value > 9007199254740991 || value < -9007199254740991
+    ? value.toString()
+    : value;
 
 enum AnimeHomeTab {
   recent('最近更新'),
@@ -18,6 +29,8 @@ class AnimeSubject {
     required this.id,
     required this.title,
     required this.originalTitle,
+    this.searchAliases = const [],
+    this.animation,
     required this.summary,
     required this.coverUrl,
     required this.bannerUrl,
@@ -41,6 +54,11 @@ class AnimeSubject {
   final int id;
   final String title;
   final String originalTitle;
+  // Response-only search evidence. Keep library and playback data unchanged.
+  final List<String> searchAliases;
+
+  /// An explicit catalogue type. Older library rows still use their labels.
+  final bool? animation;
   final String summary;
   final String? coverUrl;
   final String? bannerUrl;
@@ -86,6 +104,7 @@ class AnimeSubject {
   }
 
   AnimeSubject copyWith({
+    bool? animation,
     String? summary,
     String? status,
     List<AnimeCategory>? categories,
@@ -100,6 +119,10 @@ class AnimeSubject {
       id: id,
       title: title,
       originalTitle: originalTitle,
+      searchAliases: searchAliases,
+      animation:
+          animation ??
+          (source == null || source == this.source ? this.animation : null),
       summary: summary ?? this.summary,
       coverUrl: coverUrl,
       bannerUrl: bannerUrl,
@@ -122,9 +145,10 @@ class AnimeSubject {
   }
 
   Map<String, dynamic> toJson() => {
-    'id': id,
+    'id': storedMediaId(id),
     'title': title,
     'originalTitle': originalTitle,
+    if (animation != null) 'animation': animation,
     'summary': summary,
     'coverUrl': coverUrl,
     'bannerUrl': bannerUrl,
@@ -141,8 +165,9 @@ class AnimeSubject {
     'ratingTotal': ratingTotal,
     'source': source,
     'stableKey': identityKey,
-    if (legacyId != null) 'legacyId': legacyId,
-    if (legacyIds.isNotEmpty) 'legacyIds': legacyIds,
+    if (legacyId != null) 'legacyId': storedMediaId(legacyId!),
+    if (legacyIds.isNotEmpty)
+      'legacyIds': legacyIds.map(storedMediaId).toList(growable: false),
   };
 
   factory AnimeSubject.fromJson(Map<String, dynamic> json) {
@@ -150,6 +175,7 @@ class AnimeSubject {
       id: _intFromJson(json['id']),
       title: json['title']?.toString() ?? '',
       originalTitle: json['originalTitle']?.toString() ?? '',
+      animation: json['animation'] is bool ? json['animation'] as bool : null,
       summary: json['summary']?.toString() ?? '',
       coverUrl: _blankToNull(json['coverUrl']?.toString()),
       bannerUrl: _blankToNull(json['bannerUrl']?.toString()),
@@ -232,6 +258,36 @@ class AnimeEpisode {
     );
   }
 
+  // TMDB TV supplies minutes. Bangumi can label minutes with m or min. The
+  // same numeric text in a user playlist can be seconds. Derive the unit
+  // from the catalogue identity, retaining the exact raw value for sync.
+  static final _tmdbTvEpisode = RegExp(
+    '^$stableIdentityVersion'
+    r'\|tmdb:tv:\d+\|episode:',
+  );
+  static final _bangumiEpisode = RegExp(
+    '^(?:bangumi:[1-9][0-9]*:episode:|$stableIdentityVersion'
+    r'\|bangumi:[1-9][0-9]*\|episode:)[1-9][0-9]*$',
+  );
+  static final _explicitMinutes = RegExp(
+    r'^([1-9]\d{0,2})\s*m(?:in)?$',
+    caseSensitive: false,
+  );
+  String get catalogRuntime {
+    if (duration.isEmpty || duration.contains(':')) return duration;
+    final key = stableKey ?? '';
+    final text = duration.trim();
+    final value = _tmdbTvEpisode.hasMatch(key)
+        ? text
+        : _bangumiEpisode.hasMatch(key)
+        ? _explicitMinutes.firstMatch(text)?.group(1)
+        : null;
+    final minutes = value == null ? null : int.tryParse(value, radix: 10);
+    if (minutes == null || minutes <= 0 || minutes > 180) return duration;
+    final remainder = (minutes % 60).toString().padLeft(2, '0');
+    return '0${minutes ~/ 60}:$remainder:00';
+  }
+
   /// The number shown to viewers. Bangumi can expose a series-wide `sort`
   /// together with a part-local `ep`. Playback keeps [number] as the stable
   /// source number, while the UI should show the local number when it exists.
@@ -244,8 +300,8 @@ class AnimeEpisode {
       title.trim().isEmpty ? '第$displayNumber集' : '第$displayNumber集 $title';
 
   Map<String, dynamic> toJson({String? subjectKey}) => {
-    'id': id,
-    'subjectId': subjectId,
+    'id': storedMediaId(id),
+    'subjectId': storedMediaId(subjectId),
     'number': number,
     'title': title,
     'airdate': airdate,
@@ -253,10 +309,27 @@ class AnimeEpisode {
     'description': description,
     'thumbnailUrl': thumbnailUrl,
     'stableKey': identityKey(subjectKey: subjectKey),
-    if (legacyId != null) 'legacyId': legacyId,
+    if (legacyId != null) 'legacyId': storedMediaId(legacyId!),
     if (seasonNumber != null) 'seasonNumber': seasonNumber,
     if (seasonEpisodeNumber != null) 'seasonEpisodeNumber': seasonEpisodeNumber,
   };
+
+  /// Add lookup metadata without serializing, changing the absolute number,
+  /// or synthesizing a new identity for progress and comments.
+  AnimeEpisode withSeasonMetadata({int? season, int? local}) => AnimeEpisode(
+    id: id,
+    subjectId: subjectId,
+    number: number,
+    title: title,
+    airdate: airdate,
+    duration: duration,
+    description: description,
+    thumbnailUrl: thumbnailUrl,
+    stableKey: stableKey,
+    legacyId: legacyId,
+    seasonNumber: season ?? seasonNumber,
+    seasonEpisodeNumber: local ?? seasonEpisodeNumber,
+  );
 
   factory AnimeEpisode.fromJson(Map<String, dynamic> json) {
     return AnimeEpisode(
@@ -293,21 +366,7 @@ List<AnimeEpisode> inferSeasonEpisodeNumbers(List<AnimeEpisode> episodes) {
     return episodes;
   }
   return [
-    for (final e in episodes)
-      AnimeEpisode(
-        id: e.id,
-        subjectId: e.subjectId,
-        number: e.number,
-        title: e.title,
-        airdate: e.airdate,
-        duration: e.duration,
-        description: e.description,
-        thumbnailUrl: e.thumbnailUrl,
-        stableKey: e.stableKey,
-        legacyId: e.legacyId,
-        seasonNumber: e.seasonNumber,
-        seasonEpisodeNumber: e.number - first + 1,
-      ),
+    for (final e in episodes) e.withSeasonMetadata(local: e.number - first + 1),
   ];
 }
 
@@ -343,6 +402,18 @@ abstract final class PlaybackDiscoveryStatus {
   static const clientResolverRequired = 'client_resolver_required';
 }
 
+enum ClientProbeOutcome { passed, retryable, unavailable, rejected }
+
+// Only this private snapshot owns its backing map. An arbitrary read-only
+// view supplied by a caller could still change underneath the request.
+final class _ProbeHeaders extends UnmodifiableMapView<String, String> {
+  _ProbeHeaders(Map<String, String> source) : super(Map.of(source));
+}
+
+// This type records a real device choice. Each instance remains the
+// unique key for that probe's single handoff, including on re-selection.
+final class _SelectedRenditionReceipt {}
+
 class PlaybackLine {
   const PlaybackLine({
     required this.id,
@@ -369,15 +440,18 @@ class PlaybackLine {
     this.serverVerified = false,
     this.requiresClientProbe = false,
     this.clientVerified = false,
-    this.captionAdRisk = false,
+    bool captionAdRisk = false,
+    RouteAdRisk? captionEvidence,
     this.adFallback = false,
     this.vodSeconds,
+    this.reviewedHls,
     this.catalogRuntime = '',
     this.startupProfile = PlaybackStartupProfile.unknown,
     this.cacheState = 'unknown',
     this.sourceErrorCategory = '',
     this.sourceName = '',
     this.sourceInventoryId = '',
+    this.animeMirror = false,
     this.clientQuerySupported = false,
     this.queryLocation = '',
     this.sourceAddress = '',
@@ -392,7 +466,9 @@ class PlaybackLine {
     this.expiresAt,
     this.available = false,
     this.message,
-  });
+  }) : captionEvidence =
+           captionEvidence ??
+           (captionAdRisk ? RouteAdRisk.burnedIn : RouteAdRisk.unknown);
 
   final String id;
   final int episodeId;
@@ -426,7 +502,8 @@ class PlaybackLine {
 
   /// The actual media response or verified HLS segment came from a known
   /// subtitle-ad origin. Keep only this local signal, never the segment URL.
-  final bool captionAdRisk;
+  final RouteAdRisk captionEvidence;
+  bool get captionAdRisk => captionEvidence != RouteAdRisk.unknown;
 
   /// Source policy applies even when the current media host is unfamiliar.
   /// It cannot establish that a particular video contains caption ads.
@@ -435,6 +512,7 @@ class PlaybackLine {
   /// Duration measured from a finite media playlist or a file, never a
   /// catalogue estimate. Different cuts can have the same episode number.
   final double? vodSeconds;
+  final ReviewedHls? reviewedHls;
 
   /// Episode metadata from the catalogue, not a media host or a size guess.
   /// Only used when verifying whether a complete VOD is long enough.
@@ -450,6 +528,15 @@ class PlaybackLine {
 
   /// Stable registered-source identity, independent of upstream route labels.
   final String sourceInventoryId;
+
+  /// The official catalogue labels each mirror with its public tag. This
+  /// family hint must never replace a tag, URL, verification or request key.
+  final bool animeMirror;
+
+  // A display name is never evidence for admitting or prioritising a route.
+  static final _publicTag = RegExp(r'^源[A-Za-z](?:-\d+)*$');
+  static bool isPublicRouteTag(String value) => _publicTag.hasMatch(value);
+
   final bool clientQuerySupported;
 
   /// Query execution location, not a promise about the device public IP.
@@ -466,6 +553,151 @@ class PlaybackLine {
   final DateTime? expiresAt;
   final bool available;
   final String? message;
+
+  /// Private libraries resolve a device-local request with their own policy.
+  bool get acceptsPublicProbe => true;
+
+  bool get hasFrozenHeaders =>
+      identical(headers, const <String, String>{}) || headers is _ProbeHeaders;
+
+  // An opaque observation, never indexed by URL. A display copy can consume
+  // the same single handoff as its measured line. New probes get fresh keys.
+  static final _probeReceipts = Expando<Object>();
+  Object get probeReceipt => _probeReceipts[this] ??= Object();
+  bool get selectedRendition =>
+      _probeReceipts[this] is _SelectedRenditionReceipt;
+
+  /// Enrichment cannot change the route, provider, episode, network policy,
+  /// or credentials. Only terminal rejection may discard the request. A
+  /// successful probe upgrades client evidence, never server verification.
+  PlaybackLine withEvidence({
+    bool freezeHeaders = false,
+    ClientProbeOutcome? outcome,
+    String? message,
+    String? quality,
+    String? format,
+    Duration? latency,
+    bool replaceRendition = false,
+    String? sizeLabel,
+    int? sizeBytes,
+    bool? sizeEstimated,
+    int? videoWidth,
+    int? videoHeight,
+    int? bitrate,
+    String? codecs,
+    bool isLive = false,
+    bool adaptive = false,
+    RouteAdRisk captionEvidence = RouteAdRisk.unknown,
+    bool adFallback = false,
+    double? vodSeconds,
+    ReviewedHls? reviewedHls,
+    String? catalogRuntime,
+    String? startupProfile,
+    String? cacheState,
+    String? sourceErrorCategory,
+    bool clientQuerySupported = false,
+    String? sourceAddress,
+    String? diagnosticStatus,
+    bool? queried,
+    int? aliasesAttempted,
+    int? searchHitCount,
+    int? bestMatchScore,
+    bool? matched,
+    bool? episodeFound,
+    Duration? discoveryElapsed,
+    DateTime? expiresAt,
+  }) {
+    if (!acceptsPublicProbe) return this;
+    // A terminal rejection removes its request. Only a new resolution
+    // can provide a new URL, never a late success for the discarded one.
+    if (outcome == ClientProbeOutcome.passed && (url?.trim().isEmpty ?? true)) {
+      return this;
+    }
+    final rejected = outcome == ClientProbeOutcome.rejected;
+    final passed = outcome == ClientProbeOutcome.passed;
+    final live = isLive || this.isLive;
+    final result = PlaybackLine(
+      id: id,
+      episodeId: episodeId,
+      providerId: providerId,
+      providerName: providerName,
+      title: title,
+      quality: quality ?? this.quality,
+      format: format ?? this.format,
+      url: rejected ? null : url,
+      clientResolver: rejected ? null : clientResolver,
+      headers: freezeHeaders && !hasFrozenHeaders
+          ? _ProbeHeaders(headers)
+          : headers,
+      latency: latency ?? this.latency,
+      sizeLabel: sizeLabel ?? (replaceRendition ? null : this.sizeLabel),
+      sizeBytes: sizeBytes ?? (replaceRendition ? null : this.sizeBytes),
+      sizeEstimated: sizeEstimated ?? (!replaceRendition && this.sizeEstimated),
+      videoWidth: videoWidth ?? (replaceRendition ? null : this.videoWidth),
+      videoHeight: videoHeight ?? (replaceRendition ? null : this.videoHeight),
+      bitrate: bitrate ?? (replaceRendition ? null : this.bitrate),
+      codecs: codecs ?? (replaceRendition ? null : this.codecs),
+      isLive: live,
+      adaptive: adaptive || this.adaptive,
+      publicHttpOnly: publicHttpOnly,
+      serverVerified: !rejected && serverVerified,
+      requiresClientProbe: outcome == null
+          ? requiresClientProbe
+          : outcome == ClientProbeOutcome.retryable,
+      clientVerified: outcome == null ? clientVerified : passed,
+      captionEvidence: this.captionEvidence.merge(captionEvidence),
+      adFallback: adFallback || this.adFallback,
+      reviewedHls: live || rejected
+          ? null
+          : reviewedHls ?? (replaceRendition ? null : this.reviewedHls),
+      vodSeconds: live || rejected
+          ? null
+          : vodSeconds ?? (replaceRendition ? null : this.vodSeconds),
+      catalogRuntime: catalogRuntime ?? this.catalogRuntime,
+      startupProfile:
+          startupProfile ??
+          (replaceRendition
+              ? PlaybackStartupProfile.unknown
+              : this.startupProfile),
+      cacheState: cacheState ?? this.cacheState,
+      sourceErrorCategory: sourceErrorCategory ?? this.sourceErrorCategory,
+      sourceName: sourceName,
+      sourceInventoryId: sourceInventoryId,
+      animeMirror: animeMirror,
+      clientQuerySupported: clientQuerySupported || this.clientQuerySupported,
+      queryLocation: queryLocation,
+      sourceAddress: sourceAddress ?? this.sourceAddress,
+      diagnosticStatus: diagnosticStatus ?? this.diagnosticStatus,
+      queried: queried ?? this.queried,
+      aliasesAttempted: aliasesAttempted ?? this.aliasesAttempted,
+      searchHitCount: searchHitCount ?? this.searchHitCount,
+      bestMatchScore: bestMatchScore ?? this.bestMatchScore,
+      matched: matched ?? this.matched,
+      episodeFound: episodeFound ?? this.episodeFound,
+      discoveryElapsed: discoveryElapsed ?? this.discoveryElapsed,
+      expiresAt: expiresAt ?? this.expiresAt,
+      available: outcome == null ? available : passed,
+      message: outcome == null ? this.message : message,
+    );
+    if (passed &&
+        replaceRendition &&
+        adaptive &&
+        !live &&
+        const {'hls', 'm3u8'}.contains(result.format.toLowerCase())) {
+      _probeReceipts[result] = _SelectedRenditionReceipt();
+    } else if (outcome == null &&
+        !live &&
+        !replaceRendition &&
+        clientVerified &&
+        available &&
+        result.format == this.format &&
+        result.cacheState != 'stale' &&
+        result.expiresAt == this.expiresAt) {
+      final receipt = _probeReceipts[this];
+      if (receipt != null) _probeReceipts[result] = receipt;
+    }
+    return result;
+  }
 }
 
 class SubtitleCandidate {
@@ -767,12 +999,16 @@ class AnimeDetailBundle {
   final List<ExternalWatchLink> watchLinks;
 }
 
+/// Account version and the lifetime of its currently authorized routes.
+typedef PlaybackInventoryScope = (int, Object?);
+
 class PlaySessionRequest {
   const PlaySessionRequest({
     required this.subject,
     required this.episodes,
     required this.episode,
     this.initialLine,
+    this.inventoryScope,
     this.offlineOnly = false,
     this.resumePosition,
   });
@@ -781,13 +1017,79 @@ class PlaySessionRequest {
   final List<AnimeEpisode> episodes;
   final AnimeEpisode episode;
   final PlaybackLine? initialLine;
+  final PlaybackInventoryScope? inventoryScope;
   final bool offlineOnly;
+
+  /// Navigation is asynchronous. Changing accounts retires the entire
+  /// request. Changing rules retires only the prefetched online line.
+  PlaySessionRequest? forInventory(PlaybackInventoryScope current) {
+    final origin = inventoryScope;
+    if (origin == null || origin == current) return this;
+    if (origin.$1 != current.$1) return null;
+    if (offlineOnly || initialLine == null) return this;
+    return PlaySessionRequest(
+      subject: subject,
+      episodes: episodes,
+      episode: episode,
+      resumePosition: resumePosition,
+      inventoryScope: current,
+    );
+  }
 
   /// Position to seek to once the opening episode renders its first frame.
   final Duration? resumePosition;
 }
 
 const episodeWatchedThreshold = 0.85;
+
+/// A null stage denotes a legacy row, where 0/0 was also used for imported
+/// watch counts. New first-frame records always carry an explicit stage.
+enum EpisodeWatchStage { firstFrame, watching, watched, completed, imported }
+
+/// Sparse, local-only resume data for inactive episodes of the same work.
+/// Only the active episode needs the full catalogue snapshot.
+final class EpisodeCheckpoint {
+  const EpisodeCheckpoint(this.position, this.duration, this.stage, this.time);
+
+  final int position;
+  final int duration;
+  final EpisodeWatchStage? stage;
+  final DateTime time;
+
+  bool get watched => switch (stage) {
+    EpisodeWatchStage.firstFrame || EpisodeWatchStage.watching => false,
+    EpisodeWatchStage.watched ||
+    EpisodeWatchStage.completed ||
+    EpisodeWatchStage.imported => true,
+    null =>
+      position == 0 ||
+          (duration > 0 && position / duration >= episodeWatchedThreshold),
+  };
+
+  List<Object?> toJson() => [
+    position,
+    duration,
+    stage?.name,
+    time.microsecondsSinceEpoch,
+  ];
+
+  static EpisodeCheckpoint? tryRead(Object? row) {
+    if (row case [int position, int duration, final kind, int time]) {
+      if (position < 0 ||
+          duration < 0 ||
+          time.abs() > 8640000000000000 * 1000) {
+        return null;
+      }
+      return EpisodeCheckpoint(
+        position,
+        duration,
+        EpisodeWatchStage.values.where((s) => s.name == kind).firstOrNull,
+        DateTime.fromMicrosecondsSinceEpoch(time),
+      );
+    }
+    return null;
+  }
+}
 
 class LibraryEntry {
   const LibraryEntry({
@@ -797,6 +1099,8 @@ class LibraryEntry {
     this.note = '',
     this.positionSeconds = 0,
     this.durationSeconds = 0,
+    this.watchStage,
+    this.previousEpisodes = const {},
   });
 
   final AnimeSubject subject;
@@ -808,20 +1112,97 @@ class LibraryEntry {
   /// "finished" (near-complete positions are dropped on save).
   final int positionSeconds;
   final int durationSeconds;
+  final EpisodeWatchStage? watchStage;
+  final Map<String, EpisodeCheckpoint> previousEpisodes;
+
+  bool get isFirstFrameOnly => watchStage == EpisodeWatchStage.firstFrame;
+
+  EpisodeCheckpoint get checkpoint => EpisodeCheckpoint(
+    positionSeconds,
+    durationSeconds,
+    watchStage,
+    updatedAt,
+  );
+
+  // A provider may reuse even its explicit episode key between seasons.
+  // Qualify local checkpoints without changing the v1 cloud record ID.
+  String checkpointKey(AnimeEpisode candidate) {
+    final key = candidate.identityKey(subjectKey: subject.identityKey);
+    final season = candidate.seasonNumber;
+    if (season == null || season <= 0) return key;
+    return 'season:$season|${candidate.seasonEpisodeNumber ?? 0}|$key';
+  }
+
+  EpisodeCheckpoint? checkpointFor(AnimeEpisode candidate) =>
+      matchesEpisode(candidate)
+      ? checkpoint
+      : previousEpisodes[checkpointKey(candidate)];
+
+  Map<String, EpisodeCheckpoint> archiveFor(AnimeEpisode? target) {
+    final old = episode;
+    if (target != null && matchesEpisode(target)) return previousEpisodes;
+    final rows = {...previousEpisodes};
+    if (old != null) rows[checkpointKey(old)] = checkpoint;
+    if (target != null) rows.remove(checkpointKey(target));
+    return Map.unmodifiable(rows);
+  }
+
+  bool hasWatchedEpisode(AnimeEpisode candidate) {
+    final exact = checkpointFor(candidate);
+    if (exact != null) return exact.watched;
+    // Old records and Bangumi imports describe a prefix, whereas explicit
+    // first-frame records give no evidence that any skipped episode was seen.
+    final last = episode;
+    if (last == null ||
+        (watchStage != null && watchStage != EpisodeWatchStage.imported)) {
+      return false;
+    }
+    if (last.seasonNumber != null &&
+        last.seasonNumber != candidate.seasonNumber) {
+      return false;
+    }
+    return candidate.number < last.number ||
+        (watchStage == EpisodeWatchStage.imported &&
+            candidate.number == last.number);
+  }
 
   /// A provider may replace a temporary episode id with its official id.
   bool matchesEpisode(AnimeEpisode candidate) {
     final stored = episode;
     if (stored == null) return false;
     final key = subject.identityKey;
-    return stored.identityKey(subjectKey: key) ==
-        candidate.identityKey(subjectKey: key);
+    final id = stored.identityKey(subjectKey: key);
+    if (id != candidate.identityKey(subjectKey: key)) return false;
+    // Multiple seasons can share a provider key, even its numeric source ID.
+    // A v1 update without coordinates must not override a qualified point.
+    if (stored.seasonNumber == null &&
+        candidate.seasonNumber != null &&
+        previousEpisodes.keys.any(
+          (key) => key.startsWith('season:') && key.endsWith('|$id'),
+        )) {
+      return false;
+    }
+    if (stored.seasonNumber != null &&
+        candidate.seasonNumber != null &&
+        stored.seasonNumber != candidate.seasonNumber) {
+      return false;
+    }
+    if (stored.seasonEpisodeNumber != null &&
+        candidate.seasonEpisodeNumber != null &&
+        stored.seasonEpisodeNumber != candidate.seasonEpisodeNumber) {
+      return false;
+    }
+    if (stored.seasonNumber == candidate.seasonNumber ||
+        stored.id == candidate.id) {
+      return true;
+    }
+    return id !=
+        stableEpisodeKey(subjectKey: key, normalizedNumber: stored.number);
   }
 
-  Duration resumePositionFor(AnimeEpisode candidate) =>
-      positionSeconds > 0 && matchesEpisode(candidate)
-      ? Duration(seconds: positionSeconds)
-      : Duration.zero;
+  Duration resumePositionFor(AnimeEpisode candidate) => Duration(
+    seconds: (checkpointFor(candidate)?.position ?? 0).clamp(0, 0x7fffffff),
+  );
 
   String get title => episode == null
       ? subject.title
@@ -851,6 +1232,8 @@ class LibraryEntry {
     String? note,
     int? positionSeconds,
     int? durationSeconds,
+    EpisodeWatchStage? watchStage,
+    Map<String, EpisodeCheckpoint>? previousEpisodes,
   }) {
     return LibraryEntry(
       subject: subject ?? this.subject,
@@ -859,6 +1242,8 @@ class LibraryEntry {
       note: note ?? this.note,
       positionSeconds: positionSeconds ?? this.positionSeconds,
       durationSeconds: durationSeconds ?? this.durationSeconds,
+      watchStage: watchStage ?? this.watchStage,
+      previousEpisodes: previousEpisodes ?? this.previousEpisodes,
     );
   }
 
@@ -869,11 +1254,17 @@ class LibraryEntry {
     'note': note,
     if (positionSeconds > 0) 'positionSeconds': positionSeconds,
     if (durationSeconds > 0) 'durationSeconds': durationSeconds,
+    if (watchStage != null) 'watchStage': watchStage!.name,
+    if (previousEpisodes.isNotEmpty)
+      'previousEpisodes': previousEpisodes.map(
+        (key, value) => MapEntry(key, value.toJson()),
+      ),
   };
 
   factory LibraryEntry.fromJson(Map<String, dynamic> json) {
     final subjectJson = json['subject'];
     final episodeJson = json['episode'];
+    final previous = json['previousEpisodes'];
     return LibraryEntry(
       subject: subjectJson is Map
           ? AnimeSubject.fromJson(subjectJson.cast<String, dynamic>())
@@ -887,6 +1278,16 @@ class LibraryEntry {
       note: json['note']?.toString() ?? '',
       positionSeconds: (json['positionSeconds'] as num?)?.toInt() ?? 0,
       durationSeconds: (json['durationSeconds'] as num?)?.toInt() ?? 0,
+      watchStage: EpisodeWatchStage.values
+          .where((s) => s.name == json['watchStage'])
+          .firstOrNull,
+      previousEpisodes: previous is Map
+          ? Map.unmodifiable(<String, EpisodeCheckpoint>{
+              for (final row in previous.entries)
+                if (row.key is String)
+                  row.key as String: ?EpisodeCheckpoint.tryRead(row.value),
+            })
+          : const {},
     );
   }
 }

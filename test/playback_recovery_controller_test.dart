@@ -4,6 +4,245 @@ import 'package:anime/src/player/lines/playback_recovery_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  group('native packet starvation after the first frame', () {
+    const drained =
+        '{"underrun":true,"idle":false,"eof":false,'
+        '"fw-bytes":0,"cache-duration":0.0,"reader-pts":9.3,'
+        '"cache-end":9.3,"total-bytes":701408,"raw-input-rate":12693}';
+    var now = DateTime.utc(2026);
+    late PlaybackRecoveryController c;
+    setUp(() {
+      c = PlaybackRecoveryController(now: () => now)..noteNativeFrame();
+      now = now.add(const Duration(seconds: 8));
+      addTearDown(c.dispose);
+    });
+    Future<bool> tick({String state = drained, int moved = 0, int grew = 0}) {
+      now = now.add(const Duration(seconds: 1));
+      return c.observeNativeUnderrun(
+        position: Duration(milliseconds: 9200 + moved),
+        buffer: Duration(milliseconds: 9300 + grew),
+        readCache: () async => state,
+      );
+    }
+
+    Future<void> shortPause() async {
+      for (var i = 0; i < 5; i++) {
+        expect(await tick(), isFalse);
+      }
+    }
+
+    test(
+      'a frozen reader can retain a positive rate and a stale hint',
+      () async {
+        await shortPause();
+        c.resetStallWatchdog(
+          position: const Duration(milliseconds: 9200),
+          grace: const Duration(seconds: 20),
+        );
+        expect(await tick(), isTrue);
+        c.noteNativeFrame();
+        for (var i = 0; i < 7; i++) {
+          expect(await tick(), isFalse);
+        }
+        expect(await tick(), isTrue);
+      },
+    );
+    test('a periodic tick cannot supersede the deadline sample', () async {
+      await shortPause();
+      final pending = tick();
+      var duplicate = false;
+      final second = await c.observeNativeUnderrun(
+        position: const Duration(milliseconds: 9200),
+        buffer: const Duration(milliseconds: 9300),
+        readCache: () async {
+          duplicate = true;
+          return drained;
+        },
+      );
+      expect(second, isFalse);
+      expect(duplicate, isFalse);
+      expect(await pending, isTrue);
+    });
+    test('a seek echo cannot confirm starvation on the old clock', () async {
+      const target = Duration(milliseconds: 39200);
+      c.expectNativeSeek(target);
+      expect(
+        c.acceptNativePosition(
+          previous: const Duration(milliseconds: 9200),
+          incoming: target,
+        ),
+        isTrue,
+      );
+      for (var i = 0; i < 8; i++) {
+        expect(await tick(moved: 30000), isFalse);
+      }
+      // HLS may use an unrelated transport timestamp origin.
+      expect(
+        c.acceptNativePosition(
+          previous: target,
+          incoming: const Duration(milliseconds: 39500),
+        ),
+        isTrue,
+      );
+      for (var i = 0; i < 6; i++) {
+        expect(
+          await tick(
+            moved: 30300,
+            grew: 30300,
+            state: drained.replaceAll('9.3', '8039.6'),
+          ),
+          i == 5,
+        );
+      }
+    });
+    test(
+      'any packet, movement or incomplete sample breaks the streak',
+      () async {
+        for (final state in [
+          '',
+          '{',
+          '{}',
+          drained.replaceFirst('"fw-bytes":0', '"fw-bytes":1'),
+          drained.replaceFirst('701408', '701409'),
+          drained.replaceFirst('9.3', '9.301'),
+          drained.replaceFirst('true', 'false'),
+          drained.replaceFirst('"idle":false', '"idle":true'),
+          drained.replaceFirst('"eof":false', '"eof":true'),
+        ]) {
+          await shortPause();
+          expect(await tick(state: state), isFalse);
+        }
+        await shortPause();
+        expect(await tick(moved: 1), isFalse);
+        await shortPause();
+        expect(await tick(grew: 1), isFalse);
+        await shortPause();
+        now = now.add(const Duration(seconds: 1));
+        expect(await tick(), isFalse);
+      },
+    );
+    test(
+      'a paused, seeking or retired open cannot finish a pending check',
+      () async {
+        await shortPause();
+        final pending = tick();
+        c.clearMediaLoss();
+        expect(await pending, isFalse);
+        await shortPause();
+        c.expectNativeSeek(const Duration(seconds: 30));
+        for (var i = 0; i < 6; i++) {
+          expect(await tick(), isFalse);
+        }
+        c.resetNativeTimeline();
+        await shortPause();
+        final retired = tick();
+        c.dispose();
+        expect(await retired, isFalse);
+      },
+    );
+  });
+
+  group('an empty drain lookup keeps one device check', () {
+    test('a late reserve is checked once if loss is still confirmed', () {
+      var now = DateTime.utc(2026);
+      final c = PlaybackRecoveryController(now: () => now);
+      addTearDown(c.dispose);
+      const position = Duration(seconds: 61);
+      var pending = true;
+      bool tick({bool active = false}) {
+        now = now.add(const Duration(seconds: 1));
+        final lost = c.mediaUnavailable(starved: !active, position: position);
+        return c.claimBackupRefresh(
+          needsLookup: () => pending,
+          readyAfterLookup: () => lost && !pending,
+          position: position,
+          buffer: position,
+          receivingMedia: active,
+        );
+      }
+
+      c.noteReadFailure(blocked: true);
+      expect(tick(), isTrue); // Start or join discovery.
+      expect(tick(), isFalse); // A slow response must not restart it.
+      pending = false;
+      expect(tick(active: true), isFalse);
+      expect(tick(), isFalse);
+      expect(tick(), isTrue); // First actual device check.
+      c.noteReadFailure(blocked: true);
+      expect(tick(), isFalse);
+      c.expectNativeSeek(const Duration(seconds: 90));
+      expect(tick(), isFalse);
+      c.noteReadFailure();
+      expect(tick(), isTrue);
+      expect(tick(), isFalse);
+    });
+
+    for (final reason in ['pause', 'progress', 'expiry', 'single loss']) {
+      test('a late result cannot override $reason', () {
+        var now = DateTime.utc(2026);
+        final c = PlaybackRecoveryController(now: () => now);
+        addTearDown(c.dispose);
+        c.noteReadFailure(unavailable: true, blocked: reason != 'single loss');
+        bool tick(int seconds, {bool pending = false}) {
+          final pos = Duration(seconds: seconds);
+          final lost = c.mediaUnavailable(starved: true, position: pos);
+          return c.claimBackupRefresh(
+            position: pos,
+            buffer: pos,
+            receivingMedia: false,
+            needsLookup: () => pending,
+            readyAfterLookup: () => lost && !pending,
+          );
+        }
+
+        expect(tick(61, pending: true), isTrue);
+        if (reason == 'pause') {
+          c.clearMediaLoss();
+        }
+        now = now.add(Duration(seconds: reason == 'expiry' ? 9 : 1));
+        expect(tick(reason == 'progress' ? 62 : 61), isFalse);
+      });
+    }
+  });
+
+  test('failed media evidence expires and cannot cross seek or open', () {
+    var now = DateTime.utc(2026);
+    final c = PlaybackRecoveryController(now: () => now);
+    addTearDown(c.dispose);
+    bool tick(int position, {bool empty = true}) {
+      now = now.add(const Duration(seconds: 1));
+      return c.mediaUnavailable(
+        starved: empty,
+        position: Duration(seconds: position),
+      );
+    }
+
+    c.noteReadFailure(unavailable: true);
+    expect(tick(1), isFalse);
+    now = now.add(const Duration(seconds: 9));
+    c.noteReadFailure(unavailable: true);
+    expect(tick(1), isFalse);
+    expect(tick(1), isFalse);
+    c.noteReadFailure(unavailable: true);
+    expect(tick(1), isFalse);
+    expect(tick(2), isFalse);
+    expect(tick(2, empty: false), isFalse);
+    expect(tick(2), isFalse);
+    expect(tick(2), isTrue);
+    c.expectNativeSeek(const Duration(seconds: 32));
+    for (var i = 0; i < 2; i++) {
+      expect(tick(32), isFalse);
+    }
+    c.noteReadFailure(blocked: true);
+    expect(tick(32), isFalse);
+    c.resetNativeTimeline();
+    expect(tick(32), isFalse);
+    expect(tick(32), isFalse);
+    c.noteReadFailure(blocked: true);
+    expect(tick(32), isFalse);
+    now = now.add(const Duration(seconds: 9));
+    expect(tick(32), isFalse);
+  });
   test('an interrupted film prepares a single reserve near buffer drain', () {
     final controller = PlaybackRecoveryController();
     addTearDown(controller.dispose);
@@ -230,6 +469,30 @@ void main() {
       expect(accept(596000), isTrue);
     },
   );
+
+  test('key repeats use only the most recent unresolved seek', () {
+    var time = DateTime.utc(2026);
+    final c = PlaybackRecoveryController(now: () => time);
+    addTearDown(c.dispose);
+    const from = Duration(seconds: 15);
+    const to = Duration(seconds: 25);
+    expect(c.hasRecentNativeSeek, isFalse);
+    c.expectNativeSeek(to);
+    expect(c.hasRecentNativeSeek, isTrue);
+    c.acceptNativePosition(previous: from, incoming: to);
+    expect(c.hasRecentNativeSeek, isTrue);
+    c.acceptNativePosition(
+      previous: to,
+      incoming: to + const Duration(milliseconds: 250),
+    );
+    expect(c.hasRecentNativeSeek, isFalse);
+    c.expectNativeSeek(to);
+    time = time.add(const Duration(seconds: 1));
+    expect(c.hasRecentNativeSeek, isFalse);
+    c.expectNativeSeek(to);
+    c.resetNativeTimeline();
+    expect(c.hasRecentNativeSeek, isFalse);
+  });
 
   test(
     'intentional rewinds are accepted without authorising a later reset',

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import '../core/identity/account_scope.dart';
 import 'recommendation_models.dart';
 import 'recommendation_profile.dart';
 
@@ -63,39 +64,32 @@ final class RecommendationController {
   final DateTime Function() _clock;
 
   RecommendationSnapshot _snapshot = RecommendationSnapshot.empty();
-  String? _accountId;
-  var _contextVersion = 0;
-  var _scopeEpoch = 0;
-  var _loaded = false;
-  var _disposed = false;
+  final _scope = AccountScopeGate<RecommendationController>(
+    notLoaded: 'RecommendationController is not loaded.',
+    closed: 'RecommendationController is disposed.',
+    stale: () => StateError('Recommendation account context changed.'),
+  );
   Future<void> _writeQueue = Future<void>.value();
 
   RecommendationSnapshot get snapshot => _snapshot;
-  String? get accountId => _accountId;
-  int get contextVersion => _contextVersion;
-  bool get isLoaded => _loaded;
+  String? get accountId => _scope.accountId;
+  int get contextVersion => _scope.contextVersion;
+  bool get isLoaded => _scope.loaded;
 
   Future<RecommendationSnapshot> loadForAccount({
     required String? accountId,
     required int contextVersion,
   }) async {
-    _ensureNotDisposed();
+    _scope.ensureOpen();
     final normalizedAccountId = _normalizeAccountId(accountId);
-    final scope = _RecommendationScope(
-      accountId: normalizedAccountId,
-      contextVersion: contextVersion,
-      epoch: ++_scopeEpoch,
-    );
-    _accountId = normalizedAccountId;
-    _contextVersion = contextVersion;
-    _loaded = false;
+    final scope = _scope.begin(normalizedAccountId, contextVersion);
     await _writeQueue;
-    _ensureConfigured(scope);
+    _scope.ensureConfigured(scope);
     final now = _clock();
     final behaviors = _readBehaviors(normalizedAccountId, now);
     final served = _readServed(normalizedAccountId, now);
     _snapshot = _buildSnapshot(scope, behaviors, served, now);
-    _loaded = true;
+    _scope.ready(scope);
     _onChanged?.call(_snapshot);
     return _snapshot;
   }
@@ -120,7 +114,7 @@ final class RecommendationController {
       ),
       _behaviorPayload(next),
     );
-    _ensureScope(scope);
+    _scope.ensureCurrent(scope);
     _publish(scope, next, _snapshot.served, now);
     return true;
   });
@@ -148,7 +142,7 @@ final class RecommendationController {
       ),
       _servedPayload(next),
     );
-    _ensureScope(scope);
+    _scope.ensureCurrent(scope);
     _publish(scope, _snapshot.behaviors, next, now);
     return true;
   });
@@ -160,7 +154,7 @@ final class RecommendationController {
           return;
         }
         await _deleteScope(scope.accountId);
-        _ensureScope(scope);
+        _scope.ensureCurrent(scope);
         _publish(scope, const [], const [], _clock());
       });
 
@@ -168,7 +162,7 @@ final class RecommendationController {
   /// account events, then removes the guest keys. This is idempotent by event
   /// ID and can safely be retried after an interrupted registration.
   Future<void> migrateGuestToAccount(String accountId) async {
-    _ensureNotDisposed();
+    _scope.ensureOpen();
     final normalized = _normalizeAccountId(accountId);
     if (normalized == null) throw ArgumentError.value(accountId, 'accountId');
     final operation = _writeQueue.then((_) async {
@@ -194,11 +188,11 @@ final class RecommendationController {
         _servedPayload(served),
       );
       await _deleteScope(null);
-      if (_loaded && _accountId == normalized) {
-        final scope = _currentScope;
+      if (_scope.loaded && _scope.accountId == normalized) {
+        final scope = _scope.capture();
         _publish(scope, behaviors, served, now);
-      } else if (_loaded && _accountId == null) {
-        final scope = _currentScope;
+      } else if (_scope.loaded && _scope.accountId == null) {
+        final scope = _scope.capture();
         _publish(scope, const [], const [], now);
       }
     });
@@ -207,12 +201,12 @@ final class RecommendationController {
   }
 
   Future<void> clearForAccount(String? accountId) async {
-    _ensureNotDisposed();
+    _scope.ensureOpen();
     final normalized = _normalizeAccountId(accountId);
     final operation = _writeQueue.then((_) async {
       await _deleteScope(normalized);
-      if (_loaded && _accountId == normalized) {
-        final scope = _currentScope;
+      if (_scope.loaded && _scope.accountId == normalized) {
+        final scope = _scope.capture();
         _publish(scope, const [], const [], _clock());
       }
     });
@@ -223,18 +217,16 @@ final class RecommendationController {
   Future<void> settleWrites() => _writeQueue;
 
   void dispose() {
-    if (_disposed) return;
-    _disposed = true;
-    _loaded = false;
-    _scopeEpoch++;
+    if (_scope.disposed) return;
+    _scope.dispose();
   }
 
   Future<T> _mutate<T>(Future<T> Function(_RecommendationScope scope) action) {
-    final scope = _scope();
+    final scope = _scope.capture();
     final completer = Completer<T>();
     final operation = _writeQueue.then((_) async {
       try {
-        _ensureScope(scope);
+        _scope.ensureCurrent(scope);
         completer.complete(await action(scope));
       } catch (error, stackTrace) {
         completer.completeError(error, stackTrace);
@@ -318,7 +310,7 @@ final class RecommendationController {
     List<RecommendationServedEvent> served,
     DateTime now,
   ) {
-    _ensureScope(scope);
+    _scope.ensureCurrent(scope);
     _snapshot = _buildSnapshot(scope, behaviors, served, now);
     _onChanged?.call(_snapshot);
   }
@@ -334,56 +326,9 @@ final class RecommendationController {
       recommendationScopedStorageKey(accountId, recommendationServedStorageKey),
     );
   }
-
-  _RecommendationScope get _currentScope => _RecommendationScope(
-    accountId: _accountId,
-    contextVersion: _contextVersion,
-    epoch: _scopeEpoch,
-  );
-
-  _RecommendationScope _scope() {
-    _ensureNotDisposed();
-    if (!_loaded) throw StateError('RecommendationController is not loaded.');
-    return _currentScope;
-  }
-
-  bool _isConfigured(_RecommendationScope scope) =>
-      !_disposed &&
-      scope.accountId == _accountId &&
-      scope.contextVersion == _contextVersion &&
-      scope.epoch == _scopeEpoch;
-
-  bool _isCurrent(_RecommendationScope scope) =>
-      _loaded && _isConfigured(scope);
-
-  void _ensureConfigured(_RecommendationScope scope) {
-    if (!_isConfigured(scope)) {
-      throw StateError('Recommendation account context changed.');
-    }
-  }
-
-  void _ensureScope(_RecommendationScope scope) {
-    if (!_isCurrent(scope)) {
-      throw StateError('Recommendation account context changed.');
-    }
-  }
-
-  void _ensureNotDisposed() {
-    if (_disposed) throw StateError('RecommendationController is disposed.');
-  }
 }
 
-final class _RecommendationScope {
-  const _RecommendationScope({
-    required this.accountId,
-    required this.contextVersion,
-    required this.epoch,
-  });
-
-  final String? accountId;
-  final int contextVersion;
-  final int epoch;
-}
+typedef _RecommendationScope = AccountScope<RecommendationController>;
 
 List<RecommendationEvent> _boundedBehaviors(
   Iterable<RecommendationEvent> events,

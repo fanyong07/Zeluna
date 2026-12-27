@@ -2,6 +2,114 @@ import 'anime_models.dart';
 
 enum SubjectContentType { anime, series, movie }
 
+/// A film stays a film for catalogue, episode and resume purposes. Only
+/// provider selection uses animation evidence. A title, region, language or
+/// CDN hostname cannot classify a work.
+bool usesAnimationSources(AnimeSubject subject) {
+  if (subject.animation case final bool known) return known;
+  final source = subject.source.trim().toLowerCase();
+  if (const {
+    'bangumi',
+    'anilist',
+    'jikan',
+    'kitsu',
+  }.contains(source.split(':').first)) {
+    return true;
+  }
+  return _catalogueAnimation(subject) ?? false;
+}
+
+/// Retain evidence on a sparse card only while the identity is unchanged.
+/// A fresh explicit classification always wins, including a live-action one.
+bool? mergedAnimation(AnimeSubject primary, AnimeSubject previous) {
+  if (primary.animation != null ||
+      !sameSubjectIdentity(primary, previous) ||
+      // Tags include regional display labels such as 国漫 and 日漫.
+      // They cannot reverse a structured genre or Bangumi subject type.
+      _catalogueAnimation(primary, includeTags: previous.animation == null) !=
+          null) {
+    return primary.animation;
+  }
+  return previous.animation ?? _catalogueAnimation(previous);
+}
+
+bool? _catalogueAnimation(AnimeSubject subject, {bool includeTags = true}) {
+  // Older TMDB cards stored the numeric genre in categories.
+  if (subject.source.trim().toLowerCase().startsWith('tmdb:') &&
+      subject.categories.any((item) => item.name.trim() == '16')) {
+    return true;
+  }
+  return animationLabelEvidence([
+    subject.platform,
+    ...subject.categories.map((item) => item.name),
+    if (includeTags) ...subject.tags.map((item) => item.name),
+  ]);
+}
+
+/// Preserve "unknown": an absent genre is not evidence of live action.
+bool? animationLabelEvidence(Iterable<Object?> values) {
+  var animated = false;
+  for (final value in values) {
+    final raw = value is Map ? value['name'] : value;
+    if (raw is! String) continue;
+    final label = raw.trim().toLowerCase();
+    if (_liveActionLabels.contains(label)) return false;
+    animated |= _animationLabels.contains(label);
+  }
+  return animated ? true : null;
+}
+
+const _liveActionLabels = {
+  '真人',
+  '真人版',
+  '真人电影',
+  '真人電影',
+  '真人剧',
+  '真人劇',
+  '真人改编',
+  '真人改編',
+  'live-action',
+  'live action',
+  '実写',
+  '実写版',
+  '실사',
+};
+
+const _animationLabels = {
+  'animation',
+  'anime',
+  'animated',
+  'animated movie',
+  'animated film',
+  '动画',
+  '動畫',
+  '动漫',
+  '動漫',
+  '番剧',
+  '番劇',
+  '国漫',
+  '國漫',
+  '日漫',
+  '国产动漫',
+  '國產動漫',
+  '日本动漫',
+  '日本動漫',
+  '电视动画',
+  '電視動畫',
+  '网络动画',
+  '網絡動畫',
+  '动画片',
+  '動畫片',
+  '动画电影',
+  '動畫電影',
+  '动漫电影',
+  '動漫電影',
+  'アニメ',
+  'アニメーション',
+  'アニメ映画',
+  '애니메이션',
+};
+
 SubjectContentType subjectContentTypeOf(AnimeSubject subject) {
   final source = subject.source.trim().toLowerCase();
   final platform = subject.platform.trim().toLowerCase();
@@ -12,11 +120,16 @@ SubjectContentType subjectContentTypeOf(AnimeSubject subject) {
   if (platform.contains('movie') ||
       platform.contains('film') ||
       platform.contains('电影') ||
+      platform.contains('電影') ||
+      platform.contains('映画') ||
+      platform.contains('영화') ||
+      platform.contains('劇場版') ||
       platform.contains('剧场版')) {
     return SubjectContentType.movie;
   }
 
   if (source.startsWith('cinemeta:movie:') ||
+      source == 'tmdb:movie' ||
       source.startsWith('tmdb:movie:') ||
       source == 'wikidata' ||
       source.startsWith('archive:') ||
@@ -25,39 +138,8 @@ SubjectContentType subjectContentTypeOf(AnimeSubject subject) {
     return SubjectContentType.movie;
   }
 
-  if (source == 'bangumi' ||
-      source.startsWith('bangumi:') ||
-      source == 'anilist' ||
-      source.startsWith('anilist:') ||
-      source == 'jikan' ||
-      source.startsWith('jikan:') ||
-      source == 'kitsu' ||
-      source.startsWith('kitsu:')) {
-    return SubjectContentType.anime;
-  }
-
-  // Mixed TV providers carry animation as a genre, not a media-type ID.
-  // Check structured metadata before their generic TV/Series source labels.
-  final labels = [
-    platform,
-    ...subject.categories.map((item) => item.name.toLowerCase()),
-    ...subject.tags.map((item) => item.name.toLowerCase()),
-  ];
-  if (labels.any(
-    (label) => const {
-      'animation',
-      'anime',
-      'animated',
-      '动画',
-      '動畫',
-      '动漫',
-      '番剧',
-      '电视动画',
-      '网络动画',
-    }.contains(label.trim()),
-  )) {
-    return SubjectContentType.anime;
-  }
+  if (usesAnimationSources(subject)) return SubjectContentType.anime;
+  if (subject.animation == false) return SubjectContentType.series;
 
   if (source.startsWith('cinemeta:series:') ||
       source.startsWith('tmdb:series:') ||

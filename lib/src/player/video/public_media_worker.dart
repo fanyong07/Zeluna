@@ -16,11 +16,12 @@ final class _PublicMediaWorker {
   final Uri uri;
   final Isolate _worker;
   final SendPort _commands;
+  void reportHlsCorrection() => _commands.send((lateHlsSeek: true));
   final _lastBufferHint = Stopwatch();
   bool _hadReserve = false;
 
   void updateBufferedAhead(Duration ahead) {
-    final reserve = ahead >= const Duration(seconds: 40);
+    final reserve = ahead >= healthyPlaybackReserve;
     if (_hadReserve == reserve &&
         (!reserve || _lastBufferHint.elapsed < const Duration(seconds: 2))) {
       return;
@@ -41,9 +42,11 @@ final class _PublicMediaWorker {
     Map<String, String> headers,
     bool publicHttpOnly, {
     required bool mp4,
+    bool prime = false,
     required Duration resumePosition,
     required _Mp4Indexes indexes,
     required VerifiedVodManifests? verifiedVod,
+    void Function(VerifiedHlsOrder)? onVariantOrder,
     void Function(MediaTransportFailure)? onFailure,
   }) async {
     final inbox = ReceivePort();
@@ -51,11 +54,26 @@ final class _PublicMediaWorker {
     final previous = indexKey == null ? null : indexes.read(indexKey);
     final ready = Completer<(Uri, SendPort)?>();
     final stats = _SegmentStats();
+    // Only a fresh, admitted media manifest can select the cold pipeline.
+    // A digest still needs a new response. A speculative worker signals
+    // separately when it has actually acquired its first bytes.
+    if (!prime &&
+        verifiedVod?.opening?.text.contains('#EXT-X-DISCONTINUITY') == false) {
+      stats.hlsReadyUntil = verifiedVod?.openingExpiry;
+    }
     final exit = Completer<void>();
     Isolate? worker;
     inbox.listen((event) {
       if (event is (Uri, SendPort)) {
         if (!ready.isCompleted) ready.complete(event);
+      } else if (event is (VerifiedHlsOrder, SendPort)) {
+        try {
+          onVariantOrder?.call(event.$1);
+        } catch (_) {
+          // Selection is optional. Keep the media worker responsive.
+        } finally {
+          event.$2.send(null);
+        }
       } else if (event is MediaTransportFailure) {
         try {
           onFailure?.call(event);
@@ -64,11 +82,16 @@ final class _PublicMediaWorker {
         }
       } else if (event is _Mp4Index && indexKey != null) {
         indexes.remember(indexKey, event);
+      } else if (event is ({int openingBytes})) {
+        stats.openingBytes = event.openingBytes;
+      } else if (event is ({DateTime hlsReadyUntil})) {
+        stats.hlsReadyUntil = event.hlsReadyUntil;
       } else if (event == 'mp4_index') {
         stats.reusedMp4Index = true;
-      } else if (event is bool) {
-        stats.served++;
-        if (event) stats.prepared++;
+      } else if (event is _SegmentHit) {
+        stats.deliveries._record(event);
+      } else if (event is ({int indexKiB})) {
+        stats.indexKiB = event.indexKiB;
       } else if (event is ({int deliveredKiB})) {
         stats.deliveredKiB = event.deliveredKiB;
         stats.sinceDelivery
@@ -104,6 +127,7 @@ final class _PublicMediaWorker {
           headers,
           publicHttpOnly,
           mp4,
+          prime,
           resumePosition,
           verifiedVod,
           previous,
@@ -137,6 +161,7 @@ final class _PublicMediaWorker {
       Map<String, String>,
       bool,
       bool,
+      bool,
       Duration,
       VerifiedVodManifests?,
       _Mp4Index?,
@@ -149,6 +174,7 @@ final class _PublicMediaWorker {
       headers,
       publicHttpOnly,
       mp4,
+      prime,
       resumePosition,
       verifiedVod,
       previous,
@@ -163,6 +189,9 @@ final class _PublicMediaWorker {
         readAheadPublicHls: !mp4,
         resumePosition: resumePosition,
         recoverPublicMp4: mp4,
+        primeMp4: prime && mp4,
+        primeHls: prime && !mp4,
+        verifiedVod: prime ? verifiedVod : null,
         publicHttpOnly: publicHttpOnly,
         onFailure: parent.send,
       );
@@ -170,9 +199,13 @@ final class _PublicMediaWorker {
       if (mp4 && VerifiedVodManifests.isPlainResource(source, headers)) {
         bridge._mp4Opening = _Mp4Opening(previous, parent);
       }
-      bridge._verifiedVod = verifiedVod;
+      if (!prime) bridge._verifiedVod = verifiedVod;
       parent.send((bridge.uri, commands.sendPort));
       await for (final command in commands) {
+        if (command == (lateHlsSeek: true)) {
+          bridge.reportHlsCorrection();
+          continue;
+        }
         if (command is! Duration) break;
         bridge.updateBufferedAhead(command);
       }
@@ -194,16 +227,39 @@ final class _PublicMediaWorker {
   }
 }
 
+/// A speculative open belongs to one selected route object, one transport
+/// policy and one player. Only the consuming open may receive failures.
+final class _NextOpening {
+  _NextOpening(this.owner, this.key, this.publicHttpOnly, this.vod);
+  final VerifiedVodRoot? vod;
+  final Object owner;
+  final String key;
+  final bool publicHttpOnly;
+  late final Future<_PublicMediaWorker?> worker;
+  late final Timer expiry;
+  void Function(MediaTransportFailure)? onFailure;
+  void report(MediaTransportFailure failure) => onFailure?.call(failure);
+  Future<void> cancel() async {
+    expiry.cancel();
+    await (await worker)?.dispose();
+  }
+}
+
 final class _SegmentStats {
+  int openingBytes = 0;
+  DateTime? hlsReadyUntil;
   bool reusedMp4Index = false;
   final sinceDelivery = Stopwatch();
+  // Count the header as delivered too: be conservative about outstanding data.
+  int indexKiB = 0;
   int deliveredKiB = 0;
   bool? firstRange;
   bool get receiving =>
       sinceDelivery.isRunning &&
       sinceDelivery.elapsed < const Duration(seconds: 2);
-  int served = 0;
-  int prepared = 0;
+  final deliveries = HlsDeliveryStats();
+  int get served => deliveries.served;
+  int get prepared => deliveries.complete;
   int reusedManifests = 0;
   int manifestReconnects = 0;
   bool repeatedRootServed = false;

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:anime/src/sources/external_source_adapters.dart';
@@ -8,6 +9,94 @@ import 'package:http/testing.dart';
 
 void main() {
   group('M3uSourceAdapter', () {
+    for (final oldFails in [false, true]) {
+      test(
+        'clear while loading isolates late success or failure ($oldFails)',
+        () async {
+          final pending = <Completer<http.Response>>[];
+          final adapter = M3uSourceAdapter(
+            client: MockClient((_) {
+              final request = Completer<http.Response>();
+              pending.add(request);
+              return request.future;
+            }),
+          );
+          addTearDown(adapter.close);
+          Future<SourceAdapterBatch<M3uChannel>> search() =>
+              adapter.search(sources: const [_goodM3uSource], query: '');
+          final old = search();
+          final shared = search();
+          await pumpEventQueue();
+          expect(pending, hasLength(1));
+          adapter.clearCache();
+          final fresh = search();
+          await pumpEventQueue();
+          expect(pending, hasLength(2));
+          pending.last.complete(
+            _utf8Response('#EXTM3U\n#EXTINF:-1,fresh\nnew.m3u8'),
+          );
+          expect((await fresh).items.single.name, 'fresh');
+          pending.first.complete(
+            oldFails ? http.Response('', 503) : _utf8Response(_m3uFixture),
+          );
+          for (final result in await Future.wait([old, shared])) {
+            expect(result.items, isEmpty);
+            expect(result.failures, isEmpty);
+          }
+          expect((await search()).items.single.name, 'fresh');
+          expect(pending, hasLength(2));
+        },
+      );
+    }
+
+    test(
+      'failure TTL also releases synchronous failures before the first await',
+      () async {
+        var now = DateTime.utc(2026);
+        final adapter = M3uSourceAdapter(
+          client: MockClient((_) async => _utf8Response(_m3uFixture)),
+          uriPolicy: _TransientPolicy(),
+          clock: () => now,
+          failureTtl: const Duration(seconds: 10),
+        );
+        addTearDown(adapter.close);
+        Future<SourceAdapterBatch<M3uChannel>> search() =>
+            adapter.search(sources: const [_goodM3uSource], query: 'CCTV');
+        expect((await search()).hasFailures, isTrue);
+        expect((await search()).hasFailures, isTrue);
+        now = now.add(const Duration(seconds: 10));
+        expect((await search()).items.single.name, 'CCTV-1 综合');
+      },
+    );
+
+    test(
+      'renaming a source refreshes returned channels and their search text',
+      () async {
+        final adapter = M3uSourceAdapter(
+          client: MockClient((_) async => _utf8Response(_m3uFixture)),
+        );
+        addTearDown(adapter.close);
+        final renamed = VideoSource(
+          id: _goodM3uSource.id,
+          kind: _goodM3uSource.kind,
+          name: '新名称',
+          importUrl: _goodM3uSource.importUrl,
+          baseUrl: _goodM3uSource.baseUrl,
+          headers: _goodM3uSource.headers,
+        );
+        await adapter.search(sources: const [_goodM3uSource], query: '');
+        final matches = await adapter.search(
+          sources: [renamed],
+          query: renamed.name,
+        );
+        expect(matches.items, isNotEmpty);
+        expect(
+          matches.items.every((channel) => channel.sourceName == renamed.name),
+          isTrue,
+        );
+      },
+    );
+
     test('keeps different channel names that share a generic tvg-id', () {
       final channels = const M3uPlaylistParser().parse(
         source: _goodM3uSource,
@@ -350,6 +439,41 @@ streams/cctv1.m3u8
 
   group('DmhySourceAdapter', () {
     test(
+      'cache preserves the exact remote keyword and effective fallback endpoint',
+      () async {
+        final requests = <String>[];
+        final adapter = DmhySourceAdapter(
+          client: MockClient((request) async {
+            final url = request.url;
+            requests.add([url.path, url.queryParameters['keyword']].join('/'));
+            return _utf8Response(_dmhyFixture, contentType: 'text/html');
+          }),
+        );
+        addTearDown(adapter.close);
+        for (final (path, query) in [
+          ('one', 'SP+1'),
+          ('one', 'SP1'),
+          ('one', ' SP1 '),
+          ('two', 'SP1'),
+        ]) {
+          final source = VideoSource(
+            id: _dmhySource.id,
+            kind: _dmhySource.kind,
+            name: _dmhySource.name,
+            importUrl: _dmhySource.importUrl,
+            baseUrl: _dmhySource.baseUrl,
+            rawConfig: {
+              'searchUrl': 'https://dmhy.org/$path?keyword={keyword}',
+            },
+          );
+          final result = await adapter.search(sources: [source], query: query);
+          expect(result.items, hasLength(1));
+        }
+        expect(requests, ['/one/SP+1', '/one/SP1', '/two/SP1']);
+      },
+    );
+
+    test(
       'parses public search rows and models magnets as external-only lines',
       () async {
         var requests = 0;
@@ -653,4 +777,16 @@ http.Response _utf8Response(
     statusCode,
     headers: {'content-type': '$contentType; charset=utf-8'},
   );
+}
+
+class _TransientPolicy extends SourceUriPolicy {
+  bool _first = true;
+  @override
+  void ensureAllowed(Uri uri, {Set<String> allowedHosts = const {}}) {
+    if (_first) {
+      _first = false;
+      throw const SourceAdapterException('simulated transient failure');
+    }
+    super.ensureAllowed(uri, allowedHosts: allowedHosts);
+  }
 }

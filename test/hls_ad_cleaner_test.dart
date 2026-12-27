@@ -25,6 +25,89 @@ String _regularVod({String prefix = '', int inserts = 1}) {
 
 void main() {
   final base = Uri.https('video.example', '/show/index.m3u8');
+  group('two independent clock resets on unrelated public VODs', () {
+    const fingerprints = [
+      'c4f50ab2996cfacb4528d96b5eb504ba6f9909479e2357a02216421b7636f515',
+      '728dd30500e7db9cf85ae59f726f23edf38c610057c5d034521e99b48f5aa906',
+    ];
+    const inserts = [
+      [5.567, 2.933, 5.700, 3.333, 1.533],
+      [6.667, 2.133, 3.233, 5.433],
+    ];
+    String observed({bool end = false}) {
+      final text = StringBuffer(_head);
+      for (final (i, count) in [74, 300, 349].indexed) {
+        if (i == 2 && end) break;
+        text.writeln('#EXT-X-DISCONTINUITY');
+        for (var j = 0; j < count; j++) {
+          text.write(_seg(4, 'show-$i-$j.ts'));
+        }
+        if (i < inserts.length) {
+          text.writeln('#EXT-X-DISCONTINUITY');
+          for (final (j, duration) in inserts[i].indexed) {
+            text.write(_seg(duration, 'sample-$i-$j.ts'));
+          }
+        }
+      }
+      return (text..writeln('#EXT-X-ENDLIST')).toString();
+    }
+
+    test(
+      'the 36.532 s discrepancy disappears without losing a scene',
+      () async {
+        final probed = <String>[];
+        final result = await cleanVerifiedHlsPlaylist(
+          observed(),
+          baseUri: base,
+          prefixDigest: (uri) async {
+            probed.add(uri.pathSegments.last);
+            return fingerprints[uri.path.endsWith('sample-0-0.ts') ? 0 : 1];
+          },
+        );
+        expect(probed, unorderedEquals(['sample-0-0.ts', 'sample-1-0.ts']));
+        expect(result.report.verifiedBreaks, 2);
+        expect(result.report.segmentsKept, 723);
+        expect(result.report.segmentsCut, 9);
+        expect(result.report.secondsCut, closeTo(36.532, .001));
+        expect(result.playlist, isNot(contains('sample-')));
+        expect(result.playlist, isNot(contains('#EXT-X-DISCONTINUITY')));
+        expect(
+          RegExp(
+            r'show-\d-\d+\.ts',
+          ).allMatches(result.playlist).map((m) => m[0]),
+          RegExp(r'show-\d-\d+\.ts').allMatches(observed()).map((m) => m[0]),
+        );
+      },
+    );
+
+    test('wrong prefix, timeouts and unconfirmed credits survive', () async {
+      final source = observed();
+      final none = await cleanVerifiedHlsPlaylist(
+        source,
+        baseUri: base,
+        prefixDigest: (uri) async {
+          if (uri.path.endsWith('sample-0-0.ts')) throw StateError('missing');
+          return fingerprints.first;
+        },
+      );
+      expect(none.playlist, source);
+      final credits = await cleanVerifiedHlsPlaylist(
+        observed(end: true),
+        baseUri: base,
+        prefixDigest: (_) async => fingerprints.last,
+      );
+      expect(credits.playlist, observed(end: true));
+      final one = await cleanVerifiedHlsPlaylist(
+        source.replaceFirst('5.567', '5.568'),
+        baseUri: base,
+        prefixDigest: (_) async => fingerprints.last,
+      );
+      expect(one.report.verifiedBreaks, 1);
+      expect(one.playlist, contains('sample-0-4.ts'));
+      expect(one.playlist, isNot(contains('sample-1-0.ts')));
+    });
+  });
+
   group('verified internal inserts across different VOD layouts', () {
     for (final clip in [
       (

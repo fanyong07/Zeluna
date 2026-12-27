@@ -1,10 +1,96 @@
 import 'package:anime/src/domain/anime_models.dart';
+import 'package:anime/src/player/lines/playback_line_controller.dart';
 import 'package:anime/src/player/player_page.dart';
+import 'package:anime/src/player/ui/playback_line_tile.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  for (final portrait in [true, false]) {
+    testWidgets(
+      'same-id source cards track the actual request in portrait=$portrait',
+      (tester) async {
+        final controller = PlaybackLineController();
+        addTearDown(controller.dispose);
+        final lines = [
+          for (final name in ['源A', '源C-3'])
+            PlaybackLine(
+              id: 'slot',
+              providerId: name,
+              providerName: name,
+              episodeId: 1,
+              title: '本集',
+              quality: '1080P',
+              format: 'MP4',
+              url: 'https://cdn.example/item',
+              available: true,
+              clientVerified: true,
+              headers: {
+                'Origin': name == '源A'
+                    ? 'https://one.example'
+                    : 'https://two.example',
+              },
+            ),
+        ];
+        final selected = lines.last;
+        controller.markFailure(lines.first, definitive: true);
+        PlaybackLine? tapped;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: portrait
+                  ? PortraitPlaybackLineList(
+                      lines: lines,
+                      selectedLine: selected,
+                      failedRequests: controller.failedRequestKeys,
+                      onSelected: (line) => tapped = line,
+                      onReportAd: (_) {},
+                    )
+                  : PlaybackSourcePanel(
+                      selected: selected,
+                      lines: lines,
+                      failedRequests: controller.failedRequestKeys,
+                      scanning: false,
+                      completedRules: 2,
+                      totalRules: 2,
+                      onSelected: (line) => tapped = line,
+                      onPickLocal: () async {},
+                      onOpenNetwork: (_, _) async {},
+                      onSearch: () async {},
+                    ),
+            ),
+          ),
+        );
+        final tiles = tester
+            .widgetList<PlaybackLineTile>(find.byType(PlaybackLineTile))
+            .toList();
+        expect(tiles, hasLength(2));
+        expect(
+          tiles.map((t) => t.key).whereType<Key>().toSet(),
+          hasLength(2),
+          reason: 'independent tap targets must not share a reconciliation key',
+        );
+        expect(tiles.where((t) => t.selected).map((t) => t.line), [
+          same(selected),
+        ]);
+        expect(tiles.where((t) => t.runtimeFailed).map((t) => t.line), [
+          same(lines.first),
+        ]);
+        if (portrait) {
+          expect(tiles.where((t) => t.onReportAd != null).map((t) => t.line), [
+            same(selected),
+          ]);
+        }
+        expect(find.text('当前'), findsOneWidget);
+        expect(find.text('源A'), findsOneWidget);
+        await tester.tap(find.text('源C-3'));
+        await tester.pump();
+        expect(tapped, same(selected));
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
   testWidgets(
     'diagnostics export is opt-in and accessible in the source panel',
     (tester) async {
@@ -15,7 +101,7 @@ void main() {
             body: PlaybackSourcePanel(
               selected: null,
               lines: const [],
-              failedLineIds: const {},
+              failedRequests: const {},
               scanning: false,
               completedRules: 0,
               totalRules: 0,
@@ -69,8 +155,8 @@ void main() {
           home: Scaffold(
             body: PortraitPlaybackLineList(
               lines: lines,
-              selectedLineId: null,
-              failedLineIds: const {},
+              selectedLine: null,
+              failedRequests: const {},
               onSelected: (_) => selections++,
             ),
           ),
@@ -131,7 +217,7 @@ void main() {
             body: PlaybackSourcePanel(
               selected: null,
               lines: lines,
-              failedLineIds: const {},
+              failedRequests: const {},
               scanning: false,
               completedRules: 0,
               totalRules: 58,
@@ -197,7 +283,7 @@ void main() {
           body: PlaybackSourcePanel(
             selected: line,
             lines: const [line],
-            failedLineIds: const {},
+            failedRequests: const {},
             scanning: false,
             completedRules: 5,
             totalRules: 5,
@@ -327,7 +413,7 @@ void main() {
             body: PlaybackSourcePanel(
               selected: verified,
               lines: lines,
-              failedLineIds: const {},
+              failedRequests: const {},
               scanning: false,
               completedRules: 1,
               totalRules: 1,
@@ -420,7 +506,7 @@ void main() {
                 body: PlaybackSourcePanel(
                   selected: lines.first,
                   lines: lines,
-                  failedLineIds: const {},
+                  failedRequests: const {},
                   scanning: false,
                   completedRules: 3,
                   totalRules: 3,
@@ -529,7 +615,7 @@ void main() {
           body: PlaybackSourcePanel(
             selected: verified,
             lines: const [placeholder, verified],
-            failedLineIds: const {},
+            failedRequests: const {},
             scanning: false,
             completedRules: 1,
             totalRules: 1,

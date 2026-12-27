@@ -153,13 +153,6 @@ bool _canSelectPlaybackLine(PlaybackLine line) {
   return line.available || line.requiresClientProbe;
 }
 
-PlaybackLine? _lineById(List<PlaybackLine> lines, String id) {
-  for (final line in lines) {
-    if (line.id == id) return line;
-  }
-  return null;
-}
-
 bool _usesProgressiveRuleLookup(AnimeSubject subject) {
   final source = subject.source.toLowerCase();
   return source != 'direct' &&
@@ -394,7 +387,7 @@ class PlaybackSourcePanel extends StatefulWidget {
     super.key,
     required this.selected,
     required this.lines,
-    required this.failedLineIds,
+    required this.failedRequests,
     required this.scanning,
     required this.completedRules,
     required this.totalRules,
@@ -408,7 +401,7 @@ class PlaybackSourcePanel extends StatefulWidget {
 
   final PlaybackLine? selected;
   final List<PlaybackLine> lines;
-  final Set<String> failedLineIds;
+  final Set<PlaybackRequestKey> failedRequests;
   final bool scanning;
   final int completedRules;
   final int totalRules;
@@ -472,16 +465,7 @@ class _LinePanelState extends State<PlaybackSourcePanel> {
 
   Widget _modeBody(BuildContext context) {
     return switch (_mode) {
-      _PlaybackSourceMode.lines => _LinePanelBody(
-        lines: widget.lines,
-        selected: widget.selected,
-        failedLineIds: widget.failedLineIds,
-        scanning: widget.scanning,
-        completedRules: widget.completedRules,
-        totalRules: widget.totalRules,
-        onSelected: widget.onSelected,
-        onReportAd: widget.onReportAd,
-      ),
+      _PlaybackSourceMode.lines => _LinePanelBody(widget),
       _PlaybackSourceMode.local => _sourceAction(
         context,
         icon: Icons.folder_open_rounded,
@@ -696,25 +680,9 @@ class _LinePanelState extends State<PlaybackSourcePanel> {
 }
 
 class _LinePanelBody extends StatefulWidget {
-  const _LinePanelBody({
-    required this.lines,
-    required this.selected,
-    required this.failedLineIds,
-    required this.scanning,
-    required this.completedRules,
-    required this.totalRules,
-    required this.onSelected,
-    this.onReportAd,
-  });
+  const _LinePanelBody(this.panel);
 
-  final List<PlaybackLine> lines;
-  final PlaybackLine? selected;
-  final Set<String> failedLineIds;
-  final bool scanning;
-  final int completedRules;
-  final int totalRules;
-  final ValueChanged<PlaybackLine> onSelected;
-  final ValueChanged<PlaybackLine>? onReportAd;
+  final PlaybackSourcePanel panel;
 
   @override
   State<_LinePanelBody> createState() => _LinePanelBodyState();
@@ -723,7 +691,11 @@ class _LinePanelBody extends StatefulWidget {
 class _LinePanelBodyState extends State<_LinePanelBody> {
   bool _showPassive = false;
 
-  Widget _buildCardRow(List<PlaybackLine> items, int index) {
+  Widget _buildCardRow(
+    _PlaybackRows rows,
+    List<PlaybackLine> items,
+    int index,
+  ) {
     final item = items[index];
     final isFirst = index == 0;
     final isLast = index == items.length - 1;
@@ -739,19 +711,7 @@ class _LinePanelBodyState extends State<_LinePanelBody> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _LineTile(
-            key: ValueKey(item.id),
-            index: index,
-            line: item,
-            selected: widget.selected?.id == item.id,
-            runtimeFailed: widget.failedLineIds.contains(item.id),
-            onReportAd: item.available && widget.onReportAd != null
-                ? () => widget.onReportAd!(item)
-                : null,
-            onTap: _canSelectPlaybackLine(item)
-                ? () => widget.onSelected(item)
-                : null,
-          ),
+          rows.tile(item, index: index),
           if (!isLast)
             const Divider(
               height: 1,
@@ -766,27 +726,35 @@ class _LinePanelBodyState extends State<_LinePanelBody> {
 
   @override
   Widget build(BuildContext context) {
-    final displayLines = allPlaybackLinesForDisplay(widget.lines);
+    final panel = widget.panel;
+    final displayLines = panel.lines;
     final groups = groupPlaybackLinesForDiagnostics(
       displayLines,
-      selectedLineId: widget.selected?.id,
+      selectedLine: panel.selected,
     );
     final cards = [...groups.primary, ...groups.other];
-    final routes = cards.where((line) => line.url?.trim().isNotEmpty ?? false);
-    final routeCount = routes.length;
-    final playableCount = routes
-        .where(
-          (line) => line.available && !widget.failedLineIds.contains(line.id),
-        )
+    final rows = _PlaybackRows(
+      cards,
+      panel.selected,
+      panel.failedRequests,
+      onSelected: panel.onSelected,
+      onReportAd: panel.onReportAd,
+    );
+    final routeCount = cards
+        .where((line) => line.url?.trim().isNotEmpty ?? false)
         .length;
+    final playableCount = selectablePlaybackLines(
+      cards,
+      panel.failedRequests,
+    ).length;
     final unresolvedCount = cards.length - routeCount;
     final sourceSummary = summarizePlaybackSourceDiagnostics(displayLines);
-    final progress = widget.totalRules <= 0
+    final progress = panel.totalRules <= 0
         ? ''
-        : '（${widget.completedRules}/${widget.totalRules}）';
+        : '（${panel.completedRules}/${panel.totalRules}）';
     bool isPassiveInventoryPlaceholder(PlaybackLine line) {
       if ((line.url?.trim().isNotEmpty ?? false) ||
-          widget.selected?.id == line.id ||
+          samePlaybackRoute(panel.selected, line) ||
           line.clientQuerySupported) {
         return false;
       }
@@ -800,14 +768,14 @@ class _LinePanelBodyState extends State<_LinePanelBody> {
       }.contains(line.diagnosticStatus);
     }
 
-    final activeCards = [
-      for (final card in cards)
-        if (!isPassiveInventoryPlaceholder(card)) card,
-    ];
-    final passivePlaceholders = [
-      for (final card in cards)
-        if (isPassiveInventoryPlaceholder(card)) card,
-    ];
+    final activeCards = <PlaybackLine>[];
+    final passivePlaceholders = <PlaybackLine>[];
+    for (final card in cards) {
+      final group = isPassiveInventoryPlaceholder(card)
+          ? passivePlaceholders
+          : activeCards;
+      group.add(card);
+    }
 
     return CustomScrollView(
       slivers: [
@@ -817,10 +785,10 @@ class _LinePanelBodyState extends State<_LinePanelBody> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (widget.scanning || displayLines.isNotEmpty) ...[
+                if (panel.scanning || displayLines.isNotEmpty) ...[
                   _PanelInlineStatus(
-                    loading: widget.scanning,
-                    text: widget.scanning
+                    loading: panel.scanning,
+                    text: panel.scanning
                         ? '正在查找全部线路$progress · 已找到 $routeCount 条'
                         : '共 $routeCount 条线路，$playableCount 条可以播放'
                               '${unresolvedCount > 0 ? ' · $unresolvedCount 项待解析或暂无线路' : ''}',
@@ -836,14 +804,12 @@ class _LinePanelBodyState extends State<_LinePanelBody> {
                   ],
                   const SizedBox(height: 12),
                 ],
-                if (displayLines.isEmpty && widget.scanning)
+                if (displayLines.isEmpty && panel.scanning)
                   const Center(child: CircularProgressIndicator())
                 else if (displayLines.isEmpty)
-                  _PanelEmpty(
+                  const _PanelEmpty(
                     title: '当前没有可播放线路',
-                    message: widget.lines.isEmpty
-                        ? '仍在查找中，目前还没有确认可播的线路。'
-                        : playbackUnavailableMessage(widget.lines),
+                    message: '仍在查找中，目前还没有确认可播的线路。',
                   ),
               ],
             ),
@@ -854,7 +820,8 @@ class _LinePanelBodyState extends State<_LinePanelBody> {
             padding: const EdgeInsets.symmetric(horizontal: 12),
             sliver: SliverList.builder(
               itemCount: activeCards.length,
-              itemBuilder: (_, index) => _buildCardRow(activeCards, index),
+              itemBuilder: (_, index) =>
+                  _buildCardRow(rows, activeCards, index),
             ),
           ),
         if (displayLines.isNotEmpty && passivePlaceholders.isNotEmpty) ...[
@@ -894,7 +861,7 @@ class _LinePanelBodyState extends State<_LinePanelBody> {
               sliver: SliverList.builder(
                 itemCount: passivePlaceholders.length,
                 itemBuilder: (_, index) =>
-                    _buildCardRow(passivePlaceholders, index),
+                    _buildCardRow(rows, passivePlaceholders, index),
               ),
             ),
         ],
@@ -1008,6 +975,30 @@ class _DanmakuPanelState extends ConsumerState<_DanmakuPanel> {
     }
   }
 
+  static const _matchStyle = TextStyle(
+    color: AppColors.theaterInk,
+    fontSize: 13,
+  );
+
+  InputDecoration _matchDecoration(String label, double horizontal) {
+    const border = OutlineInputBorder(
+      borderRadius: BorderRadius.all(Radius.circular(8)),
+      borderSide: BorderSide(color: AppColors.theaterBorder),
+    );
+    return InputDecoration(
+      labelText: label,
+      isDense: true,
+      filled: true,
+      fillColor: AppColors.theaterBg.withValues(alpha: 0.65),
+      contentPadding: EdgeInsets.symmetric(
+        horizontal: horizontal,
+        vertical: 10,
+      ),
+      border: border,
+      enabledBorder: border,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final settings =
@@ -1095,34 +1086,8 @@ class _DanmakuPanelState extends ConsumerState<_DanmakuPanel> {
                         child: TextField(
                           controller: _keyword,
                           enabled: !_matching,
-                          style: const TextStyle(
-                            color: AppColors.theaterInk,
-                            fontSize: 13,
-                          ),
-                          decoration: InputDecoration(
-                            labelText: '作品关键词',
-                            isDense: true,
-                            filled: true,
-                            fillColor: AppColors.theaterBg.withValues(
-                              alpha: 0.65,
-                            ),
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 10,
-                            ),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(8),
-                              borderSide: const BorderSide(
-                                color: AppColors.theaterBorder,
-                              ),
-                            ),
-                            enabledBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(8),
-                              borderSide: const BorderSide(
-                                color: AppColors.theaterBorder,
-                              ),
-                            ),
-                          ),
+                          style: _matchStyle,
+                          decoration: _matchDecoration('作品关键词', 10),
                           onChanged: (_) => setState(() {
                             _candidates = const [];
                             _matchMessage = null;
@@ -1137,34 +1102,8 @@ class _DanmakuPanelState extends ConsumerState<_DanmakuPanel> {
                           enabled: !_matching,
                           keyboardType: TextInputType.number,
                           textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            color: AppColors.theaterInk,
-                            fontSize: 13,
-                          ),
-                          decoration: InputDecoration(
-                            labelText: '集数',
-                            isDense: true,
-                            filled: true,
-                            fillColor: AppColors.theaterBg.withValues(
-                              alpha: 0.65,
-                            ),
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 10,
-                            ),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(8),
-                              borderSide: const BorderSide(
-                                color: AppColors.theaterBorder,
-                              ),
-                            ),
-                            enabledBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(8),
-                              borderSide: const BorderSide(
-                                color: AppColors.theaterBorder,
-                              ),
-                            ),
-                          ),
+                          style: _matchStyle,
+                          decoration: _matchDecoration('集数', 8),
                         ),
                       ),
                     ],
@@ -1535,33 +1474,48 @@ class _ModeItem extends StatelessWidget {
   }
 }
 
-class _LineTile extends StatelessWidget {
-  const _LineTile({
-    super.key,
-    required this.index,
-    required this.line,
-    required this.selected,
-    required this.runtimeFailed,
-    required this.onTap,
-    this.onReportAd,
-  });
+/// All layouts bind selection, retry state and actions to the rendered
+/// request. Preserve the old public keys for unambiguous provider ids.
+final class _PlaybackRows {
+  _PlaybackRows(
+    Iterable<PlaybackLine> lines,
+    this.selected,
+    this.failedRequests, {
+    required this.onSelected,
+    required this.onReportAd,
+  }) {
+    final seen = <String>{};
+    for (final line in lines) {
+      if (!seen.add(line.id)) _ambiguous.add(line.id);
+    }
+  }
 
-  final int index;
-  final PlaybackLine line;
-  final bool selected;
-  final bool runtimeFailed;
-  final VoidCallback? onTap;
-  final VoidCallback? onReportAd;
+  final PlaybackLine? selected;
+  final Set<PlaybackRequestKey> failedRequests;
+  final ValueChanged<PlaybackLine> onSelected;
+  final ValueChanged<PlaybackLine>? onReportAd;
+  final _ambiguous = <String>{};
 
-  @override
-  Widget build(BuildContext context) {
+  PlaybackLineTile tile(
+    PlaybackLine line, {
+    int? index,
+    bool portrait = false,
+  }) {
+    final current = samePlaybackRoute(selected, line);
+    final compact = index == null;
     return PlaybackLineTile(
+      key: _ambiguous.contains(line.id)
+          ? ObjectKey(line)
+          : ValueKey(portrait ? 'portrait-route-${line.id}' : line.id),
       line: line,
       index: index,
-      selected: selected,
-      runtimeFailed: runtimeFailed,
-      onTap: onTap,
-      onReportAd: onReportAd,
+      selected: current,
+      compact: compact,
+      runtimeFailed: playbackRequestFailed(line, failedRequests),
+      onTap: _canSelectPlaybackLine(line) ? () => onSelected(line) : null,
+      onReportAd: line.available && (!compact || current) && onReportAd != null
+          ? () => onReportAd!(line)
+          : null,
     );
   }
 }

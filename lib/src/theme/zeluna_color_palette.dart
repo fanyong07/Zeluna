@@ -81,9 +81,13 @@ class ZelunaColorPalette {
 
   /// Picks crisp white or deep ink foreground text based on WCAG luminance.
   static Color contrastingForeground(Color background) {
-    return background.computeLuminance() > 0.36
-        ? const Color(0xFF0B0B0E)
-        : const Color(0xFFFFFFFF);
+    const ink = Color(0xFF0B0B0E);
+    final base = background.computeLuminance() + 0.05;
+    if (1.05 / base >= 4.5) return const Color(0xFFFFFFFF);
+    // Around mid-grey neither white nor our usual ink reaches 4.5 to 1.
+    return base / (ink.computeLuminance() + 0.05) >= 4.5
+        ? ink
+        : const Color(0xFF000000);
   }
 
   /// Ensures any user-picked HSV color stays vibrant and legible on dark or

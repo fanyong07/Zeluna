@@ -14,8 +14,80 @@ import '../player/sleep_timer_controller.dart';
 import '../shared_ui/app_chrome.dart';
 import '../shared_ui/settings_ui.dart';
 import '../shared_ui/app_navigation.dart';
+import '../shared_ui/settings_navigation.dart';
 
 final _dandanplayWebsiteUri = Uri.https('www.dandanplay.com', '/');
+
+/// Destinations shared by the settings hub and the grouped profile tiles.
+final class SettingsLinks {
+  SettingsLinks.hub(this.context) : _profile = false;
+  SettingsLinks.profile(this.context) : _profile = true;
+
+  final BuildContext context;
+  final bool _profile;
+
+  SettingsShortcut tile(
+    IconData icon,
+    String title,
+    String value,
+    String route, [
+    Color? color,
+  ]) {
+    final create = _profile ? SettingsShortcut.profile : SettingsShortcut.hub;
+    return create(
+      icon: icon,
+      title: title,
+      value: value,
+      accent: color ?? Theme.of(context).colorScheme.primary,
+      onTap: () => context.push(route),
+    );
+  }
+
+  SettingsShortcut appearance(AppearanceSettings settings) {
+    final oled = _profile ? '黑白 · 纯黑 OLED' : '黑白 · OLED';
+    final value = settings.isMonochrome
+        ? (settings.pureBlackOled ? oled : '黑白极简')
+        : '自定义主题色';
+    return tile(Icons.palette_outlined, '外观与主题', value, '/profile/appearance');
+  }
+
+  SettingsShortcut downloads(int count) => tile(
+    Icons.download_done_rounded,
+    '下载管理',
+    '$count',
+    '/profile/offline',
+    AppColors.success,
+  );
+  SettingsShortcut rules(String value) =>
+      tile(Icons.rss_feed_rounded, '扩展来源', value, '/profile/rules');
+  SettingsShortcut playback() => tile(
+    Icons.play_circle_outline_rounded,
+    '播放设置',
+    '偏好',
+    '/settings/playback',
+  );
+  SettingsShortcut media() => tile(
+    Icons.video_library_outlined,
+    _profile ? '私有媒体库' : '媒体源',
+    _profile ? 'Emby / Jellyfin / OpenList / AList / WebDAV' : '私有媒体库',
+    '/settings/media-sources',
+    AppColors.cyan,
+  );
+  SettingsShortcut open() => tile(
+    Icons.video_file_outlined,
+    '打开媒体',
+    _profile ? '本地视频 / 播放直链' : '本地 / 直链',
+    '/player/open',
+    context.gold,
+  );
+  SettingsShortcut danmaku(String value) => tile(
+    _profile ? Icons.subtitles_outlined : Icons.comment_outlined,
+    _profile ? '弹幕设置' : '弹幕显示',
+    value,
+    '/profile/danmaku',
+    AppColors.violet,
+  );
+}
 
 class SettingsHubPage extends ConsumerWidget {
   const SettingsHubPage({super.key});
@@ -23,90 +95,64 @@ class SettingsHubPage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     return AsyncAnimeGate(
+      select: (state) => (
+        state.accountSession,
+        state.appearance.isMonochrome,
+        state.appearance.pureBlackOled,
+        state.offlineTasks.length,
+        state.danmaku.enabled,
+        state.services.playbackBackendEnabled,
+        _danmakuSourceSummary(state.services),
+        state.misc.bangumiAutoSyncProgress,
+      ),
       builder: (context, state) {
         final compact = MediaQuery.sizeOf(context).width < 760;
-        final scheme = Theme.of(context).colorScheme;
-        final themeSummary = state.appearance.isMonochrome
-            ? (state.appearance.pureBlackOled ? '黑白 · OLED' : '黑白极简')
-            : '自定义主题色';
+        final links = SettingsLinks.hub(context);
+        final backend = state.services.playbackBackendEnabled ? '已连接' : '未连接';
         final tiles = [
-          _SettingsHubTile(
-            icon: Icons.palette_outlined,
-            accent: scheme.primary,
-            title: '外观与主题',
-            value: themeSummary,
-            onTap: () => context.push('/profile/appearance'),
+          links.appearance(state.appearance),
+          links.open(),
+          links.downloads(state.offlineTasks.length),
+          links.danmaku(state.danmaku.enabled ? '开启' : '关闭'),
+          links.tile(
+            Icons.hub_outlined,
+            '弹幕来源',
+            _danmakuSourceSummary(state.services),
+            '/settings/services/danmaku',
+            AppColors.violet,
           ),
-          _SettingsHubTile(
-            icon: Icons.video_file_outlined,
-            accent: context.gold,
-            title: '打开媒体',
-            value: '本地 / 直链',
-            onTap: () => context.push('/player/open'),
+          links.tile(
+            Icons.sync_rounded,
+            'Bangumi 同步',
+            state.misc.bangumiAutoSyncProgress ? '自动同步进度' : '令牌与追番进度',
+            '/settings/bangumi',
+            AppColors.cyan,
           ),
-          _SettingsHubTile(
-            icon: Icons.download_done_rounded,
-            accent: AppColors.success,
-            title: '下载管理',
-            value: '${state.offlineTasks.length}',
-            onTap: () => context.push('/profile/offline'),
-          ),
-          _SettingsHubTile(
-            icon: Icons.comment_outlined,
-            accent: AppColors.violet,
-            title: '弹幕显示',
-            value: state.danmaku.enabled ? '开启' : '关闭',
-            onTap: () => context.push('/profile/danmaku'),
-          ),
-          _SettingsHubTile(
-            icon: Icons.hub_outlined,
-            accent: AppColors.violet,
-            title: '弹幕来源',
-            value: _danmakuSourceSummary(state.services),
-            onTap: () => context.push('/settings/services/danmaku'),
-          ),
-          _SettingsHubTile(
-            icon: Icons.sync_rounded,
-            accent: AppColors.cyan,
-            title: 'Bangumi 同步',
-            value: state.misc.bangumiAutoSyncProgress ? '自动同步进度' : '令牌与追番进度',
-            onTap: () => context.push('/settings/bangumi'),
-          ),
-          _SettingsHubTile(
-            icon: Icons.play_circle_outline_rounded,
-            accent: scheme.primary,
-            title: '播放设置',
-            value: '偏好',
-            onTap: () => context.push('/settings/playback'),
-          ),
-          if (!kIsWeb)
-            _SettingsHubTile(
-              icon: Icons.video_library_outlined,
-              accent: AppColors.cyan,
-              title: '媒体源',
-              value: '私有媒体库',
-              onTap: () => context.push('/settings/media-sources'),
-            ),
-          _SettingsHubTile(
-            icon: Icons.rss_feed_rounded,
-            accent: scheme.primary,
-            title: '扩展来源',
-            value: '自定义规则',
-            onTap: () => context.push('/profile/rules'),
-          ),
-          _SettingsHubTile(
-            icon: Icons.dns_outlined,
-            accent: AppColors.success,
-            title: '在线服务',
-            value: state.services.playbackBackendEnabled ? '已连接' : '未连接',
-            onTap: () => context.push('/settings/services/playback'),
+          links.playback(),
+          if (!kIsWeb) links.media(),
+          links.rules('自定义规则'),
+          links.tile(
+            Icons.dns_outlined,
+            '在线服务',
+            backend,
+            '/settings/services/playback',
+            AppColors.success,
           ),
         ];
         return AppChrome(
           active: ChromeDestination.settings,
           showSearch: false,
           title: '设置',
-          rightRail: _SettingsHubRail(state: state),
+          rightRail: SettingsStatusRail(
+            title: '当前状态',
+            values: [
+              (null, '在线内容', backend),
+              (null, '下载任务', '${state.offlineTasks.length}'),
+            ],
+            highlight: true,
+            noteTitle: '说明',
+            notes: const ['在线服务提供番剧、电视剧和电影的资料，也可添加私有播放源', '日常使用无需自行添加或配置播放来源'],
+          ),
           child: ListView(
             padding: EdgeInsets.fromLTRB(
               compact ? 14 : 24,
@@ -174,214 +220,13 @@ String _danmakuSourceSummary(ExternalServiceSettings settings) {
   return enabled == 0 ? 'Zeluna' : 'Zeluna + $enabled 个';
 }
 
-class _SettingsHubTile extends StatelessWidget {
-  const _SettingsHubTile({
-    required this.icon,
-    required this.title,
-    required this.value,
-    required this.onTap,
-    this.accent,
-  });
-
-  final IconData icon;
-  final String title;
-  final String value;
-  final VoidCallback onTap;
-  final Color? accent;
-
-  @override
-  Widget build(BuildContext context) {
-    final compact = MediaQuery.sizeOf(context).width < 760;
-    final scheme = Theme.of(context).colorScheme;
-    final tint = accent ?? scheme.primary;
-    return Material(
-      color: scheme.surfaceContainerHigh.withValues(
-        alpha: context.isDarkMode ? 0.56 : 0.72,
-      ),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(AppRadius.md),
-        side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.48)),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: EdgeInsets.symmetric(
-            horizontal: compact ? 12 : 16,
-            vertical: compact ? 12 : 15,
-          ),
-          child: Row(
-            children: [
-              DecoratedBox(
-                decoration: BoxDecoration(
-                  color: tint.withValues(
-                    alpha: context.isDarkMode ? 0.18 : 0.12,
-                  ),
-                  borderRadius: BorderRadius.circular(AppRadius.sm),
-                  border: Border.all(
-                    color: tint.withValues(
-                      alpha: context.isDarkMode ? 0.34 : 0.22,
-                    ),
-                  ),
-                ),
-                child: SizedBox.square(
-                  dimension: compact ? 38 : 42,
-                  child: Icon(icon, color: tint, size: compact ? 20 : 22),
-                ),
-              ),
-              SizedBox(width: compact ? 12 : 14),
-              Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        color: scheme.onSurface,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      value,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (compact) ...[
-                const SizedBox(width: 8),
-                Icon(
-                  Icons.chevron_right_rounded,
-                  color: scheme.onSurfaceVariant.withValues(alpha: 0.65),
-                  size: 20,
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _SettingsHubRail extends StatelessWidget {
-  const _SettingsHubRail({required this.state});
-
-  final AnimeState state;
-
-  @override
-  Widget build(BuildContext context) {
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(0, 6, 20, 24),
-      children: [
-        AppPanel(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SectionTitle(title: '当前状态'),
-              const SizedBox(height: 14),
-              _SettingsHubRailLine(
-                label: '在线内容',
-                value: state.services.playbackBackendEnabled ? '已连接' : '未连接',
-              ),
-              _SettingsHubRailLine(
-                label: '下载任务',
-                value: '${state.offlineTasks.length}',
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 14),
-        const AppPanel(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SectionTitle(title: '说明'),
-              SizedBox(height: 12),
-              _SettingsHubNote(text: '在线服务提供番剧、电视剧和电影的资料，也可添加私有播放源'),
-              _SettingsHubNote(text: '日常使用无需自行添加或配置播放来源'),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _SettingsHubRailLine extends StatelessWidget {
-  const _SettingsHubRailLine({required this.label, required this.value});
-
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Row(
-        children: [
-          Expanded(
-            child: Text(
-              label,
-              style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                color: context.ink,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-          ),
-          SmallBadge(label: value, active: true),
-        ],
-      ),
-    );
-  }
-}
-
-class _SettingsHubNote extends StatelessWidget {
-  const _SettingsHubNote({required this.text});
-
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(
-            Icons.check_circle_outline,
-            size: 16,
-            color: Theme.of(context).colorScheme.primary,
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              text,
-              style: Theme.of(
-                context,
-              ).textTheme.bodySmall?.copyWith(color: context.inkMuted),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 class SettingsPage extends ConsumerWidget {
   const SettingsPage({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     return AsyncAnimeGate(
+      select: (state) => (state.accountSession, state.settings),
       builder: (context, state) {
         return PlaybackSettingsView(
           settings: state.settings,
@@ -395,7 +240,7 @@ class SettingsPage extends ConsumerWidget {
   }
 }
 
-class PlaybackSettingsView extends StatelessWidget {
+class PlaybackSettingsView extends StatefulWidget {
   const PlaybackSettingsView({
     super.key,
     required this.settings,
@@ -430,18 +275,177 @@ class PlaybackSettingsView extends StatelessWidget {
   final SleepTimerController? sleepTimer;
 
   @override
+  State<PlaybackSettingsView> createState() => _PlaybackSettingsViewState();
+}
+
+// Volume changes can arrive every frame. Only replace sections whose
+// visible inputs changed. Callbacks always read the latest settings.
+class _PlaybackSettingsViewState extends State<PlaybackSettingsView> {
+  final _title = _SectionContent();
+  final _keys = _SectionContent();
+  final _picture = _SectionContent();
+  final _jump = _SectionContent();
+  final _skip = _SectionContent();
+  final _behavior = _SectionContent();
+
+  bool get compact => widget.compact;
+  PlaybackSettings get settings => widget.settings;
+  void onChanged(PlaybackSettings next) => widget.onChanged(next);
+  @override
   Widget build(BuildContext context) {
     final narrow = compact || MediaQuery.sizeOf(context).width < 620;
-    final superResolutionSupport = Anime4KShaderManager.currentPlatformSupport;
+    final subject = widget.subject;
+    final content = <Widget>[
+      _title((
+        compact,
+      ), () => _SettingsTitle(onBack: () => widget.onBack(), compact: compact)),
+      if (compact) ...[
+        SettingsDisclosure(
+          icon: Icons.info_outline_rounded,
+          title: '播放信息',
+          subtitle: '查看当前内容与播放状态',
+          child: _PlaybackInfoContent(
+            subject: subject,
+            episode: widget.episode,
+            line: widget.line,
+            playbackMessage: widget.playbackMessage,
+          ),
+        ),
+        const SizedBox(height: 8),
+      ],
+      _keys(
+        (
+          settings.keyboardShortcutsEnabled,
+          settings.shortcutPlayPause,
+          settings.shortcutSeek,
+          settings.shortcutVolume,
+          settings.shortcutFullscreen,
+          settings.shortcutMute,
+          settings.shortcutReload,
+          settings.rewindSeconds,
+          settings.forwardSeconds,
+        ),
+        () => SettingsDisclosure(
+          icon: Icons.keyboard_alt_outlined,
+          title: '按键说明',
+          subtitle: '查看并管理播放器键盘操作',
+          child: _ShortcutHelpContent(read: () => widget),
+        ),
+      ),
+      SizedBox(height: compact ? 16 : 22),
+      _section(
+        Icons.volume_up_outlined,
+        '声音',
+        '放大播放器的最大音量',
+        _VolumeCard(settings: settings, onChanged: onChanged),
+      ),
+      _pictureSettings(),
+      _jump(
+        (compact, settings.rewindSeconds, settings.forwardSeconds),
+        () => _section(
+          Icons.fast_forward_rounded,
+          '进度跳转',
+          '设置播放器每次快退和快进的时长',
+          SettingsCard(
+            children: [
+              for (final backwards in const [true, false])
+                choice<int>(
+                  backwards ? '快退时间' : '快进时间',
+                  backwards ? '每次快退操作跳过的时长' : '每次快进操作跳过的时长',
+                  backwards ? settings.rewindSeconds : settings.forwardSeconds,
+                  const [5, 10, 15, 30, 60, 90],
+                  (value) => '$value 秒',
+                  (value) => backwards
+                      ? settings.copyWith(rewindSeconds: value)
+                      : settings.copyWith(forwardSeconds: value),
+                ),
+            ],
+          ),
+        ),
+      ),
+      _skip(
+        (
+          compact,
+          subject?.identityKey,
+          widget.currentPosition != null,
+          widget.detectedSkipSegments,
+          settings.skipIntroStartSeconds,
+          settings.skipIntroSeconds,
+          settings.skipOutroStartSeconds,
+          settings.skipOutroEndSeconds,
+          settings.skipOutroSeconds,
+          settings.autoSkipOp,
+          settings.autoSkipEd,
+          settings.subjectSkipTimings,
+        ),
+        () => _section(
+          Icons.skip_next_rounded,
+          '片头片尾跳过',
+          '识别到区间时提示跳过，手动设置优先',
+          _SkipTimingControls(
+            key: ValueKey(subject?.identityKey),
+            read: () => widget,
+          ),
+        ),
+      ),
+      if (widget.sleepTimer case final timer?)
+        _section(Icons.bedtime_outlined, '睡眠定时', '定时结束后暂停播放', _timer(timer)),
+      _behavior(
+        (
+          compact,
+          settings.autoNext,
+          settings.autoSwitchLine,
+          settings.rememberLine,
+          settings.autoFullscreen,
+        ),
+        () => _section(
+          Icons.playlist_play_rounded,
+          '播放行为',
+          '管理连续播放、失败恢复和全屏行为',
+          SettingsCard(
+            children: [
+              SettingsSwitchRow(
+                title: '自动续播',
+                subtitle: '当前内容结束后自动播放下一集',
+                value: settings.autoNext,
+                onChanged: (value) =>
+                    onChanged(settings.copyWith(autoNext: value)),
+              ),
+              SettingsSwitchRow(
+                title: '失败时自动换线',
+                subtitle: '起播或报错中断时自动切换备用线路（缓冲卡顿不自动换线）',
+                value: settings.autoSwitchLine,
+                onChanged: (value) =>
+                    onChanged(settings.copyWith(autoSwitchLine: value)),
+              ),
+              SettingsSwitchRow(
+                title: '线路记忆',
+                subtitle: '记住每部作品的成功线路，并提前准备下一集线路',
+                value: settings.rememberLine,
+                onChanged: (value) =>
+                    onChanged(settings.copyWith(rememberLine: value)),
+              ),
+              SettingsSwitchRow(
+                title: '自动全屏',
+                subtitle: '首次进入播放页面时自动切换全屏',
+                value: settings.autoFullscreen,
+                onChanged: (value) =>
+                    onChanged(settings.copyWith(autoFullscreen: value)),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ];
     return Scaffold(
       backgroundColor: compact ? Colors.transparent : null,
       body: SafeArea(
         left: !compact,
         child: ListView(
           padding: EdgeInsets.fromLTRB(
-            compact ? 14 : (narrow ? 14 : 28),
+            narrow ? 14 : 28,
             compact ? 4 : 0,
-            compact ? 14 : (narrow ? 14 : 28),
+            narrow ? 14 : 28,
             compact ? 24 : 48,
           ),
           children: [
@@ -451,337 +455,7 @@ class PlaybackSettingsView extends StatelessWidget {
                 constraints: const BoxConstraints(maxWidth: 780),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _SettingsTitle(onBack: onBack, compact: compact),
-                    if (compact) ...[
-                      SettingsDisclosure(
-                        icon: Icons.info_outline_rounded,
-                        title: '播放信息',
-                        subtitle: '查看当前内容与播放状态',
-                        child: _PlaybackInfoContent(
-                          subject: subject,
-                          episode: episode,
-                          line: line,
-                          playbackMessage: playbackMessage,
-                          showTitle: false,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                    ],
-                    SettingsDisclosure(
-                      icon: Icons.keyboard_alt_outlined,
-                      title: '按键说明',
-                      subtitle: '查看并管理播放器键盘操作',
-                      child: _ShortcutHelpContent(
-                        settings: settings,
-                        onChanged: onChanged,
-                        showTitle: false,
-                      ),
-                    ),
-                    SizedBox(height: compact ? 16 : 22),
-                    _SettingsSection(
-                      icon: Icons.volume_up_outlined,
-                      title: '声音',
-                      subtitle: '放大播放器的最大音量',
-                      compact: compact,
-                      child: _VolumeCard(
-                        settings: settings,
-                        onChanged: onChanged,
-                      ),
-                    ),
-                    _SettingsSection(
-                      icon: Icons.tune_rounded,
-                      title: '画面与速度',
-                      subtitle: '实时调整画质、显示比例和播放速度',
-                      compact: compact,
-                      child: SettingsCard(
-                        children: [
-                          SettingsSwitchRow(
-                            title: '超分辨率',
-                            subtitle: superResolutionSupport.supported
-                                ? '使用 Anime4K 实时增强画面清晰度'
-                                : (superResolutionSupport.reason ??
-                                      '当前设备不支持实时超分'),
-                            value: settings.superResolution,
-                            onChanged: superResolutionSupport.supported
-                                ? (value) => onChanged(
-                                    settings.copyWith(superResolution: value),
-                                  )
-                                : null,
-                          ),
-                          if (settings.superResolution &&
-                              superResolutionSupport.supported &&
-                              superResolutionStatus != null)
-                            superResolutionStatus!,
-                          if (settings.superResolution &&
-                              superResolutionSupport.supported)
-                            SettingsChoiceRow<String>(
-                              presentation: compact
-                                  ? SettingsChoicePresentation.inline
-                                  : SettingsChoicePresentation.sheet,
-                              title: '画质档位',
-                              subtitle: _superResolutionTierDescription(
-                                settings.superResolutionTier,
-                              ),
-                              value: settings.superResolutionTier,
-                              options: const [
-                                'quality',
-                                'balance',
-                                'efficiency',
-                                'custom',
-                              ],
-                              labelOf: _superResolutionTierLabel,
-                              descriptionOf: _superResolutionTierDescription,
-                              onChanged: (value) => onChanged(
-                                settings.copyWith(superResolutionTier: value),
-                              ),
-                            ),
-                          // The mode picks the chain shape, so it is meaningless
-                          // for the custom tier where the user builds the chain.
-                          if (settings.superResolution &&
-                              superResolutionSupport.supported &&
-                              settings.superResolutionTier != 'custom')
-                            SettingsChoiceRow<String>(
-                              presentation: compact
-                                  ? SettingsChoicePresentation.inline
-                                  : SettingsChoicePresentation.sheet,
-                              title: '超分模式',
-                              subtitle: _superResolutionModeDescription(
-                                settings.superResolutionMode,
-                              ),
-                              value: settings.superResolutionMode,
-                              options: const ['a', 'b', 'c', 'aa', 'bb', 'ca'],
-                              labelOf: _superResolutionModeLabel,
-                              descriptionOf: _superResolutionModeDetail,
-                              onChanged: (value) => onChanged(
-                                settings.copyWith(superResolutionMode: value),
-                              ),
-                            ),
-                          if (settings.superResolution &&
-                              superResolutionSupport.supported &&
-                              settings.superResolutionTier == 'custom')
-                            _Anime4KShaderPicker(
-                              selected: settings.superResolutionCustomShaders,
-                              onChanged: (value) => onChanged(
-                                settings.copyWith(
-                                  superResolutionCustomShaders: value,
-                                ),
-                              ),
-                            ),
-                          SettingsChoiceRow<String>(
-                            presentation: compact
-                                ? SettingsChoicePresentation.inline
-                                : SettingsChoicePresentation.sheet,
-                            title: '画面尺寸',
-                            subtitle: '选择视频在播放器中的显示方式',
-                            value: settings.videoScale,
-                            options: const [
-                              '适应',
-                              '铺满',
-                              '拉伸',
-                              '16:9',
-                              '4:3',
-                              '原始',
-                            ],
-                            labelOf: (value) => value,
-                            onChanged: (value) =>
-                                onChanged(settings.copyWith(videoScale: value)),
-                          ),
-                          SettingsChoiceRow<double>(
-                            presentation: compact
-                                ? SettingsChoicePresentation.inline
-                                : SettingsChoicePresentation.sheet,
-                            title: '播放速度',
-                            subtitle: '立即应用到当前播放内容',
-                            value: settings.speed,
-                            options: const [
-                              0.5,
-                              0.75,
-                              1.0,
-                              1.25,
-                              1.5,
-                              2.0,
-                              3.0,
-                            ],
-                            labelOf: _speedLabel,
-                            onChanged: (value) =>
-                                onChanged(settings.copyWith(speed: value)),
-                          ),
-                        ],
-                      ),
-                    ),
-                    _SettingsSection(
-                      icon: Icons.fast_forward_rounded,
-                      title: '进度跳转',
-                      subtitle: '设置播放器每次快退和快进的时长',
-                      compact: compact,
-                      child: SettingsCard(
-                        children: [
-                          SettingsChoiceRow<int>(
-                            presentation: compact
-                                ? SettingsChoicePresentation.inline
-                                : SettingsChoicePresentation.sheet,
-                            title: '快退时间',
-                            subtitle: '每次快退操作跳过的时长',
-                            value: settings.rewindSeconds,
-                            options: const [5, 10, 15, 30, 60, 90],
-                            labelOf: (value) => '$value 秒',
-                            onChanged: (value) => onChanged(
-                              settings.copyWith(rewindSeconds: value),
-                            ),
-                          ),
-                          SettingsChoiceRow<int>(
-                            presentation: compact
-                                ? SettingsChoicePresentation.inline
-                                : SettingsChoicePresentation.sheet,
-                            title: '快进时间',
-                            subtitle: '每次快进操作跳过的时长',
-                            value: settings.forwardSeconds,
-                            options: const [5, 10, 15, 30, 60, 90],
-                            labelOf: (value) => '$value 秒',
-                            onChanged: (value) => onChanged(
-                              settings.copyWith(forwardSeconds: value),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    _SettingsSection(
-                      icon: Icons.skip_next_rounded,
-                      title: '片头片尾跳过',
-                      subtitle: '识别到区间时提示跳过，手动设置优先',
-                      compact: compact,
-                      child: _SkipTimingControls(
-                        key: ValueKey(subject?.identityKey),
-                        settings: settings,
-                        subjectKey: subject?.identityKey,
-                        onChanged: onChanged,
-                        currentPosition: currentPosition,
-                        totalDuration: totalDuration,
-                        readPosition: readPosition,
-                        detectedSkipSegments: detectedSkipSegments,
-                      ),
-                    ),
-                    if (sleepTimer case final timer?)
-                      _SettingsSection(
-                        icon: Icons.bedtime_outlined,
-                        title: '睡眠定时',
-                        subtitle: '定时结束后暂停播放',
-                        compact: compact,
-                        child: ListenableBuilder(
-                          listenable: timer,
-                          builder: (context, _) => Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Wrap(
-                                spacing: 8,
-                                runSpacing: 8,
-                                children: [
-                                  ChoiceChip(
-                                    visualDensity: VisualDensity.compact,
-                                    label: const Text('关闭'),
-                                    selected: !timer.isActive,
-                                    onSelected: (_) => timer.setOff(),
-                                  ),
-                                  ChoiceChip(
-                                    visualDensity: VisualDensity.compact,
-                                    label: const Text('播完本集'),
-                                    selected:
-                                        timer.mode ==
-                                        SleepTimerMode.endOfEpisode,
-                                    onSelected: (_) => timer.setEndOfEpisode(),
-                                  ),
-                                  for (final minutes in const [15, 30, 60])
-                                    ChoiceChip(
-                                      visualDensity: VisualDensity.compact,
-                                      label: Text('$minutes分钟'),
-                                      selected:
-                                          timer.countdownDuration ==
-                                          Duration(minutes: minutes),
-                                      onSelected: (_) => timer.startCountdown(
-                                        Duration(minutes: minutes),
-                                      ),
-                                    ),
-                                ],
-                              ),
-                              if (timer.isActive) ...[
-                                const SizedBox(height: 10),
-                                Row(
-                                  children: [
-                                    Icon(
-                                      Icons.bedtime_rounded,
-                                      size: 14,
-                                      color: Theme.of(
-                                        context,
-                                      ).colorScheme.primary,
-                                    ),
-                                    const SizedBox(width: 6),
-                                    Text(
-                                      timer.mode == SleepTimerMode.endOfEpisode
-                                          ? '本集播完后自动暂停播放'
-                                          : '将在 ${timer.badgeLabel} 后自动暂停播放',
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .bodySmall
-                                          ?.copyWith(
-                                            color: Theme.of(
-                                              context,
-                                            ).colorScheme.primary,
-                                            fontWeight: FontWeight.w600,
-                                            fontFeatures: const [
-                                              FontFeature.tabularFigures(),
-                                            ],
-                                          ),
-                                    ),
-                                  ],
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
-                      ),
-                    _SettingsSection(
-                      icon: Icons.playlist_play_rounded,
-                      title: '播放行为',
-                      subtitle: '管理连续播放、失败恢复和全屏行为',
-                      compact: compact,
-                      child: SettingsCard(
-                        children: [
-                          SettingsSwitchRow(
-                            title: '自动续播',
-                            subtitle: '当前内容结束后自动播放下一集',
-                            value: settings.autoNext,
-                            onChanged: (value) =>
-                                onChanged(settings.copyWith(autoNext: value)),
-                          ),
-                          SettingsSwitchRow(
-                            title: '失败时自动换线',
-                            subtitle: '起播或报错中断时自动切换备用线路（缓冲卡顿不自动换线）',
-                            value: settings.autoSwitchLine,
-                            onChanged: (value) => onChanged(
-                              settings.copyWith(autoSwitchLine: value),
-                            ),
-                          ),
-                          SettingsSwitchRow(
-                            title: '线路记忆',
-                            subtitle: '记住每部作品的成功线路，并提前准备下一集线路',
-                            value: settings.rememberLine,
-                            onChanged: (value) => onChanged(
-                              settings.copyWith(rememberLine: value),
-                            ),
-                          ),
-                          SettingsSwitchRow(
-                            title: '自动全屏',
-                            subtitle: '首次进入播放页面时自动切换全屏',
-                            value: settings.autoFullscreen,
-                            onChanged: (value) => onChanged(
-                              settings.copyWith(autoFullscreen: value),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
+                  children: content,
                 ),
               ),
             ),
@@ -790,39 +464,250 @@ class PlaybackSettingsView extends StatelessWidget {
       ),
     );
   }
+
+  Widget choice<T>(
+    String title,
+    String subtitle,
+    T value,
+    List<T> options,
+    String Function(T) label,
+    PlaybackSettings Function(T) apply, {
+    String Function(T)? describe,
+  }) => SettingsChoiceRow<T>(
+    title: title,
+    subtitle: subtitle,
+    value: value,
+    options: options,
+    labelOf: label,
+    descriptionOf: describe,
+    presentation: compact
+        ? SettingsChoicePresentation.inline
+        : SettingsChoicePresentation.sheet,
+    onChanged: (next) => onChanged(apply(next)),
+  );
+
+  Widget _pictureSettings() {
+    final support = Anime4KShaderManager.currentPlatformSupport;
+    final enhancing = support.supported && settings.superResolution;
+    return _picture(
+      (
+        compact,
+        support.supported,
+        support.reason,
+        enhancing ? widget.superResolutionStatus : null,
+        settings.superResolution,
+        settings.superResolutionTier,
+        settings.superResolutionMode,
+        settings.superResolutionCustomShaders,
+        settings.videoScale,
+        settings.speed,
+      ),
+      () => _section(
+        Icons.tune_rounded,
+        '画面与速度',
+        '实时调整画质、显示比例和播放速度',
+        SettingsCard(
+          children: [
+            SettingsSwitchRow(
+              title: '超分辨率',
+              subtitle: support.supported
+                  ? '使用 Anime4K 实时增强画面清晰度'
+                  : (support.reason ?? '当前设备不支持实时超分'),
+              value: settings.superResolution,
+              onChanged: support.supported
+                  ? (value) =>
+                        onChanged(settings.copyWith(superResolution: value))
+                  : null,
+            ),
+            if (enhancing) ...[
+              ?widget.superResolutionStatus,
+              choice(
+                '画质档位',
+                Anime4KTier.fromSetting(
+                  settings.superResolutionTier,
+                ).description,
+                settings.superResolutionTier,
+                const ['quality', 'balance', 'efficiency', 'custom'],
+                (value) => Anime4KTier.fromSetting(value).label,
+                (value) => settings.copyWith(superResolutionTier: value),
+                describe: (value) => Anime4KTier.fromSetting(value).description,
+              ),
+              // Custom chains have no predefined mode.
+              if (settings.superResolutionTier == 'custom')
+                _Anime4KShaderPicker(
+                  selected: settings.superResolutionCustomShaders,
+                  onChanged: (value) => onChanged(
+                    settings.copyWith(superResolutionCustomShaders: value),
+                  ),
+                )
+              else
+                choice(
+                  '超分模式',
+                  Anime4KMode.fromSetting(
+                    settings.superResolutionMode,
+                  ).description,
+                  settings.superResolutionMode,
+                  const ['a', 'b', 'c', 'aa', 'bb', 'ca'],
+                  (value) => Anime4KMode.fromSetting(value).label,
+                  (value) => settings.copyWith(superResolutionMode: value),
+                  describe: (value) =>
+                      Anime4KMode.fromSetting(value).detailedDescription,
+                ),
+            ],
+            choice(
+              '画面尺寸',
+              '选择视频在播放器中的显示方式',
+              settings.videoScale,
+              const ['适应', '铺满', '拉伸', '16:9', '4:3', '原始'],
+              (value) => value,
+              (value) => settings.copyWith(videoScale: value),
+            ),
+            choice<double>(
+              '播放速度',
+              '立即应用到当前播放内容',
+              settings.speed,
+              const [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0],
+              _speedLabel,
+              (value) => settings.copyWith(speed: value),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _timer(SleepTimerController timer) => ListenableBuilder(
+    listenable: timer,
+    builder: (context, _) {
+      final primary = Theme.of(context).colorScheme.primary;
+      Widget option(String title, bool selected, VoidCallback activate) =>
+          ChoiceChip(
+            visualDensity: VisualDensity.compact,
+            label: Text(title),
+            selected: selected,
+            onSelected: (_) => activate(),
+          );
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              option('关闭', !timer.isActive, timer.setOff),
+              option(
+                '播完本集',
+                timer.mode == SleepTimerMode.endOfEpisode,
+                timer.setEndOfEpisode,
+              ),
+              for (final m in const [15, 30, 60])
+                option(
+                  '$m分钟',
+                  timer.countdownDuration == Duration(minutes: m),
+                  () => timer.startCountdown(Duration(minutes: m)),
+                ),
+            ],
+          ),
+          if (timer.isActive) ...[
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Icon(Icons.bedtime_rounded, size: 14, color: primary),
+                const SizedBox(width: 6),
+                Text(
+                  timer.mode == SleepTimerMode.endOfEpisode
+                      ? '本集播完后自动暂停播放'
+                      : '将在 ${timer.badgeLabel} 后自动暂停播放',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: primary,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      );
+    },
+  );
+
+  Widget _section(IconData icon, String title, String subtitle, Widget child) =>
+      Builder(
+        builder: (context) {
+          final scheme = Theme.of(context).colorScheme;
+          return Padding(
+            padding: EdgeInsets.only(bottom: compact ? 16 : 22),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(2, 0, 2, 8),
+                  child: Row(
+                    children: [
+                      Icon(icon, size: 15, color: scheme.onSurfaceVariant),
+                      const SizedBox(width: 6),
+                      Text(
+                        title,
+                        style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                          color: scheme.onSurface,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.2,
+                        ),
+                      ),
+                      if (!compact) ...[
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(color: scheme.onSurfaceVariant),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                child,
+              ],
+            ),
+          );
+        },
+      );
+}
+
+class _SectionContent {
+  Record? _inputs;
+  Widget? _content;
+  Widget call(Record inputs, Widget Function() build) {
+    if (_inputs != inputs) {
+      _content = build();
+      _inputs = inputs;
+    }
+    return _content!;
+  }
 }
 
 class _SkipTimingControls extends StatefulWidget {
-  const _SkipTimingControls({
-    super.key,
-    required this.settings,
-    required this.subjectKey,
-    required this.onChanged,
-    required this.currentPosition,
-    required this.totalDuration,
-    required this.readPosition,
-    required this.detectedSkipSegments,
-  });
-  final PlaybackSettings settings;
-  final String? subjectKey;
-  final ValueChanged<PlaybackSettings> onChanged;
-  final Duration? currentPosition, totalDuration;
-  final ValueGetter<Duration>? readPosition;
-  final List<SkipSegment> detectedSkipSegments;
+  const _SkipTimingControls({super.key, required this.read});
+  final PlaybackSettingsView Function() read;
   @override
   State<_SkipTimingControls> createState() => _SkipTimingControlsState();
 }
 
 class _SkipTimingControlsState extends State<_SkipTimingControls> {
+  PlaybackSettingsView get view => widget.read();
+  PlaybackSettings get settings => view.settings;
   // A zero/zero override is not persisted; keep the editor open while entering it.
-  late bool editingOverride = widget.settings.subjectSkipTimings.containsKey(
-    widget.subjectKey,
+  late bool editingOverride = settings.subjectSkipTimings.containsKey(
+    view.subject?.identityKey,
   );
 
   @override
   Widget build(BuildContext context) {
-    final settings = widget.settings;
-    final key = widget.subjectKey;
+    final key = view.subject?.identityKey;
     final individual =
         key != null &&
         (editingOverride || settings.subjectSkipTimings.containsKey(key));
@@ -843,7 +728,7 @@ class _SkipTimingControlsState extends State<_SkipTimingControls> {
         outroEndSeconds: outroEnd ?? timing.outroEndSeconds,
         outroSeconds: outro ?? timing.outroSeconds,
       );
-      widget.onChanged(
+      view.onChanged(
         individual
             ? settings.withSubjectSkip(key, value)
             : settings.copyWith(
@@ -900,12 +785,12 @@ class _SkipTimingControlsState extends State<_SkipTimingControls> {
                     ],
                   ),
                 ),
-                if (widget.currentPosition != null && !legacy)
+                if (view.currentPosition != null && !legacy)
                   IconButton(
                     tooltip: '以当前进度设为$label',
                     icon: const Icon(Icons.flag_outlined, size: 17),
                     onPressed: () => change(
-                      (widget.readPosition?.call() ?? widget.currentPosition!)
+                      (view.readPosition?.call() ?? view.currentPosition!)
                           .inSeconds,
                     ),
                   ),
@@ -943,12 +828,12 @@ class _SkipTimingControlsState extends State<_SkipTimingControls> {
         SettingsSwitchRow(
           title: '自动跳过识别到的片头',
           value: settings.autoSkipOp,
-          onChanged: (v) => widget.onChanged(settings.copyWith(autoSkipOp: v)),
+          onChanged: (v) => view.onChanged(settings.copyWith(autoSkipOp: v)),
         ),
         SettingsSwitchRow(
           title: '自动跳过识别到的片尾',
           value: settings.autoSkipEd,
-          onChanged: (v) => widget.onChanged(settings.copyWith(autoSkipEd: v)),
+          onChanged: (v) => view.onChanged(settings.copyWith(autoSkipEd: v)),
         ),
         if (key != null)
           Padding(
@@ -974,20 +859,20 @@ class _SkipTimingControlsState extends State<_SkipTimingControls> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Icon(
-                      widget.detectedSkipSegments.isEmpty
+                      view.detectedSkipSegments.isEmpty
                           ? Icons.info_outline_rounded
                           : Icons.auto_awesome_rounded,
                       size: 16,
-                      color: widget.detectedSkipSegments.isEmpty
+                      color: view.detectedSkipSegments.isEmpty
                           ? Theme.of(context).colorScheme.onSurfaceVariant
                           : Theme.of(context).colorScheme.primary,
                     ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        widget.detectedSkipSegments.isEmpty
+                        view.detectedSkipSegments.isEmpty
                             ? '暂未识别到本集片头片尾，可手动标记'
-                            : widget.detectedSkipSegments
+                            : view.detectedSkipSegments
                                   .map(
                                     (s) =>
                                         '${s.shortLabel} ${skipTimeLabel(s.start)} - ${skipTimeLabel(s.end)} · ${s.source.label}',
@@ -1011,7 +896,7 @@ class _SkipTimingControlsState extends State<_SkipTimingControls> {
             value: individual,
             onChanged: (enabled) {
               setState(() => editingOverride = enabled);
-              widget.onChanged(
+              view.onChanged(
                 settings.withSubjectSkip(key, enabled ? timing : null),
               );
             },
@@ -1119,80 +1004,18 @@ class _SettingsTitle extends StatelessWidget {
   }
 }
 
-class _SettingsSection extends StatelessWidget {
-  const _SettingsSection({
-    required this.icon,
-    required this.title,
-    required this.subtitle,
-    required this.child,
-    this.compact = false,
-  });
-
-  final IconData icon;
-  final String title;
-  final String subtitle;
-  final Widget child;
-  final bool compact;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: EdgeInsets.only(bottom: compact ? 16 : 22),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(2, 0, 2, 8),
-            child: Row(
-              children: [
-                Icon(icon, size: 15, color: scheme.onSurfaceVariant),
-                const SizedBox(width: 6),
-                Text(
-                  title,
-                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                    color: scheme.onSurface,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.2,
-                  ),
-                ),
-                if (!compact) ...[
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      subtitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          child,
-        ],
-      ),
-    );
-  }
-}
-
 class _PlaybackInfoContent extends StatelessWidget {
   const _PlaybackInfoContent({
     required this.subject,
     required this.episode,
     required this.line,
     required this.playbackMessage,
-    this.showTitle = true,
   });
 
   final AnimeSubject? subject;
   final AnimeEpisode? episode;
   final PlaybackLine? line;
   final String? playbackMessage;
-  final bool showTitle;
 
   String get _contentTitle {
     final title = subject?.title.trim();
@@ -1203,30 +1026,20 @@ class _PlaybackInfoContent extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final rows = <_InfoPair>[
-      _InfoPair('内容', _contentTitle),
-      _InfoPair('清晰度', _textOrFallback(line?.quality)),
-      _InfoPair('格式', _textOrFallback(line?.format)),
-      _InfoPair('状态', _playbackStatusText(line, playbackMessage)),
-      _InfoPair('延迟', _latencyText(line?.latency)),
-      _InfoPair('大小', _textOrFallback(line?.sizeLabel)),
+    final rows = [
+      ('内容', _contentTitle),
+      ('清晰度', _textOrFallback(line?.quality)),
+      ('格式', _textOrFallback(line?.format)),
+      ('状态', _playbackStatusText(line, playbackMessage)),
+      ('延迟', _latencyText(line?.latency)),
+      ('大小', _textOrFallback(line?.sizeLabel)),
     ];
     return Padding(
-      padding: EdgeInsets.fromLTRB(18, showTitle ? 16 : 14, 18, 18),
+      padding: const EdgeInsets.fromLTRB(18, 14, 18, 18),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (showTitle) ...[
-            Text(
-              '播放信息',
-              style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                color: context.ink,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-            const SizedBox(height: 12),
-          ],
-          for (final row in rows)
+          for (final (label, value) in rows)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
               child: Row(
@@ -1235,7 +1048,7 @@ class _PlaybackInfoContent extends StatelessWidget {
                   SizedBox(
                     width: 64,
                     child: Text(
-                      row.label,
+                      label,
                       style: Theme.of(
                         context,
                       ).textTheme.bodySmall?.copyWith(color: context.inkFaint),
@@ -1243,7 +1056,7 @@ class _PlaybackInfoContent extends StatelessWidget {
                   ),
                   Expanded(
                     child: Text(
-                      row.value,
+                      value,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: Theme.of(
@@ -1261,46 +1074,72 @@ class _PlaybackInfoContent extends StatelessWidget {
 }
 
 class _ShortcutHelpContent extends StatelessWidget {
-  const _ShortcutHelpContent({
-    required this.settings,
-    required this.onChanged,
-    this.showTitle = true,
-  });
-
-  final PlaybackSettings settings;
-  final ValueChanged<PlaybackSettings> onChanged;
-  final bool showTitle;
+  const _ShortcutHelpContent({required this.read});
+  final PlaybackSettingsView Function() read;
+  PlaybackSettings get settings => read().settings;
+  void onChanged(PlaybackSettings next) => read().onChanged(next);
 
   @override
   Widget build(BuildContext context) {
     final enabled = settings.keyboardShortcutsEnabled;
-    return Padding(
-      padding: EdgeInsets.fromLTRB(6, showTitle ? 14 : 6, 6, 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (showTitle) ...[
-            Row(
+    Widget shortcut(
+      List<String> keys,
+      String title,
+      String subtitle,
+      bool checked,
+      PlaybackSettings Function(bool) change,
+    ) {
+      void toggle(bool next) => onChanged(change(next));
+      return Opacity(
+        opacity: enabled ? 1 : .48,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: enabled ? () => toggle(!checked) : null,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+            child: Row(
               children: [
+                keyCaps(keys),
+                const SizedBox(width: 8),
                 Expanded(
-                  child: Text(
-                    '按键说明',
-                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                      color: context.ink,
-                      fontWeight: FontWeight.w700,
-                    ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                          color: context.ink,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: context.inkMuted,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                Text(
-                  enabled ? '已启用' : '已关闭',
-                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                    color: enabled ? context.inkMuted : context.inkFaint,
-                  ),
+                const SizedBox(width: 8),
+                Switch(
+                  key: ValueKey('shortcut_switch_$title'),
+                  value: checked,
+                  onChanged: enabled ? toggle : null,
                 ),
               ],
             ),
-            const SizedBox(height: 12),
-          ],
+          ),
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(6, 6, 6, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
           SettingsSwitchRow(
             title: '启用键盘控制',
             subtitle: '允许桌面端播放器响应键盘操作',
@@ -1312,185 +1151,82 @@ class _ShortcutHelpContent extends StatelessWidget {
             height: 1,
             color: Theme.of(context).colorScheme.outlineVariant,
           ),
-          _ShortcutControlRow(
-            keys: const ['Space', 'K'],
-            title: '播放与暂停',
-            subtitle: '切换当前内容的播放状态',
-            value: settings.shortcutPlayPause,
-            enabled: enabled,
-            onChanged: (value) =>
-                onChanged(settings.copyWith(shortcutPlayPause: value)),
+          shortcut(
+            const ['Space', 'K'],
+            '播放与暂停',
+            '切换当前内容的播放状态',
+            settings.shortcutPlayPause,
+            (value) => settings.copyWith(shortcutPlayPause: value),
           ),
-          _ShortcutControlRow(
-            keys: const ['←', '→'],
-            title: '快退与快进',
-            subtitle:
-                '每次跳转 ${settings.rewindSeconds} / ${settings.forwardSeconds} 秒',
-            value: settings.shortcutSeek,
-            enabled: enabled,
-            onChanged: (value) =>
-                onChanged(settings.copyWith(shortcutSeek: value)),
+          shortcut(
+            const ['←', '→'],
+            '快退与快进',
+            '每次跳转 ${settings.rewindSeconds} / ${settings.forwardSeconds} 秒',
+            settings.shortcutSeek,
+            (value) => settings.copyWith(shortcutSeek: value),
           ),
-          _ShortcutControlRow(
-            keys: const ['↑', '↓'],
-            title: '音量调节',
-            subtitle: '提高或降低播放器音量',
-            value: settings.shortcutVolume,
-            enabled: enabled,
-            onChanged: (value) =>
-                onChanged(settings.copyWith(shortcutVolume: value)),
+          shortcut(
+            const ['↑', '↓'],
+            '音量调节',
+            '提高或降低播放器音量',
+            settings.shortcutVolume,
+            (value) => settings.copyWith(shortcutVolume: value),
           ),
-          _ShortcutControlRow(
-            keys: const ['F'],
-            title: '全屏切换',
-            subtitle: '进入或退出全屏播放',
-            value: settings.shortcutFullscreen,
-            enabled: enabled,
-            onChanged: (value) =>
-                onChanged(settings.copyWith(shortcutFullscreen: value)),
+          shortcut(
+            const ['F'],
+            '全屏切换',
+            '进入或退出全屏播放',
+            settings.shortcutFullscreen,
+            (value) => settings.copyWith(shortcutFullscreen: value),
           ),
-          _ShortcutControlRow(
-            keys: const ['M'],
-            title: '静音',
-            subtitle: '切换静音和恢复声音',
-            value: settings.shortcutMute,
-            enabled: enabled,
-            onChanged: (value) =>
-                onChanged(settings.copyWith(shortcutMute: value)),
+          shortcut(
+            const ['M'],
+            '静音',
+            '切换静音和恢复声音',
+            settings.shortcutMute,
+            (value) => settings.copyWith(shortcutMute: value),
           ),
-          _ShortcutControlRow(
-            keys: const ['R'],
-            title: '重载线路',
-            subtitle: '重新连接当前播放线路',
-            value: settings.shortcutReload,
-            enabled: enabled,
-            onChanged: (value) =>
-                onChanged(settings.copyWith(shortcutReload: value)),
+          shortcut(
+            const ['R'],
+            '重载线路',
+            '重新连接当前播放线路',
+            settings.shortcutReload,
+            (value) => settings.copyWith(shortcutReload: value),
           ),
-          _ShortcutReferenceRow(
-            keys: const ['Esc'],
-            title: '关闭面板或退出全屏',
-            enabled: enabled,
+          Opacity(
+            opacity: enabled ? 1 : .48,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+              child: Row(
+                children: [
+                  keyCaps(const ['Esc'], runSpacing: 0),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '关闭面板或退出全屏',
+                      style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                        color: context.inkMuted,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
         ],
       ),
     );
   }
-}
 
-class _ShortcutControlRow extends StatelessWidget {
-  const _ShortcutControlRow({
-    required this.keys,
-    required this.title,
-    required this.subtitle,
-    required this.value,
-    required this.enabled,
-    required this.onChanged,
-  });
-
-  final List<String> keys;
-  final String title;
-  final String subtitle;
-  final bool value;
-  final bool enabled;
-  final ValueChanged<bool> onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    return Opacity(
-      opacity: enabled ? 1 : 0.48,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(12),
-        onTap: enabled ? () => onChanged(!value) : null,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
-          child: Row(
-            children: [
-              SizedBox(
-                width: 96,
-                child: Wrap(
-                  spacing: 5,
-                  runSpacing: 5,
-                  children: [for (final keyLabel in keys) _KeyCap(keyLabel)],
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                        color: context.ink,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      subtitle,
-                      style: Theme.of(
-                        context,
-                      ).textTheme.bodySmall?.copyWith(color: context.inkMuted),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 8),
-              Switch(
-                key: ValueKey('shortcut_switch_$title'),
-                value: value,
-                onChanged: enabled ? onChanged : null,
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _ShortcutReferenceRow extends StatelessWidget {
-  const _ShortcutReferenceRow({
-    required this.keys,
-    required this.title,
-    required this.enabled,
-  });
-
-  final List<String> keys;
-  final String title;
-  final bool enabled;
-
-  @override
-  Widget build(BuildContext context) {
-    return Opacity(
-      opacity: enabled ? 1 : 0.48,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-        child: Row(
-          children: [
-            SizedBox(
-              width: 96,
-              child: Wrap(
-                spacing: 5,
-                children: [for (final keyLabel in keys) _KeyCap(keyLabel)],
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                title,
-                style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                  color: context.inkMuted,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  static Widget keyCaps(List<String> keys, {double runSpacing = 5}) => SizedBox(
+    width: 96,
+    child: Wrap(
+      spacing: 5,
+      runSpacing: runSpacing,
+      children: [for (final keyLabel in keys) _KeyCap(keyLabel)],
+    ),
+  );
 }
 
 class _KeyCap extends StatelessWidget {
@@ -1518,13 +1254,6 @@ class _KeyCap extends StatelessWidget {
       ),
     );
   }
-}
-
-class _InfoPair {
-  const _InfoPair(this.label, this.value);
-
-  final String label;
-  final String value;
 }
 
 String _textOrFallback(String? value) {
@@ -1678,6 +1407,7 @@ class ServiceSettingsPage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     return AsyncAnimeGate(
+      select: (state) => (state.accountSession, state.services),
       builder: (context, state) {
         final settings = state.services;
         final controller = ref.read(animeControllerProvider.notifier);
@@ -1748,20 +1478,14 @@ class ServiceSettingsPage extends ConsumerWidget {
       const SizedBox(height: 12),
       SettingsCard(
         children: [
-          SettingsSwitchRow(
-            title: '启用公开收藏同步',
-            value: settings.publicCollectionSyncEnabled,
-            onChanged: (value) => controller.updateServices(
-              settings.copyWith(publicCollectionSyncEnabled: value),
+          for (final title in const ['启用公开收藏同步', '自动记录播放历史'])
+            SettingsSwitchRow(
+              title: title,
+              value: settings.publicCollectionSyncEnabled,
+              onChanged: (value) => controller.updateServices(
+                settings.copyWith(publicCollectionSyncEnabled: value),
+              ),
             ),
-          ),
-          SettingsSwitchRow(
-            title: '自动记录播放历史',
-            value: settings.publicCollectionSyncEnabled,
-            onChanged: (value) => controller.updateServices(
-              settings.copyWith(publicCollectionSyncEnabled: value),
-            ),
-          ),
         ],
       ),
     ];
@@ -1848,15 +1572,22 @@ class ServiceSettingsPage extends ConsumerWidget {
                   : '默认关闭，仅为无法配置 HTTPS 的自托管服务保留',
               value: settings.allowInsecurePlaybackBackend,
               onChanged: (value) async {
+                final latest = _serviceReader(context, controller);
                 if (value && !await _confirmInsecurePlaybackBackend(context)) {
                   return;
                 }
+                final current = latest();
+                if (current == null ||
+                    !current.playbackBackendSelfHosted ||
+                    current.playbackBackendEndpoint !=
+                        settings.playbackBackendEndpoint) {
+                  return;
+                }
                 controller.updateServices(
-                  settings.copyWith(
+                  current.copyWith(
                     allowInsecurePlaybackBackend: value,
-                    playbackBackendEnabled: value || !cleartext
-                        ? settings.playbackBackendEnabled
-                        : false,
+                    playbackBackendEnabled:
+                        (value || !cleartext) && current.playbackBackendEnabled,
                   ),
                 );
               },
@@ -1864,8 +1595,7 @@ class ServiceSettingsPage extends ConsumerWidget {
           SettingsActionRow(
             title: '服务地址',
             subtitle: endpointLabel,
-            onTap: () =>
-                _showPlaybackBackendEditor(context, settings, controller),
+            onTap: () => _showEndpointEditor(context, settings, controller),
           ),
         ],
       ),
@@ -1975,60 +1705,101 @@ class ServiceSettingsPage extends ConsumerWidget {
     ).showSnackBar(const SnackBar(content: Text('没有找到可以打开官网的应用')));
   }
 
-  void _showEndpointEditor(
+  ExternalServiceSettings? Function() _serviceReader(
     BuildContext context,
-    ExternalServiceSettings settings,
     AnimeController controller,
   ) {
-    final text = TextEditingController(text: settings.customDanmakuEndpoint);
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (context) {
-        return SafeArea(
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(
-              20,
-              18,
-              20,
-              MediaQuery.viewInsetsOf(context).bottom + 20,
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: text,
-                  decoration: const InputDecoration(labelText: '自建弹幕接口地址'),
-                ),
-                const SizedBox(height: 14),
-                FilledButton(
-                  onPressed: () {
-                    controller.updateServices(
-                      settings.copyWith(
-                        customDanmakuEndpoint: text.text.trim(),
-                      ),
-                    );
-                    Navigator.of(context).pop();
-                  },
-                  child: const Text('保存'),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
+    final container = ProviderScope.containerOf(context, listen: false);
+    final version = controller.accountContextVersion;
+    final account = container
+        .read(animeControllerProvider)
+        .value
+        ?.accountSession
+        .current
+        ?.id;
+    return () {
+      if (!context.mounted ||
+          !controller.isAccountContextCurrent(version) ||
+          !identical(
+            container.read(animeControllerProvider.notifier),
+            controller,
+          )) {
+        return null;
+      }
+      final state = container.read(animeControllerProvider).value;
+      return state?.accountSession.current?.id == account
+          ? state?.services
+          : null;
+    };
   }
 
-  void _showPlaybackBackendEditor(
+  void _showEndpointEditor(
     BuildContext context,
-    ExternalServiceSettings settings,
+    ExternalServiceSettings initial,
     AnimeController controller,
   ) {
-    final text = TextEditingController(text: settings.playbackBackendEndpoint);
+    final playback = kind == 'playback';
+    final latest = _serviceReader(context, controller);
+    final original = playback
+        ? initial.playbackBackendEndpoint
+        : initial.customDanmakuEndpoint;
+    var input = original;
     showModalBottomSheet<void>(
       context: context,
-      isScrollControlled: true,
+      isScrollControlled: playback,
       builder: (sheetContext) {
+        void save() {
+          final settings = latest();
+          if (settings == null) {
+            Navigator.of(sheetContext).pop();
+            return;
+          }
+          if (!playback) {
+            controller.updateServices(
+              settings.copyWith(customDanmakuEndpoint: input.trim()),
+            );
+          } else {
+            final value = input.trim().replaceFirst(RegExp(r'/+$'), '');
+            final uri = Uri.tryParse(value);
+            final isCleartext = uri?.scheme.toLowerCase() == 'http';
+            final valid =
+                value.isEmpty ||
+                (uri != null &&
+                    uri.hasAuthority &&
+                    (uri.scheme == 'http' || uri.scheme == 'https') &&
+                    uri.userInfo.isEmpty &&
+                    uri.query.isEmpty &&
+                    uri.fragment.isEmpty &&
+                    (!isCleartext ||
+                        (settings.playbackBackendSelfHosted &&
+                            settings.allowInsecurePlaybackBackend)));
+            if (!valid) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    isCleartext
+                        ? '请先开启“自托管服务”和“允许不安全 HTTP”'
+                        : '请输入有效的 HTTPS 地址',
+                  ),
+                ),
+              );
+              return;
+            }
+            controller.updateServices(
+              settings.copyWith(
+                playbackBackendEndpoint: value,
+                playbackBackendSelfHosted:
+                    settings.playbackBackendSelfHosted ||
+                    value != defaultPlaybackBackendEndpoint,
+                playbackBackendEnabled: value.isEmpty
+                    ? false
+                    : settings.playbackBackendEnabled,
+              ),
+            );
+          }
+          Navigator.of(sheetContext).pop();
+        }
+
         return SafeArea(
           child: Padding(
             padding: EdgeInsets.fromLTRB(
@@ -2040,62 +1811,27 @@ class ServiceSettingsPage extends ConsumerWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                TextField(
-                  key: const ValueKey('playback_backend_endpoint_field'),
-                  controller: text,
-                  keyboardType: TextInputType.url,
-                  autocorrect: false,
-                  decoration: const InputDecoration(
-                    labelText: '服务地址',
-                    hintText: 'https://api.example.com',
-                  ),
+                TextFormField(
+                  key: playback
+                      ? const ValueKey('playback_backend_endpoint_field')
+                      : null,
+                  initialValue: original,
+                  onChanged: (value) => input = value,
+                  keyboardType: playback ? TextInputType.url : null,
+                  autocorrect: !playback,
+                  decoration: playback
+                      ? const InputDecoration(
+                          labelText: '服务地址',
+                          hintText: 'https://api.example.com',
+                        )
+                      : const InputDecoration(labelText: '自建弹幕接口地址'),
                 ),
                 const SizedBox(height: 14),
                 FilledButton(
-                  key: const ValueKey('save_playback_backend_endpoint'),
-                  onPressed: () {
-                    final value = text.text.trim().replaceFirst(
-                      RegExp(r'/+$'),
-                      '',
-                    );
-                    final uri = Uri.tryParse(value);
-                    final isCleartext = uri?.scheme.toLowerCase() == 'http';
-                    final valid =
-                        value.isEmpty ||
-                        (uri != null &&
-                            uri.hasAuthority &&
-                            (uri.scheme == 'http' || uri.scheme == 'https') &&
-                            uri.userInfo.isEmpty &&
-                            uri.query.isEmpty &&
-                            uri.fragment.isEmpty &&
-                            (!isCleartext ||
-                                (settings.playbackBackendSelfHosted &&
-                                    settings.allowInsecurePlaybackBackend)));
-                    if (!valid) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            isCleartext
-                                ? '请先开启“自托管服务”和“允许不安全 HTTP”'
-                                : '请输入有效的 HTTPS 地址',
-                          ),
-                        ),
-                      );
-                      return;
-                    }
-                    controller.updateServices(
-                      settings.copyWith(
-                        playbackBackendEndpoint: value,
-                        playbackBackendSelfHosted:
-                            settings.playbackBackendSelfHosted ||
-                            value != defaultPlaybackBackendEndpoint,
-                        playbackBackendEnabled: value.isEmpty
-                            ? false
-                            : settings.playbackBackendEnabled,
-                      ),
-                    );
-                    Navigator.of(sheetContext).pop();
-                  },
+                  key: playback
+                      ? const ValueKey('save_playback_backend_endpoint')
+                      : null,
+                  onPressed: save,
                   child: const Text('保存'),
                 ),
               ],
@@ -2149,26 +1885,6 @@ class _InfoCard extends StatelessWidget {
       ),
     );
   }
-}
-
-String _superResolutionTierLabel(String value) {
-  return Anime4KTier.fromSetting(value).label;
-}
-
-String _superResolutionTierDescription(String value) {
-  return Anime4KTier.fromSetting(value).description;
-}
-
-String _superResolutionModeLabel(String value) {
-  return Anime4KMode.fromSetting(value).label;
-}
-
-String _superResolutionModeDescription(String value) {
-  return Anime4KMode.fromSetting(value).description;
-}
-
-String _superResolutionModeDetail(String value) {
-  return Anime4KMode.fromSetting(value).detailedDescription;
 }
 
 /// Shader picker for the custom tier.

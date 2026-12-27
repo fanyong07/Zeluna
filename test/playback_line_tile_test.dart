@@ -158,6 +158,25 @@ void main() {
     },
   );
 
+  testWidgets('anime lines show the configured public name, suffix included', (
+    tester,
+  ) async {
+    for (final tag in ['源A', '源B-3', '源C', '源D-12']) {
+      final line = _line(
+        providerId: 'crawler.anich',
+        providerName: tag,
+        sourceName: '聚合线路',
+        title: '聚合线路 · $tag',
+        animeMirror: true,
+      );
+      await tester.pumpWidget(_host(PlaybackLineTile(line: line)));
+      expect(find.text(tag), findsOneWidget);
+      expect(find.textContaining('AniCh'), findsNothing);
+      expect(find.textContaining('聚合线路'), findsNothing);
+      expect(find.byKey(const ValueKey('line-title-line')), findsNothing);
+    }
+  });
+
   testWidgets(
     'real upstream names replace catalog prefixes in name and title',
     (tester) async {
@@ -626,6 +645,7 @@ PlaybackLine _line({
   String quality = '1080P',
   String format = 'HLS',
   String url = 'https://cdn.example/index.m3u8',
+  bool animeMirror = false,
   bool adFallback = false,
   bool available = true,
   bool requiresClientProbe = false,
@@ -637,6 +657,7 @@ PlaybackLine _line({
   providerId: providerId,
   providerName: providerName,
   sourceName: sourceName,
+  animeMirror: animeMirror,
   title: title,
   quality: quality,
   format: format,

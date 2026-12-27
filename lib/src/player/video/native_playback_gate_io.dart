@@ -30,18 +30,38 @@ Future<void> drainNativeVideoOutput(VideoController video) async {
 Future<void> playNativeIfCurrent(
   Player player, {
   required bool Function() isCurrent,
-}) async {
+}) => _commandIfCurrent(
+  player,
+  isCurrent,
+  (native) => native?.play(synchronized: false) ?? player.play(),
+);
+
+Future<void> seekNativeIfCurrent(
+  Player player,
+  Duration position, {
+  required bool Function() beginSeek,
+}) => _commandIfCurrent(
+  player,
+  beginSeek,
+  (native) =>
+      native?.seek(position, synchronized: false) ?? player.seek(position),
+);
+
+Future<void> _commandIfCurrent(
+  Player player,
+  bool Function() begin,
+  Future<void> Function(NativePlayer? native) command,
+) async {
   final platform = player.platform;
   if (platform is! NativePlayer) {
-    if (isCurrent()) await player.play();
+    if (begin()) await command(null);
     return;
   }
   await NativePlayer.lock.synchronized(() async {
-    // Resolve initialization before granting play, not while permission is stale.
     await platform.waitForPlayerInitialization;
     await platform.waitForVideoControllerInitializationIfAttached;
-    if (!isCurrent()) return;
+    if (!begin()) return;
     // We already own the non-reentrant native lock.
-    await platform.play(synchronized: false);
+    await command(platform);
   });
 }

@@ -5,8 +5,10 @@ import 'package:anime/src/data/playback_source_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/playback/local_route_ranker.dart';
 import 'package:anime/src/playback/playback_discovery_controller.dart';
+import 'package:anime/src/playback/playback_request_identity.dart';
 import 'package:anime/src/player/playback_line_display.dart';
 import 'package:anime/src/rules/rule_models.dart';
+import 'package:anime/src/rules/rule_playback_resolver.dart';
 import 'package:anime/src/sources/media_library_adapter.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -71,6 +73,76 @@ void main() {
       );
       expect(() => adapter.playbackRequestFor(line), throwsStateError);
       expect(await MediaLibraryAdapter().libraries(), isEmpty);
+    },
+  );
+
+  test(
+    'a public lookalike cannot replace a private route or inherit its request',
+    () async {
+      final adapter = MediaLibraryAdapter(
+        createClient: () => MockClient(
+          (_) async => _items([
+            {
+              'Id': 'movie',
+              'Type': 'Movie',
+              'ProviderIds': {'Tmdb': '42'},
+            },
+          ]),
+        ),
+      );
+      await _add(
+        adapter,
+        kind: MediaLibraryKind.emby,
+        endpoint: 'https://nas.local/',
+      );
+      final private = await adapter.lookup(_movie(), _episode()).single;
+      var publicProbes = 0;
+      final resolver = RulePlaybackResolver(
+        client: MockClient((_) async {
+          publicProbes++;
+          return http.Response('', 404);
+        }),
+      );
+      final untouched = await resolver.verifyPlaybackLine(line: private);
+      expect(publicProbes, 0);
+      expect(untouched, same(private));
+      final lookalike = PlaybackLine(
+        id: private.id,
+        episodeId: private.episodeId,
+        providerId: private.providerId,
+        providerName: private.providerName,
+        title: private.title,
+        quality: '720P',
+        format: private.format,
+        queryLocation: private.queryLocation,
+        url: private.url,
+        available: true,
+        clientVerified: true,
+        videoHeight: 720,
+      );
+      expect(playbackRepeatsMediaRequest(private, lookalike), isFalse);
+      expect(mergePlaybackLines([private, lookalike]), [
+        same(private),
+        same(lookalike),
+      ]);
+      expect(upsertPlaybackLine([private], lookalike), [
+        same(private),
+        same(lookalike),
+      ]);
+      final result = mergePlaybackLineMediaMetadata(
+        current: private,
+        metadata: lookalike,
+      );
+      expect(result, same(private));
+      expect(
+        mergePlaybackLineMediaMetadata(current: lookalike, metadata: private),
+        same(lookalike),
+      );
+      expect(
+        adapter.playbackRequestFor(result as MediaLibraryPlaybackLine).headers,
+        isNotEmpty,
+      );
+      expect(result.headers, isEmpty);
     },
   );
 
