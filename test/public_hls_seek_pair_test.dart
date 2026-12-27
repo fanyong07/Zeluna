@@ -1,13 +1,30 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:anime/src/core/network/network_security.dart';
 import 'package:anime/src/player/video/native_media_transport_io.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  final parent = Uri.https('media.example.test', '/master.m3u8');
+  if (!Platform.isWindows) {
+    test('public HLS read-ahead is rejected outside Windows', () async {
+      await expectLater(
+        NativeMediaBridge.start(
+          parent,
+          manifestOnly: true,
+          readAheadPublicHls: true,
+        ),
+        throwsA(isA<NetworkSecurityException>()),
+      );
+    });
+    return;
+  }
+
   for (final shape in [
     'long',
     'second jump',
@@ -21,7 +38,6 @@ void main() {
     'audio',
   ]) {
     test('cold HLS jump protects the current pair ($shape)', () async {
-      final parent = Uri.https('media.example.test', '/master.m3u8');
       final urls = <String>[];
       final pending = StreamController<List<int>>();
       final client = http.Client();

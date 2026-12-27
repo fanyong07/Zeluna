@@ -181,6 +181,8 @@ jobs:
           cache: true
       - run: flutter config --enable-windows-desktop
       - run: flutter pub get --enforce-lockfile
+      - name: Test Windows HLS read-ahead during seeks
+        run: flutter test --no-pub test/public_hls_seek_pair_test.dart --reporter expanded
       - run: flutter build windows --suppress-analytics
       - name: Verify immutable release outputs
         shell: pwsh
