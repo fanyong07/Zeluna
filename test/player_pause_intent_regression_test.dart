@@ -1494,9 +1494,37 @@ void main() {
     },
   );
 
+  testWidgets('missing opening respects disabled automatic switching', (
+    tester,
+  ) async {
+    final fixture = await _mount(
+      tester,
+      account: _PauseAccount(
+        online: true,
+        autoSwitch: false,
+        quick: [_primary, _backup],
+      ),
+      reachFirstFrame: false,
+    );
+    fixture.native.onTransportFailure!(
+      const MediaTransportFailure(
+        MediaTransportFailureKind.connection,
+        manifest: false,
+        openingMissing: true,
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(fixture.engine.opens, hasLength(1));
+    expect(fixture.engine.state.playing, isFalse);
+    expect(fixture.account.firstFrames, 0);
+    expect(find.textContaining('片头加载失败'), findsWidgets);
+  });
+
   for (final mode in [
     'failed',
     'blocked',
+    'opening',
     'transient',
     'paused',
     'unknown',
@@ -1543,6 +1571,7 @@ void main() {
                 : MediaTransportFailureKind.connection,
             manifest: false,
             segmentBlocked: mode == 'blocked',
+            openingMissing: mode == 'opening',
           ),
         );
         if (mode == 'failed' ||
@@ -1555,7 +1584,8 @@ void main() {
         }
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 250));
-        final didFail = mode == 'blocked' || mode == 'failed';
+        final didFail =
+            mode == 'blocked' || mode == 'failed' || mode == 'opening';
         expect(ranker.recentlyInterrupted(main), didFail);
         expect(ranker.recentlyInterrupted(spare), isFalse);
         expect(ranker.isAdDemoted(main), isFalse);

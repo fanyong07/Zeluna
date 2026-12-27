@@ -9,6 +9,7 @@ import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:media_kit/media_kit.dart';
 
+import '../../core/network/media_byte_range.dart';
 import '../../core/network/media_request_headers.dart';
 import '../../core/network/network_http_client.dart';
 import '../../core/network/network_security.dart';
@@ -811,6 +812,7 @@ class NativeMediaBridge {
       _joinOpening = null;
       if (_disposed) return;
     }
+    if (resource.track?.missingOpening == true) return _deferSegment(request);
     final checkDenial = resource.segment || _openingDenied;
     final denial = checkDenial
         ? _prefetchDenials.remove(resource.uri.origin)
@@ -1492,7 +1494,7 @@ class NativeMediaBridge {
         current.longPart = longPart;
         longPart = false;
         if (sequence == 1) {
-          openingSegment = current;
+          cursor.opening = openingSegment = current;
           current.resumeLead = null;
         } else if (sequence - 1 == resumeIndex) {
           openingSegment?.resumeLead = previous;

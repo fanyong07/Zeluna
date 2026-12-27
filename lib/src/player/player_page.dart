@@ -3846,10 +3846,16 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (_currentSettings.autoSwitchLine) {
       _startExpandedLineLookup(autoplay: true);
     }
-    if (_attempt.transportFailures < 2 && !failure.segmentBlocked) return;
+    if (_attempt.transportFailures < 2 &&
+        !failure.segmentBlocked &&
+        !failure.openingMissing) {
+      return;
+    }
     _handleRuntimeLineFailure(
       line,
-      message: '当前线路连接失败，正在检查其他线路。',
+      message: failure.openingMissing
+          ? '片头加载失败，已停止当前线路以免跳过内容。'
+          : '当前线路连接失败，正在检查其他线路。',
       definitive: true,
     );
   }

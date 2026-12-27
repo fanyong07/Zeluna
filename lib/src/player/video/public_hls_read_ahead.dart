@@ -27,6 +27,8 @@ final class _HlsCursor {
   bool waitForSelection = false;
   bool coversReserve = false;
   bool singleRendition = true;
+  _Resource? opening;
+  bool missingOpening = false;
   bool bodyLimited = false;
   int jump = 0;
   _Resource? seekMate;
@@ -221,8 +223,9 @@ extension _PublicHlsSegments on NativeMediaBridge {
     String? range, {
     required bool claimed,
     bool opening = false,
+    _Transfer? lease,
   }) {
-    final transfer = _Transfer(this);
+    final transfer = lease ?? _Transfer(this);
     final read = _AheadRead(transfer, range, opening: opening);
     if (claimed) read.claim();
     read.ready = read.start(segment, _policy, backoff: _backoff).then((
@@ -526,13 +529,68 @@ extension _PublicHlsSegments on NativeMediaBridge {
     out.done.whenComplete(() => read.transfer.cancel()).ignore();
     var complete = false;
     var retried = false;
+    var lostPeer = false;
     try {
-      var response = await read.ready;
+      // A connection can go silent before the first byte. Move the one
+      // permitted retry forward only for a starving, current decoder GET.
+      // Never splice bodies or turn an early denial into a second request.
+      Future<http.StreamedResponse?> stillWaiting() async {
+        if (read.settled ||
+            read.opening ||
+            read.prefix.isNotEmpty ||
+            read.restricted ||
+            track.waitForSelection ||
+            demand != track.demand ||
+            _hasPlaybackReserve ||
+            !(VerifiedVodManifests.isPlainResource(
+                  resource.uri,
+                  resource.headers,
+                ) ||
+                NativeMediaTransport._publicPageHeaders(
+                  resource.uri,
+                  resource.headers,
+                ))) {
+          return read.ready;
+        }
+        final lease = _beginReadTrial(read.transfer, resource.uri, null);
+        if (lease == null) return read.ready;
+        retried = true;
+        _segmentEvents?.send('retry');
+        final spare = _openSegment(
+          resource,
+          range,
+          claimed: true,
+          lease: lease,
+        );
+        out.done.whenComplete(lease.cancel).ignore();
+        final trySpare = await Future.any([
+          read.ready.then(read.canRetry),
+          spare.ready.then((_) => true),
+        ]);
+        if (trySpare && spare.canSupersede(await spare.ready)) {
+          _dropAhead(read);
+          read = spare;
+        } else {
+          lostPeer = spare.lostBeforeData;
+          _dropAhead(spare);
+        }
+        return read.ready;
+      }
+
+      // Pre-fetch time already counts. Never start a second reader until
+      // the decoder actually requests this segment.
+      var response = await (read.settled
+          ? read.ready
+          : read.ready.timeout(
+              _PublicMediaRelay._stall - read.age.elapsed,
+              onTimeout: stillWaiting,
+            ));
       if (read.transfer.cancelled) return;
       // A failed GET can make the demuxer skip a whole segment, even when
       // minutes of frames are already buffered. Allow just one fresh GET,
       // and only before any headers or bytes reach the decoder.
-      if (read.canRetry(response)) {
+      if (!retried && read.canRetry(response)) {
+        lostPeer = read.lostBeforeData;
         await read.transfer.finish(reusable: false);
         await Future<void>.delayed(const Duration(milliseconds: 320));
         if (read.transfer.cancelled) return;
@@ -559,7 +617,22 @@ extension _PublicHlsSegments on NativeMediaBridge {
       }
       if (response == null ||
           (response.statusCode != 200 && response.statusCode != 206)) {
-        final failure = read.asFailure(response);
+        // libavformat can treat a failed first GET as a valid start at
+        // segment two. Fence this open before notifying the player.
+        if (lostPeer &&
+            read.lostBeforeData &&
+            demand == 1 &&
+            track.demand == demand &&
+            track.singleRendition &&
+            resource == track.opening &&
+            _resumePosition == Duration.zero &&
+            _delivered == 0) {
+          track.missingOpening = true;
+        }
+        final failure = read.asFailure(
+          response,
+          openingMissing: track.missingOpening,
+        );
         _reportFailure(
           resource,
           failure,
@@ -712,11 +785,17 @@ final class _SegmentHops extends http.BaseClient {
       _read.restoring = hop.url;
     }
     final response = await _read.transfer.client.send(hop);
+    final public = unrestricted(response);
+    if (!public ||
+        response.isRedirect ||
+        response.headers.containsKey('location')) {
+      _read.restricted = true;
+    }
     _allowed =
         _allowed &&
         matches(response.request, hop.url, _get.headers) &&
         VerifiedVodManifests.isPlainResource(hop.url, const {}) &&
-        unrestricted(response);
+        public;
     return response;
   }
 
@@ -761,6 +840,8 @@ final class _AheadRead {
     _claimClock = clock;
   }
 
+  final age = Stopwatch()..start();
+  bool restricted = false;
   bool settled = false;
   MediaTransportFailureKind failure = MediaTransportFailureKind.unknown;
   bool ended = false;
@@ -768,12 +849,39 @@ final class _AheadRead {
   static const _partialLimit = 2 * 1024 * 1024;
   static const _completeLimit = 8 * 1024 * 1024;
 
-  MediaTransportFailure asFailure(http.StreamedResponse? response) =>
-      MediaTransportFailure(
-        response == null ? failure : MediaTransportFailureKind.http,
-        manifest: false,
-        status: response?.statusCode,
-      );
+  bool get lostBeforeData =>
+      prefix.isEmpty &&
+      (failure == MediaTransportFailureKind.connection ||
+          failure == MediaTransportFailureKind.timeout);
+
+  MediaTransportFailure asFailure(
+    http.StreamedResponse? response, {
+    bool openingMissing = false,
+  }) => MediaTransportFailure(
+    response == null ? failure : MediaTransportFailureKind.http,
+    manifest: false,
+    status: response?.statusCode,
+    openingMissing: openingMissing,
+  );
+
+  // Honour refusals and cooldowns. An empty or partial spare must never
+  // displace an original GET that could still deliver the whole segment.
+  bool canSupersede(http.StreamedResponse? response) {
+    if (held != null || asFailure(response).denied) return true;
+    if (response == null) return false;
+    if (response.statusCode >= 400) {
+      return response.headers.containsKey('retry-after');
+    }
+    if (prefix.isEmpty) return false;
+    if (response.statusCode == 200) {
+      return !response.headers.containsKey('content-range');
+    }
+    final span = mediaRange(response);
+    return response.statusCode == 206 &&
+        span != null &&
+        span.first == 0 &&
+        span.last + 1 == span.total;
+  }
 
   bool canRetry(http.StreamedResponse? response) {
     if (response == null) {
