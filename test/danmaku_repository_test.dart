@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:anime/src/data/danmaku_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
@@ -10,7 +11,80 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
+class _Page extends http.Response {
+  _Page(http.Response raw) : super.bytes(raw.bodyBytes, raw.statusCode);
+  int reads = 0;
+  @override
+  Uint8List get bodyBytes {
+    reads++;
+    return super.bodyBytes;
+  }
+}
+
+class _Pages extends http.BaseClient {
+  _Pages(this.pages);
+  final List<_Page> pages;
+  int sent = 0;
+  @override
+  Future<http.Response> get(Uri url, {Map<String, String>? headers}) async =>
+      pages[sent++];
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      throw StateError('Unexpected request');
+}
+
 void main() {
+  test(
+    'official retries read each response body once and keep usable partial data',
+    () async {
+      final partial = _Page(
+        _cacheTimelineResponse(1, commentCount: 2, transientFailure: true),
+      );
+      final failure = _Page(http.Response('not JSON', 503));
+      final complete = _Page(_cacheTimelineResponse(2, commentCount: 4));
+      final pages = _Pages([partial, failure, failure, complete]);
+      final repo = DanmakuRepository(
+        officialClient: pages,
+        client: MockClient((_) async => throw StateError('Unexpected request')),
+      );
+      addTearDown(repo.close);
+      const settings = ExternalServiceSettings(bilibiliDanmakuEnabled: false);
+      final first = await repo.timelineForEpisode(
+        _subject,
+        _cacheEpisode(1),
+        settings,
+      );
+      expect(first.comments, hasLength(2));
+      final second = await repo.timelineForEpisode(
+        _subject,
+        _cacheEpisode(2),
+        settings,
+      );
+      expect(second.comments, hasLength(4));
+      expect(pages.sent, 4);
+      expect([partial.reads, failure.reads, complete.reads], [1, 0, 1]);
+    },
+  );
+  test('malformed timestamps cannot hide other valid comments', () {
+    final result = parseCustomDanmaku([
+      {'id': 'a', 'time': 1, 'text': '保留'},
+      {'time': 'Infinity', 'text': '错误'},
+      {'time': 1e25, 'text': '错误'},
+      {'p': '1e308,1,0', 'm': '错误'},
+      {'progress': 2600, 'text': '保留'},
+    ]);
+    expect(result.map((e) => e.time.inMilliseconds), [1000, 2600]);
+    expect(
+      parseZelunaDanmaku({
+        'comments': [
+          {'id': 'a', 'time_seconds': '1e308', 'text': '错误', 'color': 0},
+          {'id': 'b', 'time_seconds': 1, 'text': '保留', 'color': 0},
+        ],
+      }).single.text,
+      '保留',
+    );
+  });
+
   test(
     'manual search deduplicates seasons; explicit numbers never fall back to a different episode',
     () async {

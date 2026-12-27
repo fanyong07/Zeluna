@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:anime/src/data/bangumi_metadata_repository.dart';
@@ -9,6 +10,268 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  group('localized metadata ownership', () {
+    AnimeSubject external(int n) => _subject(
+      id: n,
+      title: 'Title $n',
+      originalTitle: '',
+      summary: 'Untranslated text',
+      source: 'cinemeta:movie:tt${1000000 + n}',
+      aliases: const ['别名'],
+    );
+    Map<String, Object?> match(int n, [String title = '译名']) =>
+        _wikidataBinding(
+          imdb: 'tt${1000000 + n}',
+          title: '$title$n',
+          summary: '确实可以使用的剧情介绍。',
+        );
+    http.Response rows(List<Map<String, Object?>> bindings) => _jsonResponse({
+      'results': {'bindings': bindings},
+    });
+
+    test(
+      'changing the title keeps all origin, alias and animation evidence',
+      () async {
+        final repo = ChineseMetadataRepository(
+          client: MockClient((_) async => rows([match(1)])),
+        );
+        final original = external(1).copyWith(
+          animation: false,
+          stableKey: 'upstream:film:1',
+          legacyId: 91,
+          legacyIds: const [91, 92],
+        );
+        expect(original.searchAliases, ['别名']);
+        final updated = await repo.enrichSubject(original);
+        expect(updated.toJson(), {
+          ...original.toJson(),
+          'title': '译名1',
+          'originalTitle': 'Title 1',
+          'summary': '确实可以使用的剧情介绍。',
+        });
+        expect(updated.searchAliases, original.searchAliases);
+        expect(updated.identityKey, original.identityKey);
+      },
+    );
+
+    test(
+      'partially overlapping requests share each ID without disturbing order',
+      () async {
+        final gate = Completer<void>();
+        final calls = <List<int>>[];
+        final repo = ChineseMetadataRepository(
+          client: MockClient((request) async {
+            final query = request.url.queryParameters['query']!;
+            final ids = [
+              for (final m in RegExp(r'"tt(\d+)"').allMatches(query))
+                int.parse(m.group(1)!) - 1000000,
+            ];
+            calls.add(ids);
+            await gate.future;
+            return rows([for (final n in ids) match(n)]);
+          }),
+        );
+        final near = repo.enrichSubjects([
+          for (var n = 1; n <= 47; n++) external(n),
+        ]);
+        final far = repo.enrichSubjects([
+          for (var n = 53; n >= 34; n--) external(n),
+          external(35),
+        ]);
+        gate.complete();
+        final left = await near;
+        final right = await far;
+        expect(left.map((s) => s.title), [
+          for (var n = 1; n <= 47; n++) '译名$n',
+        ]);
+        expect(right.map((s) => s.title), [
+          for (var n = 53; n >= 34; n--) '译名$n',
+          '译名35',
+        ]);
+        expect(
+          calls.map((batch) => batch.length),
+          everyElement(lessThanOrEqualTo(40)),
+        );
+        expect(
+          calls.expand((batch) => batch),
+          unorderedEquals([for (var n = 1; n <= 53; n++) n]),
+        );
+      },
+    );
+
+    test(
+      'workers reserve later batches and release capacity after a failed page',
+      () async {
+        final gate = Completer<void>();
+        var active = 0;
+        var peak = 0;
+        final pages = <List<int>>[];
+        final repo = ChineseMetadataRepository(
+          client: MockClient((request) async {
+            final ids = [
+              for (final m in RegExp(
+                r'"tt(\d+)"',
+              ).allMatches(request.url.queryParameters['query']!))
+                int.parse(m[1]!) - 1000000,
+            ];
+            pages.add(ids);
+            if (++active > peak) peak = active;
+            await gate.future;
+            active--;
+            if (ids.first == 121 && pages.length == 4) {
+              return http.Response('', 503);
+            }
+            return rows([for (final id in ids) match(id)]);
+          }),
+        );
+        final all = repo.enrichSubjects([
+          for (var i = 1; i <= 151; i++) external(i),
+        ]);
+        final last = repo.enrichSubject(external(151));
+        await Future<void>.delayed(Duration.zero);
+        expect(active, 3);
+        gate.complete();
+        expect((await all).last.title, 'Title 151');
+        expect((await last).title, 'Title 151');
+        expect(pages.map((batch) => batch.length), [40, 40, 40, 31]);
+        expect(peak, 3);
+        expect((await repo.enrichSubject(external(151))).title, '译名151');
+        expect(pages.last, [151]);
+      },
+    );
+
+    test(
+      'anime overlaps respect limits and cache expiry while preserving order',
+      () async {
+        var now = DateTime.utc(2032, 1, 1);
+        final gate = Completer<void>();
+        final titles = <String>[];
+        final repo = ChineseMetadataRepository(
+          now: () => now,
+          cacheTtl: const Duration(minutes: 2),
+          missCacheTtl: const Duration(minutes: 1),
+          client: MockClient((_) async => throw StateError('IMDb not used')),
+          bangumiRepository: BangumiMetadataRepository(
+            client: MockClient((request) async {
+              final term =
+                  jsonDecode(utf8.decode(request.bodyBytes))['keyword']
+                      as String;
+              titles.add(term);
+              await gate.future;
+              final n = int.parse(term.split(' ').last);
+              return _jsonResponse({
+                'data': [
+                  if (n > 1)
+                    {
+                      'id': n,
+                      'name': term,
+                      'name_cn': '译名$n',
+                      'summary': '真实的中文介绍。',
+                    },
+                ],
+              });
+            }),
+          ),
+        );
+        final items = [
+          for (var i = 1; i <= 8; i++) external(i).copyWith(source: 'jikan'),
+        ];
+        final first = repo.enrichSubjects(items, animeLookupLimit: 7);
+        final joined = repo.enrichSubject(items[6]);
+        await Future<void>.delayed(Duration.zero);
+        expect(titles, hasLength(4));
+        gate.complete();
+        expect((await first).map((item) => item.title), [
+          'Title 1',
+          for (var n = 2; n <= 7; n++) '译名$n',
+          'Title 8',
+        ]);
+        expect((await joined).title, '译名7');
+        expect(titles, hasLength(7));
+        expect(
+          (await repo.enrichSubject(items[6], useBangumiForAnime: false)).title,
+          'Title 7',
+        );
+        await repo.enrichSubjects(items.take(2));
+        expect(titles, hasLength(7));
+        now = now.add(const Duration(minutes: 1));
+        await repo.enrichSubjects(items.take(2));
+        expect(titles.skip(7), ['Title 1']);
+        now = now.add(const Duration(minutes: 1));
+        await repo.enrichSubjects(items.take(2));
+        expect(titles.skip(8), ['Title 1', 'Title 2']);
+      },
+    );
+
+    test('failing detached work cannot evict a replacement lookup', () async {
+      final first = Completer<http.Response>();
+      final second = Completer<http.Response>();
+      var count = 0;
+      final repo = ChineseMetadataRepository(
+        client: MockClient((_) => ++count == 1 ? first.future : second.future),
+      );
+      final old = repo.enrichSubject(external(1));
+      await Future<void>.delayed(Duration.zero);
+      repo.clearMemoryCache();
+      final current = repo.enrichSubject(external(1));
+      first.complete(http.Response('', 503));
+      expect((await old).title, 'Title 1');
+      final both = repo.enrichSubject(external(1));
+      second.complete(rows([match(1)]));
+      expect((await current).title, '译名1');
+      expect((await both).title, '译名1');
+      expect(count, 2);
+    });
+
+    test('an old pending response cannot repopulate a cleared cache', () async {
+      final first = Completer<http.Response>();
+      final second = Completer<http.Response>();
+      var count = 0;
+      final repo = ChineseMetadataRepository(
+        client: MockClient((_) {
+          return ++count == 1 ? first.future : second.future;
+        }),
+      );
+      final old = repo.enrichSubject(external(1));
+      await Future<void>.delayed(Duration.zero);
+      repo.clearMemoryCache();
+      final current = repo.enrichSubject(external(1));
+      second.complete(rows([match(1, '新结果')]));
+      expect((await current).title, '新结果1');
+      first.complete(rows([match(1, '旧结果')]));
+      expect((await old).title, '旧结果1');
+      expect((await repo.enrichSubject(external(1))).title, '新结果1');
+      expect(count, 2);
+    });
+
+    test(
+      'Bangumi transport failure is retryable, a valid empty page is cached',
+      () async {
+        var calls = 0;
+        final repo = ChineseMetadataRepository(
+          client: MockClient((_) async => rows([])),
+          bangumiRepository: BangumiMetadataRepository(
+            client: MockClient((_) async {
+              if (++calls == 1) return http.Response('unavailable', 503);
+              if (calls == 2) return _jsonResponse({'data': false});
+              if (calls == 3) {
+                return _jsonResponse({
+                  'data': [null, {}, true],
+                });
+              }
+              return _jsonResponse({'data': []});
+            }),
+          ),
+        );
+        final item = external(1).copyWith(source: 'jikan');
+        for (var i = 0; i < 5; i++) {
+          expect(await repo.enrichSubject(item), same(item));
+        }
+        expect(calls, 4);
+      },
+    );
+  });
+
   test(
     'Chinese synopses allow brief kana quotes but titles and Hangul stay strict',
     () {
@@ -432,12 +695,14 @@ AnimeSubject _subject({
   required String originalTitle,
   required String summary,
   required String source,
+  List<String> aliases = const [],
   String? date,
 }) {
   return AnimeSubject(
     id: id,
     title: title,
     originalTitle: originalTitle,
+    searchAliases: aliases,
     summary: summary,
     coverUrl: 'https://example.com/$id.jpg',
     bannerUrl: null,

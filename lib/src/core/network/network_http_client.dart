@@ -8,8 +8,13 @@ import 'network_http_client_stub.dart'
     as platform;
 import 'network_security.dart';
 
-http.Client createNetworkHttpClient(NetworkRequestPolicy policy) =>
-    platform.createNetworkHttpClient(policy);
+/// Closing the policy wrapper never closes a caller-owned transport.
+http.Client createNetworkHttpClient(
+  NetworkRequestPolicy policy, {
+  http.Client? borrowed,
+}) => borrowed == null
+    ? platform.createNetworkHttpClient(policy)
+    : PolicyHttpClient(inner: borrowed, ownsInner: false, policy: policy);
 
 /// Only the public, read-only catalogue and managed rule seed use this path.
 /// The TCP/TLS winner may still stop answering before the body is complete.

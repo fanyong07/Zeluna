@@ -267,6 +267,7 @@ class _ProfileBanner extends ConsumerWidget {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Row(
+                              spacing: 8,
                               children: [
                                 Flexible(
                                   child: Text(
@@ -280,7 +281,6 @@ class _ProfileBanner extends ConsumerWidget {
                                     ),
                                   ),
                                 ),
-                                const SizedBox(width: 8),
                                 _accountBadge(text, account != null),
                               ],
                             ),
@@ -422,16 +422,6 @@ final _historyLookup = Provider.autoDispose((ref) {
   };
 });
 
-FollowingUpdateStatus _followingStatus(
-  FollowingUpdateTracker tracker,
-  LibraryEntry entry,
-  LibraryEntry? history,
-) => computeFollowingUpdateStatus(
-  followingEntry: entry,
-  historyEntry: history,
-  latestAiredEpisodeOverride: tracker.latestAiredFor(entry.subject.identityKey),
-);
-
 class _ProfilePlaylistSection extends ConsumerWidget {
   const _ProfilePlaylistSection();
 
@@ -469,11 +459,8 @@ class _ProfilePlaylistSection extends ConsumerWidget {
                       final tracker = ref.watch(followingUpdateTrackerProvider);
                       final status = ref.watch(
                         _historyLookup.select(
-                          (get) => _followingStatus(
-                            tracker,
-                            entry,
-                            get(entry.subject),
-                          ),
+                          (get) =>
+                              tracker.statusForEntry(entry, get(entry.subject)),
                         ),
                       );
                       return _ProfilePreview.following(entry, status);
@@ -656,7 +643,7 @@ class _ProfileShortcutSection extends ConsumerWidget {
         '/profile/favorites',
         context.sakura,
       ),
-      SettingsShortcut.profile(
+      SettingsShortcut(
         icon: Icons.history_rounded,
         accent: AppColors.cyan,
         title: '观看记录',
@@ -731,20 +718,7 @@ class _ProfileShortcutSection extends ConsumerWidget {
               ),
             ),
           ),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final columns = (constraints.maxWidth / 195).floor().clamp(3, 5);
-              return GridView.count(
-                crossAxisCount: columns,
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                mainAxisSpacing: 8,
-                crossAxisSpacing: 8,
-                childAspectRatio: 3.15,
-                children: tiles,
-              );
-            },
-          ),
+          settingsGrid(tiles),
         ],
       );
     }
@@ -753,14 +727,13 @@ class _ProfileShortcutSection extends ConsumerWidget {
       crossAxisAlignment: compact
           ? CrossAxisAlignment.stretch
           : CrossAxisAlignment.start,
+      spacing: 12,
       children: [
-        for (final (index, (title, icon, tiles)) in groups.indexed) ...[
-          if (index > 0) const SizedBox(height: 12),
+        for (final (title, icon, tiles) in groups)
           if (compact)
             compactGroup(title, icon, tiles)
           else
             desktopGroup(title, tiles),
-        ],
       ],
     );
     return compact
@@ -983,9 +956,9 @@ Widget _mediaProgressRow(
           children: [
             if (detailed)
               Row(
+                spacing: 10,
                 children: [
                   Expanded(child: label),
-                  const SizedBox(width: 10),
                   Text(
                     status,
                     style: theme.textTheme.labelMedium?.copyWith(
@@ -1204,24 +1177,14 @@ class _DownloadStorageState extends ConsumerState<_DownloadStoragePanel> {
   }
 
   Future<void> _confirmCleanup(List<String> paths) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('清理残留的下载文件？'),
-        content: Text('将删除 ${paths.length} 个不属于任何下载任务的视频文件，其中可能包含旧版本留下的文件。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('保留'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('确认清理'),
-          ),
-        ],
-      ),
+    final confirmed = await confirmAction(
+      context,
+      title: '清理残留的下载文件？',
+      message: '将删除 ${paths.length} 个不属于任何下载任务的视频文件，其中可能包含旧版本留下的文件。',
+      confirm: '确认清理',
+      cancel: '保留',
     );
-    if (confirmed == true && _current) {
+    if (confirmed && _current) {
       await controller.deleteConfirmedDownloadStorageEntries(paths);
       if (mounted) await _refresh();
     }
@@ -1357,32 +1320,15 @@ class _ProfileRightRail extends ConsumerWidget {
     }
     final state = ref.read(animeControllerProvider).value;
     final text = Theme.of(context).textTheme;
-    Widget panel(
-      String title,
-      List<Widget> rows, {
-      double gap = 12,
-      bool center = false,
-    }) => AppPanel(
-      child: Column(
-        crossAxisAlignment: center
-            ? CrossAxisAlignment.center
-            : CrossAxisAlignment.start,
-        children: [
-          SectionTitle(title: title),
-          SizedBox(height: gap),
-          ...rows,
-        ],
-      ),
-    );
     Widget metric(String label, String value) => Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Row(
+        spacing: 12,
         children: [
           Text(
             label,
             style: text.bodyMedium?.copyWith(color: context.inkMuted),
           ),
-          const SizedBox(width: 12),
           Expanded(
             child: Text(
               value,
@@ -1405,65 +1351,62 @@ class _ProfileRightRail extends ConsumerWidget {
           value: '$count',
           onTap: () => context.push('/profile/$page'),
         );
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(0, 6, 20, 24),
-      children: [
-        panel(profile ? '观看概览' : '历史概览', [
-          metric(profile ? '观看记录' : '总记录', '$count'),
-          metric('已看完', '$finished'),
-          metric('最近观看', latest),
-        ], gap: 14),
-        if (profile && state != null) ...[
-          const SizedBox(height: 14),
-          panel('快捷操作', [
-            SettingsRailRow(
-              icon: Icons.schedule,
-              title: '观看记录',
-              value: '$count',
-              onTap: () => _scrollToHistory(context),
+    return settingsRail([
+      settingsPanel(profile ? '观看概览' : '历史概览', [
+        metric(profile ? '观看记录' : '总记录', '$count'),
+        metric('已看完', '$finished'),
+        metric('最近观看', latest),
+      ], gap: 14),
+      if (profile && state != null) ...[
+        const SizedBox(height: 14),
+        settingsPanel('快捷操作', [
+          SettingsRailRow(
+            icon: Icons.schedule,
+            title: '观看记录',
+            value: '$count',
+            onTap: () => _scrollToHistory(context),
+          ),
+          link(
+            Icons.bookmark_border,
+            '追番列表',
+            state.following.length,
+            'following',
+          ),
+          link(
+            Icons.favorite_border,
+            '收藏列表',
+            state.favorites.length,
+            'favorites',
+          ),
+          link(
+            Icons.feedback_outlined,
+            '反馈记录',
+            state.feedbacks.length,
+            'feedback',
+          ),
+        ], center: true),
+        const SizedBox(height: 14),
+        settingsPanel('账号与数据', [
+          _watchField(
+            (s) => s.accountSession.isSignedIn
+                ? _profileSyncStatus(s.syncStatus)
+                : '游客空间',
+            (value) => SettingsRailRow(
+              icon: Icons.devices_rounded,
+              title: '当前设备',
+              value: value,
             ),
-            link(
-              Icons.bookmark_border,
-              '追番列表',
-              state.following.length,
-              'following',
-            ),
-            link(
-              Icons.favorite_border,
-              '收藏列表',
-              state.favorites.length,
-              'favorites',
-            ),
-            link(
-              Icons.feedback_outlined,
-              '反馈记录',
-              state.feedbacks.length,
-              'feedback',
-            ),
-          ], center: true),
-          const SizedBox(height: 14),
-          panel('账号与数据', [
-            _watchField(
-              (s) => s.accountSession.isSignedIn
-                  ? _profileSyncStatus(s.syncStatus)
-                  : '游客空间',
-              (value) => SettingsRailRow(
-                icon: Icons.devices_rounded,
-                title: '当前设备',
-                value: value,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              state.accountSession.isSignedIn
-                  ? '收藏、追番、历史和播放进度会先保存在这台设备，再同步到你的账号；下载的视频和自建来源的账号信息只留在本机。'
-                  : '登录或创建云端账号后，可在安卓和 Windows 使用同一邮箱；本机资料会按账号隔离。',
-              style: text.bodySmall?.copyWith(color: context.inkMuted),
-            ),
-          ]),
-        ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            state.accountSession.isSignedIn
+                ? '收藏、追番、历史和播放进度会先保存在这台设备，再同步到你的账号；下载的视频和自建来源的账号信息只留在本机。'
+                : '登录或创建云端账号后，可在安卓和 Windows 使用同一邮箱；本机资料会按账号隔离。',
+            style: text.bodySmall?.copyWith(color: context.inkMuted),
+          ),
+        ]),
       ],
-    );
+    ]);
   }
 }
 
@@ -1558,6 +1501,8 @@ bool _sameBadgeProgress(List<LibraryEntry> a, List<LibraryEntry> b) {
   for (var i = 0; i < a.length; i++) {
     if (identical(a[i], b[i])) continue;
     if (!identical(a[i].subject, b[i].subject) ||
+        !identical(a[i].episode, b[i].episode) ||
+        !identical(a[i].previousEpisodes, b[i].previousEpisodes) ||
         computeFollowingUpdateStatus(followingEntry: a[i]) !=
             computeFollowingUpdateStatus(followingEntry: b[i])) {
       return false;
@@ -1579,11 +1524,7 @@ final _followingStatuses = Provider.autoDispose.family((
     final key = entry.subject.identityKey;
     final aired = tracker.latestAiredFor(key);
     if (aired != null) cached.add(key);
-    statuses[key] = computeFollowingUpdateStatus(
-      followingEntry: entry,
-      historyEntry: lookup(entry.subject),
-      latestAiredEpisodeOverride: aired,
-    );
+    statuses[key] = tracker.statusForEntry(entry, lookup(entry.subject));
   }
   // The tracker's cache can expire between refresh notifications.
   ref.watch(
@@ -1875,7 +1816,7 @@ Widget _entryList<T extends Object>({
       if (index == 0) {
         return extra == null
             ? heading
-            : Column(children: [heading, const SizedBox(height: 10), extra]);
+            : Column(spacing: 10, children: [heading, extra]);
       }
       return _watchField((s) => entries(s).elementAtOrNull(index - 1), row);
     },
@@ -1914,6 +1855,29 @@ class _HistoryListTile extends StatelessWidget {
 
 typedef ResetRecommendationPreferencesCallback = Future<void> Function();
 
+Widget _preferences<T>(
+  WidgetRef ref,
+  String title,
+  T Function(AnimeState) read,
+  List<Widget> Function(PageAccount, T) children, {
+  Widget? Function(PageAccount, T)? action,
+}) => AsyncAnimeGate(
+  select: (state) => (state.accountSession, read(state)),
+  builder: (context, state) {
+    final account = PageAccount(ref);
+    final value = read(state);
+    return _ProfileScaffold(
+      title: title,
+      action: action?.call(account, value),
+      child: ListView(
+        key: account.key,
+        padding: const EdgeInsets.fromLTRB(8, 12, 8, 120),
+        children: children(account, value),
+      ),
+    );
+  },
+);
+
 class HomeSettingsPage extends ConsumerWidget {
   const HomeSettingsPage({super.key, this.onResetRecommendationPreferences});
 
@@ -1921,108 +1885,100 @@ class HomeSettingsPage extends ConsumerWidget {
   onResetRecommendationPreferences;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    return AsyncAnimeGate(
-      select: (state) => (state.accountSession, state.homePreferences),
-      builder: (context, state) {
-        final prefs = state.homePreferences;
-        final save = ref
-            .read(animeControllerProvider.notifier)
-            .updateHomePreferences;
-        void choose(AnimeHomeTab? value) {
-          if (value != null) save(prefs.copyWith(defaultTab: value));
-        }
-
-        return _ProfileScaffold(
-          title: '主页设置',
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(8, 12, 8, 120),
-            children: [
-              SettingsCard(
-                children: [
-                  SettingsSwitchRow(
-                    title: '个性化推荐',
-                    subtitle: '结合观看、追番和收藏习惯调整首页与分类排序',
-                    value: prefs.personalizedRecommendations,
-                    onChanged: (value) => save(
-                      prefs.copyWith(personalizedRecommendations: value),
-                    ),
-                  ),
-                  SettingsActionRow(
-                    key: const ValueKey('reset_recommendation_preferences'),
-                    icon: Icons.restart_alt_rounded,
-                    title: '重置推荐偏好',
-                    subtitle: onResetRecommendationPreferences == null
-                        ? '暂不可用'
-                        : '清除已学习的兴趣与展示记录，不会删除观看历史、收藏或追番',
-                    onTap: onResetRecommendationPreferences == null
-                        ? null
-                        : () => _confirmResetRecommendationPreferences(context),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              RadioGroup<AnimeHomeTab>(
-                groupValue: prefs.defaultTab,
-                onChanged: choose,
-                child: SettingsCard(
-                  children: [
-                    for (final tab in AnimeHomeTab.values)
-                      InkWell(
-                        onTap: () => choose(tab),
-                        child: SizedBox(
-                          height: 62,
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  tab.label,
-                                  style: Theme.of(context).textTheme.titleLarge
-                                      ?.copyWith(
-                                        color: context.ink,
-                                        fontWeight: FontWeight.w500,
-                                      ),
-                                ),
-                              ),
-                              Radio<AnimeHomeTab>(value: tab),
-                            ],
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ],
+  Widget build(BuildContext context, WidgetRef ref) => _preferences(
+    ref,
+    '主页设置',
+    (state) => state.homePreferences,
+    (account, prefs) {
+      void save({AnimeHomeTab? defaultTab, bool? personalized}) {
+        final live = account.current?.homePreferences;
+        if (live == null) return;
+        account.controller.updateHomePreferences(
+          live.copyWith(
+            defaultTab: defaultTab,
+            personalizedRecommendations: personalized,
           ),
         );
-      },
-    );
-  }
+      }
+
+      return [
+        SettingsCard(
+          children: [
+            SettingsSwitchRow(
+              title: '个性化推荐',
+              subtitle: '结合观看、追番和收藏习惯调整首页与分类排序',
+              value: prefs.personalizedRecommendations,
+              onChanged: (value) => save(personalized: value),
+            ),
+            SettingsActionRow(
+              key: const ValueKey('reset_recommendation_preferences'),
+              icon: Icons.restart_alt_rounded,
+              title: '重置推荐偏好',
+              subtitle: onResetRecommendationPreferences == null
+                  ? '暂不可用'
+                  : '清除已学习的兴趣与展示记录，不会删除观看历史、收藏或追番',
+              onTap: onResetRecommendationPreferences == null
+                  ? null
+                  : () => _confirmResetRecommendationPreferences(
+                      context,
+                      account,
+                    ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        RadioGroup<AnimeHomeTab>(
+          groupValue: prefs.defaultTab,
+          onChanged: (tab) {
+            if (tab != null) save(defaultTab: tab);
+          },
+          child: SettingsCard(
+            children: [
+              for (final tab in AnimeHomeTab.values)
+                InkWell(
+                  onTap: () => save(defaultTab: tab),
+                  child: SizedBox(
+                    height: 62,
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            tab.label,
+                            style: Theme.of(context).textTheme.titleLarge
+                                ?.copyWith(
+                                  color: context.ink,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                          ),
+                        ),
+                        Radio<AnimeHomeTab>(value: tab),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ];
+    },
+  );
 
   Future<void> _confirmResetRecommendationPreferences(
     BuildContext context,
+    PageAccount account,
   ) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('重置推荐偏好？'),
-        content: const Text('将清除推荐系统已学习的兴趣和展示记录，不会删除观看历史、收藏或追番。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            key: const ValueKey('confirm_reset_recommendation_preferences'),
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('确认重置'),
-          ),
-        ],
-      ),
+    final confirmed = await confirmAction(
+      context,
+      title: '重置推荐偏好？',
+      message: '将清除推荐系统已学习的兴趣和展示记录，不会删除观看历史、收藏或追番。',
+      confirm: '确认重置',
+      confirmKey: const ValueKey('confirm_reset_recommendation_preferences'),
     );
-    if (confirmed != true || !context.mounted) return;
+    if (!confirmed || account.current == null) return;
     await onResetRecommendationPreferences!();
-    if (context.mounted) _showToast(context, '推荐偏好已重置');
+    if (context.mounted && account.current != null) {
+      _showToast(context, '推荐偏好已重置');
+    }
   }
 }
 
@@ -2035,45 +1991,63 @@ class AppearanceSettingsPage extends ConsumerWidget {
       select: (state) => (state.accountSession, state.appearance),
       builder: (context, state) {
         final settings = state.appearance;
-        final controller = ref.read(animeControllerProvider.notifier);
+        final account = PageAccount(ref);
         final scheme = Theme.of(context).colorScheme;
+        final dark = Theme.of(context).brightness == Brightness.dark;
 
-        void animate(BuildContext row, AppearanceSettings next, bool dark) {
-          ThemeRippleHost.runIfAvailable(
-            row,
-            origin: ThemeRippleHost.switchCenterOf(row),
-            accentColor: ThemeRippleHost.accentColorFor(next, dark: dark),
-            nextIsDark: dark,
-            applyChange: () => controller.updateAppearance(next),
-          );
-        }
-
-        void updateBrightness(BuildContext row, AppearanceSettings next) {
-          final dark = next.followSystem
-              ? MediaQuery.platformBrightnessOf(row) == Brightness.dark
-              : next.darkMode;
-          if (dark == (Theme.of(row).brightness == Brightness.dark)) {
-            controller.updateAppearance(next);
-          } else {
-            animate(row, next, dark);
+        Future<void> save(
+          AppearanceSettings Function(AppearanceSettings) edit,
+        ) async {
+          final current = account.current?.appearance;
+          if (current != null) {
+            await account.controller.updateAppearance(edit(current));
           }
         }
 
-        Widget canvasSwitch({
-          required String title,
-          required String subtitle,
-          required bool value,
-          required void Function(BuildContext, bool) onChanged,
-        }) {
-          return Builder(
-            builder: (row) => SettingsSwitchRow(
-              title: title,
-              subtitle: subtitle,
-              value: value,
-              onChanged: (value) => onChanged(row, value),
-            ),
-          );
-        }
+        Widget toggle(
+          String title,
+          String subtitle,
+          bool enabled,
+          AppearanceSettings Function(AppearanceSettings, bool) edit, {
+          bool? ripple,
+        }) => Builder(
+          builder: (row) => SettingsSwitchRow(
+            title: title,
+            subtitle: subtitle,
+            value: enabled,
+            onChanged: (value) {
+              AppearanceSettings change(AppearanceSettings s) => edit(s, value);
+              final next = change(settings);
+              final target = ripple == null
+                  ? next.followSystem
+                        ? MediaQuery.platformBrightnessOf(row) ==
+                              Brightness.dark
+                        : next.darkMode
+                  : dark;
+              if (ripple ?? target != dark) {
+                ThemeRippleHost.runIfAvailable(
+                  row,
+                  origin: ThemeRippleHost.switchCenterOf(row),
+                  accentColor: ThemeRippleHost.accentColorFor(
+                    next,
+                    dark: target,
+                  ),
+                  nextIsDark: target,
+                  applyChange: () => save(change),
+                );
+              } else {
+                save(change);
+              }
+            },
+          ),
+        );
+
+        Widget heading(String text) => Text(
+          text,
+          style: Theme.of(
+            context,
+          ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+        );
 
         return AppChrome(
           active: ChromeDestination.settings,
@@ -2084,11 +2058,17 @@ class AppearanceSettingsPage extends ConsumerWidget {
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 720),
               child: ListView(
+                key: account.key,
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 40),
                 children: [
                   ZelunaAccentColorPicker(
                     settings: settings,
-                    onChanged: controller.updateAppearance,
+                    onChanged: (value) => save(
+                      (s) => s.copyWith(
+                        accentMode: value.accentMode,
+                        accentColorValue: value.accentColorValue,
+                      ),
+                    ),
                   ),
                   const SizedBox(height: 22),
                   Divider(
@@ -2096,87 +2076,57 @@ class AppearanceSettingsPage extends ConsumerWidget {
                     color: scheme.outlineVariant.withValues(alpha: 0.7),
                   ),
                   const SizedBox(height: 18),
-                  Text(
-                    '明暗与画布',
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
+                  heading('明暗与画布'),
                   const SizedBox(height: 10),
                   SettingsCard(
                     children: [
-                      canvasSwitch(
-                        title: '跟随系统',
-                        subtitle: '自动跟随系统的深色或浅色模式',
-                        value: settings.followSystem,
-                        onChanged: (row, value) => updateBrightness(
-                          row,
-                          settings.copyWith(followSystem: value),
-                        ),
+                      toggle(
+                        '跟随系统',
+                        '自动跟随系统的深色或浅色模式',
+                        settings.followSystem,
+                        (s, v) => s.copyWith(followSystem: v),
                       ),
-                      canvasSwitch(
-                        title: '深色模式',
-                        subtitle: '深色界面更适合长时间追番观影',
-                        value: settings.darkMode,
-                        onChanged: (row, value) => updateBrightness(
-                          row,
-                          settings.copyWith(
-                            followSystem: false,
-                            darkMode: value,
-                          ),
-                        ),
+                      toggle(
+                        '深色模式',
+                        '深色界面更适合长时间追番观影',
+                        settings.darkMode,
+                        (s, v) => s.copyWith(followSystem: false, darkMode: v),
                       ),
-                      canvasSwitch(
-                        title: '纯黑 OLED 深色',
-                        subtitle: '深色画布使用纯黑 #000000，更省电、对比更纯粹',
-                        value: settings.pureBlackOled,
-                        onChanged: (row, value) {
-                          final next = settings.copyWith(pureBlackOled: value);
-                          if (Theme.of(row).brightness == Brightness.dark) {
-                            animate(row, next, true);
-                          } else {
-                            controller.updateAppearance(next);
-                          }
-                        },
+                      toggle(
+                        '纯黑 OLED 深色',
+                        '深色画布使用纯黑 #000000，更省电、对比更纯粹',
+                        settings.pureBlackOled,
+                        (s, v) => s.copyWith(pureBlackOled: v),
+                        ripple: dark,
                       ),
                       if (!settings.isMonochrome)
-                        canvasSwitch(
-                          title: '表面微染主题色',
-                          subtitle: '给页面卡片轻微混入当前强调色，关闭则保持纯黑白中性底色',
-                          value: settings.tintedSurfaces,
-                          onChanged: (row, value) => animate(
-                            row,
-                            settings.copyWith(tintedSurfaces: value),
-                            Theme.of(row).brightness == Brightness.dark,
-                          ),
+                        toggle(
+                          '表面微染主题色',
+                          '给页面卡片轻微混入当前强调色，关闭则保持纯黑白中性底色',
+                          settings.tintedSurfaces,
+                          (s, v) => s.copyWith(tintedSurfaces: v),
+                          ripple: true,
                         ),
                     ],
                   ),
                   const SizedBox(height: 18),
-                  Text(
-                    '布局与动效',
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
+                  heading('布局与动效'),
                   const SizedBox(height: 10),
                   SettingsCard(
                     children: [
-                      SettingsSwitchRow(
-                        title: '紧凑列表',
-                        subtitle: '缩小行距与卡片间距，一屏显示更多内容',
-                        value: settings.compactMode,
-                        onChanged: (value) => controller.updateAppearance(
-                          settings.copyWith(compactMode: value),
-                        ),
+                      toggle(
+                        '紧凑列表',
+                        '缩小行距与卡片间距，一屏显示更多内容',
+                        settings.compactMode,
+                        (s, v) => s.copyWith(compactMode: v),
+                        ripple: false,
                       ),
-                      SettingsSwitchRow(
-                        title: '减少动效',
-                        subtitle: '降低页面切换与缩放动画强度',
-                        value: settings.reduceMotion,
-                        onChanged: (value) => controller.updateAppearance(
-                          settings.copyWith(reduceMotion: value),
-                        ),
+                      toggle(
+                        '减少动效',
+                        '降低页面切换与缩放动画强度',
+                        settings.reduceMotion,
+                        (s, v) => s.copyWith(reduceMotion: v),
+                        ripple: false,
                       ),
                     ],
                   ),
@@ -2194,75 +2144,93 @@ class DanmakuSettingsPage extends ConsumerWidget {
   const DanmakuSettingsPage({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    return AsyncAnimeGate(
-      select: (state) => (state.accountSession, state.danmaku),
-      builder: (context, state) {
-        final settings = state.danmaku;
-        final controller = ref.read(animeControllerProvider.notifier);
-        return _ProfileScaffold(
-          title: '弹幕设置',
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(8, 12, 8, 120),
-            children: [
-              DanmakuDisplayControls(
-                settings: settings,
-                onChanged: controller.updateDanmaku,
+  Widget build(BuildContext context, WidgetRef ref) => _preferences(
+    ref,
+    '弹幕设置',
+    (state) => state.danmaku,
+    (account, settings) => [
+      DanmakuDisplayControls(
+        settings: settings,
+        onChanged: (next) async {
+          if (account.current != null) {
+            await account.controller.updateDanmaku(next);
+          }
+        },
+      ),
+      const SizedBox(height: 12),
+      Form(
+        child: SettingsCard(
+          children: [
+            SizedBox(
+              height: 78,
+              child: TextFormField(
+                initialValue: settings.blockKeywords.join('，'),
+                decoration: const InputDecoration(labelText: '屏蔽词，用逗号分隔'),
+                onSaved: (text) {
+                  final live = account.current?.danmaku;
+                  if (live == null) return;
+                  final keywords = (text ?? '')
+                      .split(RegExp(r'[,，\n]'))
+                      .map((item) => item.trim())
+                      .where((item) => item.isNotEmpty)
+                      .toList();
+                  account.controller.updateDanmaku(
+                    live.copyWith(blockKeywords: keywords),
+                  );
+                  _showToast(context, '屏蔽词已保存');
+                },
               ),
-              const SizedBox(height: 12),
-              _KeywordEditor(settings: settings),
-            ],
-          ),
-        );
-      },
-    );
-  }
+            ),
+            Builder(
+              builder: (context) => SettingsActionRow(
+                icon: Icons.save_outlined,
+                title: '保存屏蔽词',
+                onTap: Form.of(context).save,
+              ),
+            ),
+          ],
+        ),
+      ),
+    ],
+  );
 }
 
 class MiscSettingsPage extends ConsumerWidget {
   const MiscSettingsPage({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    return AsyncAnimeGate(
-      select: (state) => (state.accountSession, state.misc),
-      builder: (context, state) {
-        final settings = state.misc;
-        final controller = ref.read(animeControllerProvider.notifier);
-        return _ProfileScaffold(
-          title: '其他设置',
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(8, 12, 8, 120),
-            children: [
-              SettingsCard(
-                children: [
-                  SettingsSwitchRow(
-                    title: '播放时保持屏幕常亮',
-                    subtitle: '播放期间屏幕不会自动息屏',
-                    value: settings.keepScreenOn,
-                    onChanged: (value) => controller.updateMisc(
-                      settings.copyWith(keepScreenOn: value),
-                    ),
-                  ),
-                  const SettingsReadonlyRow(
-                    title: '视频下载',
-                    value: '支持常见格式的视频下载',
-                  ),
-                  SettingsActionRow(
-                    title: '应用更新',
-                    subtitle: '检查版本、下载安装包与更新设置',
-                    icon: Icons.system_update,
-                    onTap: () => context.push('/profile/version'),
-                  ),
-                  const SettingsReadonlyRow(title: '崩溃报告', value: '当前不上传隐私日志'),
-                ],
-              ),
-            ],
+  Widget build(BuildContext context, WidgetRef ref) => _preferences(
+    ref,
+    '其他设置',
+    (state) => state.misc,
+    (account, settings) => [
+      SettingsCard(
+        children: [
+          SettingsSwitchRow(
+            title: '播放时保持屏幕常亮',
+            subtitle: '播放期间屏幕不会自动息屏',
+            value: settings.keepScreenOn,
+            onChanged: (value) {
+              final live = account.current?.misc;
+              if (live != null) {
+                account.controller.updateMisc(
+                  live.copyWith(keepScreenOn: value),
+                );
+              }
+            },
           ),
-        );
-      },
-    );
-  }
+          const SettingsReadonlyRow(title: '视频下载', value: '支持常见格式的视频下载'),
+          SettingsActionRow(
+            title: '应用更新',
+            subtitle: '检查版本、下载安装包与更新设置',
+            icon: Icons.system_update,
+            onTap: () => context.push('/profile/version'),
+          ),
+          const SettingsReadonlyRow(title: '崩溃报告', value: '当前不上传隐私日志'),
+        ],
+      ),
+    ],
+  );
 }
 
 class VersionInfoPage extends StatelessWidget {
@@ -2313,16 +2281,53 @@ class VersionInfoPage extends StatelessWidget {
   }
 }
 
-class FeedbackPage extends ConsumerStatefulWidget {
+class FeedbackPage extends ConsumerWidget {
   const FeedbackPage({super.key, this.subject});
-
   final AnimeSubject? subject;
 
   @override
-  ConsumerState<FeedbackPage> createState() => _FeedbackPageState();
+  Widget build(BuildContext context, WidgetRef ref) => _preferences(
+    ref,
+    '问题反馈',
+    (state) => state.feedbacks,
+    (account, feedbacks) => [
+      _FeedbackEditor(account: account, subject: subject),
+      const SizedBox(height: 14),
+      if (feedbacks.isEmpty)
+        const EmptyState(
+          icon: Icons.inbox_outlined,
+          compact: true,
+          title: '还没有反馈记录',
+          message: '提交后会保存在本地，方便你后续整理问题。',
+        )
+      else
+        for (final item in feedbacks) _FeedbackTile(item: item),
+    ],
+    action: (account, feedbacks) => feedbacks.isEmpty
+        ? null
+        : IconButton(
+            tooltip: '清空',
+            onPressed: () {
+              if (account.current != null) {
+                account.controller.clearLibrary('feedbacks');
+              }
+            },
+            icon: const Icon(Icons.delete_outline),
+          ),
+  );
 }
 
-class _FeedbackPageState extends ConsumerState<FeedbackPage> {
+class _FeedbackEditor extends StatefulWidget {
+  const _FeedbackEditor({required this.account, required this.subject});
+  final PageAccount account;
+  final AnimeSubject? subject;
+
+  @override
+  State<_FeedbackEditor> createState() => _FeedbackEditorState();
+}
+
+class _FeedbackEditorState extends State<_FeedbackEditor> {
+  bool _saving = false;
   final _title = TextEditingController();
   final _content = TextEditingController();
 
@@ -2334,81 +2339,61 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    return AsyncAnimeGate(
-      select: (state) => (state.accountSession, state.feedbacks),
-      builder: (context, state) => _ProfileScaffold(
-        title: '问题反馈',
-        action: state.feedbacks.isEmpty
-            ? null
-            : IconButton(
-                tooltip: '清空',
-                onPressed: () => ref
-                    .read(animeControllerProvider.notifier)
-                    .clearLibrary('feedbacks'),
-                icon: const Icon(Icons.delete_outline),
-              ),
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(8, 12, 8, 120),
-          children: [
-            SettingsCard(
-              children: [
-                SizedBox(
-                  height: 74,
-                  child: TextField(
-                    controller: _title,
-                    decoration: const InputDecoration(labelText: '标题'),
-                  ),
-                ),
-                SizedBox(
-                  height: 112,
-                  child: TextField(
-                    controller: _content,
-                    maxLines: 3,
-                    decoration: const InputDecoration(labelText: '反馈内容'),
-                  ),
-                ),
-                SettingsActionRow(
-                  icon: Icons.archive_outlined,
-                  title: '保存到本地反馈箱',
-                  subtitle: widget.subject == null
-                      ? '不会联网发送'
-                      : '关联：${widget.subject!.title}',
-                  onTap: _submit,
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            if (state.feedbacks.isEmpty)
-              const EmptyState(
-                icon: Icons.inbox_outlined,
-                compact: true,
-                title: '还没有反馈记录',
-                message: '提交后会保存在本地，方便你后续整理问题。',
-              )
-            else
-              for (final item in state.feedbacks) _FeedbackTile(item: item),
-          ],
+  Widget build(BuildContext context) => SettingsCard(
+    children: [
+      SizedBox(
+        height: 74,
+        child: TextField(
+          controller: _title,
+          decoration: const InputDecoration(labelText: '标题'),
         ),
       ),
-    );
-  }
+      SizedBox(
+        height: 112,
+        child: TextField(
+          controller: _content,
+          maxLines: 3,
+          decoration: const InputDecoration(labelText: '反馈内容'),
+        ),
+      ),
+      SettingsActionRow(
+        icon: Icons.archive_outlined,
+        title: '保存到本地反馈箱',
+        subtitle: widget.subject == null
+            ? '不会联网发送'
+            : '关联：${widget.subject!.title}',
+        onTap: _saving ? null : _submit,
+      ),
+    ],
+  );
 
-  void _submit() {
-    if (_content.text.trim().isEmpty) {
+  Future<void> _submit() async {
+    final account = widget.account;
+    if (_saving || account.current == null) return;
+    final title = _title.text;
+    final content = _content.text;
+    if (content.trim().isEmpty) {
       _showToast(context, '先写一点反馈内容');
       return;
     }
-    ref
-        .read(animeControllerProvider.notifier)
-        .submitFeedback(
-          title: _title.text,
-          content: _content.text,
-          subject: widget.subject,
-        );
-    _title.clear();
-    _content.clear();
-    _showToast(context, '已保存到本地反馈箱');
+    setState(() => _saving = true);
+    try {
+      await account.controller.submitFeedback(
+        title: title,
+        content: content,
+        subject: widget.subject,
+      );
+      if (!mounted || account.current == null) return;
+      if (title == _title.text && content == _content.text) {
+        _title.clear();
+        _content.clear();
+      }
+      _showToast(context, '已保存到本地反馈箱');
+    } catch (_) {
+      if (mounted && account.current != null) _showToast(context, '保存失败，请重试');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
   }
 }
 
@@ -2627,65 +2612,6 @@ class _LibraryTile extends StatelessWidget {
   }
 }
 
-class _KeywordEditor extends ConsumerStatefulWidget {
-  const _KeywordEditor({required this.settings});
-
-  final DanmakuSettings settings;
-
-  @override
-  ConsumerState<_KeywordEditor> createState() => _KeywordEditorState();
-}
-
-class _KeywordEditorState extends ConsumerState<_KeywordEditor> {
-  late final TextEditingController _controller;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = TextEditingController(
-      text: widget.settings.blockKeywords.join('，'),
-    );
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return SettingsCard(
-      children: [
-        SizedBox(
-          height: 78,
-          child: TextField(
-            controller: _controller,
-            decoration: const InputDecoration(labelText: '屏蔽词，用逗号分隔'),
-          ),
-        ),
-        SettingsActionRow(
-          icon: Icons.save_outlined,
-          title: '保存屏蔽词',
-          onTap: _save,
-        ),
-      ],
-    );
-  }
-
-  void _save() {
-    final keywords = _controller.text
-        .split(RegExp(r'[,，\n]'))
-        .map((item) => item.trim())
-        .where((item) => item.isNotEmpty)
-        .toList();
-    ref
-        .read(animeControllerProvider.notifier)
-        .updateDanmaku(widget.settings.copyWith(blockKeywords: keywords));
-    _showToast(context, '屏蔽词已保存');
-  }
-}
-
 class _FeedbackTile extends StatelessWidget {
   const _FeedbackTile({required this.item});
 
@@ -2821,28 +2747,15 @@ Future<bool> _confirmRemoveDownload(
   BuildContext context,
   MediaDownloadTask task,
 ) async {
-  final result = await showDialog<bool>(
-    context: context,
-    builder: (context) => AlertDialog(
-      title: Text(task.hasLocalDownload ? '删除本地文件？' : '移除下载任务？'),
-      content: Text(
-        task.hasLocalDownload
-            ? '将删除“${task.title}”的本地视频文件，此操作无法撤销。'
-            : '将移除“${task.title}”并清理未完成的临时文件。',
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(false),
-          child: const Text('保留'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(context).pop(true),
-          child: const Text('确认删除'),
-        ),
-      ],
-    ),
+  return confirmAction(
+    context,
+    title: task.hasLocalDownload ? '删除本地文件？' : '移除下载任务？',
+    message: task.hasLocalDownload
+        ? '将删除“${task.title}”的本地视频文件，此操作无法撤销。'
+        : '将移除“${task.title}”并清理未完成的临时文件。',
+    confirm: '确认删除',
+    cancel: '保留',
   );
-  return result ?? false;
 }
 
 String _downloadSizeText(MediaDownloadTask task) {

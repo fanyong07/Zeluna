@@ -1,4 +1,5 @@
 import '../core/identity/stable_identity.dart';
+import 'hls_playlist.dart';
 
 /// The identity belongs to one inspected cut of a VOD. It is neither an
 /// ad verdict nor authority to request media. Compare with the requested
@@ -99,12 +100,8 @@ final class ReviewedHls {
         ended = true;
       } else if (line.startsWith('#EXTINF:')) {
         if (pending != null) return null;
-        final end = line.indexOf(',');
-        if (end < 9) return null;
-        final value = double.tryParse(line.substring(8, end));
-        if (value == null || !value.isFinite || value <= 0 || value > 120) {
-          return null;
-        }
+        final value = hlsSegmentSeconds(line, requireComma: true);
+        if (value == null || value > 120) return null;
         pending = (value * 1000).round();
       } else if (!line.startsWith('#')) {
         if (pending == null || pending <= 0 || lengths.length >= maxSegments) {

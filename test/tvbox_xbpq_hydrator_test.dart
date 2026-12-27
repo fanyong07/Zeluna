@@ -9,6 +9,125 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  for (final oldSuccess in [true, false]) {
+    final state = oldSuccess ? 'success' : 'failure';
+    test('a cleared $state cannot replace a newer lookup', () async {
+      final started = Completer<void>();
+      final release = Completer<void>();
+      var requests = 0;
+      final hydrator = TvBoxXbpqHydrator(
+        client: MockClient((_) async {
+          final old = ++requests == 1;
+          if (old) {
+            started.complete();
+            await release.future;
+          }
+          return old == oldSuccess
+              ? http.Response(
+                  jsonEncode(_completeConfig()),
+                  200,
+                  headers: {'content-type': 'application/json'},
+                )
+              : http.Response('', 503);
+        }),
+      );
+      addTearDown(hydrator.close);
+      final source = _source(ext: './late.json');
+      Future<bool> load() async =>
+          (await hydrator.hydrateSource(source)).sites.single.hasExecutableRule;
+
+      final old = load();
+      await started.future;
+      hydrator.clearCache();
+      expect(await load(), !oldSuccess);
+      release.complete();
+      expect(await old, oldSuccess);
+      expect(await load(), !oldSuccess);
+      expect(requests, 2);
+    });
+  }
+
+  test(
+    'success and failure TTLs begin when a shared request completes',
+    () async {
+      var now = DateTime.utc(2025);
+      var requests = 0;
+      final hydrator = TvBoxXbpqHydrator(
+        clock: () => now,
+        client: MockClient((_) async {
+          now = now.add(const Duration(minutes: 31));
+          return ++requests == 1
+              ? http.Response('', 503)
+              : http.Response(
+                  jsonEncode(_completeConfig()),
+                  200,
+                  headers: {'content-type': 'application/json'},
+                );
+        }),
+      );
+      addTearDown(hydrator.close);
+      final source = _source(ext: './expires.json');
+      Future<void> loadAfter(int minutes, int count) async {
+        now = now.add(Duration(minutes: minutes));
+        await Future.wait([
+          hydrator.hydrateSource(source),
+          hydrator.hydrateSource(source),
+        ]);
+        expect(requests, count);
+      }
+
+      await loadAfter(0, 1);
+      await loadAfter(1, 1);
+      await loadAfter(1, 2);
+      await loadAfter(29, 2);
+      await loadAfter(1, 3);
+    },
+  );
+
+  test(
+    'a body timeout releases the response stream of a borrowed client',
+    () async {
+      final body = StreamController<List<int>>();
+      addTearDown(body.close);
+      final hydrator = TvBoxXbpqHydrator(
+        timeout: const Duration(milliseconds: 30),
+        client: MockClient.streaming((_, _) async {
+          body.add(utf8.encode('{'));
+          return http.StreamedResponse(
+            body.stream,
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }),
+      );
+      addTearDown(hydrator.close);
+      final result = await hydrator.hydrateSource(
+        _source(ext: './stalled.json'),
+      );
+      expect(result.sites.single.message, contains('超时'));
+      expect(body.hasListener, isFalse);
+    },
+  );
+
+  test('a header timeout signals only the pending request to abort', () async {
+    final response = Completer<http.StreamedResponse>();
+    var aborted = false;
+    final hydrator = TvBoxXbpqHydrator(
+      timeout: const Duration(milliseconds: 30),
+      client: MockClient.streaming((request, _) {
+        if (request is http.AbortableRequest) {
+          request.abortTrigger?.then((_) => aborted = true);
+        }
+        return response.future;
+      }),
+    );
+    addTearDown(hydrator.close);
+    final result = await hydrator.hydrateSource(_source(ext: './headers.json'));
+    response.complete(http.StreamedResponse(const Stream.empty(), 503));
+    expect(result.sites.single.message, contains('超时'));
+    expect(aborted, isTrue);
+  });
+
   test('hydrates same-origin relative XBPQ JSON and caches success', () async {
     var requestCount = 0;
     final client = MockClient((request) async {

@@ -70,8 +70,11 @@ class _Catalog {
   final _Row? searchEnvelope;
   late final DanmakuRepository timeline;
   late final ExternalServiceRepository services;
+  final reads = <int>[];
+  final calls = <String>[];
 
   Future<http.Response> _respond(http.Request request) async {
+    calls.add(request.url.path);
     final args = request.url.queryParameters;
     switch (request.url.path) {
       case '/x/web-interface/nav':
@@ -94,11 +97,13 @@ class _Catalog {
           'result': {'season_id': id, 'episodes': episodes[id], ...?detail},
         });
       case '/x/v1/dm/list.so':
+        reads.add(int.parse(args['oid']!));
         return http.Response(
           '<i><d p="1,1,25,16777215,0,0,u,7">${args['oid']}</d></i>',
           200,
         );
       case '/x/player/v2':
+        reads.add(int.parse(args['cid']!));
         return _json({
           'data': {
             'subtitle': {
@@ -133,7 +138,126 @@ class _Catalog {
   }
 }
 
+Iterable<List<_Row>> _permutations(List<_Row> rows) sync* {
+  if (rows.isEmpty) {
+    yield [];
+    return;
+  }
+  for (final row in rows) {
+    for (final tail in _permutations(
+      rows.where((r) => !identical(r, row)).toList(),
+    )) {
+      yield [row, ...tail];
+    }
+  }
+}
+
 void main() {
+  test('all 120 catalogue orders request only the identified media', () async {
+    var checked = 0;
+    Future<void> scenario(
+      String name,
+      Map<int, List<_Row>> table,
+      AnimeEpisode ep,
+      int? expected, {
+      List<_Row>? search,
+    }) async {
+      final catalog = _Catalog(table, search: search);
+      await catalog.expectMatch(ep, expected);
+      expect(
+        catalog.reads,
+        expected == null ? isEmpty : [expected, expected, expected],
+        reason: '$name case $checked',
+      );
+      checked++;
+    }
+
+    for (final rows in _permutations([
+      _row('1', 1),
+      _row('3', 3),
+      _row('4', 4),
+      _row('5', 5),
+    ])) {
+      await scenario('gap', {1: rows}, _episode(2), null);
+    }
+    for (final rows in _permutations([
+      _row('SP2', 32, short: '2'),
+      _row('2.5', 25),
+      _row('2', 42, name: '预告'),
+      _row('2', 22),
+    ])) {
+      await scenario('mixed', {1: rows}, _episode(2), 22);
+      await scenario('special', {1: rows}, _episode(2, title: 'SP2'), 32);
+    }
+    for (final rows in _permutations([
+      _row('01', 1),
+      _row('2', 2),
+      _row('3', 3),
+      _row('10', 10),
+    ])) {
+      await scenario('ordinary', {1: rows}, _episode(2), 2);
+    }
+    for (final hits in _permutations([
+      _show(99, '其他作品'),
+      _show(10, '星海'),
+      _show(11, '星海 第一季'),
+      _show(12, '星海 第二季'),
+    ])) {
+      await scenario(
+        'season',
+        {
+          for (final id in [10, 11, 12, 99]) id: [_row('2', id * 10 + 2)],
+        },
+        _episode(27, season: 2, local: 2),
+        122,
+        search: hits,
+      );
+    }
+    expect(checked, 120);
+  });
+
+  test(
+    'standalone episode lookup keeps supporting transport callbacks',
+    () async {
+      final match = await resolveBilibiliEpisode(
+        _series,
+        _episode(1),
+        [_show(1, '星海')],
+        (_) async => _json({
+          'code': 0,
+          'result': {
+            'season_id': 1,
+            'episodes': [_row('1', 991)],
+          },
+        }),
+      );
+      expect(match?.cid, 991);
+    },
+  );
+
+  test(
+    'parallel subtitle and danmaku reads share the public page, never the selected episode',
+    () async {
+      final catalog = _Catalog({
+        1: [_row('1', 101), _row('2', 102)],
+      });
+      final results = await (
+        catalog.services.searchSubtitles(_series, _episode(1), _settings),
+        catalog.services.matchDanmaku(_series, _episode(2), _settings),
+        catalog.services.matchDanmaku(_series, _episode(1), _settings),
+      ).wait;
+      expect(results.$1.single.fileName, '101.json');
+      expect(results.$2.single.episodeId, '102');
+      expect(results.$3.single.episodeId, '101');
+      int count(String path) =>
+          catalog.calls.where((item) => item == path).length;
+      expect(count('/x/web-interface/search/type'), 1);
+      expect(count('/pgc/view/web/season'), 1);
+      await catalog.services.matchDanmaku(_series, _episode(1), _settings);
+      expect(count('/pgc/view/web/season'), 2);
+    },
+  );
+
   test(
     'split broadcast catalogs can be numbered absolutely or locally',
     () async {

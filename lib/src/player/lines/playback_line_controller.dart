@@ -257,8 +257,7 @@ final class PlaybackLineController {
       !line.clientVerified && playbackRequestFailed(line, _rejectedReserves);
 
   bool _canAttempt(PlaybackLine line) =>
-      line.available &&
-      line.url?.trim().isNotEmpty == true &&
+      line.availableWithUrl &&
       !needsReserveCheck(line) &&
       !hasFailed(line) &&
       !_wasReported(line) &&

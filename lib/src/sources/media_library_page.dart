@@ -40,24 +40,13 @@ class _MediaLibraryPageState extends ConsumerState<MediaLibraryPage> {
   }
 
   Future<void> _remove(MediaLibraryConfig library) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('移除媒体库？'),
-        content: const Text('只删除本机保存的连接信息，不会删除服务器上的文件。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('移除'),
-          ),
-        ],
-      ),
+    final confirmed = await confirmAction(
+      context,
+      title: '移除媒体库？',
+      message: '只删除本机保存的连接信息，不会删除服务器上的文件。',
+      confirm: '移除',
     );
-    if (!mounted || confirmed != true) return;
+    if (!mounted || !confirmed) return;
     setState(() => _removing = true);
     final removed = await _adapter.removeLibrary(library.id);
     if (!mounted) return;

@@ -27,13 +27,16 @@ Future<void> drainNativeVideoOutput(VideoController video) async {
 }
 
 /// Rechecks playback ownership after acquiring media-kit's native command lock.
-Future<void> playNativeIfCurrent(
+Future<void> setNativePlayingIfCurrent(
   Player player, {
+  required bool playing,
   required bool Function() isCurrent,
 }) => _commandIfCurrent(
   player,
   isCurrent,
-  (native) => native?.play(synchronized: false) ?? player.play(),
+  (native) => playing
+      ? native?.play(synchronized: false) ?? player.play()
+      : native?.pause(synchronized: false) ?? player.pause(),
 );
 
 Future<void> seekNativeIfCurrent(

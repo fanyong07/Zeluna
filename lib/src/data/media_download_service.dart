@@ -24,6 +24,7 @@ class MediaDownloadService {
     String? targetPath,
     String? etag,
     String? lastModified,
+    bool unboundCheckpoint = false,
     void Function(MediaDownloadProgress progress)? onProgress,
   }) {
     final activeId = controlId ?? taskId;
@@ -49,6 +50,7 @@ class MediaDownloadService {
             targetPath: targetPath,
             etag: etag,
             lastModified: lastModified,
+            unboundCheckpoint: unboundCheckpoint,
           ),
           control: control,
           onProgress: onProgress ?? (_) {},

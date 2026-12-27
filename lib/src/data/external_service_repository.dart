@@ -8,6 +8,7 @@ import '../core/identity/stable_identity.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
+import 'async_single_flight.dart';
 import 'catalog_json.dart';
 import 'danmaku_repository.dart'
     show BilibiliEpisodeMatch, resolveBilibiliEpisode;
@@ -49,35 +50,7 @@ class ExternalServiceRepository {
   static const _tmdbImageBase = 'https://image.tmdb.org/t/p';
   static const _tmdbDefaultRateLimitCooldown = Duration(seconds: 15);
   static const _tmdbMaxRateLimitCooldown = Duration(minutes: 1);
-  static const _tmdbGenreNames = <int, String>{
-    12: '冒险',
-    14: '奇幻',
-    16: '动画',
-    18: '剧情',
-    27: '恐怖',
-    28: '动作',
-    35: '喜剧',
-    36: '历史',
-    37: '西部',
-    53: '惊悚',
-    80: '犯罪',
-    99: '纪录片',
-    878: '科幻',
-    9648: '悬疑',
-    10402: '音乐',
-    10749: '爱情',
-    10751: '家庭',
-    10752: '战争',
-    10759: '动作冒险',
-    10762: '儿童',
-    10763: '新闻',
-    10764: '真人秀',
-    10765: '科幻奇幻',
-    10766: '肥皂剧',
-    10767: '脱口秀',
-    10768: '战争政治',
-    10770: '电视电影',
-  };
+  final _documents = AsyncSingleFlight<(Uri, Duration), Object?>();
   static const _archiveCollections = <String>[
     'animationandcartoons',
     'feature_films',
@@ -162,7 +135,7 @@ class ExternalServiceRepository {
           },
         ),
     ]);
-    return _uniqueSubjects(_interleaveSubjectGroups(groups, limitPerRound: 6));
+    return _uniqueSubjects(_interleaveSubjectGroups(groups));
   }
 
   Future<AnimeDetailBundle?> tmdbDetail(AnimeSubject subject) async {
@@ -180,25 +153,23 @@ class ExternalServiceRepository {
     final json = _decodeJsonMap(response);
     if (json.isEmpty) return null;
     final detailedSubject = _subjectFromTmdb(json, identity.$1);
-    if (detailedSubject.id <= 0 || detailedSubject.title.trim().isEmpty) {
+    if (detailedSubject.id != identity.$2 ||
+        detailedSubject.title.trim().isEmpty) {
       return null;
     }
     final credits = catalogObject(json['credits']);
     final recommendations = catalogObject(json['recommendations']);
-    final recommendationItems = catalogList(recommendations['results']);
     return AnimeDetailBundle(
       subject: detailedSubject,
-      episodes: identity.$1 == 'tv'
-          ? _tmdbSeriesEpisodes(json, detailedSubject)
-          : _tmdbMovieEpisodes(json, detailedSubject),
+      episodes: _tmdbEpisodes(
+        json,
+        detailedSubject,
+        series: identity.$1 == 'tv',
+      ),
       characters: _tmdbCharacters(credits),
       staff: _tmdbStaff(credits),
-      recommendations: recommendationItems
-          .whereType<Map>()
-          .map(
-            (item) =>
-                _subjectFromTmdb(item.cast<String, dynamic>(), identity.$1),
-          )
+      recommendations: catalogRows(recommendations['results'])
+          .map((row) => _subjectFromTmdb(row, identity.$1))
           .where(
             (item) =>
                 item.id > 0 &&
@@ -253,30 +224,31 @@ class ExternalServiceRepository {
     required DateTime date,
   }) => _tvMaze('schedule', {'country': country, 'date': _dateString(date)});
 
+  // Only fixed public endpoints participate. A reader with a different
+  // deadline or a credential-dependent response must not join this request.
+  Future<Object?> _publicJson(
+    Uri uri, {
+    Duration timeout = const Duration(seconds: 14),
+    Map<String, String> headers = const {'Accept': 'application/json'},
+  }) => _documents.run((uri, timeout), () async {
+    final response = await _client.get(uri, headers: headers).timeout(timeout);
+    return response.statusCode == 200 ? decodeCatalogJson(response) : null;
+  });
+
   Future<List<AnimeSubject>> _tvMaze(
     String path,
     Map<String, String> query, {
     Duration timeout = const Duration(seconds: 14),
     int? limit,
   }) async {
-    final response = await _client
-        .get(
-          Uri.https('api.tvmaze.com', '/$path', query),
-          headers: const {'Accept': 'application/json'},
-        )
-        .timeout(timeout);
-    if (response.statusCode != 200) return const [];
-    final decoded = decodeCatalogJson(response);
+    final decoded = await _publicJson(
+      Uri.https('api.tvmaze.com', '/$path', query),
+      timeout: timeout,
+    );
     if (decoded is! List) return const [];
-    final shows = decoded
-        .whereType<Map>()
-        .map((row) {
-          final show = path == 'schedule' && row['show'] is Map
-              ? row['show'] as Map
-              : row;
-          return _subjectFromTvMaze(show.cast<String, dynamic>());
-        })
-        .where((item) => item.title.trim().isNotEmpty);
+    final shows = catalogRows(
+      decoded,
+    ).map(_subjectFromTvMaze).where((item) => item.title.trim().isNotEmpty);
     return (limit == null ? shows : shows.take(limit)).toList();
   }
 
@@ -304,34 +276,24 @@ class ExternalServiceRepository {
         : 'mediatype:movies AND $trustedCollections AND '
               'title:(${_archiveQuery(query)}) AND '
               '(format:"MPEG4" OR format:"h.264")';
-    final response = await _client
-        .get(
-          Uri.parse('https://archive.org/advancedsearch.php').replace(
-            queryParameters: {
-              'q': search,
-              'fl[]':
-                  'identifier,title,description,date,language,downloads,'
-                  'collection,licenseurl,rights',
-              'rows': '${(limit * 4).clamp(limit, 100)}',
-              'page': '${page.clamp(1, 20)}',
-              'sort[]': 'downloads desc',
-              'output': 'json',
-            },
-          ),
-          headers: const {'Accept': 'application/json'},
-        )
-        .timeout(const Duration(seconds: 18));
-    if (response.statusCode != 200) return const [];
-    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-    final docs = decoded is Map && decoded['response'] is Map
-        ? (decoded['response'] as Map)['docs']
-        : null;
-    if (docs is! List) return const [];
-    return docs
-        .whereType<Map>()
-        .map(
-          (item) => _subjectFromInternetArchive(item.cast<String, dynamic>()),
-        )
+    final decoded = await _publicJson(
+      Uri.parse('https://archive.org/advancedsearch.php').replace(
+        queryParameters: {
+          'q': search,
+          'fl[]':
+              'identifier,title,description,date,language,downloads,'
+              'collection,licenseurl,rights',
+          'rows': '${(limit * 4).clamp(limit, 100)}',
+          'page': '${page.clamp(1, 20)}',
+          'sort[]': 'downloads desc',
+          'output': 'json',
+        },
+      ),
+      timeout: const Duration(seconds: 18),
+    );
+    final docs = catalogObject(catalogObject(decoded)['response'])['docs'];
+    return catalogRows(docs)
+        .map(_subjectFromInternetArchive)
         .whereType<AnimeSubject>()
         .where((item) => item.title.trim().isNotEmpty)
         .take(limit.clamp(1, 100))
@@ -358,10 +320,9 @@ class ExternalServiceRepository {
           limit: perCollection,
         ).onError((_, _) => const <AnimeSubject>[]),
     ]);
-    return _uniqueSubjects([
-      ..._interleaveSubjectGroups(groups, limitPerRound: 6),
-      ...groups.expand((items) => items),
-    ]).take(safeLimit).toList(growable: false);
+    return _uniqueSubjects(
+      _interleaveSubjectGroups(groups),
+    ).take(safeLimit).toList(growable: false);
   }
 
   Future<List<SubtitleCandidate>> searchSubtitles(
@@ -462,7 +423,7 @@ class ExternalServiceRepository {
           )
           .timeout(const Duration(seconds: 12));
       if (response.statusCode != 200) return const [];
-      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      final decoded = decodeCatalogJson(response);
       final data = decoded is List
           ? decoded
           : decoded is Map
@@ -491,25 +452,19 @@ class ExternalServiceRepository {
     AnimeSubject subject,
     AnimeEpisode episode,
   ) async {
-    Future<http.Response> get(Uri uri) => _client
-        .get(uri, headers: _browserHeaders)
-        .timeout(const Duration(seconds: 14));
-    final response = await get(
+    Future<Object?> get(Uri uri) => _publicJson(uri, headers: _browserHeaders);
+    final decoded = await get(
       Uri.https('api.bilibili.com', '/x/web-interface/search/type', {
         'search_type': 'media_bangumi',
         'keyword': subject.title,
       }),
     );
-    if (response.statusCode != 200) return null;
-    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
     if (decoded is! Map ||
         (decoded['code'] != null && _intValue(decoded['code']) != 0)) {
       return null;
     }
-    final data = decoded['data'];
-    final hits = data is Map ? data['result'] : null;
-    if (hits is! List) return null;
-    return resolveBilibiliEpisode(subject, episode, hits.whereType<Map>(), get);
+    final hits = catalogObject(decoded['data'])['result'];
+    return resolveBilibiliEpisode(subject, episode, catalogRows(hits), get);
   }
 
   Future<List<SubtitleCandidate>> _bilibiliSubtitles(
@@ -529,12 +484,9 @@ class ExternalServiceRepository {
         )
         .timeout(const Duration(seconds: 14));
     if (response.statusCode != 200) return const [];
-    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-    final data = decoded is Map ? decoded['data'] as Map? : null;
-    final subtitle = data?['subtitle'] is Map ? data!['subtitle'] as Map : null;
-    final list = subtitle?['subtitles'] is List
-        ? subtitle!['subtitles'] as List
-        : const [];
+    final decoded = decodeCatalogJson(response);
+    final data = catalogObject(catalogObject(decoded)['data']);
+    final list = catalogList(catalogObject(data['subtitle'])['subtitles']);
     return list.whereType<Map>().map((item) {
       final lan = item['lan']?.toString() ?? settings.subtitleLanguage;
       final url = item['subtitle_url']?.toString() ?? '';
@@ -577,11 +529,8 @@ class ExternalServiceRepository {
     );
     if (response == null || response.statusCode != 200) return const [];
     final json = _decodeJsonMap(response);
-    final results = json['results'];
-    if (results is! List) return const [];
-    return results
-        .whereType<Map>()
-        .map((item) => _subjectFromTmdb(item.cast<String, dynamic>(), type))
+    return catalogRows(json['results'])
+        .map((item) => _subjectFromTmdb(item, type))
         .where((item) => item.id > 0 && item.title.trim().isNotEmpty)
         .toList(growable: false);
   }
@@ -682,8 +631,7 @@ class ExternalServiceRepository {
 
   Map<String, dynamic> _decodeJsonMap(http.Response response) {
     try {
-      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-      return decoded is Map<String, dynamic> ? decoded : const {};
+      return decodeCatalogObject(response);
     } catch (_) {
       return const {};
     }
@@ -765,156 +713,126 @@ class ExternalServiceRepository {
 
   List<AnimeCategory> _tmdbCategories(Map<String, dynamic> json) {
     final genres = json['genres'];
-    if (genres is List) {
-      return genres
-          .whereType<Map>()
-          .map((item) => item['name']?.toString().trim() ?? '')
-          .where((name) => name.isNotEmpty)
-          .take(6)
-          .map((name) => AnimeCategory(name: name))
-          .toList(growable: false);
-    }
-    final genreIds = json['genre_ids'];
-    if (genreIds is! List) return const [];
-    return genreIds
-        .map(_intValue)
-        .whereType<int>()
-        .map((id) => _tmdbGenreNames[id])
-        .whereType<String>()
+    // The detail API supplies localized names. Discovery uses numeric IDs
+    // and spells genre 99 differently from the compact UI label.
+    final names = genres is List
+        ? catalogRows(
+            genres,
+          ).map((item) => item['name']?.toString().trim() ?? '')
+        : catalogList(json['genre_ids'])
+              .map(_intValue)
+              .nonNulls
+              .where((id) => id > 0)
+              .map((id) => id == 99 ? '纪录片' : tmdbGenreLabel('$id'));
+    return names
+        .where((name) => name.isNotEmpty)
         .take(6)
         .map((name) => AnimeCategory(name: name))
         .toList(growable: false);
   }
 
   String _tmdbRegion(Map<String, dynamic> json) {
-    final countries = json['production_countries'];
-    if (countries is List) {
-      final names = countries
-          .whereType<Map>()
-          .map((item) {
-            final code = item['iso_3166_1']?.toString();
-            return _tmdbCountryName(code, item['name']?.toString());
-          })
-          .where((name) => name.isNotEmpty)
-          .take(3)
-          .toList(growable: false);
-      if (names.isNotEmpty) return names.join('/');
-    }
-    final origins = json['origin_country'];
-    if (origins is List) {
-      final names = origins
-          .map((item) => _tmdbCountryName(item?.toString(), null))
-          .where((name) => name.isNotEmpty)
-          .take(3)
-          .toList(growable: false);
-      if (names.isNotEmpty) return names.join('/');
-    }
-    return 'TMDB';
+    String names(Iterable<String> values) =>
+        values.where((name) => name.isNotEmpty).take(3).join('/');
+    final countries = names(
+      catalogRows(json['production_countries']).map(
+        (item) => _tmdbCountryName(
+          item['iso_3166_1']?.toString(),
+          item['name']?.toString(),
+        ),
+      ),
+    );
+    if (countries.isNotEmpty) return countries;
+    final origins = names(
+      catalogList(
+        json['origin_country'],
+      ).map((item) => _tmdbCountryName(item?.toString(), null)),
+    );
+    return origins.isEmpty ? 'TMDB' : origins;
   }
 
-  List<AnimeEpisode> _tmdbSeriesEpisodes(
+  List<AnimeEpisode> _tmdbEpisodes(
     Map<String, dynamic> json,
-    AnimeSubject subject,
-  ) {
-    final rawSeasons = json['seasons'] is List
-        ? (json['seasons'] as List).whereType<Map>().toList(growable: false)
-        : const <Map>[];
-    final seasons =
-        rawSeasons
-            .where((season) {
-              final number = _intValue(season['season_number']) ?? 0;
-              return number > 0 &&
-                  (_intValue(season['episode_count']) ?? 0) > 0;
-            })
-            .toList(growable: false)
-          ..sort(
-            (a, b) => (_intValue(a['season_number']) ?? 0).compareTo(
-              _intValue(b['season_number']) ?? 0,
-            ),
-          );
-    final reportedTotal = _intValue(json['number_of_episodes']) ?? 0;
-    final seasonTotal = seasons.fold<int>(
-      0,
-      (total, season) => total + (_intValue(season['episode_count']) ?? 0),
-    );
-    final targetTotal = reportedTotal > 0 ? reportedTotal : seasonTotal;
-    if (targetTotal <= 0) return const [];
+    AnimeSubject subject, {
+    required bool series,
+  }) {
     final runtime = _tmdbRuntime(json);
     final episodes = <AnimeEpisode>[];
+    void append(
+      String suffix,
+      String title, {
+      int? season,
+      int? local,
+      String? airdate,
+      String? summary,
+      String? image,
+    }) {
+      episodes.add(
+        AnimeEpisode(
+          id: _stableInt('${subject.source}:$suffix'),
+          subjectId: subject.id,
+          number: episodes.length + 1,
+          title: title,
+          seasonNumber: season,
+          seasonEpisodeNumber: local,
+          airdate: airdate,
+          duration: runtime,
+          description: summary == null || summary.isEmpty
+              ? subject.summary
+              : summary,
+          thumbnailUrl: image ?? subject.bannerUrl ?? subject.coverUrl,
+        ),
+      );
+    }
+
+    if (!series) {
+      append('feature', '正片', airdate: subject.date);
+      return episodes;
+    }
+    final seasons =
+        catalogRows(json['seasons'])
+            .map(
+              (row) => (
+                number: _intValue(row['season_number']) ?? 0,
+                count: _intValue(row['episode_count']) ?? 0,
+                row: row,
+              ),
+            )
+            .where((s) => s.number > 0 && s.count > 0)
+            .toList()
+          ..sort((a, b) => a.number.compareTo(b.number));
+    final total = subject.totalEpisodes;
     for (final season in seasons) {
-      final seasonNumber = _intValue(season['season_number']) ?? 0;
-      final episodeCount = _intValue(season['episode_count']) ?? 0;
-      final seasonSummary = season['overview']?.toString().trim() ?? '';
-      final seasonDate = _dateOnly(season['air_date']?.toString());
-      final seasonImage =
-          _tmdbImageUrl(season['poster_path'], 'w500') ??
-          subject.bannerUrl ??
-          subject.coverUrl;
-      for (
-        var episodeNumber = 1;
-        episodeNumber <= episodeCount && episodes.length < targetTotal;
-        episodeNumber++
-      ) {
-        final globalNumber = episodes.length + 1;
-        episodes.add(
-          AnimeEpisode(
-            id: _stableInt('${subject.source}:$seasonNumber:$episodeNumber'),
-            subjectId: subject.id,
-            number: globalNumber,
-            title: '第$seasonNumber季 第$episodeNumber集',
-            seasonNumber: seasonNumber,
-            seasonEpisodeNumber: episodeNumber,
-            airdate: episodeNumber == 1 ? seasonDate : null,
-            duration: runtime,
-            description: seasonSummary.isEmpty
-                ? subject.summary
-                : seasonSummary,
-            thumbnailUrl: seasonImage,
-          ),
+      final number = season.number;
+      final row = season.row;
+      final image = _tmdbImageUrl(row['poster_path'], 'w500');
+      final date = _dateOnly(row['air_date']?.toString());
+      final summary = row['overview']?.toString().trim();
+      for (var local = 1; local <= season.count; local++) {
+        if (total > 0 && episodes.length >= total) return episodes;
+        append(
+          '$number:$local',
+          '第$number季 第$local集',
+          season: number,
+          local: local,
+          airdate: local == 1 ? date : null,
+          summary: summary,
+          image: image,
         );
       }
     }
-    while (episodes.length < targetTotal) {
-      final globalNumber = episodes.length + 1;
-      episodes.add(
-        AnimeEpisode(
-          id: _stableInt('${subject.source}:episode:$globalNumber'),
-          subjectId: subject.id,
-          number: globalNumber,
-          title: '',
-          airdate: globalNumber == 1 ? subject.date : null,
-          duration: runtime,
-          description: subject.summary,
-          thumbnailUrl: subject.bannerUrl ?? subject.coverUrl,
-        ),
+    while (episodes.length < total) {
+      append(
+        'episode:${episodes.length + 1}',
+        '',
+        airdate: episodes.isEmpty ? subject.date : null,
       );
     }
     return episodes;
   }
 
-  List<AnimeEpisode> _tmdbMovieEpisodes(
-    Map<String, dynamic> json,
-    AnimeSubject subject,
-  ) {
-    return [
-      AnimeEpisode(
-        id: _stableInt('${subject.source}:feature'),
-        subjectId: subject.id,
-        number: 1,
-        title: '正片',
-        airdate: subject.date,
-        duration: _tmdbRuntime(json),
-        description: subject.summary,
-        thumbnailUrl: subject.bannerUrl ?? subject.coverUrl,
-      ),
-    ];
-  }
-
   List<AnimeCharacter> _tmdbCharacters(Map<String, dynamic> credits) {
-    final cast = credits['cast'];
-    if (cast is! List) return const [];
-    return cast
-        .whereType<Map>()
+    return catalogRows(credits['cast'])
         .map((item) {
           final actor = item['name']?.toString().trim() ?? '';
           final character = item['character']?.toString().trim() ?? '';
@@ -937,9 +855,7 @@ class ExternalServiceRepository {
   }
 
   List<AnimeStaff> _tmdbStaff(Map<String, dynamic> credits) {
-    final crew = credits['crew'];
-    if (crew is! List) return const [];
-    final items = crew.whereType<Map>().toList(growable: false)
+    final items = catalogRows(credits['crew']).toList(growable: false)
       ..sort(
         (a, b) => _tmdbCrewPriority(
           a['department']?.toString(),
@@ -968,12 +884,10 @@ class ExternalServiceRepository {
   String _tmdbRuntime(Map<String, dynamic> json) {
     final runtime = _intValue(json['runtime']);
     if (runtime != null && runtime > 0) return _formatMinutes(runtime);
-    final episodeRuntimes = json['episode_run_time'];
-    if (episodeRuntimes is List) {
-      final first = episodeRuntimes.map(_intValue).whereType<int>().firstOrNull;
-      if (first != null && first > 0) return _formatMinutes(first);
-    }
-    return '未知';
+    final first = catalogList(
+      json['episode_run_time'],
+    ).map(_intValue).nonNulls.firstOrNull;
+    return first != null && first > 0 ? _formatMinutes(first) : '未知';
   }
 
   String _tmdbStatus(String? status, bool isSeries, int totalEpisodes) {
@@ -1101,22 +1015,15 @@ class ExternalServiceRepository {
     if (license == null) return null;
     final identifier = json['identifier']?.toString() ?? '';
     if (identifier.trim().isEmpty) return null;
-    final title = json['title'] is List
-        ? (json['title'] as List).firstOrNull?.toString() ?? ''
-        : json['title']?.toString() ?? '';
-    final rawDescription = json['description'] is List
-        ? (json['description'] as List).firstOrNull?.toString()
-        : json['description']?.toString();
-    final language = json['language'] is List
-        ? (json['language'] as List).firstOrNull?.toString() ?? ''
-        : json['language']?.toString() ?? '';
-    final description = _cleanText(rawDescription);
+    final title = _firstField(json['title']);
+    final language = _firstField(json['language']);
+    final description = _cleanText(_firstField(json['description']));
     final chineseDescription = RegExp(r'[\u3400-\u9fff]').hasMatch(description);
     final summary = chineseDescription
         ? description
         : [
             '来自 Internet Archive 的公开授权影视，可直接解析可播放文件。',
-            '许可：${license.label}。',
+            '许可：$license。',
             if (json['date']?.toString().trim().isNotEmpty == true)
               '公开日期：${json['date']}。',
             '作品原名：$title。',
@@ -1128,19 +1035,17 @@ class ExternalServiceRepository {
       title: title,
       originalTitle: title,
       summary: summary,
-      coverUrl: identifier.isEmpty
-          ? null
-          : 'https://archive.org/services/img/$identifier',
+      coverUrl: 'https://archive.org/services/img/$identifier',
       bannerUrl: null,
       date: json['date']?.toString(),
       platform: 'Movie',
       language: language,
       region: 'Internet Archive',
-      status: '公开授权 · ${license.label}',
+      status: '公开授权 · $license',
       categories: const [AnimeCategory(name: '公共领域/公开授权')],
       tags: [
         const AnimeTag(name: 'Internet Archive'),
-        AnimeTag(name: license.label),
+        AnimeTag(name: license),
       ],
       totalEpisodes: 1,
       source: 'archive:$identifier',
@@ -1188,29 +1093,22 @@ SELECT ?item ?itemLabel ?description ?date ?imdb ?image ?genreLabel ?languageLab
 }
 LIMIT $limit
 ''';
-    final response = await _client
-        .get(
-          Uri.parse(
-            'https://query.wikidata.org/sparql',
-          ).replace(queryParameters: {'format': 'json', 'query': query}),
-          headers: const {
-            'Accept': 'application/sparql-results+json',
-            'User-Agent': 'anime-app/1.0 (public metadata client)',
-          },
-        )
-        .timeout(const Duration(seconds: 18));
-    if (response.statusCode != 200) return const [];
-    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-    final bindings = decoded is Map
-        ? (((decoded['results'] as Map?)?['bindings']) as List?)
-        : null;
-    if (bindings == null) return const [];
+    final decoded = await _publicJson(
+      Uri.parse(
+        'https://query.wikidata.org/sparql',
+      ).replace(queryParameters: {'format': 'json', 'query': query}),
+      headers: const {
+        'Accept': 'application/sparql-results+json',
+        'User-Agent': 'anime-app/1.0 (public metadata client)',
+      },
+      timeout: const Duration(seconds: 18),
+    );
+    final bindings = catalogObject(
+      catalogObject(decoded)['results'],
+    )['bindings'];
     return _uniqueSubjects(
-      bindings
-          .whereType<Map>()
-          .map(
-            (item) => _subjectFromWikidataMovie(item.cast<String, dynamic>()),
-          )
+      catalogRows(bindings)
+          .map(_subjectFromWikidataMovie)
           .where((item) => item.title.trim().isNotEmpty),
     );
   }
@@ -1321,10 +1219,11 @@ LIMIT $limit
     return value['value']?.toString() ?? '';
   }
 
-  _InternetArchiveLicense? _internetArchiveLicense(Map<String, dynamic> json) {
-    final rawUrl = json['licenseurl'] is List
-        ? (json['licenseurl'] as List).firstOrNull?.toString() ?? ''
-        : json['licenseurl']?.toString() ?? '';
+  String _firstField(Object? value) =>
+      (value is List ? value.firstOrNull : value)?.toString() ?? '';
+
+  String? _internetArchiveLicense(Map<String, dynamic> json) {
+    final rawUrl = _firstField(json['licenseurl']);
     final uri = Uri.tryParse(rawUrl.trim());
     if (uri != null &&
         (uri.host == 'creativecommons.org' ||
@@ -1332,13 +1231,13 @@ LIMIT $limit
       final path = uri.path.toLowerCase();
       if (path.contains('/publicdomain/mark/') ||
           path.contains('/publicdomain/zero/')) {
-        return const _InternetArchiveLicense('公共领域 / CC0');
+        return '公共领域 / CC0';
       }
       if (path.contains('/licenses/by-sa/')) {
-        return const _InternetArchiveLicense('CC BY-SA');
+        return 'CC BY-SA';
       }
       if (RegExp(r'/licenses/by/').hasMatch(path)) {
-        return const _InternetArchiveLicense('CC BY');
+        return 'CC BY';
       }
       return null;
     }
@@ -1348,7 +1247,7 @@ LIMIT $limit
         : json['rights']?.toString() ?? '';
     final normalized = rights.toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
     if (normalized.contains('public domain') || normalized.contains('cc0')) {
-      return const _InternetArchiveLicense('公共领域 / CC0');
+      return '公共领域 / CC0';
     }
     if (normalized.contains('noncommercial') ||
         normalized.contains('no derivatives') ||
@@ -1358,11 +1257,11 @@ LIMIT $limit
     }
     if (normalized.contains('attribution-sharealike') ||
         normalized.contains('cc by-sa')) {
-      return const _InternetArchiveLicense('CC BY-SA');
+      return 'CC BY-SA';
     }
     if (normalized.contains('creative commons attribution') ||
         normalized.contains('cc by')) {
-      return const _InternetArchiveLicense('CC BY');
+      return 'CC BY';
     }
     return null;
   }
@@ -1437,12 +1336,6 @@ LIMIT $limit
     if (value is num) return value.round();
     return int.tryParse(value?.toString() ?? '');
   }
-}
-
-class _InternetArchiveLicense {
-  const _InternetArchiveLicense(this.label);
-
-  final String label;
 }
 
 String _archiveQuery(String value) {

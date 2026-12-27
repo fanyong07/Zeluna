@@ -4,8 +4,10 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
+import '../core/network/bounded_response.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/source_host_policy.dart';
+import '../data/async_single_flight.dart';
 import '../sources/source_catalog_models.dart';
 import 'rule_importer.dart';
 import 'rule_models.dart';
@@ -84,8 +86,8 @@ class TvBoxXbpqHydrator {
   final int maxSites;
   final Duration successCacheTtl;
   final Duration failureCacheTtl;
-  final Map<String, _CachedFetch> _cache = {};
-  final Map<String, Future<_JsonFetch>> _inFlight = {};
+  final _cache = <String, ({_JsonFetch value, DateTime expiresAt})>{};
+  final _inFlight = AsyncSingleFlight<String, _JsonFetch>();
   final _remoteFetchLimiter = _AsyncLimiter(2);
 
   Future<TvBoxXbpqHydrationResult> hydrateSource(VideoSource source) async {
@@ -341,31 +343,26 @@ class TvBoxXbpqHydrator {
       if (cached.expiresAt.isAfter(_clock())) return Future.value(cached.value);
       _cache.remove(key);
     }
-    final active = _inFlight[key];
-    if (active != null) return active;
-
-    final request = _remoteFetchLimiter.run(() => _fetchJsonUncached(uri)).then(
-      (result) {
-        _cache[key] = _CachedFetch(
-          result,
-          _clock().add(result.isSuccess ? successCacheTtl : failureCacheTtl),
-        );
-        return result;
-      },
-    );
-    _inFlight[key] = request;
-    return request.whenComplete(() {
-      if (identical(_inFlight[key], request)) _inFlight.remove(key);
+    late final Future<_JsonFetch> request;
+    request = _inFlight.run(key, () async {
+      final result = await _remoteFetchLimiter.run(
+        () => _fetchJsonUncached(uri),
+      );
+      // Clearing the cache retires the request, even if a replacement has finished.
+      if (identical(_inFlight.pending(key), request)) {
+        final ttl = result.isSuccess ? successCacheTtl : failureCacheTtl;
+        _cache[key] = (value: result, expiresAt: _clock().add(ttl));
+      }
+      return result;
     });
+    return request;
   }
 
   Future<_JsonFetch> _fetchJsonUncached(Uri uri) async {
     try {
-      final request = http.Request('GET', uri)
-        ..followRedirects = false
-        ..maxRedirects = 0
-        ..headers['Accept'] = 'application/json, text/plain;q=0.8';
-      final response = await _client.send(request).timeout(timeout);
+      final response = await getWithoutRedirects(_client, uri, const {
+        'Accept': 'application/json, text/plain;q=0.8',
+      }, timeout);
       final isRedirect =
           response.statusCode >= 300 && response.statusCode < 400;
       if (isRedirect ||
@@ -384,10 +381,15 @@ class TvBoxXbpqHydrator {
         response.headers['content-length']?.trim() ?? '',
       );
       if (declaredLength != null && declaredLength > maxFileBytes) {
-        return _JsonFetch.failure('XBPQ JSON 超过 $maxFileBytes 字节读取上限。');
+        throw const _ResponseTooLarge();
       }
 
-      final bytes = await _readBytes(response.stream).timeout(timeout);
+      final bytes = await readBoundedBody(
+        response,
+        timeout: timeout,
+        maxBytes: maxFileBytes,
+        tooLarge: const _ResponseTooLarge(),
+      );
       if (bytes.contains(0)) {
         return const _JsonFetch.failure('XBPQ 响应包含二进制内容，已拒绝。');
       }
@@ -416,19 +418,6 @@ class TvBoxXbpqHydrator {
     } catch (_) {
       return const _JsonFetch.failure('XBPQ JSON 暂时无法读取。');
     }
-  }
-
-  Future<Uint8List> _readBytes(Stream<List<int>> stream) async {
-    final bytes = BytesBuilder(copy: false);
-    var total = 0;
-    await for (final chunk in stream) {
-      total += chunk.length;
-      if (total > maxFileBytes) {
-        throw const _ResponseTooLarge();
-      }
-      bytes.add(chunk);
-    }
-    return bytes.takeBytes();
   }
 }
 
@@ -545,13 +534,6 @@ class _JsonFetch {
   final String message;
 
   bool get isSuccess => value != null;
-}
-
-class _CachedFetch {
-  const _CachedFetch(this.value, this.expiresAt);
-
-  final _JsonFetch value;
-  final DateTime expiresAt;
 }
 
 class _ResponseTooLarge implements Exception {

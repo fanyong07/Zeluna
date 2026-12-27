@@ -65,9 +65,9 @@ class _SourceHeader extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Row(
+            spacing: 10,
             children: [
               Icon(Icons.hub_outlined, color: AppColors.primary),
-              SizedBox(width: 10),
               Expanded(
                 child: SectionTitle(
                   title: '已登记外部资源',
@@ -134,21 +134,20 @@ class _SourceCard extends StatelessWidget {
   Widget _wideLayout(BuildContext context) {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: 14,
       children: [
         _SourceIcon(source: source),
-        const SizedBox(width: 14),
         Expanded(
           child: _SourceText(
             source: source,
             playbackRuleCount: playbackRuleCount,
           ),
         ),
-        const SizedBox(width: 14),
         Column(
           crossAxisAlignment: CrossAxisAlignment.end,
+          spacing: 12,
           children: [
             _HealthBadge(source: source),
-            const SizedBox(height: 12),
             _toggle,
           ],
         ),
@@ -159,6 +158,7 @@ class _SourceCard extends StatelessWidget {
   Widget _compactLayout(BuildContext context) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: 10,
       children: [
         Row(
           children: [
@@ -178,13 +178,11 @@ class _SourceCard extends StatelessWidget {
             _toggle,
           ],
         ),
-        const SizedBox(height: 10),
         _SourceText(
           source: source,
           playbackRuleCount: playbackRuleCount,
           showTitle: false,
         ),
-        const SizedBox(height: 10),
         _HealthBadge(source: source),
       ],
     );
@@ -242,6 +240,7 @@ class _SourceText extends StatelessWidget {
       children: [
         if (showTitle) ...[
           Row(
+            spacing: 8,
             children: [
               Flexible(
                 child: Text(
@@ -254,7 +253,6 @@ class _SourceText extends StatelessWidget {
                   ),
                 ),
               ),
-              const SizedBox(width: 8),
               SmallBadge(
                 label: source.enabled ? '启用' : '禁用',
                 active: source.enabled,
@@ -322,9 +320,9 @@ class _HealthBadge extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
         child: Row(
           mainAxisSize: MainAxisSize.min,
+          spacing: 6,
           children: [
             Icon(_healthIcon(source), size: 17, color: color),
-            const SizedBox(width: 6),
             Text(
               source.healthLabel,
               style: Theme.of(context).textTheme.labelLarge?.copyWith(

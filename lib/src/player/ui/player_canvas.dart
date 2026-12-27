@@ -25,39 +25,46 @@ class PlayerDanmakuLayers extends StatefulWidget {
 
 class _PlayerDanmakuLayersState extends State<PlayerDanmakuLayers> {
   final _completedLocalIds = <int>{};
+  final _active = <LocalDanmakuEntry>[];
 
   @override
   void initState() {
     super.initState();
-    _retireOverflow();
-  }
-
-  void _retireOverflow() {
-    final pending = widget.localComments.reversed
-        .where((entry) => !_completedLocalIds.contains(entry.id))
-        .toList();
-    // Once displaced, a controller record must not create a new animation
-    // when a newer comment finishes; it lives for longer than its flight.
-    _completedLocalIds.addAll(pending.skip(2).map((entry) => entry.id));
-    _completedLocalIds.addAll(
-      pending
-          .where(
-            (entry) => widget.settings.blockKeywords.any(entry.text.contains),
-          )
-          .map((entry) => entry.id),
-    );
+    _syncLocal();
   }
 
   @override
   void didUpdateWidget(covariant PlayerDanmakuLayers oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final existing = widget.localComments.map((entry) => entry.id).toSet();
-    _completedLocalIds.removeWhere((id) => !existing.contains(id));
-    _retireOverflow();
+    _syncLocal();
+  }
+
+  void _syncLocal() {
+    _active.clear();
+    if (_completedLocalIds.isNotEmpty) {
+      final existing = widget.localComments.map((entry) => entry.id).toSet();
+      _completedLocalIds.removeWhere((id) => !existing.contains(id));
+    }
+    // Reserve only the latest two flights. Blocking a newer comment must
+    // never revive an older displaced one while its controller record lives.
+    var pending = 0;
+    for (final entry in widget.localComments.reversed) {
+      if (_completedLocalIds.contains(entry.id)) continue;
+      if (++pending > 2 ||
+          widget.settings.blockKeywords.any(entry.text.contains)) {
+        _completedLocalIds.add(entry.id);
+      } else {
+        _active.add(entry);
+      }
+    }
   }
 
   void _complete(int id) {
-    if (mounted) setState(() => _completedLocalIds.add(id));
+    if (!mounted) return;
+    setState(() {
+      _completedLocalIds.add(id);
+      _active.removeWhere((entry) => entry.id == id);
+    });
   }
 
   @override
@@ -65,45 +72,56 @@ class _PlayerDanmakuLayersState extends State<PlayerDanmakuLayers> {
     child: LayoutBuilder(
       builder: (context, constraints) {
         final settings = widget.settings;
-        final bounds = danmakuDisplayBounds(
-          constraints.biggest,
-          settings.displayArea,
-          excludedArea: widget.excludedArea,
-          reservedInsets: widget.reservedInsets,
-        );
-        final laneHeight =
-            DanmakuText.measure(
-              text: '弹幕Ag',
-              fontSize: settings.fontSize,
-              textScaler: MediaQuery.textScalerOf(context),
-              textDirection: Directionality.of(context),
-            ).height +
-            4;
-        final localEntries = widget.localComments.reversed
-            .where(
-              (entry) =>
-                  !_completedLocalIds.contains(entry.id) &&
-                  !settings.blockKeywords.any(entry.text.contains),
-            )
-            .take(2)
-            .toList();
-        final capacity = settings.enabled && !settings.blockScroll
-            ? math.min(
-                localEntries.length,
-                (bounds.height / laneHeight).floor(),
-              )
-            : 0;
-        final band = Rect.fromLTWH(
-          bounds.left,
-          bounds.bottom - capacity * laneHeight,
-          bounds.width,
-          capacity * laneHeight,
-        );
-        final remoteInsets = capacity == 0
-            ? widget.reservedInsets
-            : widget.reservedInsets.copyWith(
-                bottom: constraints.maxHeight - band.top + 4,
-              );
+        var remoteInsets = widget.reservedInsets;
+        Widget? local;
+        if (_active.isNotEmpty) {
+          final bounds = danmakuDisplayBounds(
+            constraints.biggest,
+            settings.displayArea,
+            excludedArea: widget.excludedArea,
+            reservedInsets: widget.reservedInsets,
+          );
+          final laneHeight =
+              DanmakuText.measure(
+                text: '弹幕Ag',
+                fontSize: settings.fontSize,
+                textScaler: MediaQuery.textScalerOf(context),
+                textDirection: Directionality.of(context),
+              ).height +
+              4;
+          final capacity = settings.enabled && !settings.blockScroll
+              ? math.min(_active.length, (bounds.height / laneHeight).floor())
+              : 0;
+          final band = Rect.fromLTRB(
+            bounds.left,
+            bounds.bottom - capacity * laneHeight,
+            bounds.right,
+            bounds.bottom,
+          );
+          if (capacity > 0) {
+            remoteInsets = remoteInsets.copyWith(
+              bottom: constraints.maxHeight - band.top + 4,
+            );
+          }
+          // Keep hidden animations alive in an empty clip so toggling controls
+          // or settings cannot replay an old local send.
+          local = ClipRect(
+            clipper: DanmakuAreaClipper(band),
+            child: Stack(
+              children: [
+                for (final (index, entry) in _active.indexed)
+                  _LocalDanmakuBullet(
+                    key: ValueKey(entry.id),
+                    entry: entry,
+                    top: band.top + index * laneHeight,
+                    width: band.width,
+                    settings: settings,
+                    onCompleted: () => _complete(entry.id),
+                  ),
+              ],
+            ),
+          );
+        }
         return Stack(
           fit: StackFit.expand,
           children: [
@@ -115,15 +133,7 @@ class _PlayerDanmakuLayersState extends State<PlayerDanmakuLayers> {
                 excludedArea: widget.excludedArea,
                 reservedInsets: remoteInsets,
               ),
-            // Empty clips keep animations alive while chrome/settings obscure
-            // their lane, so toggling controls cannot replay an old local send.
-            _LocalDanmakuOverlay(
-              entries: localEntries,
-              settings: settings,
-              bounds: band,
-              laneHeight: laneHeight,
-              onCompleted: _complete,
-            ),
+            ?local,
           ],
         );
       },
@@ -131,54 +141,11 @@ class _PlayerDanmakuLayersState extends State<PlayerDanmakuLayers> {
   );
 }
 
-class _LocalDanmakuOverlay extends StatelessWidget {
-  const _LocalDanmakuOverlay({
-    required this.entries,
-    required this.settings,
-    required this.bounds,
-    required this.laneHeight,
-    required this.onCompleted,
-  });
-
-  final ValueChanged<int> onCompleted;
-  final List<LocalDanmakuEntry> entries;
-  final DanmakuSettings settings;
-  final Rect bounds;
-  final double laneHeight;
-
-  @override
-  Widget build(BuildContext context) {
-    if (entries.isEmpty) return const SizedBox.shrink();
-    return IgnorePointer(
-      child: ClipRect(
-        clipper: DanmakuAreaClipper(bounds),
-        child: Stack(
-          children: [
-            for (var index = 0; index < entries.length; index++)
-              _LocalDanmakuBullet(
-                key: ValueKey(entries[index].id),
-                entry: entries[index],
-                lane: index,
-                top: bounds.top,
-                laneHeight: laneHeight,
-                width: bounds.width,
-                settings: settings,
-                onCompleted: () => onCompleted(entries[index].id),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
 class _LocalDanmakuBullet extends StatefulWidget {
   const _LocalDanmakuBullet({
     super.key,
     required this.entry,
-    required this.lane,
     required this.top,
-    required this.laneHeight,
     required this.width,
     required this.settings,
     required this.onCompleted,
@@ -186,9 +153,7 @@ class _LocalDanmakuBullet extends StatefulWidget {
 
   final VoidCallback onCompleted;
   final LocalDanmakuEntry entry;
-  final int lane;
   final double top;
-  final double laneHeight;
   final double width;
   final DanmakuSettings settings;
 
@@ -242,7 +207,7 @@ class _LocalDanmakuBulletState extends State<_LocalDanmakuBullet>
       textDirection: Directionality.of(context),
     );
     return Positioned(
-      top: widget.top + widget.lane * widget.laneHeight,
+      top: widget.top,
       left: 0,
       child: AnimatedBuilder(
         animation: _controller,
@@ -274,166 +239,55 @@ class MissingPlayerPage extends StatelessWidget {
   }
 }
 
+typedef _CanvasActions = ({
+  ValueChanged<SkipSegment> onSkip,
+  ValueChanged<SkipSegment> onIgnoreSkip,
+  VoidCallback onPointerActivity,
+  ValueChanged<Size> onVideoViewportSize,
+  ValueChanged<bool> onChromeHotZoneChanged,
+});
+
 class _PlayerCanvas extends StatelessWidget {
   const _PlayerCanvas({
-    required this.controller,
-    required this.webPlayerController,
-    required this.playbackGeneration,
-    required this.subject,
-    required this.episodes,
-    required this.episode,
-    required this.line,
-    required this.settings,
-    required this.superResolutionActive,
-    required this.services,
-    required this.danmaku,
+    required this.bar,
+    required this.header,
+    required this.video,
+    required this.actions,
     required this.remoteDanmaku,
     required this.localDanmaku,
-    required this.theaterMode,
-    required this.position,
-    required this.duration,
-    required this.buffer,
-    required this.volume,
-    required this.playing,
-    required this.buffering,
     required this.loadingLine,
     required this.lineLookupInProgress,
     required this.playbackFailed,
-    required this.fullscreen,
-    required this.muted,
     required this.playerMessage,
-    required this.onBack,
-    required this.onReload,
-    required this.onScreenshot,
-    required this.onTheaterMode,
-    required this.onCast,
-    required this.onPlayPause,
-    required this.onPreviousEpisode,
-    required this.onNextEpisode,
-    required this.onRewind,
-    required this.onForward,
-    required this.onSeek,
-    required this.onMute,
-    required this.onVolumeChanged,
-    required this.onGestureVolumeChanged,
-    required this.onSpeedSelected,
-    required this.onFullscreen,
-    required this.onEpisodePanel,
-    required this.onEpisodeSelected,
-    required this.onLinePanel,
-    required this.onDanmakuPanel,
-    this.onDanmakuEnabledChanged,
-    required this.danmakuInput,
-    required this.danmakuInputFocus,
-    required this.onSendDanmaku,
-    required this.onWebReady,
-    required this.onWebError,
-    required this.onWebPosition,
-    required this.onWebDuration,
-    required this.onWebPlaying,
-    required this.onWebEnded,
-    required this.onSettingsPanel,
-    required this.onSubtitlePanel,
     this.supplementalSubtitles,
     required this.inPipMode,
     required this.miniWindowActive,
-    required this.onPip,
-    required this.sleepTimer,
-    required this.skipSegments,
     required this.activeSkip,
-    required this.onSkip,
-    required this.onIgnoreSkip,
     required this.controlsVisible,
     required this.autoHideChrome,
-    required this.onToggleControls,
-    required this.onPointerActivity,
-    required this.onTemporaryDoubleSpeedStart,
-    required this.onTemporaryDoubleSpeedEnd,
-    required this.onVideoViewportSize,
-    required this.onChromeHotZoneChanged,
-    required this.onControlMenuChanged,
   });
 
-  final VideoController controller;
-  final WebStreamPlayerController webPlayerController;
-  final int playbackGeneration;
-  final AnimeSubject subject;
-  final List<AnimeEpisode> episodes;
-  final AnimeEpisode episode;
-  final PlaybackLine? line;
-  final PlaybackSettings settings;
-  final bool superResolutionActive;
-  final ExternalServiceSettings services;
-  final DanmakuSettings danmaku;
+  final PlayerBottomBar bar;
+  final Widget header;
+  final Widget video;
+  final _CanvasActions actions;
   final List<DanmakuComment> remoteDanmaku;
   final List<LocalDanmakuEntry> localDanmaku;
-  final bool theaterMode;
-  final Duration position;
-  final Duration duration;
-  final Duration buffer;
-  final double volume;
-  final bool playing;
-  final bool buffering;
   final bool loadingLine;
   final bool lineLookupInProgress;
   final bool playbackFailed;
-  final bool fullscreen;
-  final bool muted;
   final String? playerMessage;
   final bool inPipMode, miniWindowActive;
-  final VoidCallback? onPip;
-  final SleepTimerController sleepTimer;
-  final List<SkipSegment> skipSegments;
   final SkipSegment? activeSkip;
-  final ValueChanged<SkipSegment> onSkip, onIgnoreSkip;
   final bool controlsVisible;
   final bool autoHideChrome;
-  final Future<void> Function() onBack;
-  final Future<void> Function() onReload;
-  final Future<void> Function() onScreenshot;
-  final VoidCallback onTheaterMode;
-  final Future<void> Function() onCast;
-  final Future<void> Function() onPlayPause;
-  final Future<void> Function()? onPreviousEpisode;
-  final Future<void> Function()? onNextEpisode;
-  final Future<void> Function() onRewind;
-  final Future<void> Function() onForward;
-  final Future<void> Function(Duration) onSeek;
-  final Future<void> Function() onMute;
-  final ValueChanged<double> onVolumeChanged;
-  final ValueChanged<double> onGestureVolumeChanged;
-  final ValueChanged<double> onSpeedSelected;
-  final Future<void> Function() onFullscreen;
-  final VoidCallback onEpisodePanel;
-  final ValueChanged<AnimeEpisode> onEpisodeSelected;
-  final VoidCallback onLinePanel;
-  final VoidCallback onDanmakuPanel;
-  final ValueChanged<bool>? onDanmakuEnabledChanged;
-  final TextEditingController danmakuInput;
-  final FocusNode danmakuInputFocus;
-  final ValueChanged<String> onSendDanmaku;
-  final VoidCallback onWebReady;
-  final VoidCallback onWebError;
-  final ValueChanged<Duration> onWebPosition;
-  final ValueChanged<Duration> onWebDuration;
-  final ValueChanged<bool> onWebPlaying;
-  final VoidCallback onWebEnded;
-  final VoidCallback onSettingsPanel;
-  final VoidCallback onSubtitlePanel;
   final SupplementalSubtitleController? supplementalSubtitles;
-  final VoidCallback onToggleControls;
-  final VoidCallback onPointerActivity;
-  final VoidCallback onTemporaryDoubleSpeedStart;
-  final VoidCallback onTemporaryDoubleSpeedEnd;
-  final ValueChanged<Size> onVideoViewportSize;
-  final ValueChanged<bool> onChromeHotZoneChanged;
-  final ValueChanged<bool> onControlMenuChanged;
-
-  bool get _hasStream =>
-      line?.available == true && (line?.url?.trim().isNotEmpty ?? false);
 
   @override
   Widget build(BuildContext context) {
+    final position = bar.position;
+    final duration = bar.duration;
+    final fullscreen = bar.fullscreen;
     final chromeVisible = !inPipMode && (controlsVisible || !autoHideChrome);
     final safePadding = MediaQuery.paddingOf(context);
     final compact = _isMobilePlayerLayout(context);
@@ -442,312 +296,219 @@ class _PlayerCanvas extends StatelessWidget {
     final horizontalInset =
         (compact ? 10.0 : (fullscreen ? 28.0 : 18.0)) + horizontalSafe;
     final topInset = (fullscreen ? 10.0 : 12.0) + safePadding.top;
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        const ColoredBox(color: AppColors.theaterBg),
-        Padding(
-          padding: EdgeInsets.fromLTRB(
-            edgeToEdge ? 0 : 18,
-            edgeToEdge ? 0 : 14,
-            edgeToEdge ? 0 : 18,
-            edgeToEdge ? 0 : 18,
+    final radius = edgeToEdge ? BorderRadius.zero : BorderRadius.circular(8);
+    return ColoredBox(
+      color: AppColors.theaterBg,
+      child: Padding(
+        padding: edgeToEdge
+            ? EdgeInsets.zero
+            : const EdgeInsets.fromLTRB(18, 14, 18, 18),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: AppColors.theaterBg,
+            borderRadius: radius,
+            border: edgeToEdge
+                ? null
+                : Border.all(color: AppColors.theaterBorderBright),
           ),
-          child: Row(
-            children: [
-              Expanded(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: AppColors.theaterBg,
-                    borderRadius: edgeToEdge
-                        ? BorderRadius.zero
-                        : BorderRadius.circular(8),
-                    border: edgeToEdge
-                        ? null
-                        : Border.all(color: AppColors.theaterBorderBright),
+          child: ClipRRect(
+            borderRadius: radius,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final subtitles = supplementalSubtitles;
+                final subtitleVisible =
+                    subtitles?.visible == true &&
+                    !loadingLine &&
+                    !playbackFailed;
+                final subtitleBand = subtitleVisible
+                    ? supplementalSubtitleBounds(
+                        constraints.biggest,
+                        subtitles!,
+                        MediaQuery.textScalerOf(context),
+                        controlsVisible: chromeVisible,
+                        text: subtitles.textAt(position),
+                      )
+                    : null;
+                final portrait = usesCompactPlayerBottomControlsForSize(
+                  MediaQuery.sizeOf(context),
+                  defaultTargetPlatform,
+                );
+                final danmakuInsets = EdgeInsets.only(
+                  top: chromeVisible
+                      ? topInset + (portrait ? 46 : 52) + 8
+                      : safePadding.top,
+                  bottom: chromeVisible
+                      ? 112 + safePadding.bottom
+                      : safePadding.bottom,
+                );
+                final pixelRatio = MediaQuery.devicePixelRatioOf(context);
+                final physicalViewport = Size(
+                  constraints.maxWidth * pixelRatio,
+                  constraints.maxHeight * pixelRatio,
+                );
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  actions.onVideoViewportSize(physicalViewport);
+                });
+                final hotZoneHeight = math.min(
+                  constraints.maxHeight * 0.28,
+                  compact ? 132.0 : 116.0,
+                );
+                final bottomHotZoneStart =
+                    constraints.maxHeight - hotZoneHeight;
+
+                void updateHotZone(
+                  Offset localPosition, {
+                  bool revealOnMove = false,
+                }) {
+                  final inHotZone =
+                      localPosition.dy <= hotZoneHeight ||
+                      localPosition.dy >= bottomHotZoneStart;
+                  actions.onChromeHotZoneChanged(inHotZone);
+                  if (revealOnMove && !inHotZone) {
+                    actions.onPointerActivity();
+                  }
+                }
+
+                final interactiveVideo = MouseRegion(
+                  hitTestBehavior: HitTestBehavior.translucent,
+                  onEnter: (event) =>
+                      updateHotZone(event.localPosition, revealOnMove: true),
+                  onHover: (event) => updateHotZone(
+                    event.localPosition,
+                    revealOnMove: event.delta.distanceSquared > 0,
                   ),
-                  child: ClipRRect(
-                    borderRadius: edgeToEdge
-                        ? BorderRadius.zero
-                        : BorderRadius.circular(8),
-                    child: LayoutBuilder(
-                      builder: (context, constraints) {
-                        final subtitles = supplementalSubtitles;
-                        final subtitleVisible =
-                            subtitles?.visible == true &&
-                            !loadingLine &&
-                            !playbackFailed;
-                        final subtitleBand = subtitleVisible
-                            ? supplementalSubtitleBounds(
-                                constraints.biggest,
-                                subtitles!,
-                                MediaQuery.textScalerOf(context),
-                                controlsVisible: chromeVisible,
-                                text: subtitles.textAt(position),
-                              )
-                            : null;
-                        final portrait = usesCompactPlayerBottomControlsForSize(
-                          MediaQuery.sizeOf(context),
-                          defaultTargetPlatform,
-                        );
-                        final danmakuInsets = EdgeInsets.only(
-                          top: chromeVisible
-                              ? topInset + (portrait ? 46 : 52) + 8
-                              : safePadding.top,
-                          bottom: chromeVisible
-                              ? 112 + safePadding.bottom
-                              : safePadding.bottom,
-                        );
-                        final pixelRatio = MediaQuery.devicePixelRatioOf(
-                          context,
-                        );
-                        final physicalViewport = Size(
-                          constraints.maxWidth * pixelRatio,
-                          constraints.maxHeight * pixelRatio,
-                        );
-                        WidgetsBinding.instance.addPostFrameCallback((_) {
-                          onVideoViewportSize(physicalViewport);
-                        });
-                        final hotZoneHeight = math.min(
-                          constraints.maxHeight * 0.28,
-                          compact ? 132.0 : 116.0,
-                        );
-                        final bottomHotZoneStart =
-                            constraints.maxHeight - hotZoneHeight;
-
-                        void updateHotZone(
-                          Offset localPosition, {
-                          bool revealOnMove = false,
-                        }) {
-                          final inHotZone =
-                              localPosition.dy <= hotZoneHeight ||
-                              localPosition.dy >= bottomHotZoneStart;
-                          onChromeHotZoneChanged(inHotZone);
-                          if (revealOnMove && !inHotZone) {
-                            onPointerActivity();
-                          }
-                        }
-
-                        final video = MouseRegion(
-                          hitTestBehavior: HitTestBehavior.translucent,
-                          onEnter: (event) => updateHotZone(
-                            event.localPosition,
-                            revealOnMove: true,
-                          ),
-                          onHover: (event) => updateHotZone(
-                            event.localPosition,
-                            revealOnMove: event.delta.distanceSquared > 0,
-                          ),
-                          onExit: (_) => onChromeHotZoneChanged(false),
-                          // Keep controls above the gesture surface. An ancestor
-                          // double-tap recognizer holds single taps and swallows
-                          // rapid button presses as a seek/fullscreen gesture.
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              PlayerGestureSurface(
-                                videoOnly: inPipMode,
-                                volume: muted ? 0 : volume,
-                                position: position,
-                                duration: duration,
-                                onSeek: onSeek,
-                                onVolumeChanged: onGestureVolumeChanged,
-                                onTap: onToggleControls,
-                                onDesktopClick: () async {
-                                  onPointerActivity();
-                                  await onPlayPause();
-                                },
-                                onDesktopDoubleClick: onFullscreen,
-                                onDoubleTapLeft: onRewind,
-                                onDoubleTapCenter: onPlayPause,
-                                onDoubleTapRight: onForward,
-                                onLongPressStart: onTemporaryDoubleSpeedStart,
-                                onLongPressEnd: onTemporaryDoubleSpeedEnd,
-                                child: _StreamVideoSurface(
-                                  this,
-                                  poster: PosterArt(
-                                    coverUrl: subject.bannerUrl,
-                                    fallbackCoverUrl: subject.coverUrl,
-                                    title: subject.title,
-                                  ),
-                                ),
-                              ),
-                              // The scrim belongs to the video, not the
-                              // comments. Painting it above danmaku turns
-                              // bright glyphs gray and muddies the outline.
-                              if (!inPipMode)
-                                Positioned.fill(
-                                  child: IgnorePointer(
-                                    child: AnimatedOpacity(
-                                      opacity: chromeVisible ? 1 : 0,
-                                      duration: const Duration(
-                                        milliseconds: 180,
-                                      ),
-                                      child: Stack(
-                                        children: [
-                                          Positioned(
-                                            left: 0,
-                                            right: 0,
-                                            top: 0,
-                                            height: compact ? 88 : 126,
-                                            child: DecoratedBox(
-                                              decoration: BoxDecoration(
-                                                gradient:
-                                                    AppOverlays.playerTopFade,
-                                              ),
-                                            ),
-                                          ),
-                                          Positioned(
-                                            left: 0,
-                                            right: 0,
-                                            bottom: 0,
-                                            height:
-                                                compact &&
-                                                    MediaQuery.sizeOf(
-                                                          context,
-                                                        ).height >
-                                                        MediaQuery.sizeOf(
-                                                          context,
-                                                        ).width
-                                                ? 124
-                                                : 190,
-                                            child: DecoratedBox(
-                                              decoration: BoxDecoration(
-                                                gradient: AppOverlays
-                                                    .playerBottomFade,
-                                              ),
-                                            ),
-                                          ),
-                                        ],
+                  onExit: (_) => actions.onChromeHotZoneChanged(false),
+                  // Keep controls above the gesture surface. An ancestor
+                  // double-tap recognizer holds single taps and swallows
+                  // rapid button presses as a seek/fullscreen gesture.
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      video,
+                      // The scrim belongs to the video, not the
+                      // comments. Painting it above danmaku turns
+                      // bright glyphs gray and muddies the outline.
+                      if (!inPipMode)
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            child: AnimatedOpacity(
+                              opacity: chromeVisible ? 1 : 0,
+                              duration: const Duration(milliseconds: 180),
+                              child: Stack(
+                                children: [
+                                  Positioned(
+                                    left: 0,
+                                    right: 0,
+                                    top: 0,
+                                    height: compact ? 88 : 126,
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        gradient: AppOverlays.playerTopFade,
                                       ),
                                     ),
                                   ),
-                                ),
-                              PlayerDanmakuLayers(
-                                remoteComments: remoteDanmaku,
-                                localComments: localDanmaku,
-                                settings: danmaku,
-                                position: position,
-                                excludedArea: subtitleBand,
-                                reservedInsets: danmakuInsets,
-                              ),
-                              if (subtitleVisible)
-                                SupplementalSubtitleOverlay(
-                                  controller: subtitles!,
-                                  position: position,
-                                  controlsVisible: chromeVisible,
-                                ),
-                              if (!inPipMode &&
-                                  (!_hasStream ||
-                                      playbackFailed ||
-                                      loadingLine ||
-                                      lineLookupInProgress))
-                                _StreamStatus(
-                                  this,
-                                  short: constraints.maxHeight < 340,
-                                ),
-                              if (!inPipMode)
-                                AnimatedOpacity(
-                                  opacity: chromeVisible ? 1 : 0,
-                                  duration: const Duration(milliseconds: 180),
-                                  child: IgnorePointer(
-                                    ignoring: !chromeVisible,
-                                    child: Stack(
-                                      fit: StackFit.expand,
-                                      children: [
-                                        Positioned(
-                                          left: horizontalInset,
-                                          right: horizontalInset,
-                                          top: topInset,
-                                          child: _PlayerHeader(this),
-                                        ),
-                                        PlayerBottomBar(
-                                          skipSegments: skipSegments,
-                                          line: line,
-                                          settings: settings,
-                                          services: services,
-                                          danmaku: danmaku,
-                                          position: position,
-                                          duration: duration,
-                                          buffer: buffer,
-                                          volume: volume,
-                                          playing: playing,
-                                          buffering: buffering,
-                                          loadingLine:
-                                              loadingLine ||
-                                              lineLookupInProgress,
-                                          fullscreen: fullscreen,
-                                          muted: muted,
-                                          onPlayPause: onPlayPause,
-                                          onPreviousEpisode: onPreviousEpisode,
-                                          onNextEpisode: onNextEpisode,
-                                          onSeek: onSeek,
-                                          onMute: onMute,
-                                          onVolumeChanged: onVolumeChanged,
-                                          onSpeedSelected: onSpeedSelected,
-                                          onControlMenuChanged:
-                                              onControlMenuChanged,
-                                          onFullscreen: onFullscreen,
-                                          onDanmakuPanel: onDanmakuPanel,
-                                          onDanmakuEnabledChanged:
-                                              onDanmakuEnabledChanged,
-                                          danmakuInput: danmakuInput,
-                                          danmakuInputFocus: danmakuInputFocus,
-                                          onSendDanmaku: onSendDanmaku,
-                                          onEpisodePanel: onEpisodePanel,
-                                          onLinePanel: onLinePanel,
-                                        ),
-                                      ],
+                                  Positioned(
+                                    left: 0,
+                                    right: 0,
+                                    bottom: 0,
+                                    height:
+                                        compact &&
+                                            MediaQuery.sizeOf(context).height >
+                                                MediaQuery.sizeOf(context).width
+                                        ? 124
+                                        : 190,
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        gradient: AppOverlays.playerBottomFade,
+                                      ),
                                     ),
                                   ),
-                                ),
-                            ],
-                          ),
-                        );
-                        return Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            video,
-                            Positioned(
-                              right: horizontalInset,
-                              bottom:
-                                  safePadding.bottom +
-                                  math.min(116.0, constraints.maxHeight * .45),
-                              child: AnimatedSwitcher(
-                                duration: const Duration(milliseconds: 160),
-                                layoutBuilder: (current, previous) => Stack(
-                                  alignment: Alignment.centerRight,
-                                  children: [
-                                    for (final child in previous)
-                                      IgnorePointer(child: child),
-                                    ?current,
-                                  ],
-                                ),
-                                child: activeSkip == null
-                                    ? const SizedBox.shrink()
-                                    : _SkipSegmentPill(
-                                        segment: activeSkip!,
-                                        nextEpisode:
-                                            activeSkip!.isTerminalEnding(
-                                              duration,
-                                            ) &&
-                                            onNextEpisode != null,
-                                        onSkip: onSkip,
-                                        onIgnore: onIgnoreSkip,
-                                      ),
+                                ],
                               ),
                             ),
-                          ],
-                        );
-                      },
-                    ),
+                          ),
+                        ),
+                      PlayerDanmakuLayers(
+                        remoteComments: remoteDanmaku,
+                        localComments: localDanmaku,
+                        settings: bar.danmaku,
+                        position: position,
+                        excludedArea: subtitleBand,
+                        reservedInsets: danmakuInsets,
+                      ),
+                      if (subtitleVisible)
+                        SupplementalSubtitleOverlay(
+                          controller: subtitles!,
+                          position: position,
+                          controlsVisible: chromeVisible,
+                        ),
+                      if (!inPipMode &&
+                          (!_isPlayableLine(bar.line) ||
+                              playbackFailed ||
+                              loadingLine ||
+                              lineLookupInProgress))
+                        _StreamStatus(this, short: constraints.maxHeight < 340),
+                      if (!inPipMode)
+                        AnimatedOpacity(
+                          opacity: chromeVisible ? 1 : 0,
+                          duration: const Duration(milliseconds: 180),
+                          child: IgnorePointer(
+                            ignoring: !chromeVisible,
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                Positioned(
+                                  left: horizontalInset,
+                                  right: horizontalInset,
+                                  top: topInset,
+                                  child: header,
+                                ),
+                                bar,
+                              ],
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
-                ),
-              ),
-            ],
+                );
+                return Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    interactiveVideo,
+                    Positioned(
+                      right: horizontalInset,
+                      bottom:
+                          safePadding.bottom +
+                          math.min(116.0, constraints.maxHeight * .45),
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 160),
+                        layoutBuilder: (current, previous) => Stack(
+                          alignment: Alignment.centerRight,
+                          children: [
+                            for (final child in previous)
+                              IgnorePointer(child: child),
+                            ?current,
+                          ],
+                        ),
+                        child: activeSkip == null
+                            ? const SizedBox.shrink()
+                            : _SkipSegmentPill(
+                                segment: activeSkip!,
+                                nextEpisode:
+                                    activeSkip!.isTerminalEnding(duration) &&
+                                    bar.onNextEpisode != null,
+                                onSkip: actions.onSkip,
+                                onIgnore: actions.onIgnoreSkip,
+                              ),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
           ),
         ),
-      ],
+      ),
     );
   }
 }
@@ -864,13 +625,14 @@ class PlayerGestureSurface extends StatefulWidget {
     required this.onLongPressStart,
     required this.onLongPressEnd,
     required this.child,
-    this.position = Duration.zero,
+    Duration position = Duration.zero,
+    this.readPosition,
     this.duration = Duration.zero,
     this.onSeek,
     this.mobileGesturesEnabled,
     this.onDesktopClick,
     this.onDesktopDoubleClick,
-  });
+  }) : _position = position;
 
   final double volume;
   final ValueChanged<double> onVolumeChanged;
@@ -882,7 +644,9 @@ class PlayerGestureSurface extends StatefulWidget {
   final VoidCallback onLongPressEnd;
   final bool videoOnly;
   final Widget child;
-  final Duration position;
+  final Duration _position;
+  final ValueGetter<Duration>? readPosition;
+  Duration get position => readPosition?.call() ?? _position;
   final Duration duration;
   final Future<void> Function(Duration position)? onSeek;
   final bool? mobileGesturesEnabled;
@@ -1293,55 +1057,6 @@ class _PlayerGestureIndicator extends StatelessWidget {
         ),
       ),
     );
-  }
-}
-
-class _StreamVideoSurface extends StatelessWidget {
-  const _StreamVideoSurface(this.canvas, {required this.poster});
-
-  final _PlayerCanvas canvas;
-  final Widget poster;
-
-  @override
-  Widget build(BuildContext context) {
-    final line = canvas.line;
-    final volume = canvas.muted ? 0.0 : canvas.volume / 100;
-    final shouldShowVideo = canvas._hasStream && !canvas.playbackFailed;
-    final url = line?.url?.trim() ?? '';
-    final useWebPlayer = shouldUseWebStreamPlayer(url);
-    final Widget video;
-    if (!shouldShowVideo) {
-      video = const SizedBox.shrink();
-    } else if (useWebPlayer) {
-      video = WebStreamPlayer(
-        key: ValueKey<int>(canvas.playbackGeneration),
-        url: url,
-        controller: canvas.webPlayerController,
-        playing: canvas.playing,
-        volume: volume.clamp(0.0, 1.0),
-        position: canvas.position,
-        rate: canvas.settings.speed,
-        headers: line?.headers ?? const {},
-        forceHls: _isHlsLine(line),
-        onReady: canvas.onWebReady,
-        onError: canvas.onWebError,
-        onPosition: canvas.onWebPosition,
-        onDuration: canvas.onWebDuration,
-        onPlaying: canvas.onWebPlaying,
-        onEnded: canvas.onWebEnded,
-      );
-    } else {
-      video = Video(
-        controller: canvas.controller,
-        controls: null,
-        pauseUponEnteringBackgroundMode: !canvas.inPipMode,
-        fit: _fitForVideoScale(canvas.settings.videoScale),
-        filterQuality: canvas.superResolutionActive
-            ? FilterQuality.high
-            : FilterQuality.low,
-      );
-    }
-    return shouldShowVideo || canvas.inPipMode ? video : poster;
   }
 }
 

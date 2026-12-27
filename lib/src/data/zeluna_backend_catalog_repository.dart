@@ -10,7 +10,7 @@ import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
 import '../domain/subject_content_type.dart';
 import '../recommendations/recommendation_models.dart';
-import 'zeluna_backend_playback_repository.dart';
+import 'playback_backend_endpoint.dart';
 import 'bangumi_metadata_repository.dart';
 import 'catalog_json.dart';
 
@@ -22,7 +22,7 @@ class ZelunaBackendCatalogRepository {
     bool allowInsecureSelfHosted = false,
     Duration? requestTimeout,
     Duration? detailTimeout,
-  }) : _baseUri = ZelunaBackendPlaybackRepository.normalizeBaseUrl(
+  }) : _baseUri = PlaybackBackendEndpoint.normalizeBaseUrl(
          baseUrl,
          service: service,
          allowInsecureSelfHosted: allowInsecureSelfHosted,
@@ -48,20 +48,22 @@ class ZelunaBackendCatalogRepository {
     if (value.isEmpty) return const [];
     if (_baseUri == null) throw StateError('片库服务未连接');
     final response = await _get(
-      const ['api', 'v3', 'catalog', 'search'],
-      query: {
-        'query': value,
-        // Provider buckets overlap UI categories. Legacy servers ignore
-        // category, so also filter their mixed results after conversion.
-        'content_type': switch (scope) {
-          null => 'anime,tv,movie',
-          SubjectContentType.anime => 'anime,tv',
-          SubjectContentType.series => 'tv',
-          SubjectContentType.movie => 'anime,movie',
+      _endpoint(
+        const ['search'],
+        query: {
+          'query': value,
+          // Provider buckets overlap UI categories. Legacy servers ignore
+          // category, so also filter their mixed results after conversion.
+          'content_type': switch (scope) {
+            null => 'anime,tv,movie',
+            SubjectContentType.anime => 'anime,tv',
+            SubjectContentType.series => 'tv',
+            SubjectContentType.movie => 'anime,movie',
+          },
+          if (scope != null) 'category': scope.apiName,
+          'limit': '60',
         },
-        if (scope != null) 'category': _typeName(scope),
-        'limit': '60',
-      },
+      ),
     );
     if (response == null) throw StateError('搜索服务暂不可用');
     final decoded = decodeCatalogJson(response);
@@ -83,12 +85,6 @@ class ZelunaBackendCatalogRepository {
     );
   }
 
-  static String _typeName(SubjectContentType type) => switch (type) {
-    SubjectContentType.anime => 'anime',
-    SubjectContentType.series => 'tv',
-    SubjectContentType.movie => 'movie',
-  };
-
   Future<List<AnimeSubject>> home(SubjectContentType type) async {
     final candidates = await homeCandidates(type);
     return List<AnimeSubject>.unmodifiable(
@@ -99,25 +95,18 @@ class ZelunaBackendCatalogRepository {
   Future<List<CatalogCandidate>> homeCandidates(SubjectContentType type) async {
     if (_baseUri == null) return const [];
     final response = await _get(
-      ['api', 'v3', 'catalog', 'home', _typeName(type)],
-      query: const {'limit': '240'},
+      _endpoint(['home', type.apiName], query: const {'limit': '240'}),
     );
     return _candidates(response, type);
   }
 
   BangumiMetadataRepository _publicBangumiCatalog() {
-    final base = _baseUri;
-    if (base == null) throw StateError('片库服务未连接');
+    if (_baseUri == null) throw StateError('片库服务未连接');
     // Borrow the existing client and do not close it. No credential provider is
     // attached: only the calendar and public filter endpoints use this base.
     return BangumiMetadataRepository(
       client: _client,
-      publicCatalogBaseUrl: _endpoint(const [
-        'api',
-        'v3',
-        'catalog',
-        'bangumi',
-      ]).toString(),
+      publicCatalogBaseUrl: _endpoint(const ['bangumi']).toString(),
     );
   }
 
@@ -132,17 +121,73 @@ class ZelunaBackendCatalogRepository {
     String? cursor,
   }) => _publicBangumiCatalog().queryCatalog(query, cursor: cursor);
 
+  // A background sample gets one anonymous request. It must not widen a
+  // sparse page or retry through the user's direct metadata provider.
+  Future<CatalogPageResult> queryRecommendationPage(
+    CatalogQuery query, {
+    String? cursor,
+  }) => query.contentType == SubjectContentType.anime
+      ? _publicBangumiCatalog().queryCatalog(
+          query,
+          cursor: cursor,
+          sample: _sample,
+        )
+      : _discover(query, cursor, _sample);
+
+  Future<http.Response> _sample(
+    Uri uri, [
+    Map<String, String> headers = const {},
+    String? body,
+  ]) {
+    final abort = Completer<void>();
+    final request = http.AbortableRequest(
+      body == null ? 'GET' : 'POST',
+      uri,
+      abortTrigger: abort.future,
+    )..headers.addAll(headers);
+    if (body != null) {
+      request.headers['Content-Type'] = 'application/json';
+      request.body = body;
+    }
+
+    Future<http.Response> read() async {
+      final response = await _client.send(request);
+      if (response.statusCode == 200) return http.Response.fromStream(response);
+      // Rejections are complete at the headers, including rate-limit advice.
+      response.stream.listen(null).cancel().ignore();
+      return http.Response('', response.statusCode, headers: response.headers);
+    }
+
+    const limit = Duration(seconds: 8);
+    return read().timeout(
+      requestTimeout < limit ? requestTimeout : limit,
+      onTimeout: () {
+        abort.complete();
+        throw TimeoutException('Catalog sample timeout');
+      },
+    );
+  }
+
   Future<CatalogPageResult> queryCatalog(
     CatalogQuery query, {
     String? cursor,
-  }) async {
+  }) => _discover(query, cursor, _get);
+
+  Future<CatalogPageResult> _discover(
+    CatalogQuery query,
+    String? cursor,
+    Future<http.Response?> Function(Uri) load,
+  ) async {
     if (_baseUri == null) throw StateError('片库服务未连接');
     final type = query.contentType == SubjectContentType.movie ? 'movie' : 'tv';
-    final response = await _get(
-      ['api', 'v3', 'catalog', 'discover', type],
+    final uri = _endpoint(
+      ['discover', type],
       query: {...query.parameters, 'page': cursor ?? '1'},
     );
-    if (response == null) throw StateError('片库查询暂不可用');
+    final response = await load(uri);
+    if (response == null || response.statusCode != 200) {
+      throw StateError('片库查询暂不可用');
+    }
     final json = decodeCatalogJson(response);
     if (json is! Map || json['subjects'] is! List) {
       throw const FormatException('Invalid catalogue page');
@@ -166,7 +211,7 @@ class ZelunaBackendCatalogRepository {
     try {
       response = await getPublicMetadata(
         _client,
-        _endpoint(['api', 'v3', 'catalog', 'subject', stableId]),
+        _endpoint(['subject', stableId]),
         detailTimeout,
       );
     } on http.ClientException {
@@ -351,9 +396,10 @@ class ZelunaBackendCatalogRepository {
     return AnimeDetailBundle(
       subject: detailed.copyWith(totalEpisodes: totalEpisodes),
       episodes: List.unmodifiable(
-        isMovie || !detailComplete
-            ? episodes
-            : inferSeasonEpisodeNumbers(episodes),
+        // A complete fetch may still be missing the opening episodes.
+        !isMovie && detailComplete && declaredTotal == episodes.length
+            ? inferSeasonEpisodeNumbers(episodes)
+            : episodes,
       ),
       characters: const [],
       staff: const [],
@@ -361,16 +407,9 @@ class ZelunaBackendCatalogRepository {
     );
   }
 
-  Future<http.Response?> _get(
-    List<String> segments, {
-    Map<String, String>? query,
-  }) async {
+  Future<http.Response?> _get(Uri uri) async {
     try {
-      final response = await getPublicMetadata(
-        _client,
-        _endpoint(segments, query: query),
-        requestTimeout,
-      );
+      final response = await getPublicMetadata(_client, uri, requestTimeout);
       return response.statusCode == 200 ? response : null;
     } on TimeoutException {
       return null;
@@ -420,6 +459,9 @@ class ZelunaBackendCatalogRepository {
     return base.replace(
       pathSegments: [
         ...base.pathSegments.where((item) => item.isNotEmpty),
+        'api',
+        'v3',
+        'catalog',
         ...segments,
       ],
       queryParameters: query,
@@ -437,6 +479,7 @@ class _CatalogDecoder {
   final _rankingTimes = <Object?, DateTime?>{};
 
   AnimeSubject? subject(Map<Object?, Object?> json) {
+    if (json['adult'] == true || json['nsfw'] == true) return null;
     final identity = _parseStableId(json['stable_id']?.toString().trim() ?? '');
     final title = json['title']?.toString().trim() ?? '';
     if (identity == null || title.isEmpty) return null;

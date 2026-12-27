@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
+import '../core/serial_queue.dart';
 import 'android_webview_task_queue.dart';
 import 'animeko_webview_sniffer_base.dart';
 import 'rule_playback_cancellation.dart';
@@ -19,7 +20,7 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
 
   static final instance = _WindowsAnimekoWebViewSniffer._();
 
-  Future<void> _queue = Future<void>.value();
+  final _queue = SerialQueue();
   Future<InAppWebViewController?>? _initialization;
   HeadlessInAppWebView? _webView;
   InAppWebViewController? _controller;
@@ -59,9 +60,7 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
   @override
   Future<AnimekoWebViewSniffResult?> sniff(AnimekoWebViewSniffRequest request) {
     if (!request.manifest.webViewSniffing) return Future.value(null);
-    final operation = _queue.then((_) => _sniffSerial(request));
-    _queue = operation.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return operation;
+    return _queue.run(() => _sniffSerial(request));
   }
 
   Future<AnimekoWebViewSniffResult?> _sniffSerial(

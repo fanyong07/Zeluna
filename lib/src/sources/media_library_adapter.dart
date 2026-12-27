@@ -14,6 +14,7 @@ import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
 import '../domain/subject_content_type.dart';
+import '../rules/rule_playback_cancellation.dart';
 
 final mediaLibraryAdapterProvider = Provider<MediaLibraryAdapter?>(
   (ref) => kIsWeb ? null : MediaLibraryAdapter(),
@@ -68,6 +69,8 @@ final class MediaLibraryConfig {
   final String userId;
 
   bool get usesPasswordAuth => _username.isNotEmpty;
+
+  String get _itemsPath => userId.isEmpty ? 'Items' : 'Users/$userId/Items';
 
   factory MediaLibraryConfig._fromRecord(Map<String, dynamic> record) =>
       MediaLibraryConfig._(
@@ -171,14 +174,18 @@ final class MediaLibraryAdapter {
   static const _indexTtl = Duration(minutes: 10);
   static final _random = Random.secure();
 
+  static String _randomId(int bytes) => List.generate(
+    bytes,
+    (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+  ).join();
+
   final FlutterSecureStorage _storage;
   final http.Client Function()? _createClient;
   final DateTime Function() _now;
   List<MediaLibraryConfig>? _configured;
   Future<List<MediaLibraryConfig>?>? _loading;
   bool _writing = false;
-  final _davIndexes =
-      <String, ({DateTime expires, Future<List<Uri>> entries})>{};
+  final _davIndexes = <String, _DavIndex>{};
   final _alistTokens = <String, ({String token, DateTime expires})>{};
 
   /// Null means the secure store could not be read, not an empty library list.
@@ -214,10 +221,7 @@ final class MediaLibraryAdapter {
   }) {
     final entry = MediaLibraryConfig._(
       // An edit invalidates previous lines, including same-origin path edits.
-      id: List.generate(
-        16,
-        (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
-      ).join(),
+      id: _randomId(16),
       name: name,
       kind: kind,
       endpoint: endpoint,
@@ -253,10 +257,7 @@ final class MediaLibraryAdapter {
         return (token: token, userId: '');
       });
     }
-    final deviceId = List.generate(
-      8,
-      (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
-    ).join();
+    final deviceId = _randomId(8);
     final authHeader =
         'MediaBrowser Client="Zeluna", Device="Zeluna", '
         'DeviceId="$deviceId", Version="1"';
@@ -307,87 +308,9 @@ final class MediaLibraryAdapter {
   }) async {
     final uri = _libraryEndpoint(endpoint);
     try {
-      if (kind == MediaLibraryKind.webdav) {
-        final preview = MediaLibraryConfig._(
-          id: 'probe',
-          name: 'probe',
-          kind: kind,
-          endpoint: endpoint,
-          username: username,
-          secret: secret,
-        );
-        return await _withClient(preview, (client) async {
-          final response = await http.Response.fromStream(
-            await client.send(
-              http.Request('PROPFIND', preview.endpoint)
-                ..headers.addAll({
-                  ...preview._requestHeaders(),
-                  'Depth': '0',
-                  'Content-Type': 'application/xml; charset=utf-8',
-                })
-                ..body = _propfindBody,
-            ),
-          );
-          if (response.statusCode == 207 || response.statusCode == 200) {
-            return 'WebDAV 连接成功';
-          }
-          if (response.statusCode == 401 || response.statusCode == 403) {
-            throw const FormatException('WebDAV 认证失败，请检查用户名和密码');
-          }
-          if (response.statusCode == 404) {
-            throw const FormatException('WebDAV 目录不存在，请检查路径');
-          }
-          if (response.statusCode == 405) {
-            throw const FormatException('该地址不支持 WebDAV，Alist 请使用 /dav 路径');
-          }
-          throw FormatException('WebDAV 请求失败：HTTP ${response.statusCode}');
-        });
-      }
-      if (kind == MediaLibraryKind.alist) {
-        final preview = MediaLibraryConfig._(
-          id: 'probe',
-          name: 'probe',
-          kind: kind,
-          endpoint: endpoint,
-          username: username,
-          secret: secret,
-        );
-        final watch = Stopwatch()..start();
-        return await _withClient(preview, (client) async {
-          var token = preview._username.isEmpty ? preview._secret : '';
-          if (preview._username.isNotEmpty) {
-            token = await _authenticateAlistWithClient(
-              client,
-              preview.endpoint,
-              preview._username,
-              preview._secret,
-            );
-          }
-          final headers = {if (token.isNotEmpty) 'Authorization': token};
-          var response = await client.get(
-            preview.endpoint.resolve('api/public/settings'),
-            headers: headers,
-          );
-          if (response.statusCode == 404 || response.statusCode == 405) {
-            response = await client.post(
-              preview.endpoint.resolve('api/fs/list'),
-              headers: {...headers, 'Content-Type': 'application/json'},
-              body: jsonEncode({'path': '/', 'password': ''}),
-            );
-          }
-          if (response.statusCode == 200) {
-            _alistDecode(response);
-            return '${kind.label} 连接成功 (${watch.elapsedMilliseconds} ms)';
-          }
-          if (response.statusCode == 401 || response.statusCode == 403) {
-            throw const FormatException('OpenList / AList 凭据无效或没有访问权限');
-          }
-          throw FormatException(
-            'OpenList / AList 返回 HTTP ${response.statusCode}',
-          );
-        });
-      }
-      if (usePasswordAuth) {
+      final api =
+          kind == MediaLibraryKind.emby || kind == MediaLibraryKind.jellyfin;
+      if (api && usePasswordAuth) {
         await authenticateApiUser(
           kind: kind,
           endpoint: endpoint,
@@ -401,30 +324,49 @@ final class MediaLibraryAdapter {
         name: 'probe',
         kind: kind,
         endpoint: endpoint,
-        username: '',
+        username: api ? '' : username,
         secret: secret,
         userId: userId,
       );
-      return await _withClient(preview, (client) async {
-        final path = preview.userId.isNotEmpty
-            ? 'Users/${preview.userId}/Items'
-            : 'Items';
-        final response = await client.get(
-          preview.endpoint
-              .resolve(path)
-              .replace(
-                queryParameters: const {'Limit': '1', 'Recursive': 'false'},
-              ),
-          headers: preview._requestHeaders(),
-        );
-        if (response.statusCode == 200) return '${kind.label} 连接成功';
-        if (response.statusCode == 401 || response.statusCode == 403) {
-          throw const FormatException('API 密钥无效或没有访问权限');
+      final watch = Stopwatch()..start();
+      return await _withOriginClient(uri, (client) async {
+        final response = switch (kind) {
+          MediaLibraryKind.webdav => await _propfind(
+            client,
+            preview,
+            uri,
+            depth: 0,
+          ),
+          MediaLibraryKind.alist => await _probeAlist(client, preview),
+          _ => await client.get(
+            uri
+                .resolve(preview._itemsPath)
+                .replace(
+                  queryParameters: const {'Limit': '1', 'Recursive': 'false'},
+                ),
+            headers: preview._requestHeaders(),
+          ),
+        };
+        final code = response.statusCode;
+        if (code == 200 || (kind == MediaLibraryKind.webdav && code == 207)) {
+          if (kind == MediaLibraryKind.alist) {
+            _alistDecode(response);
+            return '${kind.label} 连接成功 (${watch.elapsedMilliseconds} ms)';
+          }
+          return '${kind.label} 连接成功';
         }
-        if (response.statusCode == 404) {
-          throw const FormatException('未找到媒体库接口，请检查地址（Emby 可尝试添加 /emby）');
-        }
-        throw FormatException('服务器返回 HTTP ${response.statusCode}');
+        throw FormatException(switch ((kind, code)) {
+          (MediaLibraryKind.webdav, 401 || 403) => 'WebDAV 认证失败，请检查用户名和密码',
+          (MediaLibraryKind.webdav, 404) => 'WebDAV 目录不存在，请检查路径',
+          (MediaLibraryKind.webdav, 405) => '该地址不支持 WebDAV，Alist 请使用 /dav 路径',
+          (MediaLibraryKind.webdav, _) => 'WebDAV 请求失败：HTTP $code',
+          (MediaLibraryKind.alist, 401 || 403) =>
+            'OpenList / AList 凭据无效或没有访问权限',
+          (MediaLibraryKind.alist, _) => 'OpenList / AList 返回 HTTP $code',
+          (_, 401 || 403) => 'API 密钥无效或没有访问权限',
+          (_, 404) => '未找到媒体库接口，请检查地址（Emby 可尝试添加 /emby）',
+          _ => '服务器返回 HTTP $code',
+        });
       });
     } on FormatException {
       rethrow;
@@ -489,14 +431,7 @@ final class MediaLibraryAdapter {
         ?.where((item) => item.id == line._libraryId)
         .firstOrNull;
     if (library == null) throw StateError('媒体库已变更，请重新查线');
-    var headers = library._requestHeaders();
-    if (library.kind == MediaLibraryKind.alist &&
-        library._username.isNotEmpty) {
-      final cached = _alistTokens[library.id];
-      if (cached != null && cached.expires.isAfter(_now())) {
-        headers = {'Authorization': cached.token};
-      }
-    }
+    var headers = _cachedHeaders(library) ?? const <String, String>{};
     final target = Uri.tryParse(line.url ?? '');
     if (target != null) {
       headers = headersForNetworkRedirect(library.endpoint, target, headers);
@@ -510,97 +445,124 @@ final class MediaLibraryAdapter {
     AnimeSubject subject,
     AnimeEpisode episode, {
     bool forceRefresh = false,
-  }) async* {
+  }) {
     final source = subject.source.toLowerCase();
-    if (source != 'bangumi' && !source.startsWith('tmdb:')) return;
-    final configs = await libraries();
-    if (configs == null || configs.isEmpty) return;
-    final match = _LibraryMatch(subject, episode);
-    yield* Stream.fromFutures([
-          for (final library in configs)
-            _lookupLibrary(library, subject, episode, match, forceRefresh),
-        ])
-        .where(
-          (line) =>
-              line != null &&
-              _configured!.any((library) => library.id == line._libraryId),
-        )
-        .cast<MediaLibraryPlaybackLine>();
-  }
-
-  Future<MediaLibraryPlaybackLine?> _lookupLibrary(
-    MediaLibraryConfig library,
-    AnimeSubject subject,
-    AnimeEpisode episode,
-    _LibraryMatch match,
-    bool forceRefresh,
-  ) async {
-    try {
-      final dav = library.kind == MediaLibraryKind.webdav;
-      final target = dav
-          ? _findDavFile(await _davIndex(library, forceRefresh), match)
-          : library.kind == MediaLibraryKind.alist
-          ? await _withClient(
-              library,
-              (client) async => _findAlistVideo(
-                client,
-                library,
-                match,
-                headers: await _alistHeaders(client, library),
-              ),
-              rejectRedirects: false,
-            )
-          : await _withClient(
-              library,
-              (client) => _findApiVideo(client, library, match),
-            );
-      if (target == null) return null;
-      return MediaLibraryPlaybackLine._(
-        library: library,
-        subject: subject,
-        episode: episode,
-        target: target,
-        format: dav
-            ? target.pathSegments.last.split('.').last.toUpperCase()
-            : 'Direct',
-      );
-    } catch (_) {
-      // Never log an upstream error/body: it may contain library credentials.
-      return null;
+    if (source != 'bangumi' && !source.startsWith('tmdb:')) {
+      return const Stream.empty();
     }
+    final owner = RulePlaybackCancellationToken();
+    final events = StreamController<MediaLibraryPlaybackLine>(
+      onCancel: owner.cancel,
+    );
+    events.onListen = () async {
+      try {
+        final configs = await libraries();
+        if (configs == null || configs.isEmpty || owner.isCancelled) return;
+        final match = _LibraryMatch(subject, episode);
+        await Future.wait(
+          configs.map((library) async {
+            try {
+              final dav = library.kind == MediaLibraryKind.webdav;
+              final target = dav
+                  ? await _findDavVideo(library, forceRefresh, match, owner)
+                  : await _readLibrary(library, match, owner);
+              if (target == null ||
+                  owner.isCancelled ||
+                  !_configured!.contains(library)) {
+                return;
+              }
+              events.add(
+                MediaLibraryPlaybackLine._(
+                  library: library,
+                  subject: subject,
+                  episode: episode,
+                  target: target,
+                  format: dav
+                      ? target.pathSegments.last.split('.').last.toUpperCase()
+                      : 'Direct',
+                ),
+              );
+            } catch (_) {
+              // An offline library cannot suppress another server's results.
+            }
+          }),
+        );
+      } catch (error, stack) {
+        events.addError(error, stack);
+      } finally {
+        await events.close();
+      }
+    };
+    return events.stream;
   }
 
-  Future<T> _withClient<T>(
+  Future<Uri?> _readLibrary(
     MediaLibraryConfig library,
-    Future<T> Function(http.Client) run, {
-    Duration overallTimeout = const Duration(seconds: 12),
-    bool rejectRedirects = true,
-  }) => _withOriginClient(
-    library.endpoint,
-    run,
-    overallTimeout: overallTimeout,
-    rejectRedirects: rejectRedirects,
-  );
+    _LibraryMatch match,
+    RulePlaybackCancellationToken owner,
+  ) {
+    final files = library.kind == MediaLibraryKind.alist;
+    return _withOriginClient(
+      library.endpoint,
+      (client) async => files
+          ? _findAlistVideo(
+              client,
+              library,
+              match,
+              headers: await _alistHeaders(client, library),
+            )
+          : _findApiVideo(client, library, match),
+      owner: owner,
+      rejectRedirects: !files,
+    );
+  }
+
+  Future<http.Response> _probeAlist(
+    http.Client client,
+    MediaLibraryConfig preview,
+  ) async {
+    final headers = await _alistHeaders(client, preview);
+    final response = await client.get(
+      preview.endpoint.resolve('api/public/settings'),
+      headers: headers,
+    );
+    if (response.statusCode != 404 && response.statusCode != 405) {
+      return response;
+    }
+    return _alistPost(client, preview, headers, 'list', {
+      'path': '/',
+      'password': '',
+    });
+  }
+
+  Map<String, String>? _cachedHeaders(MediaLibraryConfig library) {
+    if (library.kind != MediaLibraryKind.alist || !library.usesPasswordAuth) {
+      return library._requestHeaders();
+    }
+    if (_configured?.contains(library) != true) return null;
+    final cached = _alistTokens[library.id];
+    return cached != null && cached.expires.isAfter(_now())
+        ? {'Authorization': cached.token}
+        : null;
+  }
 
   Future<Map<String, String>> _alistHeaders(
     http.Client client,
     MediaLibraryConfig library,
   ) async {
-    if (library._username.isEmpty) return library._requestHeaders();
-    final cached = _alistTokens[library.id];
-    if (cached != null && cached.expires.isAfter(_now())) {
-      return {'Authorization': cached.token};
-    }
+    if (_cachedHeaders(library) case final headers?) return headers;
     final token = await _authenticateAlistWithClient(
       client,
       library.endpoint,
       library._username,
       library._secret,
     );
-    _alistTokens[library.id] = (
-      token: token,
-      expires: _alistTokenExpiry(token, _now()),
-    );
+    if (_configured?.contains(library) == true) {
+      _alistTokens[library.id] = (
+        token: token,
+        expires: _alistTokenExpiry(token, _now()),
+      );
+    }
     return {'Authorization': token};
   }
 
@@ -609,6 +571,7 @@ final class MediaLibraryAdapter {
     Future<T> Function(http.Client) run, {
     Duration overallTimeout = const Duration(seconds: 12),
     bool rejectRedirects = true,
+    RulePlaybackCancellationToken? owner,
   }) async {
     final policy = NetworkRequestPolicy.privateMediaLibrary(
       origin: origin,
@@ -621,39 +584,68 @@ final class MediaLibraryAdapter {
     final client = wire == null
         ? createNetworkHttpClient(policy)
         : PolicyHttpClient(inner: wire, policy: policy);
+    final detach = owner?.register(client.close);
     try {
       return await run(client).timeout(overallTimeout);
     } finally {
-      client.close();
+      detach?.call();
+      if (owner?.isCancelled != true) client.close();
     }
   }
 
-  Future<List<Uri>> _davIndex(
+  Future<Uri?> _findDavVideo(
     MediaLibraryConfig library,
-    bool forceRefresh,
+    bool refresh,
+    _LibraryMatch match,
+    RulePlaybackCancellationToken owner,
   ) async {
-    final cached = _davIndexes[library.id];
-    if (!forceRefresh && cached != null && cached.expires.isAfter(_now())) {
-      return cached.entries;
+    var current = _davIndexes[library.id];
+    if (refresh || current == null || !current.expires.isAfter(_now())) {
+      current = _DavIndex(_now().add(_indexTtl));
+      final scan = current.owner;
+      current.entries = _withOriginClient(
+        library.endpoint,
+        (client) => _readDavIndex(client, library, scan),
+        overallTimeout: const Duration(seconds: 22),
+        owner: scan,
+      );
+      _davIndexes[library.id] = current;
     }
-    final entries = _withClient(
-      library,
-      (client) => _readDavIndex(client, library),
-      overallTimeout: const Duration(seconds: 22),
-    );
-    _davIndexes[library.id] = (
-      expires: _now().add(_indexTtl),
-      entries: entries,
-    );
-    try {
-      return await entries;
-    } catch (_) {
-      if (identical(_davIndexes[library.id]?.entries, entries)) {
+    final index = current;
+    void forget() {
+      if (identical(_davIndexes[library.id], index)) {
         _davIndexes.remove(library.id);
       }
+    }
+
+    index.readers.add(owner);
+    final detach = owner.register(() {
+      index.readers.remove(owner);
+      if (index.readers.isEmpty) {
+        forget();
+        index.owner.cancel();
+      }
+    });
+    try {
+      final entries = await index.entries;
+      return owner.isCancelled ? null : _findDavFile(entries, match);
+    } catch (_) {
+      forget();
       rethrow;
+    } finally {
+      index.readers.remove(owner);
+      detach();
     }
   }
+}
+
+final class _DavIndex {
+  _DavIndex(this.expires);
+
+  final DateTime expires;
+  final owner = RulePlaybackCancellationToken();
+  final readers = <RulePlaybackCancellationToken>{};
+  late final Future<_DavFiles> entries;
 }
 
 Future<String> _authenticateAlistWithClient(
@@ -673,9 +665,7 @@ Future<String> _authenticateAlistWithClient(
   if (response.statusCode != 200) {
     throw FormatException('OpenList / AList 登录失败：HTTP ${response.statusCode}');
   }
-  final decoded = _alistDecode(response);
-  final data = decoded['data'];
-  final map = data is Map<String, dynamic> ? data : decoded;
+  final map = _alistDecode(response);
   final token = (map['token'] ?? map['access_token'] ?? map['accessToken'])
       ?.toString()
       .trim();
@@ -714,7 +704,8 @@ Map<String, dynamic> _alistDecode(http.Response response) {
   if (code != null && numericCode != 200) {
     throw FormatException('OpenList / AList 返回错误码：$code');
   }
-  return decoded;
+  final data = decoded['data'];
+  return data is Map<String, dynamic> ? data : decoded;
 }
 
 Uri _libraryEndpoint(String endpoint) {
@@ -749,6 +740,7 @@ final _seasonSuffix = RegExp(
 final class _LibraryMatch {
   _LibraryMatch(AnimeSubject subject, AnimeEpisode episode)
     : movie = subjectContentTypeOf(subject) == SubjectContentType.movie,
+      single = subject.totalEpisodes == 1,
       tmdbId = _tmdbSourceId.firstMatch(subject.source.toLowerCase())?.group(1),
       year = int.tryParse(subject.year) {
     final aliases = {subject.title.trim(), subject.originalTitle.trim()}
@@ -778,6 +770,7 @@ final class _LibraryMatch {
   }
 
   final bool movie;
+  final bool single;
   final String? tmdbId;
   final int? year;
   late final int season;
@@ -804,11 +797,11 @@ Future<Uri?> _findApiVideo(
     'EnableUserData': 'false',
     'Limit': '50',
   };
-  final itemsPath = library.userId.isNotEmpty
-      ? 'Users/${library.userId}/Items'
-      : 'Items';
   Future<List<Map<String, dynamic>>> items(Map<String, String> filters) =>
-      _apiItems(client, library, itemsPath, {...params, ...filters}, type);
+      _apiItems(client, library, library._itemsPath, {
+        ...params,
+        ...filters,
+      }, type);
 
   Map<String, dynamic>? item;
   final tmdb = match.tmdbId;
@@ -894,24 +887,28 @@ final _alistEpisode = RegExp(r'(?:^|[^a-z])e\s*0*(\d+)', caseSensitive: false);
 final _alistChineseSeason = RegExp(r'第\s*0*(\d+)\s*季');
 final _alistChineseEpisode = RegExp(r'第\s*0*(\d+)\s*集');
 
-String _alistItemPath(
-  Map<String, dynamic> item,
-  String name, {
-  required String parent,
-}) {
+String _alistItemPath(Map<String, dynamic> item, String name) {
   final direct = '${item['path'] ?? item['full_path'] ?? ''}'.trim();
   if (direct.isNotEmpty) return direct.startsWith('/') ? direct : '/$direct';
-  final parentValue = item['parent'];
-  final rawParent = parentValue is Map
-      ? '${parentValue['path'] ?? parentValue['parent'] ?? parent}'
-      : '${parentValue ?? item['parent_path'] ?? item['parentPath'] ?? parent}';
-  final trimmedParent = rawParent.trim();
-  final base = trimmedParent.isEmpty ? '/' : trimmedParent;
-  final normalized = base.endsWith('/')
-      ? base.substring(0, base.length - 1)
-      : base;
-  return '${normalized.isEmpty ? '/' : normalized}/$name';
+  final parent = item['parent'];
+  final folder = parent is Map
+      ? parent['path'] ?? parent['parent']
+      : parent ?? item['parent_path'] ?? item['parentPath'];
+  final base = '${folder ?? ''}'.trim();
+  return base.endsWith('/') ? '$base$name' : '$base/$name';
 }
+
+Future<http.Response> _alistPost(
+  http.Client client,
+  MediaLibraryConfig library,
+  Map<String, String> headers,
+  String method,
+  Map<String, Object> body,
+) => client.post(
+  library.endpoint.resolve('api/fs/$method'),
+  headers: {...headers, 'Content-Type': 'application/json'},
+  body: jsonEncode(body),
+);
 
 Future<Uri?> _findAlistVideo(
   http.Client client,
@@ -919,55 +916,42 @@ Future<Uri?> _findAlistVideo(
   _LibraryMatch match, {
   required Map<String, String> headers,
 }) async {
-  final candidates = <Map<String, dynamic>>[];
   final seen = <String>{};
+  final candidates = <({String path, int score})>[];
   for (final query in match.queries) {
-    final response = await client.post(
-      library.endpoint.resolve('api/fs/search'),
-      headers: {...headers, 'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'parent': '/',
-        'keywords': query,
-        'scope': 0,
-        'page': 1,
-        'per_page': 100,
-      }),
-    );
+    final response = await _alistPost(client, library, headers, 'search', {
+      'parent': '/',
+      'keywords': query,
+      'scope': 0,
+      'page': 1,
+      'per_page': 100,
+    });
     if (response.statusCode != 200) continue;
-    final decoded = _alistDecode(response);
-    final root = decoded['data'];
-    final data = root is Map<String, dynamic> ? root : decoded;
+    final data = _alistDecode(response);
     final content = data['content'] ?? data['items'] ?? data['results'];
     if (content is! List) continue;
     for (final item in content.whereType<Map<String, dynamic>>()) {
       final name = '${item['name'] ?? item['title'] ?? ''}'.trim();
-      final path = _alistItemPath(item, name, parent: '/');
-      if (path.isEmpty || name.isEmpty || item['is_dir'] == true) continue;
-      if (_videoExtension(name) == null || !seen.add(path)) continue;
-      if (_alistMatches(match, name, path)) candidates.add(item);
+      if (item['is_dir'] == true || _videoExtension(name) == null) continue;
+      final path = _alistItemPath(item, name);
+      if (!seen.add(path)) continue;
+      final score = _alistMatchScore(match, name, path);
+      if (score != null) candidates.add((path: path, score: score));
     }
   }
   if (candidates.isEmpty) return null;
-  candidates.sort(
-    (a, b) => _alistMatchScore(match, b).compareTo(_alistMatchScore(match, a)),
-  );
-  final firstName =
-      '${candidates.first['name'] ?? candidates.first['title'] ?? ''}'.trim();
-  final path = _alistItemPath(candidates.first, firstName, parent: '/');
-  final response = await client.post(
-    library.endpoint.resolve('api/fs/get'),
-    headers: {...headers, 'Content-Type': 'application/json'},
-    body: jsonEncode({'path': path}),
-  );
+  candidates.sort((a, b) => b.score.compareTo(a.score));
+  final path = candidates.first.path;
+  final response = await _alistPost(client, library, headers, 'get', {
+    'path': path,
+  });
   if (response.statusCode >= 300 && response.statusCode < 400) {
     final location = response.headers['location']?.trim();
     if (location == null || location.isEmpty) return null;
     return _validatedAlistTarget(library, library.endpoint.resolve(location));
   }
   if (response.statusCode != 200) return null;
-  final decoded = _alistDecode(response);
-  final root = decoded['data'];
-  final data = root is Map<String, dynamic> ? root : decoded;
+  final data = _alistDecode(response);
   final raw = '${data['raw_url'] ?? data['rawUrl'] ?? data['url'] ?? ''}'
       .trim();
   final sign = '${data['sign'] ?? ''}'.trim();
@@ -1011,66 +995,40 @@ Uri? _validatedAlistTarget(MediaLibraryConfig library, Uri? target) {
   return target;
 }
 
-({int? season, int? episode}) _alistSeasonEpisode(String name, String path) {
-  final dot = name.lastIndexOf('.');
-  final stem = dot > 0 ? name.substring(0, dot) : name;
-  final text = '$name $path';
-  final parsedDav = _extractDavEpisodeNumber(stem);
-
-  int? season = parsedDav?.season;
-  if (season == null) {
-    final seasonMatch =
-        _alistSeason.firstMatch(text) ?? _alistChineseSeason.firstMatch(text);
-    season = int.tryParse(seasonMatch?.group(1) ?? '');
-  }
-  if (season == null) {
-    for (final segment in path.split('/')) {
-      final folder = _davSeasonFolder.firstMatch(segment.trim());
-      if (folder != null) {
-        season = _parseSeasonNumberText(
-          folder.group(1) ?? folder.group(2) ?? '',
-        );
-        if (season != null) break;
-      }
-    }
-  }
-
-  final nameEpisodeMatch =
-      _alistEpisode.firstMatch(stem) ?? _alistChineseEpisode.firstMatch(stem);
-  final pathEpisodeMatch =
-      _alistEpisode.firstMatch(path) ?? _alistChineseEpisode.firstMatch(path);
-  final episode =
-      int.tryParse(nameEpisodeMatch?.group(1) ?? '') ??
-      parsedDav?.episode ??
-      int.tryParse(pathEpisodeMatch?.group(1) ?? '');
-
-  return (season: season, episode: episode);
-}
-
-bool _alistMatches(_LibraryMatch match, String name, String path) {
-  final dot = name.lastIndexOf('.');
-  final stem = dot > 0 ? name.substring(0, dot) : name;
-  if (_davTrailer.hasMatch(stem)) return false;
-  final key = _titleKey(name);
+int? _alistMatchScore(_LibraryMatch match, String name, String path) {
+  final stem = name.substring(0, name.lastIndexOf('.'));
+  if (_davTrailer.hasMatch(stem)) return null;
+  final fileKey = _titleKey(name);
+  final pathKey = _titleKey(path);
   if (!match.names.any(
-    (query) => key.contains(query) || _titleKey(path).contains(query),
+    (key) => fileKey.contains(key) || pathKey.contains(key),
   )) {
-    return false;
+    return null;
   }
-  final parsed = _alistSeasonEpisode(name, path);
-  if (match.movie) return parsed.episode == null;
-  if (parsed.season != null && parsed.season != match.season) return false;
-  if (parsed.episode != null && parsed.episode != match.number) return false;
-  return parsed.episode == null || parsed.episode == match.number;
-}
 
-int _alistMatchScore(_LibraryMatch match, Map<String, dynamic> item) {
-  final name = '${item['name'] ?? item['title'] ?? ''}'.trim();
-  final path = _alistItemPath(item, name, parent: '/');
-  final parsed = _alistSeasonEpisode(name, path);
+  int? number(RegExp en, RegExp zh, String text) => int.tryParse(
+    (en.firstMatch(text) ?? zh.firstMatch(text))?.group(1) ?? '',
+  );
+  final parsed = _extractDavEpisodeNumber(stem);
+  final season =
+      parsed?.season ??
+      number(_alistSeason, _alistChineseSeason, '$name $path') ??
+      path.split('/').map(_folderSeason).nonNulls.firstOrNull;
+  final episode =
+      number(_alistEpisode, _alistChineseEpisode, stem) ??
+      parsed?.episode ??
+      number(_alistEpisode, _alistChineseEpisode, path);
+
+  if (match.movie) {
+    if (episode != null) return null;
+  } else {
+    if (season != null && season != match.season) return null;
+    // Unnumbered files can only stand for a known one-episode title.
+    if ((episode ?? (match.single ? 1 : null)) != match.number) return null;
+  }
   var score = 0;
-  if (!match.movie && parsed.episode == match.number) score += 16;
-  if (!match.movie && parsed.season == match.season) score += 8;
+  if (!match.movie && episode == match.number) score += 16;
+  if (!match.movie && season == match.season) score += 8;
   final text = '$name $path'.toLowerCase();
   if (text.contains('s${match.season.toString().padLeft(2, '0')}')) score += 4;
   if (text.contains('e${match.number.toString().padLeft(2, '0')}')) score += 4;
@@ -1147,12 +1105,30 @@ const _propfindBody =
     '<d:propfind xmlns:d="DAV:"><d:prop>'
     '<d:resourcetype/></d:prop></d:propfind>';
 
-Future<List<Uri>> _readDavIndex(
+Future<http.Response> _propfind(
   http.Client client,
   MediaLibraryConfig library,
+  Uri directory, {
+  required int depth,
+}) async => http.Response.fromStream(
+  await client.send(
+    http.Request('PROPFIND', directory)
+      ..headers.addAll({
+        ...library._requestHeaders(),
+        'Depth': '$depth',
+        'Content-Type': 'application/xml; charset=utf-8',
+      })
+      ..body = _propfindBody,
+  ),
+);
+
+Future<_DavFiles> _readDavIndex(
+  http.Client client,
+  MediaLibraryConfig library,
+  RulePlaybackCancellationToken scan,
 ) async {
   final root = library.endpoint;
-  final queue = Queue.of([root]);
+  final queue = Queue<Uri>();
   final seen = {root};
   final files = <Uri>{};
   const maxDirs = 400;
@@ -1160,24 +1136,12 @@ Future<List<Uri>> _readDavIndex(
   const concurrency = 6;
   const scanBudget = Duration(seconds: 18);
   final watch = Stopwatch()..start();
-  var scanned = 0;
-
-  Future<void> scanDirectory(Uri directory, {required bool isRoot}) async {
+  Future<void> scanDirectory(Uri directory) async {
     try {
-      final response = await http.Response.fromStream(
-        await client.send(
-          http.Request('PROPFIND', directory)
-            ..headers.addAll({
-              ...library._requestHeaders(),
-              'Depth': '1',
-              'Content-Type': 'application/xml; charset=utf-8',
-            })
-            ..body = _propfindBody,
-        ),
-      );
+      final response = await _propfind(client, library, directory, depth: 1);
+      if (scan.isCancelled || files.length >= maxFiles) return;
       if (response.statusCode != 207) {
-        if (isRoot) throw const FormatException('DAV listing failed');
-        return;
+        throw const FormatException('DAV listing failed');
       }
       final xml = XmlDocument.parse(utf8.decode(response.bodyBytes));
       for (final item in xml.rootElement.findElements(
@@ -1223,57 +1187,50 @@ Future<List<Uri>> _readDavIndex(
         }
       }
     } catch (_) {
-      if (isRoot) rethrow;
+      if (directory == root) rethrow;
     }
   }
 
-  // Always scan the root directory first so auth/URL failures surface cleanly.
-  if (queue.isNotEmpty) {
-    scanned++;
-    await scanDirectory(queue.removeFirst(), isRoot: true);
-  }
+  // Only unique, in-budget directories can enter the queue.
+  await scanDirectory(root);
   while (queue.isNotEmpty &&
-      scanned < maxDirs &&
+      !scan.isCancelled &&
       files.length < maxFiles &&
       watch.elapsed < scanBudget) {
-    final batch = <Uri>[];
-    while (queue.isNotEmpty &&
-        batch.length < concurrency &&
-        scanned < maxDirs) {
-      batch.add(queue.removeFirst());
-      scanned++;
-    }
-    await Future.wait([
-      for (final dir in batch) scanDirectory(dir, isRoot: false),
-    ]);
+    await Future.wait(
+      List.generate(
+        min(queue.length, concurrency),
+        (_) => scanDirectory(queue.removeFirst()),
+      ),
+    );
   }
-  return files.toList()..sort((a, b) => a.path.compareTo(b.path));
+  final sorted = files.toList()..sort((a, b) => a.path.compareTo(b.path));
+  return (paths: sorted, keys: List<String?>.filled(sorted.length, null));
 }
+
+typedef _DavFiles = ({List<Uri> paths, List<String?> keys});
 
 final _davEpisode = RegExp(
   r'^(.+?)[\s._-]+S(\d+)E(\d+)(?:[\s._-].*)?$',
   caseSensitive: false,
 );
+const _davNumber =
+    r'第\s*0*(\d{1,4})\s*[集话話回]'
+    r'|(?:ep|e)\s*0*(\d{1,4})(?=$|[\s._\-\]\)】])'
+    r'|-\s*0*(\d{1,3})(?=$|[\s._\-\[\(【])'
+    r'|\[0*(\d{1,3})\]';
 final _davNamedEpisode = RegExp(
   r'^(.+?)[\s._\-\[\(【]+(?:'
-  r'第\s*0*(\d{1,4})\s*[集话話回]'
-  r'|(?:ep|e)\s*0*(\d{1,4})(?=$|[\s._\-\]\)】])'
-  r'|-\s*0*(\d{1,3})(?=$|[\s._\-\[\(【])'
-  r'|\[0*(\d{1,3})\]'
-  r')',
+  '$_davNumber)',
   caseSensitive: false,
 );
 final _davStandaloneEpisode = RegExp(
   r'(?:^|[\s._\-\[\(【])(?:'
-  r'S(\d+)E(\d+)'
-  r'|第\s*0*(\d{1,4})\s*[集话話回]'
-  r'|(?:ep|e)\s*0*(\d{1,4})(?=$|[\s._\-\]\)】])'
-  r'|-\s*0*(\d{1,3})(?=$|[\s._\-\[\(【])'
-  r'|\[0*(\d{1,3})\]'
-  r'|^0*(\d{1,3})(?=$|[\s._\-\[\(【])'
-  r')',
+  '$_davNumber'
+  r'|^0*(\d{1,3})(?=$|[\s._\-\[\(【]))',
   caseSensitive: false,
 );
+final _seasonEpisode = RegExp(r'S(\d+)E(\d+)', caseSensitive: false);
 final _davSeasonFolder = RegExp(
   r'^(?:(?:season[\s._-]*|s)0*(\d+)|第\s*([一二三四五六七八九十两\d]+)\s*[季部期])$',
   caseSensitive: false,
@@ -1290,6 +1247,13 @@ final _davTrailer = RegExp(
   r'(?:^sample$|[\s._\-\[\(【]sample(?:$|[\s._\-\]\)】])|(?:^|[\s._\-\[\(【])(?:trailer|teaser|pv\d*|预告|預告|花絮|特辑|特輯)(?:$|[\s._\-\]\)】]))',
   caseSensitive: false,
 );
+
+int? _folderSeason(String segment) {
+  final folder = _davSeasonFolder.firstMatch(segment.trim());
+  return folder == null
+      ? null
+      : _parseSeasonNumberText(folder.group(1) ?? folder.group(2)!);
+}
 
 int? _parseSeasonNumberText(String raw) {
   final trimmed = raw.trim();
@@ -1332,136 +1296,109 @@ int? _parseSeasonNumberText(String raw) {
   return (title: cleaned, season: null);
 }
 
-({int? season, int episode})? _extractDavEpisodeNumber(String stem) {
-  final stripped = stem.replaceFirst(_davLeadingTags, '').trim();
-  final sxe = RegExp(
-    r'S(\d+)E(\d+)',
-    caseSensitive: false,
-  ).firstMatch(stripped);
-  if (sxe != null) {
-    final s = int.tryParse(sxe.group(1)!);
-    final e = int.tryParse(sxe.group(2)!);
-    if (s != null && e != null) return (season: s, episode: e);
-  }
-  final m = _davStandaloneEpisode.firstMatch(stripped);
-  if (m == null) return null;
-  if (m.group(1) != null && m.group(2) != null) {
-    final s = int.tryParse(m.group(1)!);
-    final e = int.tryParse(m.group(2)!);
-    if (s != null && e != null) return (season: s, episode: e);
-  }
-  for (var i = 3; i <= 7; i++) {
-    final raw = m.group(i);
-    if (raw != null) {
-      final num = int.tryParse(raw);
-      if (num != null && num > 0 && num != 480 && num != 720 && num != 1080) {
-        return (season: null, episode: num);
-      }
-    }
+int? _capturedNumber(RegExpMatch? match, {int start = 1}) {
+  if (match == null) return null;
+  for (var i = start; i <= match.groupCount; i++) {
+    if (match[i] case final raw?) return int.tryParse(raw);
   }
   return null;
 }
 
-Uri? _findDavFile(List<Uri> entries, _LibraryMatch match) {
+({int? season, int episode})? _extractDavEpisodeNumber(String stem) {
+  final stripped = stem.replaceFirst(_davLeadingTags, '').trim();
+  final text = stripped.isEmpty ? stem : stripped;
+  final sxe = _seasonEpisode.firstMatch(text);
+  if (sxe != null) {
+    final season = int.tryParse(sxe[1]!);
+    final episode = int.tryParse(sxe[2]!);
+    if (season != null && episode != null) {
+      return (season: season, episode: episode);
+    }
+  }
+  final number = _capturedNumber(_davStandaloneEpisode.firstMatch(text));
+  if (number == null ||
+      number <= 0 ||
+      const {480, 720, 1080}.contains(number)) {
+    return null;
+  }
+  return (season: null, episode: number);
+}
+
+Uri? _findDavFile(_DavFiles entries, _LibraryMatch match) {
+  bool matches(String title) => match.names.contains(_titleKey(title));
+  bool sameSeries(String raw, int? number, {int? season, int? fallbackSeason}) {
+    if (number != match.number) return false;
+    final show = _cleanDavShowName(raw);
+    return (season ?? show.season ?? fallbackSeason ?? 1) == match.season &&
+        (matches(show.title) || matches(raw));
+  }
+
   Uri? unqualifiedMovie;
   final moviesByYear = <int, Uri>{};
-  for (final entry in entries) {
+  for (final (index, entry) in entries.paths.indexed) {
+    final key = entries.keys[index] ??= _titleKey(entry.pathSegments.join('/'));
+    if (!match.names.any(key.contains)) continue;
     final segments = entry.pathSegments.where((s) => s.isNotEmpty).toList();
-    if (segments.isEmpty) continue;
     final name = segments.last;
     final dot = name.lastIndexOf('.');
     if (dot <= 0) continue;
     final stem = name.substring(0, dot);
     if (_davTrailer.hasMatch(stem)) continue;
-
-    final strippedStem = stem.replaceFirst(_davLeadingTags, '').trim();
-    final episode = _davEpisode.firstMatch(strippedStem);
+    final stripped = stem.replaceFirst(_davLeadingTags, '').trim();
+    final episode = _davEpisode.firstMatch(stripped);
     final parent = segments.length >= 2 ? segments[segments.length - 2] : '';
-    final grandParent = segments.length >= 3
-        ? segments[segments.length - 3]
-        : '';
 
     if (match.movie) {
       if (episode != null) continue;
-      // Try filename first, then parent folder (e.g. "电影名 (2024)/movie.mkv").
-      for (final candidate in [strippedStem, parent]) {
-        if (candidate.isEmpty) continue;
-        final movie = _davMovie.firstMatch(candidate);
-        if (movie != null) {
-          final clean = _cleanDavShowName(movie.group(1)!).title;
-          if (match.names.contains(_titleKey(clean))) {
-            final year = int.parse(movie.group(2)!);
-            if (year == match.year) return entry;
-            if (match.year == null) moviesByYear.putIfAbsent(year, () => entry);
-          }
-        }
-        final cleanFull = _cleanDavShowName(candidate).title;
-        if (match.names.contains(_titleKey(cleanFull))) {
-          unqualifiedMovie ??= entry;
-        }
+      final candidates = [stripped, parent];
+      final dated = candidates
+          .map(_davMovie.firstMatch)
+          .nonNulls
+          .where((m) => matches(_cleanDavShowName(m[1]!).title))
+          .firstOrNull;
+      if (dated != null) {
+        final year = int.parse(dated[2]!);
+        if (year == match.year) return entry;
+        if (match.year == null) moviesByYear[year] ??= entry;
+      } else if (candidates.any(
+        (raw) => matches(_cleanDavShowName(raw).title),
+      )) {
+        unqualifiedMovie ??= entry;
       }
       continue;
     }
 
-    // 1. Direct filename match: Title.S01E01
     if (episode != null &&
-        match.names.contains(
-          _titleKey(_cleanDavShowName(episode.group(1)!).title),
-        ) &&
-        int.tryParse(episode.group(2)!) == match.season &&
-        int.tryParse(episode.group(3)!) == match.number) {
+        int.tryParse(episode[2]!) == match.season &&
+        int.tryParse(episode[3]!) == match.number &&
+        matches(_cleanDavShowName(episode[1]!).title)) {
       return entry;
     }
-
-    // Check folder context (e.g. "/Show/Season 2/01.mkv" or "/Show 第2季/01.mkv").
-    int? folderSeason;
-    String showFolder = parent;
-    final seasonMatch = _davSeasonFolder.firstMatch(parent.trim());
-    if (seasonMatch != null && grandParent.isNotEmpty) {
-      folderSeason = _parseSeasonNumberText(
-        seasonMatch.group(1) ?? seasonMatch.group(2) ?? '',
-      );
-      showFolder = grandParent;
+    final folderSeason = segments.length >= 3 ? _folderSeason(parent) : null;
+    final named = _davNamedEpisode.firstMatch(stripped);
+    if (named != null &&
+        sameSeries(
+          named[1]!,
+          _capturedNumber(named, start: 2),
+          fallbackSeason: folderSeason,
+        )) {
+      return entry;
     }
-
-    // 2. Direct filename match: "[SubGroup] 标题 - 01", "标题 第01集", "标题 EP01"
-    final namedEp = _davNamedEpisode.firstMatch(strippedStem);
-    if (namedEp != null) {
-      final showInfo = _cleanDavShowName(namedEp.group(1)!);
-      final epRaw =
-          namedEp.group(2) ??
-          namedEp.group(3) ??
-          namedEp.group(4) ??
-          namedEp.group(5);
-      final epNum = int.tryParse(epRaw ?? '');
-      final effectiveSeason = showInfo.season ?? folderSeason ?? 1;
-      if (epNum == match.number &&
-          effectiveSeason == match.season &&
-          (match.names.contains(_titleKey(showInfo.title)) ||
-              match.names.contains(_titleKey(namedEp.group(1)!)))) {
-        return entry;
-      }
-    }
-
-    // 3. Parent/grandparent folder holds the title, filename holds episode number.
-    if (showFolder.isNotEmpty) {
-      final folderInfo = _cleanDavShowName(showFolder);
-      final titleMatches =
-          match.names.contains(_titleKey(folderInfo.title)) ||
-          match.names.contains(_titleKey(showFolder));
-      if (titleMatches) {
-        final parsed = _extractDavEpisodeNumber(stem);
-        if (parsed != null) {
-          final effectiveSeason =
-              parsed.season ?? folderSeason ?? folderInfo.season ?? 1;
-          if (effectiveSeason == match.season &&
-              parsed.episode == match.number) {
-            return entry;
-          }
-        }
-      }
+    if (parent.isEmpty) continue;
+    final folder = folderSeason == null
+        ? parent
+        : segments[segments.length - 3];
+    final parsed = _extractDavEpisodeNumber(stem);
+    if (parsed != null &&
+        sameSeries(
+          folder,
+          parsed.episode,
+          season: parsed.season ?? folderSeason,
+        )) {
+      return entry;
     }
   }
+
   return unqualifiedMovie ??
       (moviesByYear.length == 1 ? moviesByYear.values.single : null);
 }

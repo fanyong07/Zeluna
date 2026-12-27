@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:anime/src/accounts/account_controller.dart';
 import 'package:anime/src/accounts/local_account_repository.dart';
+import 'package:anime/src/core/identity/stable_identity.dart';
+import 'package:anime/src/core/local_store.dart';
 import 'package:anime/src/data/media_download_backend.dart';
 import 'package:anime/src/data/media_download_line_selector.dart';
 import 'package:anime/src/data/media_download_result.dart';
@@ -14,8 +16,113 @@ import 'package:anime/src/downloads/download_controller.dart';
 import 'package:anime/src/playback/local_route_ranker.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 void main() {
+  test(
+    'failed clear and restart preserve shared MP4 and HLS owners on disk',
+    () async {
+      final root = await Directory.systemTemp.createTemp('zeluna-clear-files-');
+      final files = await Directory('${root.path}/media').create();
+      Hive.init(root.path);
+      addTearDown(() async {
+        await Hive.close();
+        await root.delete(recursive: true);
+      });
+
+      final rows = <Map<String, dynamic>>[];
+      for (final id in ['shared', 'owned']) {
+        final bundle = await Directory('${files.path}/$id.hls').create();
+        final index = File('${bundle.path}/index.m3u8');
+        await index.writeAsString(
+          '#EXTM3U\n#EXTINF:4,\n0.ts\n#EXT-X-ENDLIST\n',
+        );
+        await File(
+          '${bundle.path}/0.ts',
+        ).writeAsBytes(List<int>.filled(188, 0)..first = 0x47);
+        final video = File('${files.path}/$id.mp4');
+        await video.writeAsBytes(List<int>.filled(512, 2));
+        final part = File('${video.path}.part');
+        await part.writeAsBytes([1, 2, 3]);
+        rows.addAll([
+          _task(
+            '$id-hls',
+            MediaDownloadTaskStatus.completed,
+            localPath: index.path,
+          ).toJson(),
+          _task(
+            '$id-video',
+            MediaDownloadTaskStatus.completed,
+            localPath: video.path,
+          ).toJson(),
+          _task(
+            '$id-pending',
+            MediaDownloadTaskStatus.paused,
+            temporaryPath: part.path,
+            downloadedBytes: 3,
+            totalBytes: 6,
+          ).toJson(),
+        ]);
+      }
+      final other = AccountController.libraryKeyFor('b', 'offlineTasks');
+      final shared = rows.take(3).toList();
+      var box = await Hive.openBox<dynamic>('clear-restart');
+      await box.put('offlineTasks', rows);
+      await box.put(other, shared);
+
+      final service = MediaDownloadService(
+        backend: IoMediaDownloadBackend(directoryProvider: () async => files),
+      );
+      addTearDown(service.dispose);
+      Future<DownloadController> load() async {
+        final controller = DownloadController(
+          storage: HiveStore(box),
+          service: service,
+          resolveLines: (_, _) => throw StateError('local fixtures only'),
+          publishSnapshot: (_) {},
+        );
+        addTearDown(controller.dispose);
+        final snapshot = await controller.loadForAccount(
+          accountId: null,
+          contextVersion: 1,
+        );
+        expect(snapshot.tasks, hasLength(6));
+        return controller;
+      }
+
+      final first = await load();
+      await box.close();
+      await expectLater(first.clearDownloads(), throwsA(isA<HiveError>()));
+      expect(first.snapshot.tasks, hasLength(6));
+      expect(files.listSync(), hasLength(6));
+      box = await Hive.openBox<dynamic>('clear-restart');
+      final second = await load();
+      final writes = <BoxEvent>[];
+      final sub = box.watch(key: 'offlineTasks').listen(writes.add);
+      await second.clearDownloads();
+      await box.flush();
+      await sub.cancel();
+      expect(writes, hasLength(1));
+      await box.close();
+      box = await Hive.openBox<dynamic>('clear-restart');
+      expect(box.get('offlineTasks'), isEmpty);
+      expect(box.get(other), shared);
+      expect(files.listSync(), hasLength(3));
+      expect(await File('${files.path}/shared.mp4').length(), 512);
+      expect(await File('${files.path}/shared.mp4.part').readAsBytes(), [
+        1,
+        2,
+        3,
+      ]);
+      expect(
+        await File('${files.path}/shared.hls/index.m3u8').exists(),
+        isTrue,
+      );
+      expect(await File('${files.path}/shared.hls/0.ts').length(), 188);
+    },
+  );
+
   if (const bool.fromEnvironment('ZELUNA_RESTORE_BENCH')) {
     test(
       'benchmark restores against Hive and real HLS package files',
@@ -54,7 +161,7 @@ void main() {
           );
           final gate = Completer<List<PlaybackLine>>();
           final controller = DownloadController(
-            storage: HiveDownloadStorage(box),
+            storage: HiveStore(box),
             service: service,
             resolveLines: (_, _) => gate.future,
             publishSnapshot: (_) {},
@@ -122,6 +229,656 @@ void main() {
     addTearDown(controller.dispose);
     return controller;
   }
+
+  test(
+    'separate controllers never address the same new download file',
+    () async {
+      final backend = _ControlledDownloadBackend();
+      final first = makeController(_MemoryDownloadStorage(), backend);
+      final second = makeController(_MemoryDownloadStorage(), backend);
+      for (final controller in [first, second]) {
+        await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+        await controller.queueOffline(_subject, _episode);
+      }
+      await _waitUntil(() => backend.calls.length == 2);
+      final ids = backend.calls.map((call) => call.request.taskId).toSet();
+      expect(ids, hasLength(2));
+      for (final call in backend.calls) {
+        call.completeSuccess('file-${call.request.taskId}.mp4');
+      }
+      await _waitUntil(
+        () =>
+            first.snapshot.tasks.single.isPlayable &&
+            second.snapshot.tasks.single.isPlayable,
+      );
+    },
+  );
+
+  test(
+    'a progress burst commits the leading and final snapshot across all slots',
+    () async {
+      final storage = _MemoryDownloadStorage();
+      final backend = _ControlledDownloadBackend();
+      final controller = makeController(storage, backend);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      await controller.queueOfflineBatch(_subject, [_episode, _episode2]);
+      await _waitUntil(() => backend.calls.length == 2);
+      await controller.settleWrites();
+      storage.writeKeys.clear();
+      for (var round = 1; round <= 3; round++) {
+        for (final (slot, call) in backend.calls.indexed) {
+          call.onProgress(
+            MediaDownloadProgress(
+              downloadedBytes: round * 10 + slot,
+              totalBytes: 100,
+              temporaryPath: '$slot.part',
+              targetPath: '$slot.mp4',
+              etag: '"v1"',
+            ),
+          );
+        }
+      }
+      await controller.settleWrites();
+      expect(storage.writeKeys, hasLength(2));
+      final rows = storage.tasksFor('a');
+      expect(
+        rows.map((row) => row['downloadedBytes']),
+        unorderedEquals([30, 31]),
+      );
+      for (final (slot, call) in backend.calls.indexed) {
+        call.completeSuccess('$slot.mp4');
+      }
+      await _waitUntil(
+        () => controller.snapshot.tasks.every((task) => task.isPlayable),
+      );
+    },
+  );
+
+  test('a concurrent enqueue cannot restore an earlier failed batch', () async {
+    final storage = _MemoryDownloadStorage()
+      ..blockNextWrite()
+      ..failBlockedWrite = true;
+    final backend = _ControlledDownloadBackend();
+    final service = MediaDownloadService(backend: backend);
+    final resolving = Completer<List<PlaybackLine>>();
+    final controller = DownloadController(
+      storage: storage,
+      service: service,
+      resolveLines: (_, _) => resolving.future,
+      publishSnapshot: (_) {},
+    );
+    addTearDown(() {
+      storage.releaseBlockedWrite();
+      controller.dispose();
+      service.dispose();
+      resolving.complete([]);
+    });
+    await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+    final first = controller.queueOfflineBatch(_subject, [_episode]);
+    await _waitUntil(() => storage.blockedWriteKey != null);
+    final second = controller.queueOfflineBatch(_subject, [_episode2]);
+    storage.releaseBlockedWrite();
+    await expectLater(first, throwsA(isA<FileSystemException>()));
+    expect(await second, 1);
+    await controller.settleWrites();
+    final retained = controller.snapshot.tasks.single;
+    expect(retained.episode.id, _episode2.id);
+    expect(storage.tasksFor('a').map((row) => row['id']), [retained.id]);
+  });
+
+  for (final fail in [false, true]) {
+    for (final switchAccount in [false, true]) {
+      test(
+        'progress during a batch survives failure=$fail, switch=$switchAccount',
+        () async {
+          final storage = _MemoryDownloadStorage();
+          final backend = _ControlledDownloadBackend();
+          final controller = makeController(storage, backend);
+          await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+          await controller.queueOffline(_subject, _episode);
+          await _waitUntil(() => backend.calls.isNotEmpty);
+          await controller.settleWrites();
+          storage.blockNextWrite();
+          storage.failBlockedWrite = fail;
+          final queued = controller.queueOfflineBatch(_subject, [_episode2]);
+          await _waitUntil(() => storage.blockedWriteKey != null);
+          backend.calls.first.onProgress(
+            const MediaDownloadProgress(
+              downloadedBytes: 10,
+              totalBytes: 60,
+              temporaryPath: 'a.part',
+              targetPath: 'a.mp4',
+              etag: '"v1"',
+            ),
+          );
+          final changing = switchAccount
+              ? controller.loadForAccount(accountId: 'b', contextVersion: 2)
+              : null;
+          storage.releaseBlockedWrite();
+          if (fail) {
+            await expectLater(queued, throwsA(isA<FileSystemException>()));
+          } else if (switchAccount) {
+            await expectLater(queued, throwsA(isA<AccountException>()));
+          } else {
+            expect(await queued, 1);
+          }
+          await changing;
+          await controller.settleWrites();
+          final rows = storage.tasksFor('a');
+          expect(rows, hasLength(fail ? 1 : 2));
+          expect(rows.last['downloadedBytes'], 10);
+          expect(rows.last['temporaryPath'], 'a.part');
+          if (switchAccount) {
+            expect(storage.tasksFor('b'), isEmpty);
+            expect(controller.snapshot.tasks, isEmpty);
+          } else {
+            expect(controller.snapshot.tasks.last.downloadedBytes, 10);
+          }
+          for (final call in backend.calls) {
+            call.result.complete(
+              const MediaDownloadResult(
+                outcome: MediaDownloadOutcome.paused,
+                message: 'paused',
+              ),
+            );
+          }
+          await _flushAsync();
+        },
+      );
+    }
+  }
+
+  test(
+    'cleanup checks each path after the preceding deletion completes',
+    () async {
+      final storage = _MemoryDownloadStorage()
+        ..seed('a', [
+          _task(
+            'both',
+            MediaDownloadTaskStatus.paused,
+            temporaryPath: 'one.part',
+            localPath: r'C:\media\shared.mp4',
+          ),
+        ]);
+      final backend = _ControlledDownloadBackend(
+        existingPaths: {'one.part', r'C:\media\shared.mp4'},
+      );
+      backend.beforeDelete = (path) async {
+        if (path == 'one.part') {
+          storage.seed('b', [
+            _task(
+              'adopted',
+              MediaDownloadTaskStatus.completed,
+              localPath: 'c:/media/SHARED.mp4',
+            ),
+          ]);
+        }
+      };
+      final controller = makeController(storage, backend);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      await controller.clearDownloads();
+      expect(backend.deletedPaths, ['one.part']);
+      expect(backend.existingPaths, contains(r'C:\media\shared.mp4'));
+    },
+  );
+
+  for (final toHls in [false, true]) {
+    test(
+      'an unbound format switch never reuses the other format’s target (to HLS=$toHls)',
+      () async {
+        final root = await Directory.systemTemp.createTemp(
+          'zeluna-format-switch-',
+        );
+        addTearDown(() => root.delete(recursive: true));
+        final oldPart = toHls
+            ? '${root.path}/old.part'
+            : '${root.path}/old.hls.part';
+        final prefix = File(toHls ? oldPart : '$oldPart/0.ts');
+        await prefix.parent.create(recursive: true);
+        await prefix.writeAsBytes(List.filled(512, 23));
+        final oldTarget = File(
+          toHls ? '${root.path}/old.mp4' : '${root.path}/old.hls/index.m3u8',
+        );
+        await oldTarget.parent.create(recursive: true);
+        await oldTarget.writeAsString('previous completed target');
+        final storage = _MemoryDownloadStorage()
+          ..seed('a', [
+            _task(
+              'switch',
+              MediaDownloadTaskStatus.paused,
+              temporaryPath: oldPart,
+              localPath: oldTarget.path,
+              downloadedBytes: 512,
+              totalBytes: 1024,
+            ).copyWith(
+              etag: '"old"',
+              lineId: _line.id,
+              format: toHls ? 'MP4' : 'HLS',
+            ),
+          ]);
+        var ready = false;
+        final service = MediaDownloadService(
+          backend: IoMediaDownloadBackend(
+            directoryProvider: () async => root,
+            availableBytesProvider: (_) async => 1000000000,
+            clientFactory: () => MockClient((request) async {
+              expect(request.headers[HttpHeaders.rangeHeader], isNull);
+              if (!ready) return http.Response('busy', 503);
+              if (request.url.path.endsWith('.m3u8')) {
+                return http.Response(
+                  '#EXTM3U\n#EXTINF:4,\nsegment.ts\n#EXT-X-ENDLIST\n',
+                  200,
+                  headers: {'content-type': 'application/vnd.apple.mpegurl'},
+                );
+              }
+              return http.Response.bytes(
+                List.filled(188 * 8, 0x47),
+                200,
+                headers: {'content-type': toHls ? 'video/mp2t' : 'video/mp4'},
+              );
+            }),
+          ),
+        );
+        final controller = DownloadController(
+          storage: storage,
+          service: service,
+          retryAttemptsPerLine: 1,
+          resolveLines: (_, episode) async => [_lineFor(episode, hls: toHls)],
+          publishSnapshot: (_) {},
+        );
+        addTearDown(service.dispose);
+        addTearDown(controller.dispose);
+        await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+        await controller.resumeDownload('switch');
+        await _waitUntil(
+          () =>
+              controller.snapshot.tasks.single.status ==
+              MediaDownloadTaskStatus.failed,
+        );
+        await controller.settleWrites();
+        expect(await prefix.length(), 512);
+        expect(controller.snapshot.tasks.single.temporaryPath, oldPart);
+        expect(controller.snapshot.tasks.single.hasUnboundCheckpoint, isTrue);
+        ready = true;
+        await controller.loadForAccount(accountId: 'a', contextVersion: 2);
+        await controller.resumeDownload('switch');
+        await _waitUntil(() => !controller.snapshot.tasks.single.isActive);
+        await controller.settleWrites();
+        final task = controller.snapshot.tasks.single;
+        expect(task.isPlayable, isTrue, reason: task.message);
+        expect(task.localPath, endsWith(toHls ? '.m3u8' : '.mp4'));
+        await controller.quiesce();
+        expect(await oldTarget.readAsString(), 'previous completed target');
+        expect(
+          await FileSystemEntity.type(oldPart),
+          FileSystemEntityType.notFound,
+        );
+      },
+    );
+  }
+
+  for (final exact in [false, true]) {
+    test(
+      'I/O restart with an equal ETag needs the original request (known=$exact)',
+      () async {
+        final root = await Directory.systemTemp.createTemp('zeluna-restart-');
+        addTearDown(() => root.delete(recursive: true));
+        final part = File('${root.path}/previous.part');
+        final media = List.generate(1024, (i) => i % 127);
+        final original = exact
+            ? media.take(512).toList()
+            : List.filled(512, 135);
+        await part.writeAsBytes(original);
+        final row = _task(
+          'partial',
+          MediaDownloadTaskStatus.paused,
+          temporaryPath: part.path,
+          downloadedBytes: 512,
+          totalBytes: 1024,
+        ).copyWith(etag: '"same"', lineId: _line.id).toJson();
+        if (exact) row['url'] = _line.url;
+        final storage = _MemoryDownloadStorage()
+          ..values[AccountController.libraryKeyFor('a', 'offlineTasks')] = [
+            row,
+          ];
+        final ranges = <String?>[];
+        final service = MediaDownloadService(
+          backend: IoMediaDownloadBackend(
+            directoryProvider: () async => root,
+            availableBytesProvider: (_) async => 1000000000,
+            clientFactory: () => MockClient((request) async {
+              final range = request.headers[HttpHeaders.rangeHeader];
+              ranges.add(range);
+              if (ranges.length == 1) return http.Response('busy', 503);
+              return http.Response.bytes(
+                range == null ? media : media.sublist(512),
+                range == null ? 200 : 206,
+                headers: {
+                  'content-type': 'video/mp4',
+                  'etag': '"same"',
+                  if (range != null) 'content-range': 'bytes 512-1023/1024',
+                },
+              );
+            }),
+          ),
+        );
+        final controller = DownloadController(
+          storage: storage,
+          service: service,
+          retryAttemptsPerLine: 1,
+          resolveLines: (_, _) async => const [_line],
+          publishSnapshot: (_) {},
+        );
+        addTearDown(service.dispose);
+        addTearDown(controller.dispose);
+        await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+        await controller.resumeDownload('partial');
+        await _waitUntil(
+          () =>
+              controller.snapshot.tasks.single.status ==
+              MediaDownloadTaskStatus.failed,
+        );
+        await controller.settleWrites();
+        expect(await part.readAsBytes(), original);
+        await controller.loadForAccount(accountId: 'a', contextVersion: 2);
+        await controller.resumeDownload('partial');
+        await _waitUntil(() => controller.snapshot.tasks.single.isPlayable);
+        await controller.settleWrites();
+        expect(ranges, exact ? ['bytes=512-', 'bytes=512-'] : [null, null]);
+        final local = File(controller.snapshot.tasks.single.localPath!);
+        expect(await local.readAsBytes(), media);
+        expect(await part.exists(), isFalse);
+      },
+    );
+  }
+
+  test('clear commits once and retains another account’s files', () async {
+    final records = [
+      for (var i = 0; i < 200; i++)
+        _task('$i', MediaDownloadTaskStatus.paused, temporaryPath: '$i.part'),
+    ];
+    final storage = _MemoryDownloadStorage()
+      ..seed('a', records)
+      ..seed('b', [records.first]);
+    final backend = _ControlledDownloadBackend();
+    final updates = <DownloadSnapshot>[];
+    final controller = makeController(storage, backend, publish: updates.add);
+    await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+    storage.writeKeys.clear();
+    await controller.clearDownloads();
+    expect(storage.writeKeys, hasLength(1));
+    expect(updates, hasLength(1));
+    expect(updates.single.tasks, isEmpty);
+    expect(storage.tasksFor('a'), isEmpty);
+    expect(storage.tasksFor('b').single['temporaryPath'], '0.part');
+    expect(
+      backend.deletedPaths,
+      unorderedEquals([for (var i = 1; i < records.length; i++) '$i.part']),
+    );
+    await controller.clearDownloads();
+    expect(storage.writeKeys, hasLength(1));
+  });
+
+  for (final action in ['clear', 'remove']) {
+    test('failed $action retains the transfer and can be retried', () async {
+      final record = _task(
+        'temp',
+        MediaDownloadTaskStatus.paused,
+        temporaryPath: 'saved.part',
+        downloadedBytes: 7,
+        totalBytes: 22,
+      );
+      final storage = _MemoryDownloadStorage()..seed('a', [record]);
+      final backend = _ControlledDownloadBackend(existingPaths: {'saved.part'});
+      final controller = makeController(storage, backend);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      Future<void> drop() => action == 'clear'
+          ? controller.clearDownloads()
+          : controller.removeDownload(record.id);
+      storage.failNextWrite = true;
+      await expectLater(drop(), throwsA(isA<FileSystemException>()));
+      expect(controller.snapshot.tasks.single.status, record.status);
+      expect(controller.snapshot.tasks.single.downloadedBytes, 7);
+      expect(storage.tasksFor('a').single['temporaryPath'], 'saved.part');
+      expect(backend.deletedPaths, isEmpty);
+      await drop();
+      expect(storage.tasksFor('a'), isEmpty);
+      expect(controller.snapshot.tasks, isEmpty);
+      expect(backend.deletedPaths, ['saved.part']);
+    });
+  }
+
+  test('a delayed transfer cannot hold up cleanup of finished files', () async {
+    final storage = _MemoryDownloadStorage()
+      ..seed('a', [
+        _task(
+          'saved',
+          MediaDownloadTaskStatus.completed,
+          localPath: 'done.mp4',
+        ),
+      ]);
+    final backend = _ControlledDownloadBackend(existingPaths: {'done.mp4'});
+    final controller = makeController(storage, backend);
+    await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+    await controller.queueOffline(_subject, _episode2);
+    await _waitUntil(() => backend.calls.isNotEmpty);
+    await controller.clearDownloads();
+    expect(backend.deletedPaths, ['done.mp4']);
+    backend.calls.single.completeSuccess('late.mp4');
+    await _waitUntil(() => backend.deletedPaths.contains('late.mp4'));
+    expect(storage.tasksFor('a'), isEmpty);
+  });
+
+  test(
+    'a failed clear preserves order and pauses the active transfer',
+    () async {
+      final storage = _MemoryDownloadStorage()
+        ..seed('a', [
+          _task(
+            'saved',
+            MediaDownloadTaskStatus.completed,
+            localPath: 'done.mp4',
+          ),
+        ]);
+      final backend = _ControlledDownloadBackend(existingPaths: {'done.mp4'});
+      final controller = makeController(storage, backend);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      await controller.queueOffline(_subject, _episode2);
+      await _waitUntil(() => backend.calls.isNotEmpty);
+      final active = backend.calls.single;
+      active.onProgress(
+        const MediaDownloadProgress(
+          downloadedBytes: 7,
+          totalBytes: 22,
+          temporaryPath: 'active.part',
+          targetPath: 'active.mp4',
+        ),
+      );
+      await controller.settleWrites();
+      storage.failNextWrite = true;
+      await expectLater(
+        controller.clearDownloads(),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(active.control.reason, MediaDownloadStopReason.pause);
+      active.completeFailure();
+      await _flushAsync();
+      final paused = controller.snapshot.tasks.first;
+      expect(paused.status, MediaDownloadTaskStatus.paused);
+      expect(paused.downloadedBytes, 7);
+      expect(backend.deletedPaths, isEmpty);
+      storage.failNextWrite = true;
+      await expectLater(
+        controller.removeDownload(paused.id),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(controller.snapshot.tasks.map((t) => t.id), [paused.id, 'saved']);
+    },
+  );
+
+  test('clear retires an old run before requeuing the same id', () async {
+    final storage = _MemoryDownloadStorage();
+    final backend = _ControlledDownloadBackend();
+    final controller = makeController(storage, backend);
+    await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+    await controller.queueOffline(_subject, _episode);
+    await _waitUntil(() => backend.calls.isNotEmpty);
+    final first = backend.calls.single;
+    await controller.clearDownloads();
+    expect(first.control.isStopped, isTrue);
+    expect(controller.snapshot.tasks, isEmpty);
+    await controller.queueOffline(_subject, _episode);
+    await _waitUntil(() => backend.calls.length == 2);
+    backend.calls.last.completeSuccess('kept.mp4');
+    await _waitUntil(() => controller.snapshot.tasks.single.isPlayable);
+    first.completeSuccess('old.mp4');
+    await _waitUntil(() => backend.deletedPaths.contains('old.mp4'));
+    expect(backend.existingPaths, {'kept.mp4'});
+    expect(storage.tasksFor('a').single['localPath'], 'kept.mp4');
+  });
+
+  test(
+    'failed resume commit keeps the task retryable and starts no transfer',
+    () async {
+      final storage = _MemoryDownloadStorage()
+        ..seed('a', [_task('paused', MediaDownloadTaskStatus.paused)]);
+      final backend = _ControlledDownloadBackend();
+      final controller = makeController(storage, backend);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      storage.failNextWrite = true;
+      await expectLater(
+        controller.resumeDownload('paused'),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(
+        controller.snapshot.tasks.single.status,
+        MediaDownloadTaskStatus.paused,
+      );
+      expect(backend.calls, isEmpty);
+      await controller.resumeDownload('paused');
+      await _waitUntil(() => backend.calls.isNotEmpty);
+      backend.calls.single.completeSuccess('good.mp4');
+      await _waitUntil(() => controller.snapshot.tasks.single.isPlayable);
+      await controller.settleWrites();
+      expect(storage.tasksFor('a').single['localPath'], 'good.mp4');
+    },
+  );
+
+  test(
+    'persistent write failure during background transfer cannot escape the run',
+    () async {
+      final storage = _MemoryDownloadStorage();
+      final backend = _ControlledDownloadBackend();
+      final controller = makeController(storage, backend);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      await controller.queueOffline(_subject, _episode);
+      await _waitUntil(() => backend.calls.isNotEmpty);
+      storage.writeUnavailable = true;
+      backend.calls.single.completeFailure();
+      await _waitUntil(
+        () =>
+            controller.snapshot.tasks.single.status ==
+            MediaDownloadTaskStatus.failed,
+      );
+      await _flushAsync();
+      await controller.settleWrites();
+      expect(backend.calls, hasLength(1));
+      storage.writeUnavailable = false;
+      await controller.quiesce();
+      expect(storage.tasksFor('a').single['status'], 'failed');
+    },
+  );
+
+  test(
+    'old v3 ID cannot collide with another season or a seasonless row',
+    () async {
+      final stable = _subject.identityKey;
+      final s1 = AnimeEpisode.fromJson({
+        ..._episode.toJson(subjectKey: stable),
+        'seasonNumber': 1,
+        'seasonEpisodeNumber': 1,
+      });
+      final s2 = AnimeEpisode.fromJson({...s1.toJson(), 'seasonNumber': 2});
+      final oldId = stableDownloadTaskKey(
+        subjectKey: stable,
+        episodeKey: s1.identityKey(subjectKey: stable),
+      );
+      final storage = _MemoryDownloadStorage()
+        ..seed('a', [
+          _task(
+            oldId,
+            MediaDownloadTaskStatus.completed,
+            localPath: 's1.mp4',
+          ).copyWith(episode: s1),
+        ]);
+      final backend = _ControlledDownloadBackend(existingPaths: {'s1.mp4'});
+      final controller = makeController(storage, backend);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      expect(
+        await controller.queueOfflineBatch(_subject, [s1, s2, _episode]),
+        2,
+      );
+      await _waitUntil(() => backend.calls.length == 2);
+      backend.calls.first.completeSuccess('second.mp4');
+      backend.calls.last.completeSuccess('third.mp4');
+      await _flushAsync();
+      await controller.settleWrites();
+      final rows = storage.tasksFor('a');
+      expect(rows.map((r) => r['id']).toSet(), hasLength(3));
+      final first = rows.singleWhere((r) => r['episode']['seasonNumber'] == 1);
+      expect(first['localPath'], 's1.mp4');
+      expect(first['legacyIds'], contains(oldId));
+      expect(backend.deletedPaths, isEmpty);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 2);
+      expect(controller.snapshot.tasks.every((t) => t.isPlayable), isTrue);
+      expect(
+        await controller.queueOfflineBatch(_subject, [s1, s2, _episode]),
+        0,
+      );
+    },
+  );
+
+  test(
+    'two seasons sharing an episode ID get separate persisted downloads',
+    () async {
+      final storage = _MemoryDownloadStorage();
+      final backend = _ControlledDownloadBackend();
+      final controller = makeController(storage, backend);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      AnimeEpisode part(int season) => AnimeEpisode.fromJson({
+        ..._episode.toJson(),
+        'stableKey': 'same-source-episode-id',
+        'seasonNumber': season,
+        'seasonEpisodeNumber': 1,
+      });
+      expect(
+        await controller.queueOfflineBatch(_subject, [
+          part(1),
+          part(1),
+          part(2),
+        ]),
+        2,
+      );
+      expect(
+        storage.tasksFor('a').map((row) => row['id']).toSet(),
+        hasLength(2),
+      );
+      await _waitUntil(() => backend.calls.length == 2);
+      backend.calls.first.completeSuccess('s1.mp4');
+      backend.calls.last.completeSuccess('s2.mp4');
+      await _waitUntil(
+        () => controller.snapshot.tasks.every((t) => t.isPlayable),
+      );
+      await controller.settleWrites();
+      expect(
+        storage
+            .tasksFor('a')
+            .map((row) => row['episode']['seasonNumber'])
+            .toSet(),
+        {1, 2},
+      );
+    },
+  );
 
   test(
     'a batch is stored once, deduplicated, and starts within the slot cap',
@@ -1217,6 +1974,160 @@ void main() {
     },
   );
 
+  for (final change in ['none', 'origin', 'query', 'header', 'order']) {
+    test('restored checkpoint binds the original request ($change)', () async {
+      final storage = _MemoryDownloadStorage();
+      final backend = _ControlledDownloadBackend(existingPaths: {'x.part'});
+      final service = MediaDownloadService(backend: backend);
+      addTearDown(service.dispose);
+      const url = 'https://one.example/video.mp4?variant=first';
+      const headers = {'Accept-Language': 'en', 'X-Session': 'sample'};
+      var line = _lineFor(_episode, url: url, headers: headers);
+      final controller = DownloadController(
+        storage: storage,
+        service: service,
+        resolveLines: (_, _) async => [line],
+        publishSnapshot: (_) {},
+      );
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      await controller.queueOffline(_subject, _episode);
+      await _waitUntil(() => backend.calls.length == 1);
+      backend.calls.single.result.complete(
+        const MediaDownloadResult(
+          outcome: MediaDownloadOutcome.paused,
+          message: 'paused',
+          bytes: 16,
+          totalBytes: 64,
+          etag: '"same-at-both-origins"',
+          temporaryPath: 'x.part',
+        ),
+      );
+      await _waitUntil(
+        () =>
+            controller.snapshot.tasks.single.status ==
+            MediaDownloadTaskStatus.paused,
+      );
+      await controller.settleWrites();
+      final row = storage.tasksFor('a').single;
+      expect(row.toString(), isNot(contains('one.example')));
+      expect(row.toString(), isNot(contains('sample')));
+      line = _lineFor(
+        _episode,
+        url: switch (change) {
+          'origin' => url.replaceFirst('one.example', 'two.example'),
+          'query' => url.replaceFirst('first', 'second'),
+          _ => url,
+        },
+        headers: switch (change) {
+          'order' => {'X-Session': 'sample', 'Accept-Language': 'en'},
+          'header' => {...headers, 'X-Session': 'different'},
+          _ => headers,
+        },
+      );
+      final restored = await controller.loadForAccount(
+        accountId: 'a',
+        contextVersion: 2,
+      );
+      await controller.resumeDownload(restored.tasks.single.id);
+      await _waitUntil(() => backend.calls.length == 2);
+      final retry = backend.calls.last.request;
+      if (change == 'none' || change == 'order') {
+        expect(retry.temporaryPath, 'x.part');
+        expect(retry.etag, '"same-at-both-origins"');
+        expect(retry.unboundCheckpoint, isFalse);
+        expect(backend.deletedPaths, isEmpty);
+      } else {
+        expect(retry.temporaryPath, isNull);
+        expect(retry.etag, isNull);
+        expect(backend.deletedPaths, contains('x.part'));
+      }
+      expect(row['requestIdentity'], matches(RegExp(r'^[a-f0-9]{64}$')));
+      backend.calls.last.completeSuccess('ready.mp4');
+      await _waitUntil(() => controller.snapshot.tasks.single.isPlayable);
+    });
+  }
+
+  for (final legacy in ['unknown', 'exact', 'wrong', 'malformed']) {
+    test('legacy checkpoint needs proof before resuming ($legacy)', () async {
+      final row = _task(
+        'x',
+        MediaDownloadTaskStatus.paused,
+        temporaryPath: 'legacy.part',
+        downloadedBytes: 12,
+        totalBytes: 64,
+      ).copyWith(lineId: _line.id, etag: '"v1"').toJson();
+      if (legacy != 'unknown') {
+        row['version'] = 2;
+        row['url'] = legacy == 'wrong'
+            ? 'https://different.example/video.mp4'
+            : _line.url;
+        if (legacy == 'malformed') row['headers'] = {'broken': 4};
+      }
+      final storage = _MemoryDownloadStorage()
+        ..values[AccountController.libraryKeyFor('a', 'offlineTasks')] = [row];
+      final backend = _ControlledDownloadBackend(
+        existingPaths: {'legacy.part'},
+      );
+      final controller = makeController(storage, backend);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      await controller.resumeDownload('x');
+      await _waitUntil(() => backend.calls.isNotEmpty);
+      final attempt = backend.calls.single;
+      final request = attempt.request;
+      if (legacy == 'exact' || legacy == 'wrong') {
+        expect(request.unboundCheckpoint, isFalse);
+        expect(request.temporaryPath, legacy == 'wrong' ? null : 'legacy.part');
+        expect(request.etag, legacy == 'wrong' ? null : '"v1"');
+        expect(storage.tasksFor('a').single['url'], isNull);
+        if (legacy == 'exact') {
+          expect(storage.tasksFor('a').single['requestIdentity'], isNotNull);
+        }
+        attempt.completeSuccess('done.mp4');
+      } else {
+        expect(request.unboundCheckpoint, isTrue);
+        expect(request.temporaryPath, 'legacy.part');
+        expect(backend.deletedPaths, isEmpty);
+        attempt.onProgress(
+          const MediaDownloadProgress(
+            downloadedBytes: 12,
+            totalBytes: 64,
+            temporaryPath: 'legacy.part',
+            targetPath: 'x.mp4',
+            etag: '"v2"',
+          ),
+        );
+        expect(controller.snapshot.tasks.single.etag, '"v1"');
+        attempt.result.complete(
+          const MediaDownloadResult(
+            outcome: MediaDownloadOutcome.failed,
+            message: 'network',
+          ),
+        );
+        await _waitUntil(() => backend.calls.length == 2);
+        final retry = backend.calls.last;
+        expect(retry.request.temporaryPath, 'legacy.part');
+        expect(retry.request.unboundCheckpoint, isTrue);
+        expect(backend.deletedPaths, isEmpty);
+        retry.onProgress(
+          const MediaDownloadProgress(
+            downloadedBytes: 20,
+            totalBytes: 64,
+            temporaryPath: 'fresh.part',
+            targetPath: 'x.mp4',
+            etag: '"v2"',
+          ),
+        );
+        final fresh = controller.snapshot.tasks.single;
+        expect(fresh.toJson()['requestIdentity'], isNotNull);
+        expect(fresh.temporaryPath, 'fresh.part');
+        expect(fresh.etag, '"v2"');
+        retry.completeSuccess('ready.mp4');
+      }
+      await _waitUntil(() => controller.snapshot.tasks.single.isPlayable);
+    });
+  }
+
   for (final segmented in [false, true]) {
     test(
       'same-line retry preserves a verifiable checkpoint HLS=$segmented',
@@ -1530,7 +2441,7 @@ Future<void> _benchmarkRestore() async {
       final mode = modes[(round + i) % modes.length];
       var publications = 0;
       final controller = DownloadController(
-        storage: HiveDownloadStorage(box),
+        storage: HiveStore(box),
         service: service,
         resolveLines: (_, _) => throw StateError('Unexpected download'),
         publishSnapshot: (_) => publications++,
@@ -1575,14 +2486,14 @@ Future<void> _benchmarkRestore() async {
   }
 }
 
-final class _MemoryDownloadStorage implements DownloadStorage {
+final class _MemoryDownloadStorage implements EnumerableStore {
   final Map<String, Object?> values = {};
   @override
-  Iterable<String> get taskKeys => values.keys.where(
-    (key) => key == 'offlineTasks' || key.endsWith('.offlineTasks'),
-  );
+  Iterable<String> get keys => values.keys;
   final List<String> writeKeys = [];
   bool failNextWrite = false;
+  bool failBlockedWrite = false;
+  bool writeUnavailable = false;
   Completer<void>? _nextWriteGate;
   Completer<void>? _blockedWriteGate;
   String? blockedWriteKey;
@@ -1593,7 +2504,7 @@ final class _MemoryDownloadStorage implements DownloadStorage {
   @override
   Future<void> put(String key, Object? value) async {
     writeKeys.add(key);
-    if (failNextWrite) {
+    if (writeUnavailable || failNextWrite) {
       failNextWrite = false;
       throw const FileSystemException('storage busy');
     }
@@ -1605,6 +2516,9 @@ final class _MemoryDownloadStorage implements DownloadStorage {
       await gate.future;
       _blockedWriteGate = null;
       blockedWriteKey = null;
+      if (failBlockedWrite) {
+        throw const FileSystemException('write interrupted');
+      }
     }
     values[key] = value;
   }
@@ -1645,6 +2559,7 @@ final class _ControlledDownloadBackend implements MediaDownloadBackend {
   final existsChecks = <String>[];
   Future<bool> Function(String)? exists;
   Future<MediaDownloadVerification> Function(String)? verify;
+  Future<void> Function(String path)? beforeDelete;
   final List<String> deletedPaths = [];
   final List<_DownloadCall> calls = [];
   final List<MediaDownloadStorageEntry> storageEntries = [];
@@ -1690,6 +2605,7 @@ final class _ControlledDownloadBackend implements MediaDownloadBackend {
 
   @override
   Future<void> deleteFile(String path) async {
+    await beforeDelete?.call(path);
     deletedPaths.add(path);
     existingPaths.remove(path);
   }
@@ -1807,6 +2723,7 @@ PlaybackLine _lineFor(
   bool hls = false,
   bool captionAdRisk = false,
   Map<String, String> headers = const {},
+  String? url,
 }) => PlaybackLine(
   id: _line.id,
   episodeId: episode.id,
@@ -1815,7 +2732,7 @@ PlaybackLine _lineFor(
   title: _line.title,
   quality: _line.quality,
   format: hls ? 'HLS' : _line.format,
-  url: hls ? 'https://media.example/video.m3u8' : _line.url,
+  url: url ?? (hls ? 'https://media.example/video.m3u8' : _line.url),
   available: true,
   captionAdRisk: captionAdRisk,
   headers: headers,

@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:anime/src/core/local_store.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/library/library_controller.dart';
 import 'package:anime/src/sync/cloud_sync_transport.dart';
@@ -14,7 +15,7 @@ void main() {
   Future<void> start() async {
     box = await Hive.openBox<dynamic>('isolated_history');
     active = LibraryController(
-      storage: HiveLibraryStorage(box),
+      storage: HiveStore(box),
       syncHistory: (_, _, _) async {},
       publishSnapshot: (_) {},
     );

@@ -1,11 +1,12 @@
 import 'dart:async';
 
-import '../catalog/catalog_query.dart';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
 
 import 'package:http/http.dart' as http;
 
+import '../catalog/catalog_query.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
@@ -14,6 +15,13 @@ import 'chinese_text.dart';
 
 extension _DateSeed on DateTime {
   int get dayOfYear => difference(DateTime(year)).inDays + 1;
+}
+
+extension _BangumiPage<T> on Future<T> {
+  Future<T> recover(T fallback) => onError(
+    (_, _) => fallback,
+    test: (error) => error is! BangumiRateLimitException,
+  );
 }
 
 class _HomeFacets {
@@ -59,23 +67,13 @@ class _HomeFacets {
   }
 }
 
-class _PagedResponse {
-  const _PagedResponse.succeeded({
-    required this.data,
-    required this.total,
-    required this.limit,
-  }) : succeeded = true;
+typedef _EpisodePage = ({List<dynamic> data, int total, int limit});
 
-  const _PagedResponse.failed()
-    : data = const [],
-      total = 0,
-      limit = 0,
-      succeeded = false;
-
-  final List<dynamic> data;
-  final int total;
-  final int limit;
-  final bool succeeded;
+/// Remains an empty read-only list for general search. Localization caches
+/// verified misses only, and must be able to distinguish unavailable pages.
+final class UnavailableBangumiSearch
+    extends UnmodifiableListView<AnimeSubject> {
+  UnavailableBangumiSearch() : super(const []);
 }
 
 class BangumiTokenValidation {
@@ -138,6 +136,13 @@ class BangumiWatchingItem {
   final int watchedEpisodes;
   final DateTime? updatedAt;
 }
+
+typedef CatalogSampleRequest =
+    Future<http.Response> Function(
+      Uri uri,
+      Map<String, String> headers,
+      String? body,
+    );
 
 class BangumiMetadataRepository {
   BangumiMetadataRepository({
@@ -202,7 +207,7 @@ class BangumiMetadataRepository {
       return const BangumiTokenValidation.invalid('令牌格式不正确');
     }
     try {
-      final response = await _sendGet(
+      final response = await _request(
         Uri.parse('$_baseUrl/v0/me'),
         headers: {..._headers, 'Authorization': 'Bearer $normalized'},
       ).timeout(const Duration(seconds: 12));
@@ -222,7 +227,7 @@ class BangumiMetadataRepository {
           'Bangumi 暂时无法验证令牌（HTTP ${response.statusCode}）',
         );
       }
-      final json = _decodeResponse(response);
+      final json = decodeCatalogObject(response);
       final userId = _blankToNull(json['id']?.toString());
       final username = _blankToNull(json['username']?.toString());
       final displayName =
@@ -320,7 +325,7 @@ class BangumiMetadataRepository {
       throw FormatException('读取 Bangumi 在看列表失败（HTTP ${response.statusCode}）');
     }
     try {
-      return _decodeResponse(response);
+      return decodeCatalogObject(response);
     } on FormatException {
       throw const FormatException('Bangumi 返回的数据不是有效 JSON');
     }
@@ -551,9 +556,8 @@ class BangumiMetadataRepository {
     bool strict = false,
   }) async {
     try {
-      final response = await _sendGet(
+      final response = await _request(
         Uri.parse('$_publicCatalogBaseUrl/calendar'),
-        headers: _headers,
       ).timeout(const Duration(seconds: 16));
       if (response.statusCode != 200) throw StateError('放送日历暂不可用');
       final decoded = decodeCatalogJson(response);
@@ -598,6 +602,7 @@ class BangumiMetadataRepository {
   Future<CatalogPageResult> queryCatalog(
     CatalogQuery query, {
     String? cursor,
+    CatalogSampleRequest? sample,
   }) async {
     final latest = query.sort == CatalogSortMode.latest;
     // Bangumi has no language field in search. Country tags are useful index
@@ -637,7 +642,7 @@ class BangumiMetadataRepository {
     }
     final result = <AnimeSubject>[];
     String? next;
-    final maxScans = mode == 'tagged' ? 1 : 4;
+    final maxScans = sample != null || mode == 'tagged' ? 1 : 4;
     for (var scan = 0; scan < maxScans; scan++) {
       final pageSize = latest ? 100 : _subjectPageSize;
       // Search only accepts heat/rank/score, never a made-up "date" sort.
@@ -667,36 +672,32 @@ class BangumiMetadataRepository {
         (String?, String?) pair,
       ) async {
         final (genre, languageTag) = pair;
-        final response =
-            await (latest
-                    ? _sendGet(uri, headers: _headers)
-                    : _sendPost(
-                        uri,
-                        headers: const {
-                          ..._headers,
-                          'Content-Type': 'application/json',
-                        },
-                        body: jsonEncode({
-                          'keyword': '',
-                          'sort': query.sort == CatalogSortMode.topRated
-                              ? 'score'
-                              : 'heat',
-                          'filter': {
-                            'type': [2],
-                            'nsfw': false,
-                            if (genre != null || languageTag != null)
-                              'tag': [?genre, ?languageTag],
-                            if (query.year != null)
-                              'air_date': [
-                                '>=${query.year}-01-01',
-                                '<${query.year! + 1}-01-01',
-                              ],
-                          },
-                        }),
-                      ))
-                .timeout(const Duration(seconds: 16));
+        final search = latest
+            ? null
+            : <String, Object?>{
+                'keyword': '',
+                'sort': query.sort == CatalogSortMode.topRated
+                    ? 'score'
+                    : 'heat',
+                'filter': {
+                  'type': [2],
+                  'nsfw': false,
+                  if (genre != null || languageTag != null)
+                    'tag': [?genre, ?languageTag],
+                  if (query.year != null)
+                    'air_date': [
+                      '>=${query.year}-01-01',
+                      '<${query.year! + 1}-01-01',
+                    ],
+                },
+              };
+        final response = await _request(
+          uri,
+          search: search,
+          sample: sample,
+        ).timeout(const Duration(seconds: 16));
         if (response.statusCode != 200) throw StateError('片库暂不可用');
-        final json = catalogObject(decodeCatalogJson(response));
+        final json = decodeCatalogObject(response);
         final data = json['data'];
         if (data is! List) {
           throw const FormatException('Invalid catalogue page');
@@ -714,7 +715,11 @@ class BangumiMetadataRepository {
       // must stop retries even when another request in the same window failed.
       final pages = [await fetch(combinations.first)];
       const width = 3;
-      for (var start = 1; start < combinations.length; start += width) {
+      for (
+        var start = 1;
+        sample == null && start < combinations.length;
+        start += width
+      ) {
         final window = combinations.skip(start).take(width);
         try {
           pages.addAll(await window.map(fetch).wait);
@@ -730,7 +735,11 @@ class BangumiMetadataRepository {
 
       for (final entry in pages.expand((page) => page.rows).whereType<Map>()) {
         final raw = entry.cast<String, dynamic>();
-        if (raw['nsfw'] == true) continue;
+        if (raw['nsfw'] == true ||
+            raw['adult'] == true ||
+            raw['type'] != null && _intValue(raw['type']) != 2) {
+          continue;
+        }
         final subject = _subjectFromJson(raw);
         if (subject.id <= 0 ||
             subject.title.trim().isEmpty ||
@@ -784,10 +793,7 @@ class BangumiMetadataRepository {
   Future<List<AnimeSubject>> discoverySubjects() async {
     final batches = await Future.wait([
       for (final sort in const ['heat', 'rank', 'score'])
-        _searchSubjectPages(
-          sort,
-          pages: 4,
-        ).onError(_emptySubjectsOnRecoverableError),
+        _searchSubjectPages(sort, pages: 4).recover(const []),
     ]).timeout(const Duration(seconds: 20), onTimeout: () => const []);
     return _uniqueSubjects(batches.expand((items) => items));
   }
@@ -805,20 +811,21 @@ class BangumiMetadataRepository {
     final uri = Uri.parse(
       '$_baseUrl/v0/search/subjects',
     ).replace(queryParameters: {'limit': '$requestLimit', 'offset': '$offset'});
-    final response = await _sendPost(
+    final response = await _request(
       uri,
-      headers: const {..._headers, 'Content-Type': 'application/json'},
-      body: jsonEncode({'keyword': keyword, 'sort': sort, 'filter': filters}),
+      search: {'keyword': keyword, 'sort': sort, 'filter': filters},
     );
-    if (response.statusCode != 200) return const [];
-    final json = _decodeResponse(response);
+    if (response.statusCode != 200) return UnavailableBangumiSearch();
+    final json = decodeCatalogObject(response);
     final data = json['data'];
-    if (data is! List) return const [];
-    return data
-        .whereType<Map>()
-        .map((item) => _subjectFromJson(item.cast<String, dynamic>()))
+    if (data is! List) return UnavailableBangumiSearch();
+    final items = catalogRows(data)
+        .map(_subjectFromJson)
         .where((item) => item.title.trim().isNotEmpty)
         .toList();
+    return items.isEmpty && data.isNotEmpty
+        ? UnavailableBangumiSearch()
+        : items;
   }
 
   Future<List<AnimeSubject>> _searchSubjectPages(
@@ -838,7 +845,7 @@ class BangumiMetadataRepository {
           filters: filters,
           limit: _subjectPageSize,
           offset: page * _subjectPageSize,
-        ).onError(_emptySubjectsOnRecoverableError),
+        ).recover(const []),
     ]);
     return _uniqueSubjects(batches.expand((items) => items));
   }
@@ -846,10 +853,7 @@ class BangumiMetadataRepository {
   List<T> _decodeRows<T extends Object>(
     List rows,
     T? Function(Map<String, dynamic>) decode,
-  ) => [
-    for (final item in rows.whereType<Map>())
-      ?decode(item.cast<String, dynamic>()),
-  ];
+  ) => [for (final item in catalogRows(rows)) ?decode(item)];
 
   Future<AnimeDetailBundle> enrichPublicDetail(AnimeDetailBundle base) async {
     Future<List<dynamic>> extras(String section) async {
@@ -858,13 +862,11 @@ class BangumiMetadataRepository {
           '$_publicCatalogBaseUrl/v0/subjects/${base.subject.id}/$section',
         );
         // Public relay requests never carry the user's Bangumi credential.
-        final response = await _sendGet(
+        final response = await _request(
           uri,
-          headers: _headers,
         ).timeout(const Duration(seconds: 8));
         if (response.statusCode != 200) return const [];
-        final decoded = decodeCatalogJson(response);
-        return decoded is List ? decoded : const [];
+        return catalogList(decodeCatalogJson(response));
       } on Exception {
         return const [];
       }
@@ -893,13 +895,16 @@ class BangumiMetadataRepository {
     try {
       final results = await Future.wait([
         _getObject('/v0/subjects/$subjectId'),
-        _getAllPaged('/v0/episodes', {'subject_id': '$subjectId', 'type': '0'}),
+        _allEpisodeRows(subjectId),
         _getList('/v0/subjects/$subjectId/characters'),
         _getList('/v0/subjects/$subjectId/persons'),
         _getList('/v0/subjects/$subjectId/subjects'),
       ]).timeout(const Duration(seconds: 22));
 
       final subject = _subjectFromJson(results[0] as Map<String, dynamic>);
+      if (subject.id != subjectId) {
+        throw const FormatException('Unexpected Bangumi subject');
+      }
       final episodes = _episodesFromRows(results[1] as List, subject);
       final characters = _decodeRows(results[2] as List, _characterFromJson);
       final staff = _decodeRows(results[3] as List, _staffFromJson);
@@ -920,9 +925,7 @@ class BangumiMetadataRepository {
               : totalEpisodes,
           status: episodes.isEmpty ? subject.status : '全$totalEpisodes集',
         ),
-        episodes: episodes.isEmpty
-            ? _fallbackEpisodes(subject)
-            : inferSeasonEpisodeNumbers(episodes),
+        episodes: episodes.isEmpty ? _fallbackEpisodes(subject) : episodes,
         characters: characters.isEmpty ? _fallbackCharacters : characters,
         staff: staff.isEmpty ? _fallbackStaff : staff,
         recommendations: recommendations.isEmpty
@@ -950,13 +953,8 @@ class BangumiMetadataRepository {
   Future<List<AnimeEpisode>> episodesForSubject(AnimeSubject subject) async {
     final rows = <dynamic>[];
     while (true) {
-      final page = await _getPagedPage('/v0/episodes', {
-        'subject_id': '${subject.id}',
-        'type': '0',
-        'limit': '$_episodePageSize',
-        'offset': '${rows.length}',
-      });
-      if (!page.succeeded) throw const FormatException('读取 Bangumi 分集列表失败');
+      final page = await _episodePage(subject.id, rows.length);
+      if (page == null) throw const FormatException('读取 Bangumi 分集列表失败');
       rows.addAll(page.data);
       if (page.data.isEmpty || rows.length >= page.total) break;
     }
@@ -969,6 +967,11 @@ class BangumiMetadataRepository {
   ) =>
       rows
           .whereType<Map<String, dynamic>>()
+          .where(
+            (row) =>
+                row['subject_id'] == null ||
+                _intValue(row['subject_id']) == subject.id,
+          )
           .map((row) => _episodeFromJson(row, subject))
           .where((episode) => episode.number > 0)
           .toList()
@@ -982,104 +985,74 @@ class BangumiMetadataRepository {
         Uri.parse('$_baseUrl$path'),
       );
     }
-    return _decodeResponse(response);
+    return decodeCatalogObject(response);
   }
 
   Future<List<dynamic>> _getList(String path) async {
     final response = await _getWithOptionalAuth(Uri.parse('$_baseUrl$path'));
     if (response.statusCode != 200) return const [];
-    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-    return decoded is List ? decoded : const [];
+    return catalogList(decodeCatalogJson(response));
   }
 
-  Future<List<dynamic>> _getAllPaged(
-    String path,
-    Map<String, String> query,
-  ) async {
-    final firstPage = await _getPagedPage(path, {
-      ...query,
-      'limit': '$_episodePageSize',
-      'offset': '0',
-    });
-    if (!firstPage.succeeded) return const [];
-
-    final items = <dynamic>[...firstPage.data];
-    final total = firstPage.total > 0 ? firstPage.total : items.length;
-    final pageSize = firstPage.limit > 0 ? firstPage.limit : _episodePageSize;
-    if (items.length >= total || pageSize <= 0) return items;
-
-    final remainingPages = await Future.wait([
-      for (var offset = pageSize; offset < total; offset += pageSize)
-        _getPagedPage(path, {
-          ...query,
-          'limit': '$pageSize',
-          'offset': '$offset',
-        }).onError(_failedPageOnRecoverableError),
+  // A partial detail page remains usable. The update tracker above instead
+  // needs a complete list and advances by the actual number of returned rows.
+  Future<List<dynamic>> _allEpisodeRows(int id) async {
+    final first = await _episodePage(id, 0);
+    if (first == null) return const [];
+    if (first.data.length >= first.total) return first.data;
+    final limit = first.limit > 0 ? first.limit : _episodePageSize;
+    final pages = await Future.wait([
+      for (var offset = limit; offset < first.total; offset += limit)
+        _episodePage(id, offset, limit).recover(null),
     ]);
-    for (final page in remainingPages) {
-      if (page.succeeded) items.addAll(page.data);
-    }
-    return items;
+    return [...first.data, for (final page in pages.nonNulls) ...page.data];
   }
 
-  Future<_PagedResponse> _getPagedPage(
-    String path,
-    Map<String, String> query,
-  ) async {
+  Future<_EpisodePage?> _episodePage(
+    int id,
+    int offset, [
+    int limit = _episodePageSize,
+  ]) async {
     final response = await _getWithOptionalAuth(
-      Uri.parse('$_baseUrl$path').replace(queryParameters: query),
+      Uri.parse('$_baseUrl/v0/episodes').replace(
+        queryParameters: {
+          'subject_id': '$id',
+          'type': '0',
+          'limit': '$limit',
+          'offset': '$offset',
+        },
+      ),
     );
-    if (response.statusCode != 200) return const _PagedResponse.failed();
-    final json = _decodeResponse(response);
+    if (response.statusCode != 200) return null;
+    final json = decodeCatalogObject(response);
     final data = json['data'];
-    if (data is! List) return const _PagedResponse.failed();
-    return _PagedResponse.succeeded(
+    if (data is! List) return null;
+    return (
       data: data,
       total: _intValue(json['total']) ?? data.length,
-      limit:
-          _intValue(json['limit']) ??
-          int.tryParse(query['limit'] ?? '') ??
-          data.length,
+      limit: _intValue(json['limit']) ?? limit,
     );
   }
 
-  List<AnimeSubject> _emptySubjectsOnRecoverableError(
-    Object error,
-    StackTrace stackTrace,
-  ) {
-    if (error is BangumiRateLimitException) {
-      Error.throwWithStackTrace(error, stackTrace);
-    }
-    return const <AnimeSubject>[];
-  }
-
-  _PagedResponse _failedPageOnRecoverableError(
-    Object error,
-    StackTrace stackTrace,
-  ) {
-    if (error is BangumiRateLimitException) {
-      Error.throwWithStackTrace(error, stackTrace);
-    }
-    return const _PagedResponse.failed();
-  }
-
-  Future<http.Response> _sendGet(
+  Future<http.Response> _request(
     Uri uri, {
-    required Map<String, String> headers,
+    Map<String, String> headers = _headers,
+    Map<String, Object?>? search,
+    CatalogSampleRequest? sample,
   }) async {
     _ensureRequestAllowed(uri);
-    final response = await _client.get(uri, headers: headers);
-    return _acceptResponse(response, uri);
-  }
-
-  Future<http.Response> _sendPost(
-    Uri uri, {
-    required Map<String, String> headers,
-    Object? body,
-  }) async {
-    _ensureRequestAllowed(uri);
-    final response = await _client.post(uri, headers: headers, body: body);
-    return _acceptResponse(response, uri);
+    final body = search == null ? null : jsonEncode(search);
+    // Search and background sampling always use the public headers.
+    final pending = sample != null
+        ? sample(uri, _headers, body)
+        : body == null
+        ? _client.get(uri, headers: headers)
+        : _client.post(
+            uri,
+            headers: const {..._headers, 'Content-Type': 'application/json'},
+            body: body,
+          );
+    return _acceptResponse(await pending, uri);
   }
 
   http.Response _acceptResponse(http.Response response, Uri uri) {
@@ -1115,15 +1088,15 @@ class BangumiMetadataRepository {
         ? null
         : BangumiAccessCredential(token: publicToken);
     if (credential == null || credentialGeneration != _credentialGeneration) {
-      return _sendGet(uri, headers: _headers);
+      return _request(uri);
     }
 
-    final response = await _sendGet(
+    final response = await _request(
       uri,
       headers: {..._headers, 'Authorization': 'Bearer ${credential.token}'},
     );
     if (credentialGeneration != _credentialGeneration) {
-      return _sendGet(uri, headers: _headers);
+      return _request(uri);
     }
     if (response.statusCode == 401) {
       if (publicToken == null) {
@@ -1131,10 +1104,10 @@ class BangumiMetadataRepository {
       } else {
         _publicTokenRejected = true;
       }
-      return _sendGet(uri, headers: _headers);
+      return _request(uri);
     }
     if (response.statusCode == 403) {
-      return _sendGet(uri, headers: _headers);
+      return _request(uri);
     }
     return response;
   }
@@ -1164,11 +1137,6 @@ class BangumiMetadataRepository {
     }
   }
 
-  Map<String, dynamic> _decodeResponse(http.Response response) {
-    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-    return decoded is Map<String, dynamic> ? decoded : const {};
-  }
-
   AnimeSubject _subjectFromJson(
     Map<String, dynamic> json, {
     bool calendar = false,
@@ -1178,10 +1146,7 @@ class BangumiMetadataRepository {
     final metaTags = _stringList(json['meta_tags']);
     final countryTags = [
       ...metaTags,
-      if (json['tags'] is List)
-        ...(json['tags'] as List).whereType<Map>().map(
-          (item) => '${item['name'] ?? ''}',
-        ),
+      for (final item in catalogRows(json['tags'])) '${item['name'] ?? ''}',
     ];
     final rawPlatform = json['platform']?.toString();
     final platform = _blankToNull(rawPlatform) ?? 'TV';
@@ -1259,9 +1224,7 @@ class BangumiMetadataRepository {
   }
 
   AnimeCharacter _characterFromJson(Map<String, dynamic> json) {
-    final actors = json['actors'] is List ? json['actors'] as List : const [];
-    final cv = actors
-        .whereType<Map>()
+    final cv = catalogRows(json['actors'])
         .map((item) => _bestTitle(item['name_cn'], item['name']))
         .where((item) => item.isNotEmpty)
         .take(2)
@@ -1424,6 +1387,10 @@ class BangumiMetadataRepository {
   }
 
   String _bestSubjectTitle(Map<String, dynamic> json) {
+    final infobox = json['infobox'];
+    if (infobox is! List || infobox.isEmpty) {
+      return _bestTitle(json['name_cn'], json['name']);
+    }
     final candidates = <({int score, String value})>[];
 
     void addCandidate(Object? rawValue, int score) {
@@ -1432,29 +1399,24 @@ class BangumiMetadataRepository {
       candidates.add((score: score, value: value));
     }
 
-    final chineseName = json['name_cn']?.toString().trim() ?? '';
-    addCandidate(chineseName, 1000);
-    final infobox = json['infobox'];
-    if (infobox is List) {
-      for (final rawItem in infobox.whereType<Map>()) {
-        final item = rawItem.cast<Object?, Object?>();
-        final key = item['key']?.toString().trim() ?? '';
-        if (!_isChineseTitleInfoboxKey(key)) continue;
-        final baseScore = _chineseTitleKeyScore(key);
-        final value = item['value'];
-        for (final alias in value is List ? value : [value]) {
-          if (alias is Map) {
-            final aliasKey =
-                alias['k']?.toString().trim() ??
-                alias['key']?.toString().trim() ??
-                '';
-            addCandidate(
-              alias['v'] ?? alias['value'] ?? alias['name'],
-              baseScore + _chineseTitleKeyScore(aliasKey),
-            );
-          } else {
-            addCandidate(alias, baseScore);
-          }
+    addCandidate(json['name_cn'], 1000);
+    for (final item in catalogRows(infobox)) {
+      final key = item['key']?.toString().trim() ?? '';
+      if (!_isChineseTitleInfoboxKey(key)) continue;
+      final baseScore = _chineseTitleKeyScore(key);
+      final value = item['value'];
+      for (final alias in value is List ? value : [value]) {
+        if (alias is Map) {
+          final aliasKey =
+              alias['k']?.toString().trim() ??
+              alias['key']?.toString().trim() ??
+              '';
+          addCandidate(
+            alias['v'] ?? alias['value'] ?? alias['name'],
+            baseScore + _chineseTitleKeyScore(aliasKey),
+          );
+        } else {
+          addCandidate(alias, baseScore);
         }
       }
     }
@@ -1466,8 +1428,7 @@ class BangumiMetadataRepository {
       });
       return candidates.first.value;
     }
-    if (chineseName.isNotEmpty) return chineseName;
-    return json['name']?.toString().trim() ?? '';
+    return _bestTitle(json['name_cn'], json['name']);
   }
 
   String _bestChineseTitle(Object? cn) {
@@ -1524,21 +1485,29 @@ class BangumiMetadataRepository {
     return _extractChineseSummary(text) ?? fallback;
   }
 
+  static final _markerStart = RegExp(r'[\[【（(]');
+  static final _chineseMarker = RegExp(
+    r'[\[【（(]\s*(?:中文简介|中文介绍|中文剧情简介)\s*[\]】）)]',
+    caseSensitive: false,
+  );
+  static final _originalMarker = RegExp(
+    r'[\[【（(]\s*(?:简介原文|原文简介|原文)\s*[\]】）)]',
+    caseSensitive: false,
+  );
+
+  static final _sentences = RegExp(r'[。！？!?]+');
+  static final _han = RegExp(r'[\u3400-\u9fff]');
+  static final _spaces = RegExp(r'\s+');
+
   String? _extractChineseSummary(String value) {
     final normalized = value.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
-    final chineseMarker = RegExp(
-      r'[\[【（(]\s*(?:中文简介|中文介绍|中文剧情简介)\s*[\]】）)]',
-      caseSensitive: false,
-    );
-    final originalMarker = RegExp(
-      r'[\[【（(]\s*(?:简介原文|原文简介|原文)\s*[\]】）)]',
-      caseSensitive: false,
-    );
-
-    final chineseMatch = chineseMarker.firstMatch(normalized);
+    if (!normalized.contains(_markerStart)) {
+      return _bestChineseSummaryBlock(normalized);
+    }
+    final chineseMatch = _chineseMarker.firstMatch(normalized);
     if (chineseMatch != null) {
       var localized = normalized.substring(chineseMatch.end);
-      final followingOriginal = originalMarker.firstMatch(localized);
+      final followingOriginal = _originalMarker.firstMatch(localized);
       if (followingOriginal != null) {
         localized = localized.substring(0, followingOriginal.start);
       }
@@ -1546,7 +1515,7 @@ class BangumiMetadataRepository {
       if (selected != null) return selected;
     }
 
-    final originalMatch = originalMarker.firstMatch(normalized);
+    final originalMatch = _originalMarker.firstMatch(normalized);
     if (originalMatch != null) {
       final selected = _bestChineseSummaryBlock(
         normalized.substring(0, originalMatch.start),
@@ -1557,6 +1526,16 @@ class BangumiMetadataRepository {
   }
 
   String? _bestChineseSummaryBlock(String value) {
+    String compact(String text) => text.replaceAll(_spaces, ' ').trim();
+    String? single() {
+      final text = compact(value);
+      return isLikelyChineseText(text) ? text : null;
+    }
+
+    final first = _sentences.firstMatch(value);
+    if ((first == null || first.end == value.length) && !value.contains('\n')) {
+      return single();
+    }
     final candidates = <String>[];
 
     void addGroup(List<String> blocks) {
@@ -1568,7 +1547,7 @@ class BangumiMetadataRepository {
     void collect(Iterable<String> rawBlocks) {
       var group = <String>[];
       for (final rawBlock in rawBlocks) {
-        final block = rawBlock.replaceAll(RegExp(r'\s+'), ' ').trim();
+        final block = compact(rawBlock);
         if (block.isEmpty) continue;
         if (isLikelyChineseText(block)) {
           group.add(block);
@@ -1586,7 +1565,7 @@ class BangumiMetadataRepository {
     if (lines.length > 1) collect(lines);
     final sentences = <String>[];
     var sentenceStart = 0;
-    for (final match in RegExp(r'[。！？!?]+').allMatches(value)) {
+    for (final match in _sentences.allMatches(value)) {
       sentences.add(value.substring(sentenceStart, match.end));
       sentenceStart = match.end;
     }
@@ -1594,17 +1573,17 @@ class BangumiMetadataRepository {
       sentences.add(value.substring(sentenceStart));
     }
     if (sentences.length > 1) collect(sentences);
-    if (candidates.isEmpty) {
-      final compact = value.replaceAll(RegExp(r'\s+'), ' ').trim();
-      return isLikelyChineseText(compact) ? compact : null;
-    }
-    candidates.sort((first, second) {
-      final firstHan = RegExp(r'[\u3400-\u9fff]').allMatches(first).length;
-      final secondHan = RegExp(r'[\u3400-\u9fff]').allMatches(second).length;
-      final hanOrder = secondHan.compareTo(firstHan);
-      return hanOrder != 0 ? hanOrder : second.length.compareTo(first.length);
+    if (candidates.isEmpty) return single();
+    if (candidates.length == 1) return candidates.first;
+    final ranked = [
+      for (final text in candidates)
+        (text: text, count: _han.allMatches(text).length),
+    ];
+    ranked.sort((a, b) {
+      final order = b.count.compareTo(a.count);
+      return order != 0 ? order : b.text.length.compareTo(a.text.length);
     });
-    return candidates.first;
+    return ranked.first.text;
   }
 
   String _formatSeconds(int seconds) {

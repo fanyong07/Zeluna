@@ -2,30 +2,18 @@ part of '../rule_playback_resolver.dart';
 
 // Site-specific Aikanbot and Sorani search and playback APIs.
 
-extension _AnimeSiteApiResolution on RulePlaybackResolver {
+extension _AnimeSiteApiResolution on _RuleLookup {
   /// Aikanbot exposes its HLS inventory through a documented page-side JSON
   /// request.  Calling that endpoint avoids loading its ad-funded player while
   /// keeping the same search and episode selection users see in the browser.
-  Future<List<PlaybackLine>> _resolveAikanbotApi(
-    http.Client client,
-    RulePlugin rule,
-    AnimeSubject subject,
-    AnimeEpisode episode, {
-    required bool verifyPlayable,
-  }) async {
+  Future<List<PlaybackLine>> _resolveAikanbotApi() async {
     final page = await _findAikanbotDetail(
-      client,
-      rule,
       _TitleQuery(subject, episode.seasonNumber),
     );
     if (page == null) {
-      return [_unavailableLine(rule, subject, episode, '没有匹配到当前条目。')];
+      return _unavailable('没有匹配到当前条目。');
     }
-    final detailHtml = await _get(
-      client,
-      page.url,
-      _headers(rule: rule, referer: rule.baseUrl),
-    );
+    final detailHtml = await _get(page.url, _headers(referer: rule.baseUrl));
     final root = _documentRoot(detailHtml);
     final videoId =
         root.querySelector('#current_id')?.attributes['value'] ?? '';
@@ -34,21 +22,17 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
     final mediaType = root.querySelector('#mtype')?.attributes['value'] ?? '';
     final token = _aikanbotToken(videoId, encryptedToken);
     if (videoId.isEmpty || mediaType.isEmpty || token.isEmpty) {
-      return [_unavailableLine(rule, subject, episode, '播放清单参数无效。')];
+      return _unavailable('播放清单参数无效。');
     }
     final inventoryUrl = page.url.replace(
       path: '/api/getResN',
       queryParameters: {'videoId': videoId, 'mtype': mediaType, 'token': token},
     );
     final decoded = jsonDecode(
-      await _get(
-        client,
-        inventoryUrl,
-        _headers(rule: rule, referer: page.url.toString()),
-      ),
+      await _get(inventoryUrl, _headers(referer: page.url.toString())),
     );
     if (decoded is! Map || decoded['state'] != 1) {
-      return [_unavailableLine(rule, subject, episode, '播放清单暂时不可用。')];
+      return _unavailable('播放清单暂时不可用。');
     }
     final data = decoded['data'];
     final rawLines = data is Map && data['list'] is List
@@ -63,85 +47,29 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
       // inventory here so expanded lookup can visit every upstream group.
     }
     if (candidates.isEmpty) {
-      return [_unavailableLine(rule, subject, episode, '没有找到当前集的 HLS 线路。')];
+      return _unavailable('没有找到当前集的 HLS 线路。');
     }
-    final headers = _headers(rule: rule, referer: page.url.toString());
-    final lines = await _collectPlaybackCandidates(
-      [
-        for (var index = 0; index < candidates.length; index++)
-          () async {
-            final url = candidates[index];
-            final title = '${episode.displayTitle} · 线路 ${index + 1}';
-            try {
-              final probe = await _playableCandidateStatus(
-                client,
-                url,
-                headers,
-                verifyPlayable: verifyPlayable,
-              );
-              return _lineFromProbe(
-                rule,
-                episode,
-                probe,
-                url: url,
-                title: title,
-                referer: page.url.toString(),
-                headers: headers,
-                routeKey: '$index',
-              );
-            } catch (error) {
-              if (_activeRulePlaybackResolveContext
-                      ?.cancellationToken
-                      ?.isCancelled ==
-                  true) {
-                return null;
-              }
-              return _deadLine(
-                rule,
-                episode,
-                url: url,
-                title: title,
-                latency: null,
-                message: _friendlyError(error),
-                headers: headers,
-                routeKey: '$index',
-              );
-            }
-          },
-      ],
-      verifyPlayable: verifyPlayable,
-      candidateTimeout: timeout,
-      pendingCandidate: (index) => _deadLine(
-        rule,
-        episode,
+    final headers = _headers(referer: page.url.toString());
+    final lines = await _directRoutes(
+      candidates.length,
+      page.url.toString(),
+      (index) => (
         url: candidates[index],
         title: '${episode.displayTitle} · 线路 ${index + 1}',
-        latency: null,
-        message: '线路验证未完成，仍保留在完整列表中，可重新查找。',
+        key: '$index',
         headers: headers,
-        routeKey: '$index',
       ),
     );
-    return lines.isEmpty
-        ? [_unavailableLine(rule, subject, episode, '播放线路验证失败。')]
-        : lines;
+    return lines.isEmpty ? _unavailable('播放线路验证失败。') : lines;
   }
 
-  Future<_ChapterPage?> _findAikanbotDetail(
-    http.Client client,
-    RulePlugin rule,
-    _TitleQuery query,
-  ) async {
+  Future<_ChapterPage?> _findAikanbotDetail(_TitleQuery query) async {
     for (final keyword in _searchKeywords(query.subject)) {
       final searchUrl = Uri.parse(
         '${rule.baseUrl.replaceFirst(RegExp(r'/+$'), '')}/search',
       ).replace(queryParameters: {'q': keyword});
       final root = _documentRoot(
-        await _get(
-          client,
-          searchUrl,
-          _headers(rule: rule, referer: rule.baseUrl),
-        ),
+        await _get(searchUrl, _headers(referer: rule.baseUrl)),
       );
       final best = _rankBestHit(
         root.querySelectorAll('a.title-text'),
@@ -159,36 +87,28 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
   /// 青空次元的网页播放器会在播放时向其公开播放清单接口请求一个
   /// 短时 HLS 地址。这里复用同一套搜索、详情和清单流程，而不保存
   /// 会过期的媒体 URL。
-  Future<List<PlaybackLine>> _resolveSoraniApi(
-    http.Client client,
-    RulePlugin rule,
-    AnimeSubject subject,
-    AnimeEpisode episode, {
-    required bool verifyPlayable,
-  }) async {
+  Future<List<PlaybackLine>> _resolveSoraniApi() async {
     final page = await _findSoraniDetail(
-      client,
-      rule,
       _TitleQuery(subject, episode.seasonNumber),
     );
     if (page == null) {
-      return [_unavailableLine(rule, subject, episode, '没有匹配到当前条目。')];
+      return _unavailable('没有匹配到当前条目。');
     }
 
     final apiHeaders = _soraniHeaders(rule);
-    final decoded = jsonDecode(await _get(client, page.url, apiHeaders));
+    final decoded = jsonDecode(await _get(page.url, apiHeaders));
     final detail = _soraniData(decoded);
     final episodes = detail?['episodes'];
     if (episodes is! List) {
-      return [_unavailableLine(rule, subject, episode, '详情页没有返回剧集列表。')];
+      return _unavailable('详情页没有返回剧集列表。');
     }
     final selected = _pickSoraniEpisode(episodes, episode, page: page);
     final episodeId = _soraniInt(selected?['episodeId']);
     if (episodeId == null) {
-      return [_unavailableLine(rule, subject, episode, '没有匹配到当前集。')];
+      return _unavailable('没有匹配到当前集。');
     }
     if (selected?['isVip'] == true) {
-      return [_unavailableLine(rule, subject, episode, '这一集要站点会员才能看。')];
+      return _unavailable('这一集要站点会员才能看。');
     }
 
     final lineCode = rule.rawConfig['lineCode']?.toString().trim();
@@ -201,24 +121,17 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
             : lineCode,
       },
     );
-    final playDecoded = jsonDecode(await _get(client, playUrl, apiHeaders));
+    final playDecoded = jsonDecode(await _get(playUrl, apiHeaders));
     final playback = _soraniData(playDecoded);
     final mediaUrl = playback?['playUrl']?.toString().trim() ?? '';
     if (playback?['canPlay'] != true || !_looksPlayable(mediaUrl)) {
-      return [_unavailableLine(rule, subject, episode, '播放清单暂时不可用。')];
+      return _unavailable('播放清单暂时不可用。');
     }
 
-    final probe = await _playableCandidateStatus(
-      client,
-      mediaUrl,
-      apiHeaders,
-      verifyPlayable: verifyPlayable,
-    );
+    final probe = await _playableCandidateStatus(mediaUrl, apiHeaders);
     final title = '${episode.displayTitle} · 青空线路';
     return [
       _lineFromProbe(
-        rule,
-        episode,
         probe,
         url: mediaUrl,
         title: title,
@@ -228,11 +141,7 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
     ];
   }
 
-  Future<_ChapterPage?> _findSoraniDetail(
-    http.Client client,
-    RulePlugin rule,
-    _TitleQuery query,
-  ) async {
+  Future<_ChapterPage?> _findSoraniDetail(_TitleQuery query) async {
     final root = Uri.parse(rule.baseUrl.replaceFirst(RegExp(r'/+$'), ''));
     for (final keyword in _searchKeywords(query.subject)) {
       final searchUrl = root.replace(
@@ -246,9 +155,7 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
           'sortDesc': 'true',
         },
       );
-      final decoded = jsonDecode(
-        await _get(client, searchUrl, _soraniHeaders(rule)),
-      );
+      final decoded = jsonDecode(await _get(searchUrl, _soraniHeaders(rule)));
       final data = _soraniData(decoded);
       final records = data?['records'];
       if (records is! List) continue;
@@ -335,7 +242,7 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
         ? '${parsed.scheme}://${parsed.authority}'
         : '';
     return {
-      ..._headers(rule: rule, referer: origin.isEmpty ? '' : '$origin/'),
+      ..._headers(referer: origin.isEmpty ? '' : '$origin/'),
       if (origin.isNotEmpty) 'Origin': origin,
       'Accept': 'application/json, text/plain, */*',
     };
@@ -343,13 +250,7 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
 
   /// Resolves declarative public HTML/JSON catalog endpoints that map a
   /// chapter ID to an HLS playlist without WebView execution or credentials.
-  Future<List<PlaybackLine>> _resolveXgCartoonApi(
-    http.Client client,
-    RulePlugin rule,
-    AnimeSubject subject,
-    AnimeEpisode episode, {
-    required bool verifyPlayable,
-  }) async {
+  Future<List<PlaybackLine>> _resolveXgCartoonApi() async {
     final baseRoot = rule.baseUrl.trim().replaceFirst(RegExp(r'/+$'), '');
     final videoBase = (rule.rawConfig['videoBaseUrl']?.toString() ?? '')
         .trim()
@@ -361,24 +262,18 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
         .trim()
         .toLowerCase();
     if (baseRoot.isEmpty || videoBase.isEmpty || mediaBase.isEmpty) {
-      return [_unavailableLine(rule, subject, episode, '站点接口配置不完整。')];
+      return _unavailable('站点接口配置不完整。');
     }
 
     final page = await _findXgCartoonDetail(
-      client,
-      rule,
       baseRoot,
       _TitleQuery(subject, episode.seasonNumber),
     );
     if (page == null) {
-      return [_unavailableLine(rule, subject, episode, '没有匹配到当前条目。')];
+      return _unavailable('没有匹配到当前条目。');
     }
 
-    final detailHtml = await _get(
-      client,
-      page.url,
-      _headers(rule: rule, referer: '$baseRoot/'),
-    );
+    final detailHtml = await _get(page.url, _headers(referer: '$baseRoot/'));
     final root = _documentRoot(detailHtml);
     final chapterAnchors = root.querySelectorAll(
       '.detail-right__volumes a.goto-chapter[href]',
@@ -406,7 +301,7 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
       chapters.add((label: label, chapterId: chapterId));
     }
     if (chapters.isEmpty) {
-      return [_unavailableLine(rule, subject, episode, '详情页未找到分集列表。')];
+      return _unavailable('详情页未找到分集列表。');
     }
 
     final matched = matchingEpisodes(
@@ -417,7 +312,7 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
       broadcast: page.broadcast,
     );
     if (matched.isEmpty) {
-      return [_unavailableLine(rule, subject, episode, '没有找到当前集。')];
+      return _unavailable('没有找到当前集。');
     }
 
     final videoOriginUri = Uri.tryParse(videoBase);
@@ -428,100 +323,83 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
         ? '${videoOriginUri.scheme}://${videoOriginUri.authority}'
         : videoBase;
 
-    final lines = await _collectPlaybackCandidates(
-      [
-        for (var index = 0; index < matched.length && index < 3; index++)
-          () async {
-            final chapter = matched[index];
-            final pframeEndpoint =
-                Uri.parse('$videoBase/user/amp/content_pframe_url').replace(
-                  queryParameters: {
-                    'chapter_id': chapter.chapterId,
-                    'level': 'middle',
-                    'expires': '3600',
-                  },
-                );
-            final rawBody = await _get(client, pframeEndpoint, {
-              ..._headers(rule: rule, referer: '$videoBase/'),
-              'Accept': 'application/json, text/plain, */*',
-            });
-            final decoded = jsonDecode(rawBody);
-            if (decoded is! Map || decoded['result'] != true) return null;
-            final data = decoded['data'];
-            String? rawPframe;
-            if (data is String) {
-              rawPframe = data.trim();
-            } else if (data is Map) {
-              for (final key in const [
-                'url',
-                'player_url',
-                'pframe_url',
-                'video_url',
-              ]) {
-                final value = data[key]?.toString().trim() ?? '';
-                if (value.isNotEmpty) {
-                  rawPframe = value;
-                  break;
-                }
-              }
-            }
-            if (rawPframe == null || rawPframe.isEmpty) return null;
-            final normalizedPframe = rawPframe.replaceAll('&amp;', '&').trim();
-            final pframeUri = Uri.tryParse(
-              normalizedPframe.startsWith('//')
-                  ? 'https:$normalizedPframe'
-                  : normalizedPframe,
-            );
-            if (pframeUri == null ||
-                pframeUri.scheme.toLowerCase() != 'https') {
-              return null;
-            }
-            if (expectedPlayerHost.isNotEmpty &&
-                pframeUri.host.toLowerCase() != expectedPlayerHost) {
-              return null;
-            }
-            final vid = pframeUri.queryParameters['vid']?.trim() ?? '';
-            if (vid.isEmpty || !RegExp(r'^[a-zA-Z0-9-]+$').hasMatch(vid)) {
-              return null;
-            }
-            final mediaUrl = '$mediaBase/$vid/playlist.m3u8';
-            final mediaHeaders = <String, String>{
-              ..._headers(rule: rule, referer: '$videoOrigin/'),
-              if (rule.effectiveManifest.customOrigin) 'Origin': videoOrigin,
-            };
-            final probe = await _playableCandidateStatus(
-              client,
-              mediaUrl,
-              mediaHeaders,
-              verifyPlayable: verifyPlayable,
-            );
-            final title = chapter.label.isEmpty
-                ? episode.displayTitle
-                : '${episode.displayTitle} · ${chapter.label}';
-            return _lineFromProbe(
-              rule,
-              episode,
-              probe,
-              url: mediaUrl,
-              title: title,
-              referer: '$videoOrigin/',
-              headers: mediaHeaders,
-              routeKey: chapter.chapterId,
-              requiresClientProbe: true,
-            );
-          },
-      ],
-      verifyPlayable: verifyPlayable,
-      candidateTimeout: timeout,
-    );
-    return lines.isEmpty
-        ? [_unavailableLine(rule, subject, episode, '播放线路验证失败。')]
-        : lines;
+    final lines = await _collectPlaybackCandidates(matched.length.clamp(0, 3), (
+      index,
+    ) async {
+      final chapter = matched[index];
+      final pframeEndpoint = Uri.parse('$videoBase/user/amp/content_pframe_url')
+          .replace(
+            queryParameters: {
+              'chapter_id': chapter.chapterId,
+              'level': 'middle',
+              'expires': '3600',
+            },
+          );
+      final rawBody = await _get(pframeEndpoint, {
+        ..._headers(referer: '$videoBase/'),
+        'Accept': 'application/json, text/plain, */*',
+      });
+      final decoded = jsonDecode(rawBody);
+      if (decoded is! Map || decoded['result'] != true) return null;
+      final data = decoded['data'];
+      String? rawPframe;
+      if (data is String) {
+        rawPframe = data.trim();
+      } else if (data is Map) {
+        for (final key in const [
+          'url',
+          'player_url',
+          'pframe_url',
+          'video_url',
+        ]) {
+          final value = data[key]?.toString().trim() ?? '';
+          if (value.isNotEmpty) {
+            rawPframe = value;
+            break;
+          }
+        }
+      }
+      if (rawPframe == null || rawPframe.isEmpty) return null;
+      final normalizedPframe = rawPframe.replaceAll('&amp;', '&').trim();
+      final pframeUri = Uri.tryParse(
+        normalizedPframe.startsWith('//')
+            ? 'https:$normalizedPframe'
+            : normalizedPframe,
+      );
+      if (pframeUri == null || pframeUri.scheme.toLowerCase() != 'https') {
+        return null;
+      }
+      if (expectedPlayerHost.isNotEmpty &&
+          pframeUri.host.toLowerCase() != expectedPlayerHost) {
+        return null;
+      }
+      final vid = pframeUri.queryParameters['vid']?.trim() ?? '';
+      if (vid.isEmpty || !RegExp(r'^[a-zA-Z0-9-]+$').hasMatch(vid)) {
+        return null;
+      }
+      final mediaUrl = '$mediaBase/$vid/playlist.m3u8';
+      final mediaHeaders = <String, String>{
+        ..._headers(referer: '$videoOrigin/'),
+        if (rule.effectiveManifest.customOrigin) 'Origin': videoOrigin,
+      };
+      final probe = await _playableCandidateStatus(mediaUrl, mediaHeaders);
+      final title = chapter.label.isEmpty
+          ? episode.displayTitle
+          : '${episode.displayTitle} · ${chapter.label}';
+      return _lineFromProbe(
+        probe,
+        url: mediaUrl,
+        title: title,
+        referer: '$videoOrigin/',
+        headers: mediaHeaders,
+        routeKey: chapter.chapterId,
+        requiresClientProbe: true,
+      );
+    });
+    return lines.isEmpty ? _unavailable('播放线路验证失败。') : lines;
   }
 
   Future<_ChapterPage?> _findXgCartoonDetail(
-    http.Client client,
-    RulePlugin rule,
     String baseRoot,
     _TitleQuery query,
   ) async {
@@ -530,11 +408,7 @@ extension _AnimeSiteApiResolution on RulePlaybackResolver {
         '$baseRoot/search',
       ).replace(queryParameters: {'q': keyword});
       final root = _documentRoot(
-        await _get(
-          client,
-          searchUrl,
-          _headers(rule: rule, referer: '$baseRoot/'),
-        ),
+        await _get(searchUrl, _headers(referer: '$baseRoot/')),
       );
       final best = _rankBestHit(
         root.querySelectorAll('.topic-list-box'),

@@ -37,6 +37,11 @@ const _genericTasteValues = <String>{
   'film',
   'series',
   '动画',
+  '日漫',
+  '电视电影',
+  '电视动画',
+  '网络动画',
+  '原创动画录像',
   '動畫',
   '动漫',
   '番剧',
@@ -166,29 +171,28 @@ class RecommendationProfile {
     final strongWorkKeys = <String>{};
     final effectiveWorkKeys = <String>{};
 
+    void add<K>(Map<K, double> map, K key, double amount) {
+      map[key] = (map[key] ?? 0) + amount;
+    }
+
     for (final event in positiveEvents) {
       final baseWeight = recommendationEventWeights[event.type];
       if (baseWeight == null) continue;
       final weight =
           baseWeight * recommendationTimeDecay(event.occurredAt, now);
       if (weight <= 0) continue;
-      workWeights.update(
-        event.workKey,
-        (value) => value + weight,
-        ifAbsent: () => weight,
+      add(workWeights, event.workKey, weight);
+      add(contentTypeWeights, event.contentType, weight);
+      // Keep the long-lived work and type history. Give recent viewing
+      // more influence on taste without a second event store.
+      final recency = pow(
+        0.5,
+        max(0, now.difference(event.occurredAt).inHours) / (24 * 7),
       );
-      contentTypeWeights.update(
-        event.contentType,
-        (value) => value + weight,
-        ifAbsent: () => weight,
-      );
+      final interest = weight * (0.05 + 0.95 * recency);
       for (final feature in event.features) {
-        final featureWeight = weight * recommendationFeatureStrength(feature);
-        featureWeights.update(
-          feature,
-          (value) => value + featureWeight,
-          ifAbsent: () => featureWeight,
-        );
+        final featureWeight = interest * recommendationFeatureStrength(feature);
+        add(featureWeights, feature, featureWeight);
       }
       if (event.type != RecommendationEventType.firstFrame) {
         knownWorkKeys.add(event.workKey);
@@ -218,21 +222,13 @@ class RecommendationProfile {
       blockedUntil[entry.key] = until;
       final decay = recommendationTimeDecay(entry.value.occurredAt, now);
       if (decay <= 0) continue;
-      negativeContentTypeWeights.update(
-        entry.value.contentType,
-        (value) => value + 1.2 * decay,
-        ifAbsent: () => 1.2 * decay,
-      );
+      add(negativeContentTypeWeights, entry.value.contentType, 1.2 * decay);
       for (final feature in entry.value.features) {
         if (isGenericRecommendationFeature(feature)) continue;
         final strength = recommendationFeatureStrength(feature);
         if (strength < 0.9) continue;
         final delta = 2.5 * decay * strength;
-        negativeFeatureWeights.update(
-          feature,
-          (value) => value + delta,
-          ifAbsent: () => delta,
-        );
+        add(negativeFeatureWeights, feature, delta);
       }
     }
 
@@ -241,12 +237,8 @@ class RecommendationProfile {
     for (final event in served) {
       // Today's display records must not perturb today's deterministic order.
       // They become eligible for repeat suppression after the date changes.
-      if (_sameLocalDate(event.servedAt, now)) continue;
-      servedCounts.update(
-        event.workKey,
-        (value) => value + 1,
-        ifAbsent: () => 1,
-      );
+      if (sameRecommendationDay(event.servedAt, now)) continue;
+      servedCounts[event.workKey] = (servedCounts[event.workKey] ?? 0) + 1;
       final current = lastServedAt[event.workKey];
       if (current == null || event.servedAt.isAfter(current)) {
         lastServedAt[event.workKey] = event.servedAt;
@@ -328,7 +320,6 @@ class RecommendationProfile {
     }
     final (overallMax, positiveNormalizer, maxType) = _normalizers;
     var discriminativeScore = 0.0;
-    var discriminativeMatches = 0;
     var genericScore = 0.0;
     if (positiveNormalizer > 0) {
       for (final feature in candidate.features) {
@@ -337,21 +328,14 @@ class RecommendationProfile {
         final isGeneric = isGenericRecommendationFeature(feature);
         final strength = recommendationFeatureStrength(feature);
         if (isGeneric) {
-          final normalized = (weight / max(overallMax, positiveNormalizer))
-              .clamp(0.0, 1.0);
-          genericScore += normalized * strength * 0.10;
+          genericScore += (weight / overallMax) * strength * 0.10;
         } else {
           final idf = featureIdf?[feature] ?? 1.0;
-          final normalized = sqrt(
-            (weight / positiveNormalizer).clamp(0.0, 1.5),
-          );
-          discriminativeScore += normalized * strength * idf;
-          discriminativeMatches++;
+          // A long tag list is not evidence of a better match.
+          final signal = weight / positiveNormalizer * strength * idf;
+          discriminativeScore = max(discriminativeScore, signal);
         }
       }
-    }
-    if (discriminativeMatches > 0) {
-      discriminativeScore /= sqrt(discriminativeMatches);
     }
     final featureScore = (discriminativeScore + genericScore.clamp(0.0, 0.18))
         .clamp(0.0, 1.0);
@@ -401,9 +385,8 @@ class RecommendationProfile {
     final daysSince = lastServed == null
         ? 1.0
         : max(0.0, now.difference(lastServed).inMinutes / 1440.0);
-    final recencyFactor = (1.0 - 0.68 * exp(-daysSince / 2.8)).clamp(0.32, 1.0);
-    final countFactor = 1.0 / (1.0 + 0.35 * count);
-    return (recencyFactor * countFactor).clamp(0.12, 1.0);
+    final recovery = 1 - 0.70 * exp(-max(0, daysSince - 1) / 1.5);
+    return recovery / (1 + 0.35 * (count - 1));
   }
 }
 
@@ -416,7 +399,7 @@ double recommendationTimeDecay(DateTime occurredAt, DateTime now) {
   ).toDouble();
 }
 
-bool _sameLocalDate(DateTime first, DateTime second) {
+bool sameRecommendationDay(DateTime first, DateTime second) {
   final localFirst = first.toLocal();
   final localSecond = second.toLocal();
   return localFirst.year == localSecond.year &&

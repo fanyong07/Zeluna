@@ -1,12 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
 
 import '../core/identity/stable_identity.dart';
+import '../core/network/bounded_response.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import 'csp_rule_support.dart';
@@ -212,43 +212,42 @@ class RuleImporter {
     late http.StreamedResponse response;
     for (var redirects = 0; ; redirects++) {
       policy.ensureUriAllowed(current);
-      final request = http.Request('GET', current)
-        ..followRedirects = false
-        ..headers['Accept'] = 'application/json, text/plain;q=0.9';
-      response = await client.send(request).timeout(timeout);
+      response = await getWithoutRedirects(client, current, const {
+        'Accept': 'application/json, text/plain;q=0.9',
+      }, timeout);
       if (response.statusCode >= 300 && response.statusCode < 400) {
         final location = response.headers['location']?.trim() ?? '';
-        final subscription = response.stream.listen(null);
-        await subscription.cancel();
+        await response.stream.listen(null).cancel().timeout(timeout);
         if (location.isEmpty) {
           throw const FormatException('规则导入地址发生无效重定向。');
         }
         if (redirects >= 5) {
           throw const FormatException('规则导入地址重定向次数过多。');
         }
-        final next = current.resolve(location);
-        policy.ensureUriAllowed(next);
-        current = next;
+        current = current.resolve(location);
         continue;
       }
       break;
     }
     if (response.statusCode < 200 || response.statusCode >= 400) {
-      final subscription = response.stream.listen(null);
-      await subscription.cancel();
+      await response.stream.listen(null).cancel().timeout(timeout);
       throw _RuleHttpFailure(response.statusCode);
     }
     _validateRuleResponseType(response.headers['content-type']);
-    final declaredLength = int.tryParse(
-      response.headers['content-length']?.trim() ?? '',
+    final tooLarge = FormatException(
+      '规则文件超过 ${_byteSizeLabel(limit)} 读取上限，已停止下载。',
     );
-    if (declaredLength != null && declaredLength > limit) {
-      throw FormatException('规则文件超过 ${_byteSizeLabel(limit)} 读取上限，已停止下载。');
-    }
-    final text = await _readRuleResponseText(
-      response.stream,
-      limit,
-    ).timeout(timeout);
+    final length =
+        int.tryParse(response.headers['content-length'] ?? '') ??
+        response.contentLength;
+    if (length != null && length > limit) throw tooLarge;
+    final bytes = await readBoundedBody(
+      response,
+      timeout: timeout,
+      maxBytes: limit,
+      tooLarge: tooLarge,
+    );
+    final text = _decodeRuleResponse(bytes);
     return (decoded: _decodeRuleJson(text.trim()), finalUri: current);
   }
 
@@ -370,11 +369,7 @@ class RuleImporter {
     bool isComplete = true,
   }) {
     final name = _repositoryName(decoded, sourceUrl);
-    final rules = _parseRules(decoded, sourceUrl)
-        .where(
-          (rule) => rule.id.trim().isNotEmpty && rule.name.trim().isNotEmpty,
-        )
-        .toList(growable: false);
+    final rules = _parseRules(decoded, sourceUrl).toList(growable: false);
     if (rules.isEmpty) {
       throw const FormatException('没有识别到可导入的规则。');
     }
@@ -423,8 +418,7 @@ class RuleImporter {
     final repositoryLinks = _parseRepositoryLinks(map, sourceUrl);
     if (repositoryLinks.isNotEmpty) return repositoryLinks;
     if (_looksLikeSingleRule(map)) {
-      final rule = _ruleFromMap(map, sourceUrl);
-      return rule == null ? const [] : [rule];
+      return [?_ruleFromMap(map, sourceUrl)];
     }
     return const [];
   }
@@ -436,46 +430,37 @@ class RuleImporter {
     String sourceUrl,
   ) {
     final syntheticSites = <Map<String, dynamic>>[];
+    void addSite(Object? item, {String? siteKey, int index = 0}) {
+      if (item is! Map) return;
+      final api = (item['api'] ?? item['url'] ?? '').toString().trim();
+      if (!_isHttpApi(api)) return;
+      final name =
+          (item['name'] ?? siteKey ?? item['key'] ?? '采集源 ${index + 1}')
+              .toString()
+              .trim();
+      if (name.isEmpty) return;
+      final key =
+          siteKey ?? (item['key'] ?? item['id'] ?? 'source_$index').toString();
+      syntheticSites.add({
+        'key': siteKey == '' ? name : key,
+        'name': name,
+        'type': 1,
+        'api': api,
+        'searchable': 1,
+        if (siteKey != null && item['detail'] != null) 'detail': item['detail'],
+      });
+    }
+
     final apiSite = root['api_site'];
     if (apiSite is Map) {
       for (final entry in apiSite.entries) {
-        final key = entry.key.toString().trim();
-        final value = entry.value;
-        if (value is! Map) continue;
-        final item = value.cast<String, dynamic>();
-        final api = (item['api'] ?? item['url'] ?? '').toString().trim();
-        if (!api.startsWith('http://') && !api.startsWith('https://')) continue;
-        final name = (item['name'] ?? key).toString().trim();
-        if (name.isEmpty) continue;
-        syntheticSites.add({
-          'key': key.isEmpty ? name : key,
-          'name': name,
-          'type': 1,
-          'api': api,
-          'searchable': 1,
-          if (item['detail'] != null) 'detail': item['detail'],
-        });
+        addSite(entry.value, siteKey: entry.key.toString().trim());
       }
     }
     final sources = root['sources'];
     if (syntheticSites.isEmpty && sources is List) {
-      for (var index = 0; index < sources.length; index++) {
-        final value = sources[index];
-        if (value is! Map) continue;
-        final item = value.cast<String, dynamic>();
-        final api = (item['api'] ?? item['url'] ?? '').toString().trim();
-        if (!api.startsWith('http://') && !api.startsWith('https://')) continue;
-        final name = (item['name'] ?? item['key'] ?? '采集源 ${index + 1}')
-            .toString()
-            .trim();
-        if (name.isEmpty) continue;
-        syntheticSites.add({
-          'key': (item['key'] ?? item['id'] ?? 'source_$index').toString(),
-          'name': name,
-          'type': 1,
-          'api': api,
-          'searchable': 1,
-        });
+      for (final (index, source) in sources.indexed) {
+        addSite(source, index: index);
       }
     }
     if (syntheticSites.isEmpty) return const [];
@@ -491,19 +476,15 @@ class RuleImporter {
         ? exported['mediaSources']
         : root['mediaSources'];
     if (mediaSources is! List) return const [];
-
-    final rules = <RulePlugin>[];
-    for (var index = 0; index < mediaSources.length; index++) {
-      final source = mediaSources[index];
-      if (source is! Map) continue;
-      final rule = _animekoMediaSourceFromMap(
-        source.cast<String, dynamic>(),
-        sourceUrl,
-        index,
-      );
-      if (rule != null) rules.add(rule);
-    }
-    return rules;
+    return [
+      for (final (index, source) in mediaSources.indexed)
+        if (source is Map)
+          ?_animekoMediaSourceFromMap(
+            source.cast<String, dynamic>(),
+            sourceUrl,
+            index,
+          ),
+    ];
   }
 
   RulePlugin? _animekoMediaSourceFromMap(
@@ -519,9 +500,7 @@ class RuleImporter {
     final name = (args['name']?.toString() ?? 'Animeko 源 ${index + 1}').trim();
     if (name.isEmpty) return null;
 
-    final searchConfig = args['searchConfig'] is Map
-        ? (args['searchConfig'] as Map).cast<String, dynamic>()
-        : <String, dynamic>{};
+    final searchConfig = ruleJsonObject(args['searchConfig']);
     final searchUrl = searchConfig['searchUrl']?.toString() ?? '';
     final baseUrl = _animekoBaseUrl(
       searchUrl,
@@ -529,13 +508,9 @@ class RuleImporter {
     );
     final version = source['version']?.toString() ?? '1.0';
     final description = args['description']?.toString() ?? '';
-    final tier = _intFromAny(args['tier'], fallback: index);
+    final tier = ruleJsonInt(args['tier'], fallback: index);
     final groupId = _importGroupId(sourceUrl, factoryId);
-    final engine = switch (factoryId) {
-      'web-selector' => 'animeko-web-selector',
-      'rss' => 'animeko-rss',
-      _ => 'animeko-$factoryId',
-    };
+    final engine = 'animeko-$factoryId';
     final id = stableRuleKey(
       ruleId: 'animeko:$factoryId:${name.toLowerCase()}',
       engine: engine,
@@ -544,61 +519,30 @@ class RuleImporter {
     );
     final legacySeed = '$sourceUrl:$factoryId:$name:$searchUrl:$index';
 
-    if (factoryId == 'web-selector') {
-      return RulePlugin(
-        id: id,
-        name: name,
-        version: version,
-        source: RuleSourceKind.custom,
-        contentType: RuleContentType.anime,
-        engine: engine,
-        updatedAt: DateTime.now(),
-        qualityScore: 76,
+    final metadata = switch (factoryId) {
+      'web-selector' => (
+        score: 76,
         tags: const ['Animeko', 'CSS', '在线播放'],
-        baseUrl: baseUrl,
-        searchUrl: searchUrl,
-        searchable: searchUrl.trim().isNotEmpty,
-        quickSearch: true,
-        filterable: false,
-        installedByDefault: false,
-        animeko: _animekoConfigFromSearchConfig(searchConfig),
-        groupId: groupId,
-        priority: tier,
-        legacyIds: ['custom:animeko:${_hash(legacySeed)}'],
-        note: description.trim().isEmpty
-            ? '从 Animeko web-selector 源导入，可直接尝试解析在线播放地址。'
-            : description,
-      );
-    }
-
-    if (factoryId == 'rss') {
-      return RulePlugin(
-        id: id,
-        name: name,
-        version: version,
-        source: RuleSourceKind.custom,
-        contentType: RuleContentType.anime,
-        engine: engine,
-        updatedAt: DateTime.now(),
-        qualityScore: 50,
+        legacy: 'animeko',
+        unsupported: null,
+        note: '从 Animeko web-selector 源导入，可直接尝试解析在线播放地址。',
+      ),
+      'rss' => (
+        score: 50,
         tags: const ['Animeko', 'RSS', 'BT'],
-        baseUrl: baseUrl,
-        searchUrl: searchUrl,
-        searchable: searchUrl.trim().isNotEmpty,
-        quickSearch: true,
-        filterable: false,
-        installedByDefault: false,
-        groupId: groupId,
-        priority: tier,
-        legacyIds: ['custom:animeko-rss:${_hash(legacySeed)}'],
-        unsupportedReason:
+        legacy: 'animeko-rss',
+        unsupported:
             '这是 BT/RSS 资源订阅，不是 mp4/m3u8 在线播放源；当前播放器没有下载或 BT 边下边播能力，所以不能直接启用播放。',
-        note: description.trim().isEmpty
-            ? '从 Animeko RSS/BT 源导入，仅作为资源信息保留。'
-            : description,
-      );
-    }
-
+        note: '从 Animeko RSS/BT 源导入，仅作为资源信息保留。',
+      ),
+      _ => (
+        score: 40,
+        tags: const ['Animeko', '暂不支持'],
+        legacy: 'animeko-unsupported',
+        unsupported: '这类来源暂时不支持。',
+        note: '从 Animeko 源导入。',
+      ),
+    };
     return RulePlugin(
       id: id,
       name: name,
@@ -607,97 +551,53 @@ class RuleImporter {
       contentType: RuleContentType.anime,
       engine: engine,
       updatedAt: DateTime.now(),
-      qualityScore: 40,
-      tags: const ['Animeko', '暂不支持'],
+      qualityScore: metadata.score,
+      tags: metadata.tags,
       baseUrl: baseUrl,
       searchUrl: searchUrl,
       searchable: searchUrl.trim().isNotEmpty,
-      quickSearch: false,
+      quickSearch: factoryId == 'web-selector' || factoryId == 'rss',
       filterable: false,
       installedByDefault: false,
+      animeko: factoryId == 'web-selector'
+          ? _animekoConfigFromSearchConfig(searchConfig)
+          : null,
       groupId: groupId,
       priority: tier,
-      legacyIds: ['custom:animeko-unsupported:${_hash(legacySeed)}'],
-      unsupportedReason: '这类来源暂时不支持。',
-      note: description.trim().isEmpty ? '从 Animeko 源导入。' : description,
+      legacyIds: ['custom:${metadata.legacy}:${_hash(legacySeed)}'],
+      unsupportedReason: metadata.unsupported,
+      note: description.trim().isEmpty ? metadata.note : description,
     );
   }
 
   AnimekoWebSelectorConfig _animekoConfigFromSearchConfig(
-    Map<String, dynamic> searchConfig,
+    Map<String, dynamic> config,
   ) {
-    final subjectA = searchConfig['selectorSubjectFormatA'] is Map
-        ? (searchConfig['selectorSubjectFormatA'] as Map)
-              .cast<String, dynamic>()
-        : <String, dynamic>{};
-    final subjectIndexed = searchConfig['selectorSubjectFormatIndexed'] is Map
-        ? (searchConfig['selectorSubjectFormatIndexed'] as Map)
-              .cast<String, dynamic>()
-        : <String, dynamic>{};
-    final subjectJsonPathIndexed =
-        searchConfig['selectorSubjectFormatJsonPathIndexed'] is Map
-        ? (searchConfig['selectorSubjectFormatJsonPathIndexed'] as Map)
-              .cast<String, dynamic>()
-        : <String, dynamic>{};
-    final channelFlattened =
-        searchConfig['selectorChannelFormatFlattened'] is Map
-        ? (searchConfig['selectorChannelFormatFlattened'] as Map)
-              .cast<String, dynamic>()
-        : <String, dynamic>{};
-    final channelNoChannel =
-        searchConfig['selectorChannelFormatNoChannel'] is Map
-        ? (searchConfig['selectorChannelFormatNoChannel'] as Map)
-              .cast<String, dynamic>()
-        : <String, dynamic>{};
-    final matchVideo = searchConfig['matchVideo'] is Map
-        ? (searchConfig['matchVideo'] as Map).cast<String, dynamic>()
-        : <String, dynamic>{};
-    final videoHeaders = matchVideo['addHeadersToVideo'] is Map
-        ? (matchVideo['addHeadersToVideo'] as Map).cast<String, dynamic>()
-        : <String, dynamic>{};
-
-    return AnimekoWebSelectorConfig(
-      searchUrl: searchConfig['searchUrl']?.toString() ?? '',
-      rawBaseUrl: searchConfig['rawBaseUrl']?.toString() ?? '',
-      searchUseOnlyFirstWord: _boolFromAny(
-        searchConfig['searchUseOnlyFirstWord'],
-      ),
-      searchRemoveSpecial: _boolFromAny(searchConfig['searchRemoveSpecial']),
-      preferShortest: _boolFromAny(searchConfig['preferShortest']),
-      subjectFormatId: searchConfig['subjectFormatId']?.toString() ?? 'a',
-      channelFormatId:
-          searchConfig['channelFormatId']?.toString() ?? 'index-grouped',
-      defaultResolution: searchConfig['defaultResolution']?.toString() ?? '',
-      subjectA: AnimekoSubjectAConfig.fromJson(subjectA),
-      subjectIndexed: AnimekoSubjectIndexedConfig.fromJson(subjectIndexed),
-      subjectJsonPathIndexed: AnimekoSubjectJsonPathIndexedConfig.fromJson(
-        subjectJsonPathIndexed,
-      ),
-      channelFlattened: AnimekoChannelFlattenedConfig.fromJson(
-        channelFlattened,
-      ),
-      channelNoChannel: AnimekoChannelNoChannelConfig.fromJson(
-        channelNoChannel,
-      ),
-      enableNestedUrl: _boolFromAny(matchVideo['enableNestedUrl']),
-      matchNestedUrl: matchVideo['matchNestedUrl']?.toString() ?? '',
-      matchVideoUrl: matchVideo['matchVideoUrl']?.toString() ?? '',
-      cookies: matchVideo['cookies']?.toString() ?? '',
-      videoReferer: videoHeaders['referer']?.toString() ?? '',
-      videoUserAgent: videoHeaders['userAgent']?.toString() ?? '',
-    );
+    final match = ruleJsonObject(config['matchVideo']);
+    final headers = ruleJsonObject(match['addHeadersToVideo']);
+    return AnimekoWebSelectorConfig.fromJson({
+      ...config,
+      'subjectA': config['selectorSubjectFormatA'],
+      'subjectIndexed': config['selectorSubjectFormatIndexed'],
+      'subjectJsonPathIndexed': config['selectorSubjectFormatJsonPathIndexed'],
+      'channelFlattened': config['selectorChannelFormatFlattened'],
+      'channelNoChannel': config['selectorChannelFormatNoChannel'],
+      'enableNestedUrl': match['enableNestedUrl'],
+      'matchNestedUrl': match['matchNestedUrl'],
+      'matchVideoUrl': match['matchVideoUrl'],
+      'cookies': match['cookies'],
+      'videoReferer': headers['referer'],
+      'videoUserAgent': headers['userAgent'],
+    });
   }
 
-  List<RulePlugin> _parseRuleList(List<dynamic> values, String sourceUrl) {
-    final rules = <RulePlugin>[];
-    for (final value in values) {
-      if (value is! Map) continue;
-      final map = value.cast<String, dynamic>();
-      final rule = _ruleFromMap(map, sourceUrl);
-      if (rule != null) rules.add(rule);
-    }
-    return rules;
-  }
+  List<RulePlugin> _parseRuleList(List<dynamic> values, String sourceUrl) => [
+    for (final value in values)
+      if (value is Map) ?_ruleFromMap(value.cast<String, dynamic>(), sourceUrl),
+  ];
+
+  bool _isHttpApi(String api) =>
+      api.startsWith('http://') || api.startsWith('https://');
 
   List<RulePlugin> _parseTvBoxSites(
     Map<String, dynamic> root,
@@ -710,17 +610,11 @@ class RuleImporter {
       final map = site.cast<String, dynamic>();
       final type = map['type'];
       final api = map['api']?.toString() ?? '';
-      final searchable = _boolFromAny(map['searchable'], fallback: true);
+      final searchable = ruleJsonBool(map['searchable'], fallback: true);
       final ext = map['ext'];
-      final extMap = ext is Map
-          ? ext.cast<String, dynamic>()
-          : <String, dynamic>{};
-      final isJsonApi =
-          type?.toString() == '1' &&
-          (api.startsWith('http://') || api.startsWith('https://'));
-      final isXmlApi =
-          type?.toString() == '0' &&
-          (api.startsWith('http://') || api.startsWith('https://'));
+      final extMap = ruleJsonObject(ext);
+      final isJsonApi = type?.toString() == '1' && _isHttpApi(api);
+      final isXmlApi = type?.toString() == '0' && _isHttpApi(api);
       final isXbpq = api.toLowerCase().contains('xbpq');
       final isDrpy =
           type?.toString() == '3' &&
@@ -763,11 +657,8 @@ class RuleImporter {
           'originalExt': ext,
         },
         if (isAndroidCsp) 'sourceUrl': sourceUrl,
-        if (root.containsKey('spider')) 'spider': root['spider'],
-        if (root.containsKey('jar')) 'jar': root['jar'],
-        if (root.containsKey('jars')) 'jars': root['jars'],
-        if (root.containsKey('parses')) 'parses': root['parses'],
-        if (root.containsKey('flags')) 'flags': root['flags'],
+        for (final key in const ['spider', 'jar', 'jars', 'parses', 'flags'])
+          if (root.containsKey(key)) key: root[key],
       };
       final cspMd5 = isAndroidCsp ? androidCspSpiderMd5(rawConfig) : null;
       final cspUnsupportedReason = isAndroidCsp
@@ -775,8 +666,7 @@ class RuleImporter {
           : null;
       final baseId =
           'custom:tvbox:${_hash('$sourceUrl:${map['key'] ?? map['name'] ?? api}')}';
-      for (var index = 0; index < contentTypes.length; index++) {
-        final contentType = contentTypes[index];
+      for (final (index, contentType) in contentTypes.indexed) {
         final merged = <String, dynamic>{
           ...extMap,
           'id': index == 0 ? baseId : '$baseId:$contentType',
@@ -892,28 +782,6 @@ class RuleImporter {
   }
 
   RulePlugin? _ruleFromMap(Map<String, dynamic> raw, String sourceUrl) {
-    final normalized = _normalizeRuleMap(raw, sourceUrl);
-    final rule = RulePlugin.fromJson(normalized);
-    if (rule.id.trim().isEmpty || rule.name.trim().isEmpty) return null;
-    final preservesNativeId =
-        rule.source == RuleSourceKind.kazumi && rule.id.startsWith('kazumi:');
-    return rule.copyWith(
-      id: rule.id.startsWith('custom:') || preservesNativeId
-          ? rule.id
-          : 'custom:${rule.id}',
-      source:
-          rule.source == RuleSourceKind.kazumi ||
-              rule.source == RuleSourceKind.tvbox
-          ? rule.source
-          : RuleSourceKind.custom,
-      installedByDefault: false,
-    );
-  }
-
-  Map<String, dynamic> _normalizeRuleMap(
-    Map<String, dynamic> raw,
-    String sourceUrl,
-  ) {
     final name =
         raw['name']?.toString() ??
         raw['title']?.toString() ??
@@ -952,6 +820,17 @@ class RuleImporter {
         (isKazumi
             ? kazumiRuleId(name)
             : 'user:${_hash('$sourceUrl:$name:$baseUrl:$searchUrl')}');
+    if (id.trim().isEmpty || name.trim().isEmpty) return null;
+    final source =
+        raw['source'] ??
+        (isXbpq
+            ? 'tvbox'
+            : isKazumi
+            ? 'kazumi'
+            : 'custom');
+    final nativeId =
+        id.startsWith('kazumi:') &&
+        RuleSourceKind.fromJson(source) == RuleSourceKind.kazumi;
     final contentType =
         raw['contentType'] ??
         raw['category'] ??
@@ -963,45 +842,33 @@ class RuleImporter {
             ? searchUrl.trim().isNotEmpty ||
                   raw['searchMode']?.toString().toLowerCase() == 'api'
             : true);
-    return {
+    return RulePlugin.fromJson({
       ...raw,
-      'id': id,
+      'id': id.startsWith('custom:') || nativeId ? id : 'custom:$id',
       'name': name,
-      'version': raw['version'] ?? '1.0',
-      'source':
-          raw['source'] ??
-          (isXbpq
-              ? 'tvbox'
-              : isKazumi
-              ? 'kazumi'
-              : 'custom'),
+      'source': source,
+      'installedByDefault': false,
       'contentType': contentType,
       'engine': raw['engine'] ?? (isXbpq ? 'XBPQ' : 'native'),
-      'updatedAt':
-          raw['updatedAt'] ??
-          raw['lastUpdate'] ??
-          DateTime.now().toIso8601String(),
-      'qualityScore': raw['qualityScore'] ?? 60,
+      'updatedAt': raw['updatedAt'] ?? raw['lastUpdate'],
       'tags': raw['tags'] is List
           ? raw['tags']
           : [if (isKazumi) '番剧' else '用户导入'],
       'baseUrl': baseUrl,
       'searchUrl': searchUrl,
       'searchable': searchable,
-      'quickSearch': raw['quickSearch'] ?? true,
-      'filterable': raw['filterable'] ?? false,
       'requiresWebView':
           raw['requiresWebView'] ??
           raw['useWebView'] ??
           raw['useWebview'] ??
           false,
-      'kazumi': raw['kazumi'] ?? (isKazumi ? _kazumiFromFlat(raw) : null),
+      'kazumi': raw['kazumi'] ?? (isKazumi ? raw : null),
       'xbpq': raw['xbpq'] ?? (isXbpq ? _xbpqFromFlat(raw) : null),
       'requestHeaders': raw['requestHeaders'] ?? _requestHeadersFromRaw(raw),
       'rawConfig': raw['rawConfig'] ?? raw,
       'groupId': raw['groupId'] ?? (isKazumi ? 'repo:kazumi-rules' : ''),
       'note': raw['note'] ?? raw['description'] ?? '从用户规则仓库导入。',
-    };
+    });
   }
 
   Map<String, String> _requestHeadersFromRaw(Map<String, dynamic> raw) {
@@ -1026,30 +893,6 @@ class RuleImporter {
       result['Authorization'] = authorization.toString().trim();
     }
     return result;
-  }
-
-  Map<String, dynamic> _kazumiFromFlat(Map<String, dynamic> raw) {
-    return {
-      'searchList': raw['searchList'],
-      'searchName': raw['searchName'],
-      'searchResult': raw['searchResult'],
-      'chapterRoads': raw['chapterRoads'],
-      'chapterResult': raw['chapterResult'],
-      'referer': raw['referer'],
-      'userAgent': raw['userAgent'],
-      'apiLevel': raw['apiLevel'] ?? raw['api'],
-      'multipleSources': raw['multipleSources'] ?? raw['muliSources'],
-      'useWebView': raw['useWebView'] ?? raw['useWebview'],
-      'useNativePlayer': raw['useNativePlayer'],
-      'usePost': raw['usePost'],
-      'useLegacyParser': raw['useLegacyParser'],
-      'adBlocker': raw['adBlocker'],
-      'searchMode': raw['searchMode'],
-      'chapterMode': raw['chapterMode'],
-      'searchApiConfig': raw['searchApiConfig'],
-      'chapterApiConfig': raw['chapterApiConfig'],
-      'antiCrawlerConfig': raw['antiCrawlerConfig'],
-    };
   }
 
   Map<String, dynamic> _xbpqFromFlat(Map<String, dynamic> raw) {
@@ -1222,29 +1065,7 @@ void _validateRuleResponseType(String? contentType) {
   throw FormatException('服务器返回的内容类型“$mime”不是可解析的 JSON/TXT 规则。');
 }
 
-Future<String> _readRuleResponseText(
-  Stream<List<int>> stream,
-  int maxFileBytes,
-) async {
-  final bytes = BytesBuilder(copy: false);
-  var totalBytes = 0;
-  await for (final chunk in stream) {
-    totalBytes += chunk.length;
-    if (totalBytes > maxFileBytes) {
-      throw FormatException(
-        '规则文件超过 ${_byteSizeLabel(maxFileBytes)} 读取上限，已停止下载。',
-      );
-    }
-    bytes.add(chunk);
-  }
-
-  var bodyBytes = bytes.takeBytes();
-  if (bodyBytes.length >= 3 &&
-      bodyBytes[0] == 0xef &&
-      bodyBytes[1] == 0xbb &&
-      bodyBytes[2] == 0xbf) {
-    bodyBytes = Uint8List.sublistView(bodyBytes, 3);
-  }
+String _decodeRuleResponse(List<int> bodyBytes) {
   if (bodyBytes.contains(0)) {
     throw const FormatException('服务器返回了二进制内容，不是可导入的 JSON/TXT 规则。');
   }
@@ -1262,21 +1083,6 @@ String _byteSizeLabel(int bytes) {
   }
   if (bytes % 1024 == 0) return '${bytes ~/ 1024} KB';
   return '${(bytes / 1024).toStringAsFixed(1)} KB';
-}
-
-bool _boolFromAny(Object? value, {bool fallback = false}) {
-  if (value is bool) return value;
-  if (value is num) return value != 0;
-  final text = value?.toString().trim().toLowerCase();
-  if (text == 'true' || text == '1' || text == 'yes') return true;
-  if (text == 'false' || text == '0' || text == 'no') return false;
-  return fallback;
-}
-
-int _intFromAny(Object? value, {int fallback = 0}) {
-  if (value is int) return value;
-  if (value is num) return value.round();
-  return int.tryParse(value?.toString() ?? '') ?? fallback;
 }
 
 String _hash(String value) {

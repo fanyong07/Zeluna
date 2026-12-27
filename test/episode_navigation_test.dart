@@ -21,6 +21,107 @@ AnimeEpisode ep(
 );
 
 void main() {
+  test('only a clear chapter can override order, never a year or quality', () {
+    for (final (label, number) in <(String, int?)>[
+      ('第 壹 拾 贰 話', 12),
+      ('第 兩百 零三 集', 203),
+      ('第一千二百三十四集', 1234),
+      ('第三点五集', 0),
+      ('第 廿三 集', 0),
+      ('第壹佰貳集', 0),
+      ('第一万集', 0),
+      ('第1百话', 0),
+      ('第1 2话', 0),
+      ('第十一章', null),
+      ('EP-03', 3),
+      ('EP03. 站台', 3),
+      ('S02E03. 站台', 3),
+      ('03 站台', 3),
+      ('【03】', 3),
+      ('第3、4集', 0),
+      ('第3，4话', 0),
+      ('EP-3.5', 0),
+      ('EP-3-4', 0),
+      ('[03] EP04', 0),
+      ('03 站台 第4集', 0),
+      ('[1080P]', null),
+      ('1080 高清', null),
+      ('[2024] 夏天', null),
+      ('2024 夏天', null),
+      ('2025-10-08 第三話', 3),
+      ('3月的狮子 第三話', 3),
+    ]) {
+      expect(episodeLabelNumber(label), number, reason: label);
+    }
+    final mixed = ['S01E-03', 'S02E:03', 'S03E：03'];
+    expect(matchingEpisodes(mixed, ep(3), (s) => s), isEmpty);
+    expect(matchingEpisodes(mixed, ep(27, season: 2, local: 3), (s) => s), [
+      mixed[1],
+    ]);
+    for (final title in ['12 Angry Men', '007 皇家赌场', '1080 高清']) {
+      final movie = [title];
+      expect(matchingEpisodes(movie, ep(1), (s) => s, movie: true), movie);
+    }
+    expect(matchingEpisodes(['12 终点'], ep(12), (s) => s), ['12 终点']);
+    expect(matchingEpisodes(['12 终点'], ep(1), (s) => s), isEmpty);
+    expect(matchingEpisodes(['第12集'], ep(1), (s) => s, movie: true), isEmpty);
+    final special = ep(2, title: 'OVA 02');
+    expect(matchingEpisodes(['OVA-03', 'OVA-02'], special, (s) => s), [
+      'OVA-02',
+    ]);
+    expect(
+      matchingEpisodes(['OVA 02.5', '[02] OVA03'], special, (s) => s),
+      isEmpty,
+    );
+    final rows = ['[02] OVA 02', '[03] OVA 03', '[02] 正片'];
+    expect(matchingEpisodes(rows, special, (s) => s), [rows.first]);
+    expect(matchingEpisodes(rows, ep(2), (s) => s), [rows.last]);
+    expect(matchingEpisodes(['1080P'], ep(1), (s) => s, movie: true), [
+      '1080P',
+    ]);
+  });
+
+  test('catalogue gaps stay gaps across history, identity and navigation', () {
+    final subject = AnimeSubject.fromJson({'id': 12, 'title': 'Two seasons'});
+    final all = [
+      for (var n = 1; n <= 8; n++)
+        ep(n, season: n <= 4 ? 1 : 2, local: (n - 1) % 4 + 1),
+    ];
+    final entries = [
+      for (final row in all)
+        LibraryEntry(
+          subject: subject,
+          episode: row,
+          updatedAt: DateTime.utc(2026),
+        ),
+    ];
+    for (var mask = 0; mask < 256; mask++) {
+      AnimeEpisode? at(int i) =>
+          i < 0 || i >= all.length || mask & (1 << i) == 0 ? null : all[i];
+      final rows = [for (var i = 7; i >= 0; i--) ?at(i)];
+      final sequence = EpisodeSequence(rows);
+      for (var i = 0; i < all.length; i++) {
+        final restored = episodeToStart(rows, entries[i]);
+        expect(restored, at(i));
+        expect(sequence.previous(all[i]), restored == null ? null : at(i - 1));
+        expect(sequence.next(all[i]), restored == null ? null : at(i + 1));
+        final expected = restored == null ? isEmpty : [restored];
+        expect(
+          matchingEpisodes(rows, ep(i + 1), (row) => '[0${row.number}]'),
+          expected,
+        );
+        expect(
+          matchingEpisodes(
+            rows,
+            all[i],
+            (row) => 'S${row.seasonNumber}E${row.displayNumber}',
+          ),
+          expected,
+        );
+      }
+    }
+  });
+
   test(
     'catalog order, interleaved seasons and specials never define neighbors',
     () {

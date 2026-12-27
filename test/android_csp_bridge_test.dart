@@ -21,6 +21,31 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
+  for (final phase in ['capabilities', 'search']) {
+    test(
+      'cancelling CSP at $phase does not start the next bridge call',
+      () async {
+        final owner = RulePlaybackCancellationToken();
+        final bridge = _FakeCspBridge()
+          ..onCall = (step) {
+            if (step == phase) owner.cancel();
+          };
+        final resolver = RulePlaybackResolver(
+          cspBridge: bridge,
+          client: MockClient((request) async => http.Response('', 404)),
+        );
+        final lines = await resolver.resolveRule(
+          rule: _cspRule(),
+          subject: _subject,
+          episode: _episode,
+          cancellationToken: owner,
+        );
+        expect(lines, isEmpty);
+        expect(bridge.calls.last, phase);
+      },
+    );
+  }
+
   test('TVBox importer keeps audited and unavailable CSP rules', () {
     final bundle = const RuleImporter().importFromText('''
       {
@@ -161,11 +186,18 @@ class _FakeCspBridge extends AndroidCspBridge {
     : super(platformSupported: platformSupported);
 
   final List<String> calls = [];
+  void Function(String)? onCall;
+
+  void _record(String name) {
+    calls.add(name);
+    onCall?.call(name);
+  }
+
   AndroidCspSite? lastSite;
 
   @override
   Future<AndroidCspCapabilities> getCapabilities() async {
-    calls.add('capabilities');
+    _record('capabilities');
     return const AndroidCspCapabilities(
       packages: [
         AndroidCspPackageCapabilities(
@@ -184,7 +216,7 @@ class _FakeCspBridge extends AndroidCspBridge {
 
   @override
   Future<AndroidCspPreparation> prepare(String spiderMd5) async {
-    calls.add('prepare');
+    _record('prepare');
     return const AndroidCspPreparation(
       packageId: 'qist-custom-f1ec5de',
       md5: qistCustomSpiderMd5,
@@ -197,7 +229,7 @@ class _FakeCspBridge extends AndroidCspBridge {
 
   @override
   Future<void> initialize(AndroidCspSite site) async {
-    calls.add('initialize');
+    _record('initialize');
     lastSite = site;
   }
 
@@ -208,7 +240,7 @@ class _FakeCspBridge extends AndroidCspBridge {
     bool quick = false,
     String? page,
   }) async {
-    calls.add('search');
+    _record('search');
     return '{"list":[{"vod_id":"vod-1","vod_name":"Target Show"}]}';
   }
 
@@ -217,7 +249,7 @@ class _FakeCspBridge extends AndroidCspBridge {
     required AndroidCspSite site,
     required List<String> ids,
   }) async {
-    calls.add('detail');
+    _record('detail');
     return '{"list":[{"vod_id":"vod-1","vod_name":"Target Show",'
         '"vod_play_from":"direct","vod_play_url":"Episode 1\u0024play-1"}]}';
   }
@@ -229,7 +261,7 @@ class _FakeCspBridge extends AndroidCspBridge {
     String flag = '',
     List<String> vipFlags = const [],
   }) async {
-    calls.add('player');
+    _record('player');
     return '{"parse":0,"url":"https://media.example/video.m3u8",'
         '"header":{"Referer":"https://media.example/"}}';
   }

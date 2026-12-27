@@ -86,6 +86,310 @@ List<CatalogCandidate> _catalog({int perType = 16}) => [
 ];
 
 void main() {
+  test(
+    'retain credible supplements for 10 days in the original scope only',
+    () {
+      const type = SubjectContentType.anime;
+      final today = DateTime(2026, 12, 29, 23);
+      final turn = recommendationTurn(today, 0);
+      CatalogCandidate card(int id, {int? stamp, double rating = 8}) =>
+          CatalogCandidate(
+            subject: AnimeSubject.fromJson({
+              ..._subject(id, type).toJson(),
+              'ratingScore': rating,
+              'ratingTotal': 220,
+              'coverUrl': 'https://example.test/cover.jpg',
+            }),
+            sampledOn: stamp,
+          );
+      final main = card(1);
+      final base = CatalogSnapshot(
+        homeFeed: AnimeHomeFeed(
+          hero: main.subject,
+          recent: const [],
+          recommended: const [],
+          index: const [],
+          categories: const [],
+          tags: const [],
+        ),
+        homeCandidates: {
+          type: [main],
+        },
+      );
+      final day = RecommendationDailyRotationState.initial(today).select(
+        catalog: base.copyWith(
+          homeCandidates: {
+            type: [
+              main,
+              card(2, stamp: turn),
+              card(3, stamp: turn, rating: 4.9),
+            ],
+          },
+        ),
+        profile: null,
+        now: today,
+      );
+      final data = day.toJson(scope: 'A|false');
+      RecommendationDailyRotationState at(
+        int offset, [
+        String scope = 'A|false',
+      ]) => RecommendationDailyRotationState.fromStorage(
+        data,
+        scope: scope,
+        now: DateTime(2026, 12, 29 + offset, 23),
+      );
+      expect(at(0).pages[type.name], hasLength(3));
+      expect(at(0, 'A|true').ready, isFalse);
+      expect(at(0, 'B|false').samples, isEmpty);
+      expect(at(-1).samples, isEmpty);
+      expect(at(9).samples, hasLength(1));
+      expect(at(10).samples, isEmpty);
+      expect(
+        day.withRecent(base, DateTime(2026, 12, 39, 23)).homeCandidates[type],
+        [main],
+      );
+      final next = DateTime(2027, 1, 4, 23);
+      for (final restored in [at(6), day]) {
+        final rows = restored.withRecent(base, next).homeCandidates[type]!;
+        expect(rows.map((c) => c.subject.id), [1, 2]);
+        expect(
+          restored
+              .withRecent(base.copyWith(homeCandidates: const {}), next)
+              .homeCandidates,
+          isEmpty,
+        );
+        final fresh = card(2, rating: 6.1);
+        final current = base.copyWith(
+          homeCandidates: {
+            type: [fresh],
+          },
+        );
+        expect(restored.withRecent(current, next).homeCandidates[type], [
+          fresh,
+        ]);
+      }
+    },
+  );
+
+  test('a damaged daily cache never restores unusable picks', () {
+    final now = DateTime(2027, 1, 1);
+    for (final invalid in [
+      <String, Object>{},
+      {'adult': true, 'id': 7, 'title': 'old'},
+      {'nsfw': true, 'id': 5, 'title': 'old'},
+    ]) {
+      final value = RecommendationDailyRotationState.fromStorage({
+        'dayKey': recommendationLocalDayKey(now),
+        'pages': {
+          'home': [invalid],
+        },
+      }, now: now);
+      expect(value.ready, isFalse);
+    }
+  });
+
+  test(
+    'public enthusiasm alone cannot put a one-vote score above a proven work',
+    () {
+      final now = DateTime(2026, 12, 6);
+      CatalogCandidate rated(int id, double rating, int votes, double chart) =>
+          CatalogCandidate(
+            subject: AnimeSubject.fromJson({
+              ..._subject(
+                id,
+                SubjectContentType.anime,
+                category: '悬疑',
+              ).toJson(),
+              'ratingScore': rating,
+              'ratingTotal': votes,
+              'coverUrl': 'https://example.test/cover.jpg',
+            }),
+            evidence: CatalogRankingEvidence(globalScore: chart),
+          );
+      final pool = [
+        for (var i = 1; i <= 15; i++) rated(i, 7.8, 1100, 0),
+        for (var i = 16; i <= 35; i++) rated(i, 10, 1, 1),
+        for (var i = 36; i <= 45; i++) rated(i, 4.9, 500, 1),
+      ];
+      final ranked = rankCatalogForType(
+        type: SubjectContentType.anime,
+        candidates: pool,
+        snapshot: _snapshot(
+          now: now,
+          served: [
+            for (final c in pool.take(15))
+              RecommendationServedEvent.forCandidate(
+                candidate: c,
+                servedAt: now.subtract(const Duration(days: 1)),
+                surface: 'home',
+              ),
+          ],
+        ),
+        now: now,
+        sessionShownWorkKeys: pool.take(4).map((x) => x.workKey).toSet(),
+      );
+      expect(
+        ranked.take(12).every((c) => c.candidate.subject.id <= 15),
+        isTrue,
+      );
+      expect(ranked, hasLength(45));
+    },
+  );
+  test('a recent release can compete on credible early reviews', () {
+    final now = DateTime(2027, 1, 5, 9);
+    CatalogCandidate entry(
+      int id,
+      double rating,
+      int votes,
+      String date, {
+      bool cover = true,
+    }) => CatalogCandidate(
+      subject: AnimeSubject.fromJson({
+        ..._subject(id, SubjectContentType.anime).toJson(),
+        'ratingScore': rating,
+        'ratingTotal': votes,
+        'date': date,
+        if (cover) 'coverUrl': 'https://example.test/cover.jpg',
+      }),
+      sampledOn: recommendationTurn(now, 0),
+    );
+    final ranked = rankCatalogForType(
+      type: SubjectContentType.anime,
+      candidates: [
+        entry(1, 7, 120, '2011-01-01'),
+        entry(2, 7.8, 40, '2027-01-04'),
+        entry(3, 8.4, 40, '2024-01-04'),
+        entry(4, 10, 39, '2027-01-04'),
+        entry(5, 7.7, 80, '2027-01-04'),
+        entry(6, 9.1, 4000, '2027-01-06'),
+        entry(7, 9.4, 1000, '2026-11-12', cover: false),
+      ],
+      now: now,
+      snapshot: _snapshot(now: now),
+    );
+    expect(ranked.take(3).map((e) => e.candidate.subject.id), [2, 1, 3]);
+    expect(
+      ranked.skip(3).take(2).map((e) => e.candidate.subject.id),
+      unorderedEquals([4, 5]),
+    );
+    expect(ranked.skip(5).map((e) => e.candidate.subject.id), [7, 6]);
+  });
+
+  test('a single remaining hero is visible once, then can be dismissed', () {
+    final now = DateTime(2026, 12, 26);
+    const type = SubjectContentType.anime;
+    final rows = [
+      for (final id in [1, 2, 3]) CatalogCandidate(subject: _subject(id, type)),
+    ];
+    final feed = AnimeHomeFeed(
+      hero: rows.first.subject,
+      recent: const [],
+      recommended: const [],
+      index: const [],
+      categories: const [],
+      tags: const [],
+    );
+    RecommendationDailyRotationState choose(List<CatalogCandidate> pool) =>
+        RecommendationDailyRotationState.initial(now).select(
+          catalog: CatalogSnapshot(
+            homeFeed: feed,
+            homeCandidates: {type: pool},
+          ),
+          profile: _snapshot(now: now),
+          now: now,
+        );
+    final single = choose(rows.take(1).toList());
+    expect(single.pin(feed).visiblePicks, [rows.first.subject]);
+    expect(single.impressions('home', now), hasLength(1));
+    final pair = choose(rows.take(2).toList());
+    final kept = pair.pin(feed).hero;
+    final last = pair.dismiss(
+      pair.pin(feed).recommended.single,
+      _snapshot(now: now).profile,
+      now,
+    );
+    expect(last.pin(feed).visiblePicks, [kept]);
+    expect(last.impressions('home', now), hasLength(1));
+    final none = last.dismiss(
+      kept,
+      _snapshot(
+        now: now,
+        behaviors: [
+          for (final c in rows)
+            RecommendationEvent.forSubject(
+              type: RecommendationEventType.notInterested,
+              subject: c.subject,
+              occurredAt: now,
+            ),
+        ],
+      ).profile,
+      now,
+    );
+    expect(none.pin(feed).visiblePicks, isEmpty);
+    expect(none.impressions('home', now), isEmpty);
+    final restart = RecommendationDailyRotationState.fromStorage(
+      none.toJson(),
+      now: now,
+    );
+    expect(restart.ready, isTrue);
+    expect(restart.pin(feed).visiblePicks, isEmpty);
+  });
+
+  test('merging works on home does not remove the other category edition', () {
+    final now = DateTime(2026, 12, 26);
+    const anime = SubjectContentType.anime;
+    const tv = SubjectContentType.series;
+    final show = _subject(1, anime);
+    final other = AnimeSubject.fromJson({
+      ..._subject(701, tv).toJson(),
+      'originalTitle': show.originalTitle,
+    });
+    final distinct = _subject(702, tv);
+    expect(canonicalWorkKey(show), canonicalWorkKey(other));
+    final catalog = CatalogSnapshot(
+      homeFeed: AnimeHomeFeed(
+        hero: show,
+        recent: const [],
+        recommended: [show],
+        index: const [],
+        categories: const [],
+        tags: const [],
+      ),
+      homeCandidates: {
+        anime: [CatalogCandidate(subject: show)],
+        tv: [
+          CatalogCandidate(subject: other),
+          CatalogCandidate(subject: distinct),
+        ],
+      },
+    );
+    final day = RecommendationDailyRotationState.initial(now).select(
+      catalog: catalog,
+      profile: _snapshot(now: now),
+      now: now,
+    );
+    expect(day.pages['home'], hasLength(2));
+    expect(day.pages['anime'], [show]);
+    expect(day.pages['series'], unorderedEquals([other, distinct]));
+    expect(
+      day
+          .select(
+            catalog: catalog,
+            profile: _snapshot(now: now),
+            now: now,
+            only: 'series',
+          )
+          .pages['series'],
+      unorderedEquals([other, distinct]),
+    );
+  });
+
+  test('animation formats do not become a preferred genre', () {
+    for (final label in ['电视动画', '网络动画', '原创动画录像']) {
+      expect(isGenericRecommendationFeature('category:$label'), isTrue);
+    }
+    expect(isGenericRecommendationFeature('category:科幻'), isFalse);
+  });
   test('generated and supplied candidate features are frozen once', () {
     final tags = [
       const AnimeTag(name: '  NIGHT\tSky  '),

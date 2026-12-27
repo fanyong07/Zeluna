@@ -1,11 +1,346 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:anime/src/core/local_store.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/sync/cloud_sync_transport.dart';
 import 'package:anime/src/sync/sync_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  for (final (saved, faults) in [(false, 1), (true, 1), (true, 2)]) {
+    test(
+      'position journal is bounded after local save=$saved, failures=$faults',
+      () async {
+        final storage = _PositionStorage(faults)
+          ..values[_stateKey('account-a')] = _state(migrated: true);
+        final transport = _FakeSyncTransport();
+        final controller = _controller(storage: storage, transport: transport);
+        addTearDown(controller.dispose);
+        _load(controller, 'account-a', 1);
+        await controller.settle();
+        final writing = controller.enqueuePlaybackPosition(
+          accountId: 'account-a',
+          contextVersion: 1,
+          entry: _entry,
+          locallySaved: saved,
+        );
+        if (!saved || faults == 2) {
+          await expectLater(writing, throwsStateError);
+          expect(
+            controller.status.phase,
+            saved ? SyncPhase.error : SyncPhase.synced,
+          );
+          expect(controller.status.pendingMutations, 0);
+          expect(_queue(storage, 'account-a'), isEmpty);
+          await controller.synchronize();
+          expect(transport.pushed, isEmpty);
+        } else {
+          expect(await writing, isTrue);
+          await controller.settle();
+          expect(
+            transport.pushed.single.single.mutationId,
+            (storage.attempts.first['queue'] as List).single['mutationId'],
+          );
+          expect(_stateJson(storage, 'account-a')['counter'], 1);
+          expect(_queue(storage, 'account-a'), isEmpty);
+        }
+        expect(storage.attempts, hasLength(saved ? 2 : 1));
+        expect(
+          identical(storage.attempts.first, storage.attempts.last),
+          isTrue,
+        );
+        expect(storage.serialized.toSet(), hasLength(1));
+        if (saved) {
+          expect(
+            () => storage.attempts.first['counter'] = 42,
+            throwsUnsupportedError,
+          );
+        }
+      },
+    );
+  }
+
+  test(
+    'a retired account cannot retry its first failed local position journal',
+    () async {
+      final storage = _PositionStorage(1)
+        ..values[_stateKey('account-a')] = _state(migrated: true);
+      final transport = _FakeSyncTransport();
+      var version = 1;
+      final controller = _controller(
+        storage: storage,
+        transport: transport,
+        activeVersion: () => version,
+      );
+      addTearDown(controller.dispose);
+      _load(controller, 'account-a', 1);
+      await controller.settle();
+      storage.onWrite = () => controller.loadForAccount(
+        accountId: null,
+        contextVersion: ++version,
+        services: const ExternalServiceSettings(),
+      );
+      await expectLater(
+        controller.enqueuePlaybackPosition(
+          accountId: 'account-a',
+          contextVersion: 1,
+          entry: _entry,
+          locallySaved: true,
+        ),
+        throwsStateError,
+      );
+      await controller.settle();
+      expect(storage.attempts, hasLength(1));
+      expect(controller.status.phase, SyncPhase.localOnly);
+      expect(transport.pushed, isEmpty);
+      expect(_queue(storage, 'account-a'), isEmpty);
+    },
+  );
+
+  test(
+    'a failed local enqueue cannot hide a durable page from the cursor',
+    () async {
+      final storage = _GatedSyncStorage()
+        ..values[_stateKey('account-a')] = _state(migrated: true);
+      final records = _remoteFavorites(2);
+      final transport = _FakeSyncTransport()..remoteRecords.addAll(records);
+      final reached = Completer<void>();
+      final release = Completer<void>();
+      final applied = <CloudSyncRecord>[];
+      final controller = _controller(
+        storage: storage,
+        transport: transport,
+        applyLibraryRecords: (page) async {
+          if (!reached.isCompleted) reached.complete();
+          await release.future;
+          applied.addAll(page);
+        },
+      );
+      addTearDown(controller.dispose);
+      _load(controller, 'account-a', 1);
+      await reached.future;
+      storage.failNext = true;
+      final deleting = controller.enqueueLibrary(
+        accountId: 'account-a',
+        contextVersion: 1,
+        type: CloudSyncRecordType.favorite,
+        entry: LibraryEntry.fromJson(records.first.payload),
+        deleted: true,
+      );
+      await storage.started.future;
+      release.complete();
+      await Future<void>.delayed(Duration.zero);
+      storage.release.complete();
+      await expectLater(deleting, throwsStateError);
+      await controller.settle();
+      await controller.synchronize();
+      expect(_stateJson(storage, 'account-a')['cursor'], 2);
+      expect(_queue(storage, 'account-a'), isEmpty);
+      expect(applied, records);
+    },
+  );
+
+  for (final scenario in ['failed', 'saved', 'queued']) {
+    final succeeds = scenario != 'failed';
+    test('a local settings write wins only once durable ($scenario)', () async {
+      final storage = _GatedSyncStorage()
+        ..values[_stateKey('account-a')] = _state(migrated: true)
+        ..succeedInstead = succeeds;
+      final first = _remoteFavorites(1).single;
+      final settings = _recordFromMutation(
+        CloudSyncMutation.playbackSettings(
+          mutationId: 'sync:v1:other-device:settings',
+          settings: const PlaybackSettings(speed: 1.5),
+        ),
+        2,
+      );
+      final transport = _FakeSyncTransport()
+        ..remoteRecords.addAll([first, settings]);
+      final reached = Completer<void>();
+      final release = Completer<void>();
+      final applied = <CloudSyncRecord>[];
+      final controller = _controller(
+        storage: storage,
+        transport: transport,
+        applyRecord: (record) async {
+          if (!reached.isCompleted) reached.complete();
+          await release.future;
+          applied.add(record);
+        },
+      );
+      addTearDown(controller.dispose);
+      _load(controller, 'account-a', 1);
+      await reached.future;
+      storage.failNext = true;
+      Future<bool> save() => controller.enqueuePlaybackSettings(
+        accountId: 'account-a',
+        contextVersion: 1,
+        settings: const PlaybackSettings(speed: 2),
+      );
+      final blocker = scenario == 'queued'
+          ? controller.enqueueAppearance(
+              accountId: 'account-a',
+              contextVersion: 1,
+              settings: const AppearanceSettings(compactMode: true),
+            )
+          : null;
+      final early = blocker == null ? save() : null;
+      await storage.started.future;
+      release.complete();
+      await Future<void>.delayed(Duration.zero);
+      final saving = early ?? save();
+      storage.release.complete();
+      if (blocker != null) expect(await blocker, isTrue);
+      if (succeeds) {
+        expect(await saving, isTrue);
+      } else {
+        await expectLater(saving, throwsStateError);
+      }
+      await controller.settle();
+      expect(applied.contains(settings), !succeeds);
+      expect(_stateJson(storage, 'account-a')['cursor'], 2);
+    });
+  }
+
+  test(
+    'receipt retention stays bounded and invalid v1 receipts cannot be overwritten',
+    () async {
+      final storage = _MemorySyncStorage();
+      final state = _state(migrated: true);
+      storage.values[_stateKey('account-a')] = state;
+      state['receipts'] = [
+        {'mutationId': 'bad', 'serverRevision': 4},
+      ];
+      final offline = _FakeSyncTransport()..unavailable = true;
+      final controller = _controller(storage: storage, transport: offline);
+      addTearDown(controller.dispose);
+      _load(controller, 'account-a', 1);
+      await controller.settle();
+      expect(controller.status.phase, SyncPhase.error);
+      expect(storage.values[_stateKey('account-a')], same(state));
+      state['receipts'] = [
+        for (var i = 1; i <= 201; i++)
+          {'mutationId': 'sync:v1:receipt:$i', 'serverRevision': i},
+      ];
+      _load(controller, 'account-a', 1);
+      await controller.settle();
+      expect(
+        await controller.enqueuePlaybackPosition(
+          accountId: 'account-a',
+          contextVersion: 1,
+          entry: _entry,
+        ),
+        isTrue,
+      );
+      await controller.settle();
+      final persisted = _stateJson(storage, 'account-a');
+      final receipts = persisted['receipts'] as List;
+      expect(receipts, hasLength(200));
+      expect(receipts.first['serverRevision'], 2);
+      expect(receipts.last['serverRevision'], 201);
+      expect(() => receipts.clear(), throwsUnsupportedError);
+      final queued = (persisted['queue'] as List).single;
+      expect(() => queued['mutationId'] = 'different', throwsUnsupportedError);
+    },
+  );
+
+  test(
+    'mixed progress and appearance survive restart on the strict v1 wire',
+    () {
+      final batch = [
+        CloudSyncMutation.playbackPosition(
+          mutationId: 'sync:v1:fixture:000000000001',
+          entry: _entry.copyWith(
+            episode: _entry.episode!.withSeasonMetadata(season: 2, local: 1),
+            watchStage: EpisodeWatchStage.watching,
+          ),
+        ),
+        CloudSyncMutation.appearance(
+          mutationId: 'sync:v1:fixture:000000000002',
+          settings: const AppearanceSettings(
+            pureBlackOled: true,
+            tintedSurfaces: true,
+          ),
+        ),
+        CloudSyncMutation.playbackSettings(
+          mutationId: 'sync:v1:fixture:000000000003',
+          settings: const PlaybackSettings(
+            autoSkipOp: true,
+            superResolutionMode: 'b',
+          ),
+        ),
+      ];
+      final rows = batch
+          .map((op) => CloudSyncMutation.fromJson(op.toJson()))
+          .toList();
+      final wire = rows.map((op) => op.toWireJson()).toList();
+      expect(wire, batch.map((op) => op.toWireJson()));
+      expect(wire[0], isNot(contains('episodeContext')));
+      expect(wire[1]['payload'], hasLength(4));
+      expect(wire[2]['payload'], hasLength(23));
+      final context = {rows.first.mutationId: rows.first.episodeContext};
+      expect(context.values.single?['seasonNumber'], 2);
+      if (const bool.fromEnvironment('ZELUNA_SYNC_FIXTURE')) {
+        // Synthetic values only, for the independent Python contract test.
+        final fixture = jsonEncode({
+          'mutations': wire,
+          'episodeContexts': context,
+        });
+        // ignore: avoid_print
+        print('SYNC_FIXTURE $fixture');
+      }
+    },
+  );
+
+  test(
+    'an older partial appearance response changes only supplied public fields',
+    () {
+      const local = AppearanceSettings(
+        pureBlackOled: true,
+        tintedSurfaces: true,
+        compactMode: true,
+        accentMode: ThemeAccentMode.custom,
+        accentColorValue: 0xFF112233,
+      );
+      final record = _settingsRecord(
+        type: CloudSyncRecordType.appearanceSettings,
+        revision: 3,
+        payload: {
+          'reduceMotion': true,
+          'newKey': 'ignored',
+          'accentMode': ['unknown-future-format'],
+        },
+      );
+      expect(
+        record.appearanceSettingsOver(local),
+        local.copyWith(reduceMotion: true),
+      );
+    },
+  );
+
+  test(
+    'appearance wire payload is v1 compatible while the durable outbox is lossless',
+    () {
+      const settings = AppearanceSettings(
+        pureBlackOled: true,
+        tintedSurfaces: true,
+      );
+      final op = CloudSyncMutation.appearance(
+        mutationId: 'sync:v1:appearance:000000000001',
+        settings: settings,
+      );
+      final retry = CloudSyncMutation.fromJson(op.toJson());
+      expect(retry.payload, settings.toJson());
+      expect(retry.toWireJson()['payload'], {
+        'followSystem': false,
+        'darkMode': true,
+        'compactMode': false,
+        'reduceMotion': false,
+      });
+    },
+  );
+
   test(
     'offline compaction keeps one latest point per season even with the same v1 key',
     () async {
@@ -284,6 +619,67 @@ void main() {
       expect(_stateJson(storage, 'account-a')['cursor'], 2);
     },
   );
+
+  test('playback v1 admits public keys and the tier alias only', () {
+    const settings = PlaybackSettings(
+      autoSkipOp: true,
+      skipIntroSeconds: 70,
+      superResolutionMode: 'b',
+    );
+    final op = CloudSyncMutation.playbackSettings(
+      mutationId: 'sync:v1:fixture:000000000003',
+      settings: settings,
+    );
+    final restored = CloudSyncMutation.fromJson(op.toJson());
+    expect(restored.payload.keys.toSet(), settings.toJson().keys.toSet());
+    expect(restored.toWireJson()['payload'].keys.toSet(), {
+      'volumeBoost',
+      'superResolution',
+      'superResolutionProfile',
+      'superResolutionCustomShaders',
+      'videoScale',
+      'speed',
+      'defaultSpeed',
+      'holdSpeed',
+      'edgeDoubleTap',
+      'rewindSeconds',
+      'forwardSeconds',
+      'compatibilityMode',
+      'autoNext',
+      'autoSwitchLine',
+      'autoFullscreen',
+      'rememberLine',
+      'keyboardShortcutsEnabled',
+      'shortcutPlayPause',
+      'shortcutSeek',
+      'shortcutVolume',
+      'shortcutFullscreen',
+      'shortcutMute',
+      'shortcutReload',
+    });
+    final record = _settingsRecord(
+      type: CloudSyncRecordType.playbackSettings,
+      revision: 2,
+      payload: {
+        'speed': 1.75,
+        'superResolutionTier': 'balance',
+        'autoSkipOp': false,
+        'skipIntroSeconds': 20,
+        'superResolutionMode': 'a',
+        'subjectSkipTimings': {
+          'foreign': {'introEnd': 10},
+        },
+      },
+    );
+    expect(record.payload.keys.toSet(), {'speed', 'superResolutionTier'});
+    final merged = record.playbackSettingsOver(settings);
+    expect(merged.speed, 1.75);
+    expect(merged.superResolutionTier, 'balance');
+    expect(merged.autoSkipOp, isTrue);
+    expect(merged.skipIntroSeconds, 70);
+    expect(merged.superResolutionMode, 'b');
+    expect(merged.subjectSkipTimings, isEmpty);
+  });
 
   test('v1 settings update preserves absent local-only options', () {
     final record = _settingsRecord(
@@ -1327,7 +1723,7 @@ void _load(SyncController controller, String accountId, int contextVersion) {
   );
 }
 
-class _MemorySyncStorage implements SyncStorage {
+class _MemorySyncStorage implements ValueStore {
   final values = <String, Object?>{};
   bool failWrites = false;
 
@@ -1338,6 +1734,46 @@ class _MemorySyncStorage implements SyncStorage {
   Future<void> put(String key, Object? value) async {
     if (failWrites) throw StateError('storage unavailable');
     values[key] = value;
+  }
+}
+
+class _PositionStorage extends _MemorySyncStorage {
+  _PositionStorage(this.faults);
+
+  final int faults;
+  final attempts = <Map>[];
+  final serialized = <String>[];
+  void Function()? onWrite;
+
+  @override
+  Future<void> put(String key, Object? value) async {
+    if (value is Map && (value['queue'] as List).isNotEmpty) {
+      attempts.add(value);
+      serialized.add(jsonEncode(value));
+      onWrite?.call();
+      if (attempts.length <= faults) {
+        throw StateError('interrupted position write');
+      }
+    }
+    await super.put(key, value);
+  }
+}
+
+class _GatedSyncStorage extends _MemorySyncStorage {
+  final started = Completer<void>();
+  final release = Completer<void>();
+  bool failNext = false;
+  bool succeedInstead = false;
+
+  @override
+  Future<void> put(String key, Object? value) async {
+    if (failNext) {
+      failNext = false;
+      started.complete();
+      await release.future;
+      if (!succeedInstead) throw StateError('storage interrupted');
+    }
+    await super.put(key, value);
   }
 }
 

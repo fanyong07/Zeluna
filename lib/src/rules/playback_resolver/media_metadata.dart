@@ -211,37 +211,28 @@ _ProbeMediaMetadata _hlsProbeMetadata(
 ) {
   final lines = sample.lines;
   final variants = <_HlsProbeVariant>[];
-  int? tag;
-  final count = sample.text.contains('#EXT-X-STREAM-INF:') ? lines.length : 0;
-  for (var index = 0; index < count; index++) {
-    final line = lines[index];
-    if (line.startsWith('#EXT-X-STREAM-INF:')) {
-      if (tag != null) throw const FormatException('Missing rendition URI.');
-      tag = index;
-      continue;
+  if (sample.text.contains('#EXT-X-STREAM-INF:')) {
+    for (final (tag, index) in hlsVariants(lines)) {
+      final line = lines[index];
+      final attributes = hlsAttributes(lines[tag]);
+      final dimensions = _resolutionDimensions(attributes['RESOLUTION'] ?? '');
+      final variantUri = _safeHttpPlaylistReference(sourceUri, line);
+      if (variantUri != null) {
+        final peak = int.tryParse(attributes['BANDWIDTH'] ?? '');
+        variants.add(
+          _HlsProbeVariant(
+            uri: variantUri,
+            lines: (tag, index),
+            width: dimensions?.width,
+            height: dimensions?.height,
+            peak: peak ?? 0,
+            bitrate:
+                int.tryParse(attributes['AVERAGE-BANDWIDTH'] ?? '') ?? peak,
+            codecs: attributes['CODECS'],
+          ),
+        );
+      }
     }
-    if (tag == null || line.isEmpty || line.startsWith('#')) continue;
-    final info = lines[tag];
-    final attributes = _parseHlsAttributes(
-      info.substring(info.indexOf(':') + 1),
-    );
-    final dimensions = _resolutionDimensions(attributes['RESOLUTION'] ?? '');
-    final variantUri = _safeHttpPlaylistReference(sourceUri, line);
-    if (variantUri != null) {
-      final peak = int.tryParse(attributes['BANDWIDTH'] ?? '');
-      variants.add(
-        _HlsProbeVariant(
-          uri: variantUri,
-          lines: (tag, index),
-          width: dimensions?.width,
-          height: dimensions?.height,
-          peak: peak ?? 0,
-          bitrate: int.tryParse(attributes['AVERAGE-BANDWIDTH'] ?? '') ?? peak,
-          codecs: attributes['CODECS'],
-        ),
-      );
-    }
-    tag = null;
   }
   if (variants.isNotEmpty) {
     variants.sort((left, right) {
@@ -271,10 +262,9 @@ _ProbeMediaMetadata _hlsProbeMetadata(
   _HlsProbeResource? initialization;
   for (final line in lines) {
     if (line.startsWith('#EXTINF:')) {
-      final comma = line.indexOf(',');
-      pendingDuration = double.tryParse(
-        line.substring('#EXTINF:'.length, comma < 0 ? null : comma),
-      );
+      // An unusable numeric duration still belongs to this URI. Skipping
+      // the URI would validate segment two instead of the one we open.
+      pendingDuration = parseHlsDuration(line);
       if (pendingDuration != null &&
           pendingDuration.isFinite &&
           pendingDuration > 0) {
@@ -283,7 +273,7 @@ _ProbeMediaMetadata _hlsProbeMetadata(
       continue;
     }
     if (line.startsWith('#EXT-X-MAP:') && (isLive || mediaSegmentCount == 0)) {
-      final attrs = _parseHlsAttributes(line.substring('#EXT-X-MAP:'.length));
+      final attrs = hlsAttributes(line);
       final raw = attrs['URI'];
       final uri = raw == null || raw.trim().isEmpty
           ? null
@@ -295,9 +285,7 @@ _ProbeMediaMetadata _hlsProbeMetadata(
       continue;
     }
     if (line.startsWith('#EXT-X-KEY:') && (isLive || mediaSegmentCount == 0)) {
-      final attributes = _parseHlsAttributes(
-        line.substring(line.indexOf(':') + 1),
-      );
+      final attributes = hlsAttributes(line);
       final method = attributes['METHOD']?.trim().toUpperCase();
       if (method == null || method.isEmpty || method == 'NONE') {
         encryptionMethod = null;
@@ -638,44 +626,6 @@ List<XmlElement> _xmlDirectChildren(XmlElement element, String localName) {
   return element.childElements
       .where((child) => child.name.local == localName)
       .toList(growable: false);
-}
-
-Map<String, String> _parseHlsAttributes(String value) {
-  final result = <String, String>{};
-  var index = 0;
-  while (index < value.length) {
-    while (index < value.length &&
-        (value.codeUnitAt(index) == 44 || value.codeUnitAt(index) == 32)) {
-      index++;
-    }
-    final equals = value.indexOf('=', index);
-    if (equals < 0) break;
-    final key = value.substring(index, equals).trim().toUpperCase();
-    index = equals + 1;
-    String parsed;
-    if (index < value.length && value.codeUnitAt(index) == 34) {
-      index++;
-      final end = value.indexOf('"', index);
-      if (end < 0) {
-        parsed = value.substring(index);
-        index = value.length;
-      } else {
-        parsed = value.substring(index, end);
-        index = end + 1;
-      }
-    } else {
-      final comma = value.indexOf(',', index);
-      if (comma < 0) {
-        parsed = value.substring(index).trim();
-        index = value.length;
-      } else {
-        parsed = value.substring(index, comma).trim();
-        index = comma + 1;
-      }
-    }
-    if (key.isNotEmpty) result[key] = parsed;
-  }
-  return result;
 }
 
 class _HlsProbeVariant {

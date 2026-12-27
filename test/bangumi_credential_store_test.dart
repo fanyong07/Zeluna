@@ -1,9 +1,45 @@
 import 'dart:async';
 
 import 'package:anime/src/data/bangumi_credential_store.dart';
+import 'package:anime/src/data/credential_backend.dart';
+import 'package:anime/src/data/tmdb_credential_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'one backend keeps both providers and guest migrations separate',
+    () async {
+      final backend = _MemoryCredentialBackend();
+      final bangumi = BangumiCredentialStore(backend: backend);
+      final tmdb = TmdbCredentialStore(backend: backend);
+      final first = 'test-bangumi-' * 3;
+      final second = 'test-tmdb-' * 4;
+      await Future.wait([
+        bangumi.saveToken(token: first),
+        tmdb.saveToken(token: second),
+      ]);
+      expect(
+        backend.values.keys,
+        unorderedEquals([
+          'anime.bangumi.credential.v1.guest',
+          'anime.tmdb.credential.v1.guest',
+        ]),
+      );
+      await bangumi.migrateGuestToAccount('  a ');
+      expect(await bangumi.readAccessToken(accountId: 'a'), first);
+      expect(await bangumi.readAccessToken(), isNull);
+      expect(await tmdb.readAccessToken(), second);
+      await tmdb.migrateGuestToAccount('a');
+      await bangumi.clearAccount('a');
+      expect(await tmdb.readAccessToken(accountId: 'a'), second);
+      expect(await tmdb.readAccessToken(), isNull);
+      expect(
+        backend.values.keys.single,
+        'anime.tmdb.credential.v1.ca978112ca1bbdcafac231b3',
+      );
+    },
+  );
+
   const guestToken = 'guest_test_token_abcdefghijklmnopqrstuvwxyz';
   const accountToken = 'account_test_token_abcdefghijklmnopqrstuvwxyz';
   final now = DateTime.utc(2026, 7, 23, 12);
@@ -187,7 +223,7 @@ void main() {
   });
 }
 
-class _MemoryCredentialBackend implements BangumiCredentialBackend {
+class _MemoryCredentialBackend implements CredentialBackend {
   final values = <String, String>{};
 
   @override

@@ -5,6 +5,9 @@ import 'dart:async';
 class AsyncSingleFlight<K, V> {
   final Map<K, Future<V>> _pending = <K, Future<V>>{};
 
+  /// A replacement or explicit invalidation revokes the original future.
+  Future<V>? pending(K key) => _pending[key];
+
   Future<V> run(K key, Future<V> Function() operation) {
     final existing = _pending[key];
     if (existing != null) return existing;

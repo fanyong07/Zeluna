@@ -6,6 +6,7 @@ import 'package:anime/src/catalog/catalog_detail.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/bangumi_credential_store.dart';
 import 'package:anime/src/data/bangumi_metadata_repository.dart';
+import 'package:anime/src/data/credential_backend.dart';
 import 'package:anime/src/data/playback_source_repository.dart';
 import 'package:anime/src/data/tmdb_credential_store.dart';
 import 'package:anime/src/domain/anime_models.dart';
@@ -778,8 +779,7 @@ class _ReadyRuleResolver extends RulePlaybackResolver {
   }
 }
 
-class _MemoryCredentialBackend
-    implements BangumiCredentialBackend, TmdbCredentialBackend {
+class _MemoryCredentialBackend implements CredentialBackend {
   final values = <String, String>{};
 
   @override

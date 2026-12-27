@@ -2,6 +2,8 @@ import 'dart:async';
 
 import '../../domain/anime_models.dart';
 import '../../playback/local_route_ranker.dart';
+import '../../playback/playback_discovery_controller.dart'
+    show probePlaybackLinesProgressively;
 import '../../rules/rule_playback_cancellation.dart';
 import '../playback_line_display.dart';
 
@@ -19,73 +21,58 @@ Future<List<PlaybackLine>> selectFirstReadyPlaybackRoute(
   Duration budget = const Duration(seconds: 12),
   int concurrency = 3,
 }) async {
-  final checked = candidates
-      .where((l) => !playbackLineNeedsPreDisplayVerification(l))
-      .toList();
-  bool ready(PlaybackLine l) => l.available && (l.url?.isNotEmpty ?? false);
   if (parent.isCancelled) return const [];
   final ranker = LocalRouteRanker.instance;
-  int? best;
-  void consider(PlaybackLine line) {
-    if (!ready(line)) return;
-    final penalty = ranker.autoplayPenalty(line);
-    if (best == null || penalty < best!) best = penalty;
-  }
-
-  checked.forEach(consider);
-  if (best == 0) return ranker.fallbacksLast(checked);
-  final work = ranker.fallbacksLast(
-    candidates.where(playbackLineNeedsPreDisplayVerification),
-  );
+  final checked = <PlaybackLine>[];
+  final work = <PlaybackLine>[];
   final token = RulePlaybackCancellationToken();
   final unlink = parent.register(token.cancel);
-  final stopped = Completer<({int index, PlaybackLine? line})>();
-  final unregister = token.register(() {
-    if (!stopped.isCompleted) stopped.complete((index: -1, line: null));
-  });
   final deadline = Timer(budget, token.cancel);
   Timer? backupDeadline;
-  final pending = <int, Future<({int index, PlaybackLine? line})>>{};
-  var next = 0;
-  void fill() {
-    // Even for movies, eligibility as a last resort must not shorten the
-    // verification budget of a lower-risk request already in flight.
-    if (best != null &&
-        checked.any((line) => ready(line) && !ranker.isLastResort(line))) {
+  int? best;
+
+  void consider(PlaybackLine line) {
+    checked.add(line);
+    if (!line.available || (line.url?.isEmpty ?? true)) return;
+    final penalty = ranker.autoplayPenalty(line);
+    if (best == null || penalty < best!) best = penalty;
+    // A last-resort movie mirror must not shorten a cleaner route's budget.
+    if (penalty != 0 && !ranker.isLastResort(line)) {
       backupDeadline ??= Timer(LocalRouteRanker.alternativeWait, token.cancel);
-    }
-    while (!token.isCancelled &&
-        next < work.length &&
-        pending.length < concurrency) {
-      if (best != null && ranker.autoplayPenalty(work[next]) >= best!) return;
-      final index = next++;
-      pending[index] = Future.sync(() => verify(work[index], token)).then(
-        (line) => (index: index, line: line),
-        onError: (Object _, StackTrace _) => (index: index, line: null),
-      );
     }
   }
 
   try {
-    fill();
-    while (pending.isNotEmpty && !token.isCancelled) {
-      final result = await Future.any([...pending.values, stopped.future]);
-      if (result.index < 0 || token.isCancelled) break;
-      pending.remove(result.index);
-      final line = result.line;
-      if (line != null) {
-        checked.add(line);
+    for (final line in candidates) {
+      if (playbackLineNeedsPreDisplayVerification(line)) {
+        work.add(line);
+      } else {
         consider(line);
-        if (best == 0) break;
       }
-      fill();
+    }
+    if (best == 0 || work.isEmpty) return ranker.fallbacksLast(checked);
+    // Re-evaluate the cutoff as each slot frees up. A better route can
+    // retire lower-ranked work without interrupting probes already running.
+    final better = ranker
+        .fallbacksLast(work)
+        .takeWhile(
+          (line) => best == null || ranker.autoplayPenalty(line) < best!,
+        );
+    await for (final line in probePlaybackLinesProgressively(
+      better,
+      maxConcurrent: concurrency,
+      cancellationToken: token,
+      reportFailures: false,
+      verify: (line) => verify(line, token),
+    )) {
+      consider(line);
+      if (best == 0) break;
     }
     return parent.isCancelled ? const [] : ranker.fallbacksLast(checked);
   } finally {
     deadline.cancel();
     backupDeadline?.cancel();
     unlink();
-    unregister();
     token.cancel();
   }
 }

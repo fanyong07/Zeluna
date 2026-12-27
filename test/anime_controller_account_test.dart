@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:anime/src/accounts/account_controller.dart'
     show historyCheckpointKey;
 import 'package:anime/src/accounts/local_account_repository.dart';
+import 'package:anime/src/data/credential_backend.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/bangumi_credential_store.dart';
@@ -31,6 +32,75 @@ import 'support/fake_cloud_account_service.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+    'playback recommendations survive same-ID seasons, replay and old events',
+    () async {
+      final root = await Directory.systemTemp.createTemp('zeluna-lifecycle-');
+      Hive.init(root.path);
+      final settings = await Hive.openBox<dynamic>('anime.settings.v2');
+      await settings.put('services', _offlineServices.toJson());
+      await settings.close();
+      final container = ProviderContainer(
+        overrides: [
+          cloudAccountServiceProvider.overrideWithValue(
+            _SyncCloudAccountService(),
+          ),
+          bangumiCredentialStoreProvider.overrideWithValue(
+            BangumiCredentialStore(backend: _MemoryCredentialBackend()),
+          ),
+          tmdbCredentialStoreProvider.overrideWithValue(
+            TmdbCredentialStore(backend: _MemoryCredentialBackend()),
+          ),
+          sourceCatalogRepositoryProvider.overrideWithValue(
+            const _EmptySourceCatalogRepository(),
+          ),
+          bundledCommunitySubscriptionRepositoryProvider.overrideWithValue(
+            EmptyBundledCommunitySubscriptionRepository(),
+          ),
+        ],
+      );
+      addTearDown(() async {
+        container.dispose();
+        await Hive.close();
+        if (await root.exists()) await root.delete(recursive: true);
+      });
+      await container.read(animeControllerProvider.future);
+      final controller = container.read(animeControllerProvider.notifier);
+      final box = Hive.box<dynamic>('anime.library.v2');
+      List<Map> events() =>
+          (box.get(recommendationBehaviorStorageKey)['events'] as List)
+              .cast<Map>();
+      final work = canonicalWorkKey(_subject);
+      final oldId = 'recommendation:playback:completed:$work:${_episode.id}';
+      final s1 = _episode.withSeasonMetadata(season: 1, local: 1);
+      final s2 = _episode.withSeasonMetadata(season: 2, local: 1);
+      await controller.recordRecommendationCompleted(_subject, _episode);
+      expect(events().single['id'], oldId);
+      await controller.recordRecommendationCompleted(_subject, s1);
+      expect(events(), hasLength(1), reason: 'upgrade must not double-count');
+      await controller.recordRecommendationCompleted(_subject, s2);
+      expect(
+        events(),
+        hasLength(2),
+        reason: 'matching numbers in distinct seasons are different events',
+      );
+      for (final ep in [s1, s2, _episode]) {
+        await controller.recordRecommendationCompleted(_subject, ep);
+        expect(events(), hasLength(2));
+      }
+      expect(events().map((r) => r['id']).toSet(), {
+        for (final ep in [s1, s2])
+          'recommendation:playback:completed:$work:${ep.scopedKey(subjectKey: _subject.identityKey)}',
+      });
+      await controller.recordRecommendationEffectiveWatch(_subject, s1);
+      expect(
+        events(),
+        hasLength(3),
+        reason: 'other event types remain independent',
+      );
+    },
+  );
 
   test(
     'playback checkpoints publish immediately and refresh the hidden home once',
@@ -1304,8 +1374,7 @@ Future<void> _waitForSync(bool Function() condition) async {
   }
 }
 
-class _MemoryCredentialBackend
-    implements BangumiCredentialBackend, TmdbCredentialBackend {
+class _MemoryCredentialBackend implements CredentialBackend {
   final values = <String, String>{};
 
   @override

@@ -1,29 +1,10 @@
 import 'dart:async';
 
-import 'package:hive_ce_flutter/hive_flutter.dart';
-
 import '../accounts/account_controller.dart';
-import '../core/network/network_security.dart';
-import '../data/zeluna_backend_playback_repository.dart';
+import '../core/local_store.dart';
+import '../core/serial_queue.dart';
+import '../data/playback_backend_endpoint.dart';
 import '../domain/anime_models.dart';
-
-abstract interface class SettingsStorage {
-  Object? get(String key);
-
-  Future<void> put(String key, Object? value);
-}
-
-final class HiveSettingsStorage implements SettingsStorage {
-  const HiveSettingsStorage(this._box);
-
-  final Box<dynamic> _box;
-
-  @override
-  Object? get(String key) => _box.get(key);
-
-  @override
-  Future<void> put(String key, Object? value) => _box.put(key, value);
-}
 
 typedef SettingsSnapshotPublisher = void Function(SettingsSnapshot snapshot);
 typedef KeepScreenOnApplier = Future<void> Function(bool enabled);
@@ -104,7 +85,7 @@ final class ExternalServicesChange {
 /// domain does not reach into playback, catalog, or UI state directly.
 final class SettingsController {
   SettingsController({
-    required SettingsStorage storage,
+    required ValueStore storage,
     required SettingsSnapshotPublisher publishSnapshot,
     required KeepScreenOnApplier applyKeepScreenOn,
     required ExternalServicesChangeHandler onExternalServicesChanged,
@@ -117,7 +98,7 @@ final class SettingsController {
        _syncPlayback = syncPlayback,
        _syncAppearance = syncAppearance;
 
-  final SettingsStorage _storage;
+  final ValueStore _storage;
   final SettingsSnapshotPublisher _publishSnapshot;
   final KeepScreenOnApplier _applyKeepScreenOn;
   final ExternalServicesChangeHandler _onExternalServicesChanged;
@@ -129,15 +110,15 @@ final class SettingsController {
   var _contextVersion = 0;
   var _loaded = false;
   var _miscMutation = 0;
-  var _servicesMutation = 0;
-  Future<void> _writeQueue = Future<void>.value();
+  late ExternalServiceSettings _appliedServices;
+  final _writeQueue = SerialQueue();
 
   SettingsSnapshot get snapshot => _snapshot;
   String? get accountId => _accountId;
   int get contextVersion => _contextVersion;
   bool get isLoaded => _loaded;
 
-  Future<void> settleWrites() => _writeQueue;
+  Future<void> settleWrites() => _writeQueue.settled;
 
   SettingsSnapshot loadForAccount({
     required String? accountId,
@@ -146,62 +127,28 @@ final class SettingsController {
     _accountId = accountId;
     _contextVersion = contextVersion;
     _miscMutation++;
-    _servicesMutation++;
-    final rawServices = _storage.get(
-      AccountController.settingsKeyFor(accountId, 'services'),
-    );
+    Object? raw(String key) =>
+        _storage.get(AccountController.settingsKeyFor(accountId, key));
+    final rawServices = raw('services');
     final hasLegacyDandanplayCredentials =
         rawServices is Map &&
         (rawServices.containsKey('dandanplayAppId') ||
             rawServices.containsKey('dandanplayAppSecret'));
     _snapshot = SettingsSnapshot(
-      playback: _read(
-        accountId,
-        'playback',
-        PlaybackSettings.fromJson,
-        const PlaybackSettings(),
-      ),
-      homePreferences: _read(
-        accountId,
-        'homePreferences',
-        HomePreferences.fromJson,
-        const HomePreferences(),
-      ),
-      appearance: _read(
-        accountId,
-        'appearance',
-        AppearanceSettings.fromJson,
-        const AppearanceSettings(),
-      ),
-      danmaku: _read(
-        accountId,
-        'danmaku',
-        DanmakuSettings.fromJson,
-        const DanmakuSettings(),
-      ),
-      misc: _read(
-        accountId,
-        'misc',
-        MiscSettings.fromJson,
-        const MiscSettings(),
-      ),
+      playback: _read(raw('playback'), PlaybackSettings.fromJson),
+      homePreferences: _read(raw('homePreferences'), HomePreferences.fromJson),
+      appearance: _read(raw('appearance'), AppearanceSettings.fromJson),
+      danmaku: _read(raw('danmaku'), DanmakuSettings.fromJson),
+      misc: _read(raw('misc'), MiscSettings.fromJson),
       services: normalizeServices(
-        _read(
-          accountId,
-          'services',
-          ExternalServiceSettings.fromJson,
-          const ExternalServiceSettings(),
-        ),
+        _read(rawServices, ExternalServiceSettings.fromJson),
       ),
     );
+    _appliedServices = _snapshot.services;
     _loaded = true;
     if (hasLegacyDandanplayCredentials) {
       unawaited(
-        _write(
-          accountId,
-          'services',
-          _snapshot.services.toJson(),
-        ).catchError((_) {}),
+        _write('services', _snapshot.services.toJson()).catchError((_) {}),
       );
     }
     return _snapshot;
@@ -209,99 +156,86 @@ final class SettingsController {
 
   Future<void> applyRuntimeEffects() async {
     _requireLoaded();
-    final accountId = _accountId;
-    final contextVersion = _contextVersion;
-    final mutation = _miscMutation;
-    if (!_isCurrent(accountId, contextVersion) || mutation != _miscMutation) {
-      return;
-    }
     await _applyKeepScreenOn(_snapshot.misc.keepScreenOn);
   }
 
-  Future<void> updatePlayback(PlaybackSettings value) async {
-    final scope = _scope();
-    _publish(_snapshot.copyWith(playback: value));
-    await _recordPlayback(scope.accountId, scope.contextVersion, value);
-    await _write(scope.accountId, 'playback', value.toJson());
-  }
+  Future<void> updatePlayback(PlaybackSettings value) =>
+      _playback(value, _syncPlayback);
 
-  Future<void> updateHomePreferences(HomePreferences value) async {
-    final scope = _scope();
-    _publish(_snapshot.copyWith(homePreferences: value));
-    await _write(scope.accountId, 'homePreferences', value.toJson());
-  }
+  Future<void> applyRemotePlayback(PlaybackSettings value) =>
+      _playback(value, null);
 
-  Future<void> updateAppearance(AppearanceSettings value) async {
-    final scope = _scope();
-    _publish(_snapshot.copyWith(appearance: value));
-    await _recordAppearance(scope.accountId, scope.contextVersion, value);
-    await _write(scope.accountId, 'appearance', value.toJson());
-  }
+  Future<void> _playback(
+    PlaybackSettings value,
+    PlaybackSettingsSynchronizer? record,
+  ) => _write(
+    'playback',
+    value.toJson(),
+    next: _snapshot.copyWith(playback: value),
+    journal: (id, version) => record?.call(id, version, value),
+  );
 
-  Future<void> applyRemotePlayback(PlaybackSettings value) async {
-    final scope = _scope();
-    _publish(_snapshot.copyWith(playback: value));
-    await _write(scope.accountId, 'playback', value.toJson());
-  }
+  Future<void> updateAppearance(AppearanceSettings value) =>
+      _appearance(value, _syncAppearance);
 
-  Future<void> applyRemoteAppearance(AppearanceSettings value) async {
-    final scope = _scope();
-    _publish(_snapshot.copyWith(appearance: value));
-    await _write(scope.accountId, 'appearance', value.toJson());
-  }
+  Future<void> applyRemoteAppearance(AppearanceSettings value) =>
+      _appearance(value, null);
 
-  Future<void> updateDanmaku(DanmakuSettings value) async {
-    final scope = _scope();
-    _publish(_snapshot.copyWith(danmaku: value));
-    await _write(scope.accountId, 'danmaku', value.toJson());
-  }
+  Future<void> _appearance(
+    AppearanceSettings value,
+    AppearanceSettingsSynchronizer? record,
+  ) => _write(
+    'appearance',
+    value.toJson(),
+    next: _snapshot.copyWith(appearance: value),
+    journal: (id, version) => record?.call(id, version, value),
+  );
+
+  Future<void> updateHomePreferences(HomePreferences value) => _write(
+    'homePreferences',
+    value.toJson(),
+    next: _snapshot.copyWith(homePreferences: value),
+  );
+
+  Future<void> updateDanmaku(DanmakuSettings value) => _write(
+    'danmaku',
+    value.toJson(),
+    next: _snapshot.copyWith(danmaku: value),
+  );
 
   Future<void> updateMisc(MiscSettings value) async {
-    final scope = _scope();
     final mutation = ++_miscMutation;
-    _publish(_snapshot.copyWith(misc: value));
-    await _write(scope.accountId, 'misc', value.toJson());
-    if (_isCurrent(scope.accountId, scope.contextVersion) &&
-        mutation == _miscMutation) {
+    await _write('misc', value.toJson(), next: _snapshot.copyWith(misc: value));
+    if (mutation == _miscMutation) {
       await _applyKeepScreenOn(value.keepScreenOn);
     }
   }
 
   Future<void> updateServices(ExternalServiceSettings value) async {
-    final scope = _scope();
-    final mutation = ++_servicesMutation;
-    final previous = _snapshot.services;
     final normalized = normalizeServices(value);
-    final changed =
-        servicesSignature(previous) != servicesSignature(normalized) ||
-        playbackBackendSignature(previous) !=
-            playbackBackendSignature(normalized);
-    _publish(_snapshot.copyWith(services: normalized));
-    await _write(scope.accountId, 'services', normalized.toJson());
-    if (changed &&
-        _isCurrent(scope.accountId, scope.contextVersion) &&
-        mutation == _servicesMutation) {
-      await _onExternalServicesChanged(
-        ExternalServicesChange(
-          previous: previous,
-          current: normalized,
-          accountId: scope.accountId,
-          contextVersion: scope.contextVersion,
-        ),
-      );
+    await _write(
+      'services',
+      normalized.toJson(),
+      next: _snapshot.copyWith(services: normalized),
+    );
+    if (!identical(_snapshot.services, normalized)) return;
+
+    // Intervening edits may have been superseded before they ran any effects.
+    final change = ExternalServicesChange(
+      previous: _appliedServices,
+      current: normalized,
+      accountId: _accountId,
+      contextVersion: _contextVersion,
+    );
+    _appliedServices = normalized;
+    if (change.metadataChanged || change.playbackBackendChanged) {
+      await _onExternalServicesChanged(change);
     }
   }
 
   static ExternalServiceSettings normalizeServices(
     ExternalServiceSettings settings,
   ) {
-    final backendConfigured =
-        ZelunaBackendPlaybackRepository.normalizeBaseUrl(
-          settings.playbackBackendEndpoint,
-          service: playbackBackendService(settings),
-          allowInsecureSelfHosted: settings.allowInsecurePlaybackBackend,
-        ) !=
-        null;
     return settings.copyWith(
       watchHubEnabled: false,
       mediaMetadataEnabled: true,
@@ -315,18 +249,10 @@ final class SettingsController {
       bangumiEnabled: false,
       publicCollectionSyncEnabled: false,
       preferBangumiChinese: true,
-      playbackBackendEnabled: backendConfigured,
-      allowInsecurePlaybackBackend:
-          settings.playbackBackendSelfHosted &&
-          settings.allowInsecurePlaybackBackend,
+      playbackBackendEnabled: settings.configuredBackendUri != null,
+      allowInsecurePlaybackBackend: settings.insecureBackendAllowed,
     );
   }
-
-  static NetworkServiceKind playbackBackendService(
-    ExternalServiceSettings settings,
-  ) => settings.playbackBackendSelfHosted
-      ? NetworkServiceKind.selfHostedPlaybackBackend
-      : NetworkServiceKind.officialPlaybackBackend;
 
   static String servicesSignature(ExternalServiceSettings services) => [
     services.mediaMetadataEnabled,
@@ -349,72 +275,42 @@ final class SettingsController {
     services.allowInsecurePlaybackBackend,
   ].join(':');
 
-  Future<void> _recordPlayback(
-    String? accountId,
-    int contextVersion,
-    PlaybackSettings value,
-  ) async {
-    final synchronizer = _syncPlayback;
-    if (synchronizer == null || accountId == null) return;
-    try {
-      await synchronizer(accountId, contextVersion, value);
-    } catch (_) {
-      // Settings remain locally persisted while sync exposes its own failure.
+  T _read<T>(Object? value, T Function(Map<String, dynamic>) decode) {
+    if (value is Map) {
+      try {
+        return decode(value.cast<String, dynamic>());
+      } catch (_) {
+        // Use this section's defaults without affecting other settings.
+      }
     }
+    return decode(const {});
   }
 
-  Future<void> _recordAppearance(
-    String? accountId,
-    int contextVersion,
-    AppearanceSettings value,
-  ) async {
-    final synchronizer = _syncAppearance;
-    if (synchronizer == null || accountId == null) return;
-    try {
-      await synchronizer(accountId, contextVersion, value);
-    } catch (_) {
-      // Settings remain locally persisted while sync exposes its own failure.
-    }
-  }
-
-  T _read<T>(
-    String? accountId,
+  Future<void> _write(
     String key,
-    T Function(Map<String, dynamic> json) fromJson,
-    T fallback,
-  ) {
-    final value = _storage.get(
-      AccountController.settingsKeyFor(accountId, key),
-    );
-    if (value is! Map) return fallback;
-    try {
-      return fromJson(value.cast<String, dynamic>());
-    } catch (_) {
-      return fallback;
-    }
-  }
-
-  ({String? accountId, int contextVersion}) _scope() {
+    Object? value, {
+    SettingsSnapshot? next,
+    Future<bool>? Function(String, int)? journal,
+  }) {
     _requireLoaded();
-    return (accountId: _accountId, contextVersion: _contextVersion);
-  }
-
-  void _publish(SettingsSnapshot next) {
-    _snapshot = next;
-    _publishSnapshot(next);
-  }
-
-  Future<void> _write(String? accountId, String key, Object? value) {
-    final write = _writeQueue.then(
-      (_) =>
-          _storage.put(AccountController.settingsKeyFor(accountId, key), value),
-    );
-    _writeQueue = write.then<void>((_) {}, onError: (_, _) {});
+    final id = _accountId;
+    final version = _contextVersion;
+    // Both callbacks may reenter. Reserve storage order before either callback,
+    // and journal now even if an earlier local write is blocked.
+    late final Future<bool?>? receipt;
+    final write = _writeQueue.run(() async {
+      if (receipt != null) await receipt;
+      await _storage.put(AccountController.settingsKeyFor(id, key), value);
+    });
+    if (next != null) _snapshot = next;
+    receipt = id == null || journal == null
+        ? null
+        : Future<bool?>.sync(
+            () => journal(id, version),
+          ).onError((_, _) => false);
+    if (next != null && identical(next, _snapshot)) _publishSnapshot(next);
     return write;
   }
-
-  bool _isCurrent(String? accountId, int contextVersion) =>
-      _accountId == accountId && _contextVersion == contextVersion;
 
   void _requireLoaded() {
     if (!_loaded) throw StateError('SettingsController has not been loaded');

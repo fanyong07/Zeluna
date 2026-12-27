@@ -2,18 +2,12 @@ part of '../rule_playback_resolver.dart';
 
 // Runtime-backed TVBox engines: drpy and Android CSP.
 
-extension _ScriptSourceResolution on RulePlaybackResolver {
-  Future<List<PlaybackLine>> _resolveDrpy(
-    http.Client client,
-    RulePlugin rule,
-    AnimeSubject subject,
-    AnimeEpisode episode, {
-    required bool verifyPlayable,
-  }) async {
+extension _ScriptSourceResolution on _RuleLookup {
+  Future<List<PlaybackLine>> _resolveDrpy() async {
     final raw = rule.rawConfig;
     final inlineSource = raw['inlineSource']?.toString() ?? '';
     final extUrl = raw['extUrl']?.toString() ?? '';
-    final runtimeResult = await _drpyRuntime.resolve(
+    final runtimeResult = await resolver._drpyRuntime.resolve(
       DrpyRuntimeRequest(
         ruleId: rule.id,
         keyword: subject.title,
@@ -28,7 +22,7 @@ extension _ScriptSourceResolution on RulePlaybackResolver {
         credentialOrigin: rule.baseUrl,
       ),
       client: client,
-      cancellationToken: _activeRulePlaybackResolveContext?.cancellationToken,
+      cancellationToken: cancellationToken,
     );
     if (runtimeResult.error != null || runtimeResult.candidates.isEmpty) {
       return const [];
@@ -37,18 +31,10 @@ extension _ScriptSourceResolution on RulePlaybackResolver {
     final lines = <PlaybackLine>[];
     for (final candidate in runtimeResult.candidates) {
       if (candidate.requiresSniffing) continue;
-      if (_activeRulePlaybackResolveContext?.cancellationToken?.isCancelled ??
-          false) {
+      if (cancelled) {
         return const [];
       }
-      var referer = '';
-      for (final entry in candidate.headers.entries) {
-        if (entry.key.toLowerCase() == 'referer' &&
-            entry.value.trim().isNotEmpty) {
-          referer = entry.value.trim();
-          break;
-        }
-      }
+      final referer = _referer(candidate.headers) ?? '';
       final playableUrl = _normalizePlayableUrl(candidate.url, referer);
       final target = Uri.tryParse(playableUrl);
       if (target == null ||
@@ -57,57 +43,33 @@ extension _ScriptSourceResolution on RulePlaybackResolver {
         continue;
       }
       try {
-        await _drpyRuntime.ensurePublicUri(target);
+        await resolver._drpyRuntime.ensurePublicUri(target);
       } catch (_) {
         continue;
       }
-      final baseHeaders = _headers(rule: rule, referer: referer);
+      final baseHeaders = _headers(referer: referer);
       final credentialOrigin = Uri.tryParse(rule.baseUrl.trim());
       final headers = credentialOrigin == null
           ? withoutRuleCredentials(baseHeaders)
           : ruleChildHeaders(credentialOrigin, target, baseHeaders);
-      for (final entry in candidate.headers.entries) {
-        final name = entry.key.trim();
-        final value = entry.value.trim();
-        if (name.isNotEmpty && value.isNotEmpty) headers[name] = value;
-      }
-      final probe = await runZoned(
-        () => _playableCandidateStatus(
-          client,
-          playableUrl,
-          headers,
-          verifyPlayable: verifyPlayable,
-        ),
-        zoneValues: {_drpyPublicMediaProbeKey: true},
-      );
+      headers.addAll(_scriptHeaders(candidate.headers));
+      final probe = await _playableCandidateStatus(playableUrl, headers);
       if (!probe.available) continue;
-      final lineName = candidate.lineName.trim().isEmpty
-          ? rule.name
-          : candidate.lineName.trim();
       lines.add(
-        _availableLine(
-          rule,
-          episode,
+        _lineFromProbe(
+          probe,
           url: playableUrl,
-          title: '${episode.displayTitle} · $lineName',
-          probe: probe,
+          title: _scriptTitle(episode.displayTitle, candidate.lineName),
           referer: referer,
           headers: headers,
-          publicHttpOnly: true,
         ),
       );
     }
     return lines;
   }
 
-  Future<List<PlaybackLine>> _resolveAndroidCsp(
-    http.Client client,
-    RulePlugin rule,
-    AnimeSubject subject,
-    AnimeEpisode episode, {
-    required bool verifyPlayable,
-  }) async {
-    if (!_cspBridge.isSupported) return const [];
+  Future<List<PlaybackLine>> _resolveAndroidCsp() async {
+    if (!resolver._cspBridge.isSupported) return const [];
     final raw = rule.rawConfig;
     final spiderMd5 = androidCspSpiderMd5(raw);
     final api = androidCspApi(raw);
@@ -120,10 +82,11 @@ extension _ScriptSourceResolution on RulePlaybackResolver {
     try {
       final capabilities = await _cspCapabilities();
       final package = capabilities.packageForMd5(spiderMd5);
-      if (package == null || !package.allowsApi(api)) return const [];
+      if (cancelled || package == null || !package.allowsApi(api)) {
+        return const [];
+      }
       await _prepareCspPackage(spiderMd5);
-      if (_activeRulePlaybackResolveContext?.cancellationToken?.isCancelled ??
-          false) {
+      if (cancelled) {
         return const [];
       }
 
@@ -137,18 +100,16 @@ extension _ScriptSourceResolution on RulePlaybackResolver {
         api: api,
         ext: androidCspEncodedExt(raw),
       );
-      await _cspBridge.initialize(site);
+      await resolver._cspBridge.initialize(site);
 
       _RankedResult<Map<String, dynamic>>? bestMatch;
-      var preference = 0;
-      for (final keyword in _searchKeywords(subject)) {
-        if (_activeRulePlaybackResolveContext?.cancellationToken?.isCancelled ??
-            false) {
+      for (final (preference, keyword) in _searchKeywords(subject).indexed) {
+        if (cancelled) {
           return const [];
         }
         try {
           final decoded = jsonDecode(
-            await _cspBridge.searchContent(
+            await resolver._cspBridge.searchContent(
               site: site,
               keyword: keyword,
               quick: false,
@@ -159,24 +120,26 @@ extension _ScriptSourceResolution on RulePlaybackResolver {
             _tvBoxItems(decoded),
             subject,
             episode,
-            preference++,
+            preference,
           );
           if (ranked != null &&
               (bestMatch == null || ranked.score > bestMatch.score)) {
             bestMatch = ranked;
           }
         } catch (_) {
-          preference++;
+          // Try the next title with its original preference.
         }
       }
       var item = bestMatch?.value;
-      if (item == null) return const [];
+      if (cancelled || item == null) return const [];
 
       if (_tvBoxPlayUrl(item).isEmpty) {
         final vodId = item['vod_id']?.toString().trim() ?? '';
         if (vodId.isEmpty) return const [];
         final details = _tvBoxItems(
-          jsonDecode(await _cspBridge.detailContent(site: site, ids: [vodId])),
+          jsonDecode(
+            await resolver._cspBridge.detailContent(site: site, ids: [vodId]),
+          ),
         );
         if (details.isEmpty) return const [];
         item = _matchTvBoxDetail(item, details, subject, episode);
@@ -184,23 +147,13 @@ extension _ScriptSourceResolution on RulePlaybackResolver {
       }
 
       final groups = _tvBoxPlayGroups(item);
-      if (groups.isEmpty) return const [];
+      if (cancelled || groups.isEmpty) return const [];
+      final flags = androidCspVipFlags(raw);
+      final movie = subjectContentTypeOf(subject) == SubjectContentType.movie;
       return _collectPlaybackCandidates(
-        [
-          for (var index = 0; index < groups.length; index++)
-            () => _resolveAndroidCspLine(
-              client,
-              rule,
-              episode,
-              site,
-              groups[index],
-              androidCspVipFlags(raw),
-              movie: subjectContentTypeOf(subject) == SubjectContentType.movie,
-              verifyPlayable: verifyPlayable,
-            ),
-        ],
-        verifyPlayable: verifyPlayable,
-        candidateTimeout: timeout,
+        groups.length,
+        (index) =>
+            _resolveAndroidCspLine(site, groups[index], flags, movie: movie),
       );
     } catch (_) {
       // CSP failures are remembered by the rule-health layer, but are not
@@ -210,75 +163,58 @@ extension _ScriptSourceResolution on RulePlaybackResolver {
   }
 
   Future<PlaybackLine?> _resolveAndroidCspLine(
-    http.Client client,
-    RulePlugin rule,
-    AnimeEpisode episode,
     AndroidCspSite site,
     _TvBoxPlayGroup group,
     List<String> vipFlags, {
     required bool movie,
-    required bool verifyPlayable,
   }) async {
     final selected = _pickTvBoxEpisode(group.episodes, episode, movie: movie);
     if (selected == null) return null;
-    try {
-      final decoded = jsonDecode(
-        await _cspBridge.playerContent(
-          site: site,
-          flag: group.name,
-          id: selected.url,
-          vipFlags: vipFlags,
-        ),
-      );
-      if (decoded is! Map) return null;
-      final result = decoded.cast<String, dynamic>();
-      final rawUrl = result['url']?.toString().trim() ?? '';
-      if (rawUrl.isEmpty) return null;
-      final base = androidCspPinnedBase(site.spiderMd5);
-      final playableUrl = _normalizePlayableUrl(rawUrl, base);
-      if (!_looksPlayable(playableUrl)) return null;
+    final decoded = jsonDecode(
+      await resolver._cspBridge.playerContent(
+        site: site,
+        flag: group.name,
+        id: selected.url,
+        vipFlags: vipFlags,
+      ),
+    );
+    if (cancelled || decoded is! Map) return null;
+    final result = decoded.cast<String, dynamic>();
+    final rawUrl = result['url']?.toString().trim() ?? '';
+    if (rawUrl.isEmpty) return null;
+    final base = androidCspPinnedBase(site.spiderMd5);
+    final playableUrl = _normalizePlayableUrl(rawUrl, base);
+    if (!_looksPlayable(playableUrl)) return null;
 
-      final parse = int.tryParse(result['parse']?.toString() ?? '') ?? 0;
-      if (parse != 0 && !_isExplicitPlayableUrl(playableUrl)) return null;
-      final playerHeaders = _cspPlayerHeaders(
-        result['header'] ?? result['headers'],
-      );
-      final referer = _headerValue(playerHeaders, 'referer') ?? base;
-      final headers = _headers(rule: rule, referer: referer)
-        ..addAll(playerHeaders);
-      final probe = await _playableCandidateStatus(
-        client,
-        playableUrl,
-        headers,
-        verifyPlayable: verifyPlayable,
-      );
-      if (!probe.available) return null;
-      final lineName = group.name.trim().isEmpty
-          ? rule.name
-          : group.name.trim();
-      return _availableLine(
-        rule,
-        episode,
-        url: playableUrl,
-        title: '${selected.title} · $lineName',
-        routeKey: '${group.index}:${group.name}',
-        probe: probe,
-        referer: referer,
-        headers: headers,
-      );
-    } catch (_) {
-      return null;
-    }
+    final parse = int.tryParse(result['parse']?.toString() ?? '') ?? 0;
+    if (parse != 0 && !_isExplicitPlayableUrl(playableUrl)) return null;
+    final playerHeaders = _scriptHeaders(result['header'] ?? result['headers']);
+    final referer = _referer(playerHeaders) ?? base;
+    final headers = _headers(referer: referer)..addAll(playerHeaders);
+    final probe = await _playableCandidateStatus(playableUrl, headers);
+    if (!probe.available) return null;
+    return _lineFromProbe(
+      probe,
+      url: playableUrl,
+      title: _scriptTitle(selected.title, group.name),
+      routeKey: '${group.index}:${group.name}',
+      referer: referer,
+      headers: headers,
+    );
   }
 
+  String _scriptTitle(String episode, String name) =>
+      '$episode · ${name.trim().isEmpty ? rule.name : name.trim()}';
+
   Future<AndroidCspCapabilities> _cspCapabilities() =>
-      _cspCapabilitiesRequest ??= _cspBridge.getCapabilities();
+      resolver._cspCapabilitiesRequest ??= resolver._cspBridge
+          .getCapabilities();
 
   Future<void> _prepareCspPackage(String spiderMd5) async {
-    final existing = _cspPreparationRequests[spiderMd5];
+    final existing = resolver._cspPreparationRequests[spiderMd5];
     if (existing != null) return existing;
     late final Future<void> request;
-    request = _cspBridge.prepare(spiderMd5).then<void>((prepared) {
+    request = resolver._cspBridge.prepare(spiderMd5).then<void>((prepared) {
       if (prepared.md5 != spiderMd5) {
         throw const AndroidCspException(
           'csp_artifact_hash_mismatch',
@@ -286,18 +222,18 @@ extension _ScriptSourceResolution on RulePlaybackResolver {
         );
       }
     });
-    _cspPreparationRequests[spiderMd5] = request;
+    resolver._cspPreparationRequests[spiderMd5] = request;
     try {
       await request;
     } catch (_) {
-      if (identical(_cspPreparationRequests[spiderMd5], request)) {
-        _cspPreparationRequests.remove(spiderMd5);
+      if (identical(resolver._cspPreparationRequests[spiderMd5], request)) {
+        resolver._cspPreparationRequests.remove(spiderMd5);
       }
       rethrow;
     }
   }
 
-  Map<String, String> _cspPlayerHeaders(Object? value) {
+  Map<String, String> _scriptHeaders(Object? value) {
     Object? decoded = value;
     if (decoded is String && decoded.trim().startsWith('{')) {
       try {
@@ -318,10 +254,12 @@ extension _ScriptSourceResolution on RulePlaybackResolver {
     return result;
   }
 
-  String? _headerValue(Map<String, String> headers, String name) {
-    final normalized = name.toLowerCase();
+  String? _referer(Map<String, String> headers) {
     for (final entry in headers.entries) {
-      if (entry.key.toLowerCase() == normalized) return entry.value;
+      if (entry.key.toLowerCase() == 'referer' &&
+          entry.value.trim().isNotEmpty) {
+        return entry.value.trim();
+      }
     }
     return null;
   }

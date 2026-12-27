@@ -28,6 +28,73 @@ const _seriesSubject = AnimeSubject(
 );
 
 void main() {
+  test('a valid detail for a different TMDB title must be ignored', () async {
+    final repository = ExternalServiceRepository(
+      tmdbAccessTokenProvider: () async => _testToken,
+      client: MockClient(
+        (_) async =>
+            _jsonResponse({'id': 8, 'name': '另一部剧集', 'number_of_episodes': 18}),
+      ),
+    );
+    expect(await repository.tmdbDetail(_seriesSubject), isNull);
+  });
+
+  test(
+    'TMDB catalog genres keep their original labels and valid order',
+    () async {
+      final repository = ExternalServiceRepository(
+        tmdbAccessTokenProvider: () async => _testToken,
+        client: MockClient(
+          (request) async => _resultsResponse([
+            if (request.url.path.endsWith('movie'))
+              {
+                'id': 4,
+                'title': '影片',
+                'genre_ids': [99, -1, '28', '000053', 9999, 18, 12, 14, 16],
+              },
+          ]),
+        ),
+      );
+      final results = await repository.tmdbSearch('影片');
+      expect(results.single.categories.map((c) => c.name), [
+        '纪录片',
+        '动作',
+        '惊悚',
+        '剧情',
+        '冒险',
+        '奇幻',
+      ]);
+    },
+  );
+
+  test(
+    'public TVMaze reads share a document during loading and retry after error',
+    () async {
+      var reads = 0;
+      final repository = ExternalServiceRepository(
+        client: MockClient((request) async {
+          await Future<void>.delayed(Duration.zero);
+          if (++reads == 1) return http.Response('bad', 503);
+          return _jsonResponse([
+            {'id': 31, 'name': '纪录片'},
+            {'id': 32, 'name': '剧情片'},
+          ]);
+        }),
+      );
+      Future<List<List<AnimeSubject>>> pages() => Future.wait([
+        repository.tvMazeShows(page: 3, limit: 1),
+        repository.tvMazeShows(page: 3, limit: 2),
+      ]);
+      expect(await pages(), everyElement(isEmpty));
+      final entries = await pages();
+      expect(entries[0].map((e) => e.id), [31]);
+      expect(entries[1].map((e) => e.id), [31, 32]);
+      expect(reads, 2);
+      await repository.tvMazeShows(page: 3);
+      expect(reads, 3);
+    },
+  );
+
   test('invalid ratings never discard valid TMDB or TVMaze records', () async {
     final repository = ExternalServiceRepository(
       tmdbAccessTokenProvider: () async => _testToken,

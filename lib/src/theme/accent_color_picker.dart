@@ -89,12 +89,13 @@ class _ZelunaAccentColorPickerState extends State<ZelunaAccentColorPicker> {
       return;
     }
     final dark = Theme.of(context).brightness == Brightness.dark;
+    final apply = widget.onChanged;
     ThemeRippleHost.runIfAvailable(
       context,
       origin: ThemeRippleHost.globalCenterOf(context),
       accentColor: ThemeRippleHost.accentColorFor(next, dark: dark),
       nextIsDark: dark,
-      applyChange: () => widget.onChanged(next),
+      applyChange: () => apply(next),
     );
   }
 

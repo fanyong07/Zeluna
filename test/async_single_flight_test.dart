@@ -4,6 +4,23 @@ import 'package:anime/src/data/async_single_flight.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('a replaced operation cannot retire its successor', () async {
+    final requests = AsyncSingleFlight<int, int>();
+    final old = Completer<int>();
+    final next = Completer<int>();
+    final a = requests.run(1, () => old.future);
+    expect(requests.pending(1), same(a));
+    requests.remove(1);
+    expect(requests.pending(1), isNull);
+    final b = requests.run(1, () => next.future);
+    old.complete(1);
+    expect(await a, 1);
+    expect(requests.pending(1), same(b));
+    next.complete(2);
+    expect(await b, 2);
+    expect(requests.pending(1), isNull);
+  });
+
   test('same key shares one in-flight operation', () async {
     final singleFlight = AsyncSingleFlight<String, int>();
     final completer = Completer<int>();

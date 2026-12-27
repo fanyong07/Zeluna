@@ -9,8 +9,17 @@ final _jsonUtf8 = json.fuse(utf8);
 Object? decodeCatalogJson(http.Response response) =>
     _jsonUtf8.decode(response.bodyBytes);
 
-Map<String, dynamic> catalogObject(Object? value) =>
-    value is Map ? value.cast<String, dynamic>() : const {};
+Map<String, dynamic> catalogObject(Object? value) => switch (value) {
+  Map<String, dynamic>() => value,
+  Map() => value.cast<String, dynamic>(),
+  _ => const {},
+};
+
+Map<String, dynamic> decodeCatalogObject(http.Response response) =>
+    catalogObject(decodeCatalogJson(response));
+
+Iterable<Map<String, dynamic>> catalogRows(Object? value) =>
+    catalogList(value).whereType<Map<String, dynamic>>();
 
 List<Object?> catalogList(Object? value) => value is List ? value : const [];
 

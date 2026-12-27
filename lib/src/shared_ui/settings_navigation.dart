@@ -5,30 +5,22 @@ import 'app_chrome.dart';
 /// Both the profile and the settings hub present a title and current value.
 /// Profile entries on phones sit in one group, while hub entries keep a card.
 class SettingsShortcut extends StatelessWidget {
-  const SettingsShortcut.hub({
+  const SettingsShortcut({
     super.key,
     required this.icon,
     required this.accent,
     required this.title,
     required this.value,
     required this.onTap,
-  }) : _hub = true;
-
-  const SettingsShortcut.profile({
-    super.key,
-    required this.icon,
-    required this.accent,
-    required this.title,
-    required this.value,
-    required this.onTap,
-  }) : _hub = false;
+    this.hub = false,
+  });
 
   final IconData icon;
   final Color accent;
   final String title;
   final String value;
   final VoidCallback onTap;
-  final bool _hub;
+  final bool hub;
 
   @override
   Widget build(BuildContext context) {
@@ -36,8 +28,8 @@ class SettingsShortcut extends StatelessWidget {
     final scheme = theme.colorScheme;
     final dark = context.isDarkMode;
     final compact = MediaQuery.sizeOf(context).width < 760;
-    final grouped = !_hub && compact;
-    final padding = _hub
+    final grouped = !hub && compact;
+    final padding = hub
         ? EdgeInsets.symmetric(
             horizontal: compact ? 12 : 16,
             vertical: compact ? 12 : 15,
@@ -51,7 +43,7 @@ class SettingsShortcut extends StatelessWidget {
       color: grouped
           ? Colors.transparent
           : scheme.surfaceContainerHigh.withValues(
-              alpha: dark ? (_hub ? 0.56 : 0.58) : 0.72,
+              alpha: dark ? (hub ? 0.56 : 0.58) : 0.72,
             ),
       borderRadius: grouped ? radius : null,
       shape: grouped
@@ -60,7 +52,7 @@ class SettingsShortcut extends StatelessWidget {
               borderRadius: radius,
               side: BorderSide(
                 color: scheme.outlineVariant.withValues(
-                  alpha: _hub ? 0.48 : 0.45,
+                  alpha: hub ? 0.48 : 0.45,
                 ),
               ),
             ),
@@ -77,23 +69,23 @@ class SettingsShortcut extends StatelessWidget {
                   borderRadius: BorderRadius.circular(AppRadius.sm),
                   border: Border.all(
                     color: accent.withValues(
-                      alpha: dark ? (_hub ? 0.34 : 0.32) : 0.22,
+                      alpha: dark ? (hub ? 0.34 : 0.32) : 0.22,
                     ),
                   ),
                 ),
                 child: SizedBox.square(
-                  dimension: compact ? 38 : (_hub ? 42 : 36),
+                  dimension: compact ? 38 : (hub ? 42 : 36),
                   child: Icon(
                     icon,
                     color: accent,
-                    size: _hub && !compact ? 22 : 20,
+                    size: hub && !compact ? 22 : 20,
                   ),
                 ),
               ),
-              SizedBox(width: _hub && !compact ? 14 : 12),
+              SizedBox(width: hub && !compact ? 14 : 12),
               Expanded(
                 child: Column(
-                  mainAxisSize: _hub ? MainAxisSize.max : MainAxisSize.min,
+                  mainAxisSize: hub ? MainAxisSize.max : MainAxisSize.min,
                   mainAxisAlignment: MainAxisAlignment.center,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -106,7 +98,7 @@ class SettingsShortcut extends StatelessWidget {
                         fontWeight: FontWeight.w700,
                       ),
                     ),
-                    SizedBox(height: _hub ? 3 : 2),
+                    SizedBox(height: hub ? 3 : 2),
                     Text(
                       value,
                       maxLines: 1,
@@ -118,8 +110,8 @@ class SettingsShortcut extends StatelessWidget {
                   ],
                 ),
               ),
-              if (_hub && compact) const SizedBox(width: 8),
-              if (!_hub || compact)
+              if (hub && compact) const SizedBox(width: 8),
+              if (!hub || compact)
                 Icon(
                   Icons.chevron_right_rounded,
                   color: scheme.onSurfaceVariant.withValues(alpha: 0.65),
@@ -132,6 +124,30 @@ class SettingsShortcut extends StatelessWidget {
     );
   }
 }
+
+Widget settingsGrid(List<SettingsShortcut> tiles) => LayoutBuilder(
+  builder: (context, constraints) {
+    final width = constraints.maxWidth;
+    final hub = tiles.firstOrNull?.hub ?? false;
+    final columns = hub
+        ? (width >= 1080
+              ? 4
+              : width >= 760
+              ? 3
+              : 2)
+        : (width / 195).floor().clamp(3, 5);
+    final gap = hub ? 12.0 : 8.0;
+    return GridView.count(
+      crossAxisCount: columns,
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      mainAxisSpacing: gap,
+      crossAxisSpacing: gap,
+      childAspectRatio: hub ? 2.5 : 3.15,
+      children: tiles,
+    );
+  },
+);
 
 class SettingsMetricRow extends StatelessWidget {
   const SettingsMetricRow({
@@ -173,9 +189,9 @@ class SettingsMetricRow extends StatelessWidget {
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 14),
                 child: Column(
+                  spacing: 2,
                   children: [
                     Text('$count', style: number),
-                    const SizedBox(height: 2),
                     Text(label, style: caption),
                   ],
                 ),
@@ -292,20 +308,10 @@ class SettingsStatusRail extends StatelessWidget {
       fontWeight: FontWeight.w800,
     );
     final body = theme.textTheme.bodySmall?.copyWith(color: context.inkMuted);
-    Widget panel(Widget header, double gap, List<Widget> rows) => AppPanel(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          header,
-          SizedBox(height: gap),
-          ...rows,
-        ],
-      ),
-    );
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(0, 6, 20, 24),
-      children: [
-        panel(SectionTitle(title: title, subtitle: subtitle), 14, [
+    return settingsRail([
+      settingsPanel(
+        title,
+        [
           for (final (icon, label, value) in values)
             Padding(
               padding: const EdgeInsets.only(bottom: 10),
@@ -320,23 +326,49 @@ class SettingsStatusRail extends StatelessWidget {
                 ],
               ),
             ),
-        ]),
-        const SizedBox(height: 14),
-        panel(SectionTitle(title: noteTitle), 12, [
-          for (final note in notes)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Icon(Icons.check_circle_outline, size: 16, color: tint),
-                  const SizedBox(width: 8),
-                  Expanded(child: Text(note, style: body)),
-                ],
-              ),
+        ],
+        subtitle: subtitle,
+        gap: 14,
+      ),
+      const SizedBox(height: 14),
+      settingsPanel(noteTitle, [
+        for (final note in notes)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 8,
+              children: [
+                Icon(Icons.check_circle_outline, size: 16, color: tint),
+                Expanded(child: Text(note, style: body)),
+              ],
             ),
-        ]),
-      ],
-    );
+          ),
+      ]),
+    ]);
   }
 }
+
+Widget settingsRail(List<Widget> panels) => ListView(
+  padding: const EdgeInsets.fromLTRB(0, 6, 20, 24),
+  children: panels,
+);
+
+Widget settingsPanel(
+  String title,
+  List<Widget> rows, {
+  String? subtitle,
+  double gap = 12,
+  bool center = false,
+}) => AppPanel(
+  child: Column(
+    crossAxisAlignment: center
+        ? CrossAxisAlignment.center
+        : CrossAxisAlignment.start,
+    children: [
+      SectionTitle(title: title, subtitle: subtitle),
+      SizedBox(height: gap),
+      ...rows,
+    ],
+  ),
+);

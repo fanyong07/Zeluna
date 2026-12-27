@@ -3,6 +3,8 @@ import 'dart:convert';
 
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
+import '../../data/media_download_task.dart';
+import '../../domain/anime_models.dart';
 import 'stable_identity.dart';
 
 typedef LocalIdentityMigrationCheckpoint =
@@ -326,7 +328,9 @@ Map<String, dynamic>? _migrateCurrentDownloadTask(Map<String, dynamic> task) {
   final nextSubject = _migrateSubject(subject);
   final subjectKey = nextSubject['stableKey'].toString();
   final nextEpisode = _migrateEpisode(episode, subjectKey);
-  final episodeKey = nextEpisode['stableKey'].toString();
+  final episodeKey = AnimeEpisode.fromJson(
+    nextEpisode,
+  ).scopedKey(subjectKey: subjectKey);
   final expectedId = stableDownloadTaskKey(
     subjectKey: subjectKey,
     episodeKey: episodeKey,
@@ -356,62 +360,23 @@ Map<String, dynamic>? _migrateLegacyDownloadEntry(Map<String, dynamic> entry) {
   final subject = _stringMap(entry['subject']);
   if (subject == null) return null;
   final nextSubject = _migrateSubject(subject);
-  final subjectKey = nextSubject['stableKey'].toString();
-  final rawEpisode = _stringMap(entry['episode']);
-  final episode =
-      rawEpisode ??
-      <String, dynamic>{
-        'id': 0,
-        'subjectId': _asInt(nextSubject['id']),
-        'number': 1,
-        'title': '',
-        'airdate': null,
-        'duration': '',
-        'description': '',
-        'thumbnailUrl': null,
-      };
-  final nextEpisode = _migrateEpisode(episode, subjectKey);
-  if (_asInt(nextEpisode['id']) == 0) {
-    nextEpisode['id'] = stableInt63(nextEpisode['stableKey'].toString());
-  }
-  final episodeKey = nextEpisode['stableKey'].toString();
-  final id = stableDownloadTaskKey(
-    subjectKey: subjectKey,
-    episodeKey: episodeKey,
-  );
-  final note = entry['note']?.toString() ?? '';
-  final lines = const LineSplitter().convert(note);
-  final path = lines.length > 1 ? lines.last.trim() : '';
-  final completed = note.startsWith('已下载') && path.isNotEmpty;
-  final timestamp =
-      entry['updatedAt']?.toString() ??
-      DateTime.fromMillisecondsSinceEpoch(0, isUtc: true).toIso8601String();
-  final legacyId =
-      'legacy-${nextSubject['source']}-${nextSubject['id']}-${episode['id']}';
-  return <String, dynamic>{
-    'version': 3,
-    'id': id,
-    'legacyId': legacyId,
-    'legacyIds': [legacyId],
+  final raw = _stringMap(entry['episode']);
+  final episode = raw == null
+      ? null
+      : _migrateEpisode(raw, nextSubject['stableKey'].toString());
+  final row = LibraryEntry.fromJson({
+    ...entry,
     'subject': nextSubject,
-    'episode': nextEpisode,
-    'createdAt': timestamp,
-    'updatedAt': timestamp,
-    'status': completed ? 'completed' : 'failed',
-    'lineId': null,
-    'providerName': null,
-    'format': null,
-    'url': null,
-    'headers': const <String, String>{},
-    'downloadedBytes': 0,
-    'totalBytes': 0,
-    'temporaryPath': null,
-    'localPath': path.isEmpty ? null : path,
-    'etag': null,
-    'lastModified': null,
-    'completedUnits': completed ? 1 : 0,
-    'totalUnits': completed ? 1 : 0,
-    'message': completed ? '旧版本的下载' : '旧下载记录无法继续，请重新下载',
+    'episode': episode,
+  });
+  final task = MediaDownloadTask.fromLegacy(row);
+  // Retain unknown legacy metadata while encoding generated 63-bit IDs with
+  // the same lossless representation as current tasks.
+  return {
+    ...task.toJson(),
+    'subject': nextSubject,
+    if (episode != null)
+      'episode': {...episode, 'id': storedMediaId(task.episode.id)},
   };
 }
 
@@ -713,8 +678,10 @@ Map<String, dynamic> _migrateSubject(Map<String, dynamic> subject) {
   return <String, dynamic>{
     ...subject,
     'stableKey': stableKey,
-    if (sortedLegacyIds.isNotEmpty) 'legacyId': sortedLegacyIds.first,
-    if (sortedLegacyIds.isNotEmpty) 'legacyIds': sortedLegacyIds,
+    if (sortedLegacyIds.isNotEmpty)
+      'legacyId': storedMediaId(sortedLegacyIds.first),
+    if (sortedLegacyIds.isNotEmpty)
+      'legacyIds': sortedLegacyIds.map(storedMediaId).toList(),
   };
 }
 
@@ -731,8 +698,8 @@ Map<String, dynamic> _mergeSubjectAliases(
   final sorted = legacyIds.toList(growable: false)..sort();
   return <String, dynamic>{
     ...first,
-    if (sorted.isNotEmpty) 'legacyId': sorted.first,
-    if (sorted.isNotEmpty) 'legacyIds': sorted,
+    if (sorted.isNotEmpty) 'legacyId': storedMediaId(sorted.first),
+    if (sorted.isNotEmpty) 'legacyIds': sorted.map(storedMediaId).toList(),
   };
 }
 
@@ -750,7 +717,8 @@ Map<String, dynamic> _migrateEpisode(
   return <String, dynamic>{
     ...episode,
     'stableKey': stableKey,
-    if (episode['legacyId'] == null) 'legacyId': _asInt(episode['id']),
+    if (episode['legacyId'] == null)
+      'legacyId': storedMediaId(_asInt(episode['id'])),
   };
 }
 

@@ -1,6 +1,13 @@
 import 'anime_models.dart';
 
-enum SubjectContentType { anime, series, movie }
+enum SubjectContentType {
+  anime('anime'),
+  series('tv'),
+  movie('movie');
+
+  const SubjectContentType(this.apiName);
+  final String apiName;
+}
 
 /// A film stays a film for catalogue, episode and resume purposes. Only
 /// provider selection uses animation evidence. A title, region, language or

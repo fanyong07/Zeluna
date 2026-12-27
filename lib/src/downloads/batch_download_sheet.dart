@@ -50,7 +50,7 @@ class _BatchSheetState extends ConsumerState<_BatchSheet> {
   bool busy = false;
 
   String episodeKey(AnimeEpisode episode) =>
-      episode.identityKey(subjectKey: widget.bundle.subject.identityKey);
+      episode.scopedKey(subjectKey: widget.bundle.subject.identityKey);
 
   Map<String, String> blocked(List<MediaDownloadTask> tasks) => {
     for (final task in tasks)

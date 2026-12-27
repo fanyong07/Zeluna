@@ -7,6 +7,25 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  test('bad numeric timestamps leave adjacent imported rules intact', () {
+    final bundle = const RuleImporter().importFromText(
+      jsonEncode({
+        'rules': [
+          {'id': 'one', 'name': 'One', 'updatedAt': 1658819000},
+          {'id': 'two', 'name': 'Two', 'updatedAt': 99999999999999999},
+          {'id': 'three', 'name': 'Three', 'updatedAt': 1691119000100},
+        ],
+      }),
+    );
+    expect(bundle.rules.map((r) => r.id), [
+      'custom:one',
+      'custom:two',
+      'custom:three',
+    ]);
+    expect(bundle.rules.first.updatedAt.millisecondsSinceEpoch, 1658819000000);
+    expect(bundle.rules.last.updatedAt.millisecondsSinceEpoch, 1691119000100);
+  });
+
   test(
     'Kazumi subscribes to the full sibling rules, not index placeholders',
     () async {

@@ -27,6 +27,66 @@ typedef _MirrorTarget = ({int episode, String resource});
 typedef _Interruption = ({DateTime until, _MirrorTarget? target});
 typedef _RouteTraits = ({int network, RouteCleanlinessTier cleanliness});
 
+/// Drivers supply the fields that matter for their policy. Equal tiers may
+/// race on latency; measured speed cannot overrule a tier boundary.
+final class PlaybackTier {
+  const PlaybackTier({
+    required this.availability,
+    required this.network,
+    required this.cleanliness,
+    this.risk = 0,
+    this.verification = 0,
+    this.profile = 0,
+  });
+  final int availability, risk, network, verification, cleanliness, profile;
+
+  int compareTo(PlaybackTier other) {
+    if (availability != other.availability) {
+      return availability.compareTo(other.availability);
+    }
+    if (risk != other.risk) return risk.compareTo(other.risk);
+    if (network != other.network) return network.compareTo(other.network);
+    if (verification != other.verification) {
+      return verification.compareTo(other.verification);
+    }
+    if (cleanliness != other.cleanliness) {
+      return cleanliness.compareTo(other.cleanliness);
+    }
+    return profile.compareTo(other.profile);
+  }
+
+  /// Capture time-sensitive feedback once and preserve input order on ties.
+  static List<PlaybackLine> order(
+    Iterable<PlaybackLine> lines,
+    PlaybackTier Function(PlaybackLine) tier, {
+    Duration? unknownLatency,
+  }) {
+    final ranker = LocalRouteRanker.instance;
+    final entries =
+        [
+          for (final (index, line) in lines.indexed)
+            (
+              line: line,
+              index: index,
+              tier: tier(line),
+              latency:
+                  ranker.predictedLatency(line.url) ??
+                  line.latency ??
+                  unknownLatency,
+            ),
+        ]..sort((a, b) {
+          final order = a.tier.compareTo(b.tier);
+          if (order != 0) return order;
+          final x = a.latency, y = b.latency;
+          if (x == y) return a.index.compareTo(b.index);
+          if (x == null) return 1;
+          if (y == null) return -1;
+          return x.compareTo(y);
+        });
+    return List<PlaybackLine>.unmodifiable(entries.map((entry) => entry.line));
+  }
+}
+
 /// Tracks on-device CDN host speed (EMA) and user-reported ad sources, and
 /// races top candidates directly from the user's real network.
 final class LocalRouteRanker {

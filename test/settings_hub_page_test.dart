@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:anime/src/accounts/local_account_repository.dart';
 import 'package:anime/src/app/anime_app.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/domain/anime_models.dart';
@@ -11,6 +14,157 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  Future<_HomeSettingsController> form(WidgetTester tester, Widget page) async {
+    await _setViewport(tester);
+    final controller = _HomeSettingsController();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [animeControllerProvider.overrideWith(() => controller)],
+        child: MaterialApp(home: page),
+      ),
+    );
+    await tester.pumpAndSettle();
+    return controller;
+  }
+
+  testWidgets('a pending preference reset never affects a new account', (
+    tester,
+  ) async {
+    var count = 0;
+    final controller = await form(
+      tester,
+      HomeSettingsPage(onResetRecommendationPreferences: () async => count++),
+    );
+    await tester.tap(
+      find.byKey(const ValueKey('reset_recommendation_preferences')),
+    );
+    await tester.pumpAndSettle();
+    controller.switchAccount();
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey('confirm_reset_recommendation_preferences')),
+    );
+    await tester.pumpAndSettle();
+    expect(count, 0);
+    expect(find.text('推荐偏好已重置'), findsNothing);
+  });
+
+  testWidgets('home switches and tab selection compose within a frame', (
+    tester,
+  ) async {
+    final controller = await form(tester, const HomeSettingsPage());
+    await tester.tap(find.byKey(const ValueKey('setting_switch_个性化推荐')));
+    await tester.tap(find.text(AnimeHomeTab.recent.label));
+    expect(controller.updated?.defaultTab, AnimeHomeTab.recent);
+    expect(controller.updated?.personalizedRecommendations, isFalse);
+  });
+
+  testWidgets('appearance edits compose and cannot cross owners', (
+    tester,
+  ) async {
+    final controller = await form(tester, const AppearanceSettingsPage());
+    final compact = find.byKey(const ValueKey('setting_switch_紧凑列表'));
+    final motion = find.byKey(const ValueKey('setting_switch_减少动效'));
+    await tester.scrollUntilVisible(
+      motion,
+      260,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(compact);
+    await tester.tap(motion);
+    expect(controller.appearanceUpdates, hasLength(2));
+    expect(controller.appearanceUpdates.last.compactMode, isTrue);
+    expect(controller.appearanceUpdates.last.reduceMotion, isTrue);
+    controller.switchAccount();
+    await tester.tap(compact);
+    expect(controller.appearanceUpdates, hasLength(2));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('feedback has one pending save and keeps a newer draft', (
+    tester,
+  ) async {
+    final controller = await form(tester, const FeedbackPage());
+    final field = find.byType(TextField).last;
+    final save = find.text('保存到本地反馈箱');
+    await tester.enterText(field, 'draft');
+    await tester.ensureVisible(save);
+    await tester.tap(save);
+    await tester.tap(save);
+    await tester.pump();
+    expect(controller.submissions, ['draft']);
+    await tester.enterText(field, 'edited');
+    controller.saving.completeError(StateError('offline'));
+    await tester.pumpAndSettle();
+    expect(find.text('保存失败，请重试'), findsOneWidget);
+    expect(find.text('edited'), findsOneWidget);
+
+    controller.saving = Completer();
+    await tester.tap(save);
+    await tester.enterText(field, 'new draft');
+    controller.saving.complete();
+    await tester.pumpAndSettle();
+    expect(controller.submissions, ['draft', 'edited']);
+    expect(find.text('new draft'), findsOneWidget);
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(controller.submissions, ['draft', 'edited', 'new draft']);
+    expect(find.text('new draft'), findsNothing);
+  });
+
+  for (final feedback in [true, false]) {
+    testWidgets('local form edits stay with their owner (feedback=$feedback)', (
+      tester,
+    ) async {
+      final controller = await form(
+        tester,
+        feedback ? const FeedbackPage() : const DanmakuSettingsPage(),
+      );
+      final field = find.byType(TextField).last;
+      await tester.scrollUntilVisible(
+        field,
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.enterText(field, 'private draft');
+      controller.refreshPreferences();
+      await tester.pumpAndSettle();
+      expect(find.text('private draft'), findsOneWidget);
+      controller.switchAccount();
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        field,
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(find.text('private draft'), findsNothing);
+      if (!feedback) expect(find.text('current'), findsOneWidget);
+    });
+  }
+
+  testWidgets('two service switches in one frame edit the latest settings', (
+    tester,
+  ) async {
+    final controller = await _serviceForm(tester);
+    await tester.tap(
+      find.byKey(const ValueKey('setting_switch_启用 Bilibili 弹幕')),
+    );
+    await tester.tap(find.byKey(const ValueKey('setting_switch_启用自建弹幕库')));
+    expect(controller.updated?.customDanmakuEnabled, isTrue);
+    expect(controller.updated?.bilibiliDanmakuEnabled, isFalse);
+  });
+
+  testWidgets(
+    'a rendered service action expires on account switch before the next frame',
+    (tester) async {
+      final controller = await _serviceForm(tester);
+      controller.version++;
+      await tester.tap(find.byKey(const ValueKey('setting_switch_启用自建弹幕库')));
+      expect(controller.updated, isNull);
+    },
+  );
 
   testWidgets('settings hub does not expose API configuration entries', (
     tester,
@@ -298,6 +452,19 @@ Future<void> _setViewport(WidgetTester tester) async {
   addTearDown(tester.view.reset);
 }
 
+Future<_SelfHostedSettingsController> _serviceForm(WidgetTester tester) async {
+  await _setViewport(tester);
+  final controller = _SelfHostedSettingsController();
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [animeControllerProvider.overrideWith(() => controller)],
+      child: const MaterialApp(home: ServiceSettingsPage(kind: 'danmaku')),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return controller;
+}
+
 class _FakeAnimeController extends AnimeController {
   @override
   Future<AnimeState> build() async => const AnimeState(homeFeed: _feed);
@@ -305,6 +472,13 @@ class _FakeAnimeController extends AnimeController {
 
 class _SelfHostedSettingsController extends AnimeController {
   ExternalServiceSettings? updated;
+  int version = 0;
+
+  @override
+  int get accountContextVersion => version;
+
+  @override
+  bool isAccountContextCurrent(int version) => version == this.version;
 
   @override
   Future<AnimeState> build() async => const AnimeState(
@@ -320,12 +494,33 @@ class _SelfHostedSettingsController extends AnimeController {
   @override
   Future<void> updateServices(ExternalServiceSettings settings) async {
     updated = settings;
+    state = AsyncData(state.requireValue.copyWith(services: settings));
   }
 }
 
 class _HomeSettingsController extends AnimeController {
   static int resetCalls = 0;
   HomePreferences? updated;
+  final appearanceUpdates = <AppearanceSettings>[];
+
+  @override
+  Future<void> updateAppearance(AppearanceSettings value) async {
+    appearanceUpdates.add(value);
+    state = AsyncData(state.requireValue.copyWith(appearance: value));
+  }
+
+  final submissions = <String>[];
+  var saving = Completer<void>();
+
+  @override
+  Future<void> submitFeedback({
+    required String title,
+    required String content,
+    AnimeSubject? subject,
+  }) {
+    submissions.add(content);
+    return saving.future;
+  }
 
   @override
   Future<AnimeState> build() async => const AnimeState(homeFeed: _feed);
@@ -333,6 +528,35 @@ class _HomeSettingsController extends AnimeController {
   @override
   Future<void> updateHomePreferences(HomePreferences preferences) async {
     updated = preferences;
+    state = AsyncData(
+      state.requireValue.copyWith(homePreferences: preferences),
+    );
+  }
+
+  void refreshPreferences() {
+    final current = state.requireValue;
+    state = AsyncData(
+      current.copyWith(
+        feedbacks: [...current.feedbacks],
+        danmaku: current.danmaku.copyWith(enabled: !current.danmaku.enabled),
+      ),
+    );
+  }
+
+  void switchAccount() {
+    final user = LocalAccount(
+      id: 'fixture',
+      email: 'fixture@example.invalid',
+      nickname: 'fixture',
+      createdAt: DateTime.utc(2020),
+      lastLoginAt: DateTime.utc(2020),
+    );
+    state = AsyncData(
+      state.requireValue.copyWith(
+        accountSession: LocalAccountSession(current: user),
+        danmaku: const DanmakuSettings(blockKeywords: ['current']),
+      ),
+    );
   }
 
   @override

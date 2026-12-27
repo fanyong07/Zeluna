@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:anime/src/app/desktop_window.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/bangumi_credential_store.dart';
+import 'package:anime/src/data/credential_backend.dart';
 import 'package:anime/src/data/tmdb_credential_store.dart';
 import 'package:anime/src/data/zeluna_backend_catalog_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
@@ -216,8 +217,7 @@ void main() {
   }, skip: !enabled);
 }
 
-class _MemoryCredentials
-    implements BangumiCredentialBackend, TmdbCredentialBackend {
+class _MemoryCredentials implements CredentialBackend {
   final _values = <String, String>{};
   @override
   Future<String?> read(String key) async => _values[key];

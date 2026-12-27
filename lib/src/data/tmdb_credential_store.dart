@@ -1,9 +1,10 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
+import '../core/serial_queue.dart';
+import 'credential_backend.dart';
 
 enum TmdbCredentialHealth { notConfigured, ready, rejected }
 
@@ -26,47 +27,18 @@ class TmdbCredentialStatus {
   bool get canAuthenticate => health == TmdbCredentialHealth.ready;
 }
 
-abstract interface class TmdbCredentialBackend {
-  Future<String?> read(String key);
-
-  Future<void> write(String key, String value);
-
-  Future<void> delete(String key);
-}
-
-class FlutterSecureTmdbCredentialBackend implements TmdbCredentialBackend {
-  const FlutterSecureTmdbCredentialBackend({
-    this.storage = const FlutterSecureStorage(),
-  });
-
-  final FlutterSecureStorage storage;
-
-  @override
-  Future<String?> read(String key) => storage.read(key: key);
-
-  @override
-  Future<void> write(String key, String value) =>
-      storage.write(key: key, value: value);
-
-  @override
-  Future<void> delete(String key) => storage.delete(key: key);
-}
-
 class TmdbCredentialStore {
-  TmdbCredentialStore({
-    TmdbCredentialBackend? backend,
-    DateTime Function()? clock,
-  }) : _backend = backend ?? const FlutterSecureTmdbCredentialBackend(),
-       _clock = clock ?? DateTime.now;
+  TmdbCredentialStore({CredentialBackend? backend, DateTime Function()? clock})
+    : _backend = backend ?? const FlutterSecureCredentialBackend(),
+      _clock = clock ?? DateTime.now;
 
   static const _recordPrefix = 'anime.tmdb.credential.v1';
   static const _rejectionPrefix = 'anime.tmdb.credential-rejection.v1';
-  static const _guestScope = 'guest';
   static final Random _secureRandom = Random.secure();
 
-  final TmdbCredentialBackend _backend;
+  final CredentialBackend _backend;
   final DateTime Function() _clock;
-  Future<void> _mutationQueue = Future<void>.value();
+  final _mutationQueue = SerialQueue();
 
   Future<String?> readAccessToken({String? accountId}) async {
     final record = await _readRecord(accountId);
@@ -91,8 +63,8 @@ class TmdbCredentialStore {
     if (!_isValidToken(normalized)) {
       throw const FormatException('TMDB token format is invalid');
     }
-    return _serializeMutation(() async {
-      final scope = _scopeFor(accountId);
+    return _mutationQueue.run(() async {
+      final scope = credentialScope(accountId);
       final record = _TmdbCredentialRecord(
         recordId: _newRecordId(),
         token: normalized,
@@ -108,7 +80,7 @@ class TmdbCredentialStore {
   }
 
   Future<void> markRejected({String? accountId}) =>
-      _serializeMutation(() async {
+      _mutationQueue.run(() async {
         final record = await _readRecord(accountId);
         if (record == null || record.rejectedAt != null) return;
         await _markRecordRejected(accountId, record);
@@ -117,7 +89,7 @@ class TmdbCredentialStore {
   Future<void> markRejectedToken({
     String? accountId,
     required String rejectedToken,
-  }) => _serializeMutation(() async {
+  }) => _mutationQueue.run(() async {
     final record = await _readRecord(accountId);
     if (record == null ||
         record.rejectedAt != null ||
@@ -136,25 +108,25 @@ class TmdbCredentialStore {
       rejectedAt: _clock().toUtc(),
     );
     await _backend.write(
-      _rejectionKey(_scopeFor(accountId)),
+      _rejectionKey(credentialScope(accountId)),
       jsonEncode(rejection.toJson()),
     );
   }
 
-  Future<void> clearAccount(String? accountId) => _serializeMutation(() async {
-    final scope = _scopeFor(accountId);
+  Future<void> clearAccount(String? accountId) => _mutationQueue.run(() async {
+    final scope = credentialScope(accountId);
     await _backend.delete(_recordKey(scope));
     await _backend.delete(_rejectionKey(scope));
   });
 
-  Future<void> migrateGuestToAccount(String accountId) => _serializeMutation(
+  Future<void> migrateGuestToAccount(String accountId) => _mutationQueue.run(
     () async {
-      final targetScope = _scopeFor(accountId);
-      if (targetScope == _guestScope) return;
+      final targetScope = credentialScope(accountId);
+      if (targetScope == guestCredentialScope) return;
 
-      final sourceKey = _recordKey(_guestScope);
+      final sourceKey = _recordKey(guestCredentialScope);
       final targetKey = _recordKey(targetScope);
-      final sourceRejectionKey = _rejectionKey(_guestScope);
+      final sourceRejectionKey = _rejectionKey(guestCredentialScope);
       final targetRejectionKey = _rejectionKey(targetScope);
       final source = await _backend.read(sourceKey);
       if (source == null || source.trim().isEmpty) {
@@ -212,34 +184,12 @@ class TmdbCredentialStore {
     },
   );
 
-  Future<T> _serializeMutation<T>(Future<T> Function() operation) {
-    final result = Completer<T>();
-    final previous = _mutationQueue;
-    _mutationQueue = previous.then<void>(
-      (_) async {
-        try {
-          result.complete(await operation());
-        } catch (error, stackTrace) {
-          result.completeError(error, stackTrace);
-        }
-      },
-      onError: (_, _) async {
-        try {
-          result.complete(await operation());
-        } catch (error, stackTrace) {
-          result.completeError(error, stackTrace);
-        }
-      },
-    );
-    return result.future;
-  }
-
   static String _recordKey(String scope) => '$_recordPrefix.$scope';
 
   static String _rejectionKey(String scope) => '$_rejectionPrefix.$scope';
 
   Future<_TmdbCredentialRecord?> _readRecord(String? accountId) async {
-    final raw = await _backend.read(_recordKey(_scopeFor(accountId)));
+    final raw = await _backend.read(_recordKey(credentialScope(accountId)));
     if (raw == null || raw.trim().isEmpty) return null;
     try {
       return _decodeRecord(raw);
@@ -249,7 +199,7 @@ class TmdbCredentialStore {
   }
 
   Future<_TmdbCredentialRejection?> _readRejection(String? accountId) async {
-    final raw = await _backend.read(_rejectionKey(_scopeFor(accountId)));
+    final raw = await _backend.read(_rejectionKey(credentialScope(accountId)));
     return _tryDecodeRejection(raw);
   }
 
@@ -282,12 +232,6 @@ class TmdbCredentialStore {
       growable: false,
     );
     return base64UrlEncode(bytes).replaceAll('=', '');
-  }
-
-  static String _scopeFor(String? accountId) {
-    final normalized = accountId?.trim() ?? '';
-    if (normalized.isEmpty) return _guestScope;
-    return sha256.convert(utf8.encode(normalized)).toString().substring(0, 24);
   }
 
   static _TmdbCredentialRecord _decodeRecord(String raw) {

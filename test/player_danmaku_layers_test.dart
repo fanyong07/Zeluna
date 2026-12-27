@@ -17,10 +17,25 @@ const remote = [
 ];
 const local = [LocalDanmakuEntry(id: 1, text: '本地发送')];
 
+class _CountingScaler extends TextScaler {
+  const _CountingScaler(this.onScale);
+  final VoidCallback onScale;
+
+  @override
+  double get textScaleFactor => 1;
+
+  @override
+  double scale(double fontSize) {
+    onScale();
+    return fontSize;
+  }
+}
+
 Future<void> showLayers(
   WidgetTester tester, {
   EdgeInsets insets = EdgeInsets.zero,
   List<LocalDanmakuEntry> entries = local,
+  List<String> blocked = const [],
   double height = 360,
 }) => tester.pumpWidget(
   MaterialApp(
@@ -31,7 +46,7 @@ Future<void> showLayers(
         child: PlayerDanmakuLayers(
           remoteComments: remote,
           localComments: entries,
-          settings: const DanmakuSettings(displayArea: .25),
+          settings: DanmakuSettings(displayArea: .25, blockKeywords: blocked),
           position: const Duration(seconds: 1),
           reservedInsets: insets,
         ),
@@ -41,6 +56,49 @@ Future<void> showLayers(
 );
 
 void main() {
+  testWidgets('empty timeline avoids measuring unused lanes', (tester) async {
+    var calls = 0;
+    final scaler = _CountingScaler(() => calls++);
+    for (var tick = 0; tick < 30; tick++) {
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: MediaQueryData(textScaler: scaler),
+            child: PlayerDanmakuLayers(
+              remoteComments: const [],
+              localComments: const [],
+              settings: const DanmakuSettings(),
+              position: Duration(seconds: tick),
+            ),
+          ),
+        ),
+      );
+    }
+    expect(calls, 0);
+  });
+
+  testWidgets('blocking a new send cannot revive a displaced lane', (
+    tester,
+  ) async {
+    const entries = [
+      LocalDanmakuEntry(id: 1, text: 'oldest'),
+      LocalDanmakuEntry(id: 2, text: 'middle'),
+      LocalDanmakuEntry(id: 3, text: 'newest'),
+    ];
+    await showLayers(tester, entries: const []);
+    final original = tester.state(find.byType(RemoteDanmakuOverlay));
+    await showLayers(tester, entries: entries, blocked: ['new']);
+    await showLayers(tester, entries: entries);
+    expect(find.text('oldest'), findsNothing);
+    expect(find.text('newest'), findsNothing);
+    expect(find.text('middle'), findsOneWidget);
+    await showLayers(tester, entries: const []);
+    await showLayers(tester, entries: [entries.first]);
+    expect(find.text('oldest'), findsOneWidget);
+    expect(tester.state(find.byType(RemoteDanmakuOverlay)), same(original));
+  });
+
   testWidgets(
     'local animation releases reserved lanes before controller records expire',
     (tester) async {

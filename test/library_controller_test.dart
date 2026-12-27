@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:anime/src/accounts/account_controller.dart';
 import 'package:anime/src/accounts/local_account_repository.dart';
+import 'package:anime/src/core/local_store.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/library/library_controller.dart';
 import 'package:anime/src/library/following_update_tracker.dart';
@@ -11,6 +12,168 @@ import 'package:anime/src/sync/cloud_sync_transport.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'short durations use precise progress and true EOF even below one second',
+    () async {
+      final controller = _controller(_MemoryLibraryStorage());
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      await controller.addHistory(_subject, _episode);
+      await controller.updatePlaybackProgress(
+        _subject,
+        _episode,
+        position: const Duration(seconds: 5),
+        duration: const Duration(milliseconds: 5990),
+      );
+      final partial = controller.snapshot.history.single;
+      expect(partial.positionSeconds, 5);
+      expect(partial.watchStage, EpisodeWatchStage.watching);
+      expect(
+        inferHistoryRecommendationEventType(partial),
+        RecommendationEventType.effectiveWatch,
+      );
+      await controller.updatePlaybackProgress(
+        _subject,
+        _episode,
+        position: const Duration(milliseconds: 950),
+        duration: const Duration(milliseconds: 950),
+      );
+      final ended = controller.snapshot.history.single;
+      expect(ended.watchStage, EpisodeWatchStage.completed);
+      expect(ended.positionSeconds, 0);
+      expect(
+        CloudSyncMutation.playbackPosition(
+          mutationId: 'sync:v1:short-episode:00000002',
+          entry: ended,
+        ).payload['completed'],
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'failed local changes keep the published library and remain retryable',
+    () async {
+      final storage = _MemoryLibraryStorage();
+      final controller = _controller(storage);
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      storage.failNextWrite = true;
+      await expectLater(
+        controller.addHistory(_subject, _episode),
+        throwsStateError,
+      );
+      expect(controller.snapshot.history, isEmpty);
+      await controller.addHistory(_subject, _episode);
+      storage.failNextWrite = true;
+      await expectLater(controller.clear('history'), throwsStateError);
+      expect(controller.snapshot.history.single.episode, _episode);
+      await controller.clear('history');
+      expect(controller.snapshot.history, isEmpty);
+      storage.failNextWrite = true;
+      await expectLater(
+        controller.addImageFavorite(_subject),
+        throwsStateError,
+      );
+      expect(controller.snapshot.imageFavorites, isEmpty);
+      storage.failNextWrite = true;
+      await expectLater(
+        controller.submitFeedback(title: 'alpha', content: 'sample'),
+        throwsStateError,
+      );
+      expect(controller.snapshot.feedbacks, isEmpty);
+    },
+  );
+
+  test(
+    'one cloud page commits all collections together and can retry after failure',
+    () async {
+      final storage = _MemoryLibraryStorage();
+      var publications = 0;
+      final controller = LibraryController(
+        storage: storage,
+        publishSnapshot: (_) => publications++,
+        syncHistory: (_, _, _) async {},
+      );
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      final records = [
+        for (final type in [
+          CloudSyncRecordType.favorite,
+          CloudSyncRecordType.following,
+          CloudSyncRecordType.history,
+        ])
+          _remote(type, _entry),
+      ];
+      storage.failNextWrite = true;
+      await expectLater(
+        controller.applyRemoteRecords(records),
+        throwsStateError,
+      );
+      expect(publications, 0);
+      expect(storage.values, isEmpty);
+      final before = storage.commits;
+      await controller.applyRemoteRecords(records);
+      expect(storage.commits - before, 1);
+      expect(storage.writeKeys.toSet(), {
+        'account.a.favorites',
+        'account.a.following',
+        'account.a.history',
+      });
+      expect(publications, 1);
+    },
+  );
+
+  test(
+    'a failed resume write is retried even for the same paused position',
+    () async {
+      final storage = _MemoryLibraryStorage();
+      final controller = _controller(storage);
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      await controller.addHistory(_subject, _episode);
+      Future<void> save() => controller.updatePlaybackProgress(
+        _subject,
+        _episode,
+        position: const Duration(seconds: 36),
+        duration: const Duration(seconds: 120),
+      );
+      storage.failNextWrite = true;
+      await expectLater(save(), throwsStateError);
+      await save();
+      final restarted = _controller(storage);
+      addTearDown(restarted.dispose);
+      await restarted.loadForAccount(accountId: 'a', contextVersion: 2);
+      expect(restarted.snapshot.history.single.positionSeconds, 36);
+    },
+  );
+
+  test(
+    'a short programme is not completed by the last fifteen seconds alone',
+    () async {
+      final controller = _controller(_MemoryLibraryStorage());
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      await controller.addHistory(_subject, _episode);
+      await controller.updatePlaybackProgress(
+        _subject,
+        _episode,
+        position: const Duration(seconds: 45),
+        duration: const Duration(seconds: 60),
+      );
+      final row = controller.snapshot.history.single;
+      expect(row.positionSeconds, 45);
+      expect(row.watchStage, EpisodeWatchStage.watching);
+      expect(
+        CloudSyncMutation.playbackPosition(
+          mutationId: 'sync:v1:short-episode:00000001',
+          entry: row,
+        ).payload['completed'],
+        false,
+      );
+    },
+  );
+
   test(
     'same numerical IDs across catalogues retain separate follows and resumes',
     () async {
@@ -1204,7 +1367,9 @@ LibraryController _controller(_MemoryLibraryStorage storage) =>
       now: () => DateTime.utc(2026, 8, 2, 12),
     );
 
-final class _MemoryLibraryStorage implements LibraryStorage {
+final class _MemoryLibraryStorage implements BatchStore {
+  bool failNextWrite = false;
+  int commits = 0;
   final Map<String, Object?> values = {};
   final List<String> writeKeys = [];
   int rowsWritten = 0;
@@ -1216,7 +1381,18 @@ final class _MemoryLibraryStorage implements LibraryStorage {
   Object? get(String key) => values[key];
 
   @override
-  Future<void> put(String key, Object? value) async {
+  Future<void> putAll(Map<String, Object?> batch) async {
+    commits++;
+    for (final row in batch.entries) {
+      await _write(row.key, row.value);
+    }
+  }
+
+  Future<void> _write(String key, Object? value) async {
+    if (failNextWrite) {
+      failNextWrite = false;
+      throw StateError('transient write failure');
+    }
     writeKeys.add(key);
     if (value is List) rowsWritten += value.length;
     final gate = _nextGate;

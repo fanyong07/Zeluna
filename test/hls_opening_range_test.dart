@@ -40,6 +40,35 @@ http.Response _part(String? range) => http.Response.bytes(
 );
 
 void main() {
+  for (final value in ['0', '-1', 'NaN', 'Infinity']) {
+    test('probe retains the first segment with duration $value', () async {
+      final calls = <String>[];
+      final resolver = RulePlaybackResolver(
+        client: MockClient((request) async {
+          final path = request.url.path;
+          calls.add(path);
+          return switch (path) {
+            '/start.m3u8' => _manifest(
+              '#EXTM3U\n#EXTINF:$value,\nfirst.ts\n'
+              '#EXTINF:6,\nsecond.ts\n#EXT-X-ENDLIST\n',
+            ),
+            '/first.ts' => http.Response('', 404),
+            '/second.ts' => _part('bytes 0-375/376'),
+            _ => throw StateError('unexpected $path'),
+          };
+        }),
+      );
+      addTearDown(resolver.clearCaches);
+      final line = await resolver.verifyPlaybackLine(
+        line: _entry,
+        enrichMetadata: false,
+      );
+      expect(calls, contains('/first.ts'));
+      expect(calls, isNot(contains('/second.ts')));
+      expect(line.available, isFalse);
+    });
+  }
+
   for (final (label, offset, header, expected)
       in <(String, int?, String?, bool)>[
         ('middle of file', null, 'bytes 188-563/752', false),

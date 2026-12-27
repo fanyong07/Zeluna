@@ -5,12 +5,57 @@ enum CloudSyncRecordType {
   following('following'),
   history('history'),
   playbackPosition('playback_position'),
-  appearanceSettings('settings_appearance'),
-  playbackSettings('settings_playback');
+  appearanceSettings('settings_appearance', [
+    'followSystem',
+    'darkMode',
+    'compactMode',
+    'reduceMotion',
+  ]),
+  playbackSettings('settings_playback', [
+    'volumeBoost',
+    'superResolution',
+    'superResolutionTier',
+    'superResolutionCustomShaders',
+    'videoScale',
+    'speed',
+    'defaultSpeed',
+    'holdSpeed',
+    'edgeDoubleTap',
+    'rewindSeconds',
+    'forwardSeconds',
+    'compatibilityMode',
+    'autoNext',
+    'autoSwitchLine',
+    'autoFullscreen',
+    'rememberLine',
+    'keyboardShortcutsEnabled',
+    'shortcutPlayPause',
+    'shortcutSeek',
+    'shortcutVolume',
+    'shortcutFullscreen',
+    'shortcutMute',
+    'shortcutReload',
+  ]);
 
-  const CloudSyncRecordType(this.wireName);
+  const CloudSyncRecordType(this.wireName, [this._publicSettings]);
 
   final String wireName;
+  final List<String>? _publicSettings;
+
+  // v1 rejects unknown fields. Local-only preferences must never leave
+  // the device or be overwritten when the server sends a partial record.
+  Map<String, dynamic> _project(Map<String, dynamic> data) {
+    final fields = _publicSettings;
+    if (fields == null) return data;
+    return {
+      for (final key in fields)
+        if (data.containsKey(key)) key: data[key],
+      if (this == playbackSettings &&
+          data['superResolutionTier'] == null &&
+          data.containsKey('superResolutionProfile'))
+        'superResolutionTier': data['superResolutionProfile'],
+    };
+  }
 
   static CloudSyncRecordType parse(Object? value) {
     final name = value?.toString() ?? '';
@@ -61,15 +106,6 @@ abstract interface class CloudSyncTransport {
 }
 
 final class CloudSyncMutation {
-  CloudSyncMutation._({
-    required this.mutationId,
-    required this.type,
-    required this.recordId,
-    required this.payload,
-    required this.deleted,
-    required this.episodeContext,
-  });
-
   factory CloudSyncMutation.library({
     required String mutationId,
     required CloudSyncRecordType type,
@@ -147,30 +183,32 @@ final class CloudSyncMutation {
     deleted: false,
   );
 
-  factory CloudSyncMutation.fromJson(Map<String, dynamic> json) =>
-      CloudSyncMutation._checked(
-        mutationId: json['mutationId']?.toString() ?? '',
-        type: CloudSyncRecordType.parse(json['type']),
-        recordId: json['recordId']?.toString() ?? '',
-        payload: _sanitizePayload(
-          CloudSyncRecordType.parse(json['type']),
-          json['payload'],
-        ),
-        deleted: json['deleted'] as bool? ?? false,
-        episodeContext: json['episodeContext'] == null
-            ? null
-            : _coordinates(_stringMap(json['episodeContext'])),
-      );
+  factory CloudSyncMutation.fromJson(Map<String, dynamic> json) {
+    final type = CloudSyncRecordType.parse(json['type']);
+    return CloudSyncMutation._checked(
+      mutationId: json['mutationId']?.toString() ?? '',
+      type: type,
+      recordId: json['recordId']?.toString() ?? '',
+      payload: _sanitizePayload(type, _stringMap(json['payload'])),
+      deleted: json['deleted'] as bool? ?? false,
+      episodeContext: json['episodeContext'] == null
+          ? null
+          : _coordinates(_stringMap(json['episodeContext'])),
+    );
+  }
 
-  factory CloudSyncMutation._checked({
-    required String mutationId,
-    required CloudSyncRecordType type,
-    required String recordId,
+  CloudSyncMutation._checked({
+    required this.mutationId,
+    required this.type,
+    required this.recordId,
     required Map<String, dynamic> payload,
-    required bool deleted,
+    required this.deleted,
     Map<String, dynamic>? episodeContext,
-  }) {
-    _validateMutationId(mutationId);
+  }) : payload = Map.unmodifiable(payload),
+       episodeContext = episodeContext == null || episodeContext.isEmpty
+           ? null
+           : Map.unmodifiable(episodeContext) {
+    validateSyncMutationId(mutationId);
     _validateRecordIdentity(type, recordId, payload);
     if (episodeContext != null &&
         (deleted ||
@@ -179,16 +217,6 @@ final class CloudSyncMutation {
                 type != CloudSyncRecordType.playbackPosition))) {
       throw const FormatException('Unexpected episode context.');
     }
-    return CloudSyncMutation._(
-      mutationId: mutationId,
-      type: type,
-      recordId: recordId,
-      payload: Map<String, dynamic>.unmodifiable(payload),
-      deleted: deleted,
-      episodeContext: episodeContext == null || episodeContext.isEmpty
-          ? null
-          : Map.unmodifiable(episodeContext),
-    );
   }
 
   final String mutationId;
@@ -212,18 +240,17 @@ final class CloudSyncMutation {
             episodeContext?['seasonEpisodeNumber'];
   }
 
-  /// The v1 server rejects unknown fields. Retain newer settings in the local
-  /// journal, but project them to the allowlisted contract at the HTTP seam.
   Map<String, dynamic> toWireJson() {
-    if (type != CloudSyncRecordType.playbackSettings) {
-      return _json(payload)..remove('episodeContext');
+    final body = type._project(payload);
+    if (type == CloudSyncRecordType.playbackSettings) {
+      body['superResolutionProfile'] = body.remove('superResolutionTier');
     }
-    final legacy = Map.of(payload)
-      ..remove('superResolutionMode')
-      ..removeWhere((key, _) => key.toLowerCase().contains('skip'));
-    legacy['superResolutionProfile'] = legacy.remove('superResolutionTier');
-    return _json(legacy);
+    return _json(body)..remove('episodeContext');
   }
+
+  // Unsent operations are immutable. Encode their durable form once while
+  // preserving a fresh JSON map for callers that use the public serializer.
+  late final Map<String, dynamic> journalRow = Map.unmodifiable(toJson());
 
   // Only the durable outbox uses decimal strings for large IDs. Its reader
   // rebuilds the typed payload before a retry, preserving the original HTTP
@@ -271,25 +298,18 @@ final class CloudSyncRecord {
   factory CloudSyncRecord.fromJson(Map<String, dynamic> json) {
     final type = CloudSyncRecordType.parse(json['type']);
     final recordId = json['record_id']?.toString() ?? '';
-    final payload = _sanitizePayload(type, json['payload']);
+    final source = type._project(_stringMap(json['payload']));
+    final payload = _sanitizePayload(type, source);
     if (json['episode_context'] != null) {
       _attachContext(type, payload, _stringMap(json['episode_context']));
     }
-    if (type == CloudSyncRecordType.playbackSettings) {
-      // Keep absence distinct from a deliberate reset. Older servers have no
-      // knowledge of local skip settings or the newer resolution mode.
-      final source = _stringMap(json['payload']);
-      payload.removeWhere(
-        (key, _) =>
-            !source.containsKey(key) &&
-            !(key == 'superResolutionTier' &&
-                source.containsKey('superResolutionProfile')),
-      );
+    if (type._publicSettings != null) {
+      payload.removeWhere((key, _) => !source.containsKey(key));
     }
     _validateRecordIdentity(type, recordId, payload);
     final revision = _boundedInt(json['server_revision'], min: 1);
     final mutationId = json['client_mutation_id']?.toString() ?? '';
-    _validateMutationId(mutationId);
+    validateSyncMutationId(mutationId);
     return CloudSyncRecord._(
       type: type,
       recordId: recordId,
@@ -307,6 +327,13 @@ final class CloudSyncRecord {
   final String clientMutationId;
   final int serverRevision;
 
+  AppearanceSettings appearanceSettingsOver(AppearanceSettings local) {
+    if (type != CloudSyncRecordType.appearanceSettings) {
+      throw const FormatException('Expected appearance settings.');
+    }
+    return AppearanceSettings.fromJson({...local.toJson(), ...payload});
+  }
+
   PlaybackSettings playbackSettingsOver(PlaybackSettings local) {
     if (type != CloudSyncRecordType.playbackSettings) {
       throw const FormatException('Expected playback settings.');
@@ -322,14 +349,8 @@ final class CloudSyncPushResult {
   });
 
   factory CloudSyncPushResult.fromJson(Map<String, dynamic> json) {
-    final raw = json['acknowledged'];
-    if (raw is! List || raw.length > 100) {
-      throw const FormatException('Invalid cloud sync acknowledgement list.');
-    }
     return CloudSyncPushResult(
-      acknowledged: List<CloudSyncRecord>.unmodifiable(
-        raw.map((item) => CloudSyncRecord.fromJson(_stringMap(item))),
-      ),
+      acknowledged: _records(json['acknowledged'], 100),
       nextRevision: _boundedInt(json['next_revision'], min: 0),
     );
   }
@@ -346,15 +367,9 @@ final class CloudSyncPullResult {
   });
 
   factory CloudSyncPullResult.fromJson(Map<String, dynamic> json) {
-    final raw = json['records'];
-    if (raw is! List || raw.length > 500) {
-      throw const FormatException('Invalid cloud sync record list.');
-    }
     return CloudSyncPullResult(
       hasMore: json['has_more'] is bool ? json['has_more'] as bool : null,
-      records: List<CloudSyncRecord>.unmodifiable(
-        raw.map((item) => CloudSyncRecord.fromJson(_stringMap(item))),
-      ),
+      records: _records(json['records'], 500),
       nextRevision: _boundedInt(json['next_revision'], min: 0),
     );
   }
@@ -364,8 +379,19 @@ final class CloudSyncPullResult {
   final int nextRevision;
 }
 
-Map<String, dynamic> _sanitizePayload(CloudSyncRecordType type, Object? value) {
-  final json = _stringMap(value);
+List<CloudSyncRecord> _records(Object? raw, int limit) {
+  if (raw is! List || raw.length > limit) {
+    throw const FormatException('Invalid cloud sync record list.');
+  }
+  return List.unmodifiable(
+    raw.map((item) => CloudSyncRecord.fromJson(_stringMap(item))),
+  );
+}
+
+Map<String, dynamic> _sanitizePayload(
+  CloudSyncRecordType type,
+  Map<String, dynamic> json,
+) {
   return switch (type) {
     CloudSyncRecordType.favorite ||
     CloudSyncRecordType.following ||
@@ -576,49 +602,31 @@ Map<String, dynamic> _namedImagePayload(
   'imageUrl': _nullableBoundedString(imageUrl, 1000),
 };
 
-Map<String, dynamic> _playbackSettingsPayload(PlaybackSettings settings) => {
-  'volumeBoost': settings.volumeBoost.clamp(0, 2),
-  'superResolution': settings.superResolution,
-  'superResolutionTier': _boundedString(settings.superResolutionTier, 40),
-  'superResolutionMode': _boundedString(settings.superResolutionMode, 8),
-  'superResolutionCustomShaders': settings.superResolutionCustomShaders
-      .where((item) => item.isNotEmpty)
-      .map((item) => _boundedString(item, 160))
-      .take(64)
-      .toList(growable: false),
-  'videoScale': _boundedString(settings.videoScale, 40),
-  'speed': settings.speed.clamp(0.25, 4),
-  'defaultSpeed': settings.defaultSpeed.clamp(0.25, 4),
-  'holdSpeed': settings.holdSpeed.clamp(0.25, 8),
-  'edgeDoubleTap': settings.edgeDoubleTap,
-  'rewindSeconds': settings.rewindSeconds.clamp(1, 600),
-  'forwardSeconds': settings.forwardSeconds.clamp(1, 600),
-  'compatibilityMode': settings.compatibilityMode,
-  'skipIntroStartSeconds': settings.skipIntroStartSeconds,
-  'skipOutroStartSeconds': settings.skipOutroStartSeconds,
-  'skipOutroEndSeconds': settings.skipOutroEndSeconds,
-  'autoSkipOp': settings.autoSkipOp,
-  'autoSkipEd': settings.autoSkipEd,
-  'skipIntroSeconds': settings.skipIntroSeconds,
-  'skipOutroSeconds': settings.skipOutroSeconds,
-  'subjectSkipTimings': {
-    for (final entry in settings.subjectSkipTimings.entries)
-      if (entry.key.length <= 300) entry.key: entry.value.toJson(),
-  },
-  'autoNext': settings.autoNext,
-  'autoSwitchLine': settings.autoSwitchLine,
-  'autoFullscreen': settings.autoFullscreen,
-  'rememberLine': settings.rememberLine,
-  'keyboardShortcutsEnabled': settings.keyboardShortcutsEnabled,
-  'shortcutPlayPause': settings.shortcutPlayPause,
-  'shortcutSeek': settings.shortcutSeek,
-  'shortcutVolume': settings.shortcutVolume,
-  'shortcutFullscreen': settings.shortcutFullscreen,
-  'shortcutMute': settings.shortcutMute,
-  'shortcutReload': settings.shortcutReload,
-};
+Map<String, dynamic> _playbackSettingsPayload(PlaybackSettings settings) =>
+    settings
+        .copyWith(
+          volumeBoost: settings.volumeBoost.clamp(0.0, 2.0),
+          superResolutionTier: _boundedString(settings.superResolutionTier, 40),
+          superResolutionMode: _boundedString(settings.superResolutionMode, 8),
+          superResolutionCustomShaders: settings.superResolutionCustomShaders
+              .where((item) => item.isNotEmpty)
+              .map((item) => _boundedString(item, 160))
+              .take(64)
+              .toList(growable: false),
+          videoScale: _boundedString(settings.videoScale, 40),
+          speed: settings.speed.clamp(0.25, 4.0),
+          defaultSpeed: settings.defaultSpeed.clamp(0.25, 4.0),
+          holdSpeed: settings.holdSpeed.clamp(0.25, 8.0),
+          rewindSeconds: settings.rewindSeconds.clamp(1, 600),
+          forwardSeconds: settings.forwardSeconds.clamp(1, 600),
+          subjectSkipTimings: {
+            for (final entry in settings.subjectSkipTimings.entries)
+              if (entry.key.length <= 300) entry.key: entry.value,
+          },
+        )
+        .toJson();
 
-void _validateMutationId(String value) {
+void validateSyncMutationId(String value) {
   if (value.length < 16 ||
       value.length > 100 ||
       !RegExp(r'^[A-Za-z0-9:_-]+$').hasMatch(value)) {

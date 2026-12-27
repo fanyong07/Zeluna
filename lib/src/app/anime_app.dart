@@ -9,8 +9,7 @@ import 'package:go_router/go_router.dart';
 import '../accounts/account_page.dart';
 import '../catalog/catalog_page.dart';
 import '../data/anime_controller.dart';
-import '../data/zeluna_backend_playback_repository.dart';
-import '../core/network/network_security.dart';
+import '../data/playback_backend_endpoint.dart';
 import '../shared_ui/poster_card.dart';
 import '../domain/anime_models.dart';
 import '../player/player_page.dart';
@@ -263,21 +262,12 @@ class AnimeApp extends ConsumerWidget {
     final services = ref.watch(
       animeControllerProvider.select((state) => state.value?.services),
     );
-    final catalogBase = services?.playbackBackendEnabled == true
-        ? ZelunaBackendPlaybackRepository.normalizeBaseUrl(
-            services!.playbackBackendEndpoint,
-            service: services.playbackBackendSelfHosted
-                ? NetworkServiceKind.selfHostedPlaybackBackend
-                : NetworkServiceKind.officialPlaybackBackend,
-            allowInsecureSelfHosted: services.allowInsecurePlaybackBackend,
-          )
-        : null;
     return ThemeRippleHost(
       reduceMotion: appearance.reduceMotion,
       child: MaterialApp.router(
         scrollBehavior: const ZelunaScrollBehavior(),
         builder: (context, child) => PosterNetworkScope(
-          catalogBase: catalogBase,
+          catalogBase: services?.activeBackendUri,
           child: AppUpdateHost(
             router: router,
             child: child ?? const SizedBox.shrink(),
@@ -304,6 +294,38 @@ class AnimeApp extends ConsumerWidget {
         routerConfig: router,
       ),
     );
+  }
+}
+
+/// A callback may outlive both the widget and the account that created it.
+/// Re-read the live state before committing an edit, even within one frame.
+final class PageAccount {
+  PageAccount(this._ref)
+    : controller = _ref.read(animeControllerProvider.notifier),
+      _id = _ref
+          .read(animeControllerProvider)
+          .value
+          ?.accountSession
+          .current
+          ?.id {
+    _version = controller.accountContextVersion;
+  }
+
+  final WidgetRef _ref;
+  final AnimeController controller;
+  final String? _id;
+  late final int _version;
+
+  Key get key => ValueKey((controller, _id, _version));
+
+  AnimeState? get current {
+    if (!_ref.context.mounted ||
+        !controller.isAccountContextCurrent(_version) ||
+        !identical(controller, _ref.read(animeControllerProvider.notifier))) {
+      return null;
+    }
+    final state = _ref.read(animeControllerProvider).value;
+    return state?.accountSession.current?.id == _id ? state : null;
   }
 }
 

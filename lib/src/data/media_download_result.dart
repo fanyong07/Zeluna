@@ -1,13 +1,10 @@
+import '../core/network/media_byte_range.dart';
+
 enum MediaDownloadOutcome { completed, paused, cancelled, failed, unsupported }
 
 enum MediaDownloadFileStatus { valid, missing, corrupt }
 
-final _strongTag = RegExp(r'^"[\x21\x23-\x7E\x80-\xFF]*"$');
-
-String? strongDownloadTag(String? raw) {
-  final tag = raw?.trim();
-  return tag != null && _strongTag.hasMatch(tag) ? tag : null;
-}
+String? strongDownloadTag(String? raw) => strongMediaTag(raw, checkpoint: true);
 
 // Playback opens the root manifest; storage and byte counts refer to its package.
 final _hlsRootManifest = RegExp(
@@ -35,6 +32,23 @@ String downloadStorageKey(String path) {
 
 bool isDownloadTaskKey(String key) =>
     key == 'offlineTasks' || key.endsWith('.offlineTasks');
+
+// Ask for fresh keys on each traversal. The next file can acquire an owner
+// while an earlier deletion is awaiting the operating system.
+Iterable<String> registeredDownloadKeys(
+  Iterable<String> Function() keys,
+  Object? Function(String key) read, {
+  String? owner,
+  String? skipTaskId,
+}) sync* {
+  for (final key in keys().where(isDownloadTaskKey)) {
+    if (key == owner && skipTaskId == null) continue;
+    yield* storedDownloadKeys(
+      read(key),
+      skipTaskId: key == owner ? skipTaskId : null,
+    );
+  }
+}
 
 // Recover ownership even before download controllers are initialized.
 // Read only path fields, including old versions that stored paths in notes.

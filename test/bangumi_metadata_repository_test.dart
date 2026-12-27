@@ -7,6 +7,79 @@ import 'package:http/testing.dart';
 
 void main() {
   test(
+    'invalid UTF-8 and incomplete JSON remain retryable responses',
+    () async {
+      var index = 0;
+      final valid = utf8.encode(
+        jsonEncode({
+          'data': [
+            {'id': 25, 'name_cn': '空山'},
+          ],
+        }),
+      );
+      final pages = [
+        [...utf8.encode('{"data":[{"name":"'), 0xff, ...utf8.encode('"}]}')],
+        valid.take(valid.length - 1).toList(),
+        [0xef, 0xbb, 0xbf, ...valid],
+      ];
+      final repo = BangumiMetadataRepository(
+        client: MockClient(
+          (_) async => http.Response.bytes(pages[index++], 200),
+        ),
+      );
+      for (var n = 0; n < 2; n++) {
+        await expectLater(
+          repo.searchSubjects(keyword: '空山'),
+          throwsFormatException,
+        );
+      }
+      expect((await repo.searchSubjects(keyword: '空山')).single.id, 25);
+      expect(index, 3);
+    },
+  );
+
+  test(
+    'a mismatched detail or episode reference must never bind to the requested show',
+    () async {
+      var wrong = true;
+      final repository = BangumiMetadataRepository(
+        client: MockClient((request) async {
+          if (request.url.path == '/v0/subjects/42') {
+            return _jsonResponse(
+              _subjectJson(
+                wrong ? 43 : 42,
+                '星海',
+                '2026-01-01',
+                '动画',
+                '解谜',
+                score: 8,
+              ),
+            );
+          }
+          if (request.url.path == '/v0/episodes') {
+            return _jsonResponse({
+              'data': [
+                {'id': 51, 'subject_id': 42, 'sort': 1},
+                {'id': 52, 'subject_id': 43, 'sort': 2},
+                {'id': 53, 'sort': 3},
+              ],
+            });
+          }
+          return http.Response('[]', 200);
+        }),
+      );
+      expect((await repository.detail(42)).subject.id, 42);
+      wrong = false;
+      final detail = await repository.detail(42);
+      expect(detail.episodes.map((e) => e.id), [51, 53]);
+      expect(
+        (await repository.episodesForSubject(detail.subject)).map((e) => e.id),
+        [51, 53],
+      );
+    },
+  );
+
+  test(
     'a malformed score cannot hide an otherwise valid Bangumi item',
     () async {
       final repository = BangumiMetadataRepository(

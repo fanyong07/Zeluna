@@ -1,12 +1,14 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart' show listEquals, mapEquals;
-import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:http/http.dart' as http;
 
 import '../accounts/account_controller.dart';
 import '../accounts/local_account_repository.dart';
+import '../core/identity/account_scope.dart';
 import '../core/identity/stable_identity.dart';
+import '../core/local_store.dart';
+import '../core/serial_queue.dart';
 import '../core/network/network_http_client.dart';
 import '../rules/bundled_community_subscriptions.dart';
 import '../rules/rule_importer.dart';
@@ -17,23 +19,11 @@ import 'source_catalog_models.dart';
 import 'source_catalog_repository.dart';
 import 'source_rule_bridge.dart';
 
-abstract interface class SourceStorage {
-  Object? get(String key);
-
-  Future<void> put(String key, Object? value);
-}
-
-final class HiveSourceStorage implements SourceStorage {
-  const HiveSourceStorage(this._box);
-
-  final Box<dynamic> _box;
-
-  @override
-  Object? get(String key) => _box.get(key);
-
-  @override
-  Future<void> put(String key, Object? value) => _box.put(key, value);
-}
+typedef _SourceScope = AccountScope<SourceController>;
+typedef _Origin = ({
+  String? endpoint,
+  Future<BundledCommunitySubscriptionSeed> retired,
+});
 
 typedef SourceSnapshotPublisher = void Function(SourceSnapshot snapshot);
 
@@ -121,7 +111,7 @@ typedef RuleHealthProbe =
 /// never write into the newly selected account.
 final class SourceController {
   SourceController({
-    required SourceStorage storage,
+    required BatchStore storage,
     required SourceCatalogRepository catalogRepository,
     required SourceRuleBridge sourceRuleBridge,
     required SourceSnapshotPublisher publishSnapshot,
@@ -140,11 +130,16 @@ final class SourceController {
        _communitySubscriptions = communitySubscriptions,
        _resolveBootstrapEndpoint = resolveBootstrapEndpoint,
        _bootstrapHttpClient = bootstrapHttpClient,
-       _isContextCurrent = isContextCurrent,
+       _gate = AccountScopeGate(
+         isContextCurrent: isContextCurrent,
+         notLoaded: 'SourceController has not been loaded',
+         closed: 'SourceController has been disposed',
+         stale: () => const AccountException('账号已切换，请在当前账号下重新操作'),
+       ),
        _ruleHealthProbe = ruleHealthProbe ?? _defaultRuleHealthProbe,
        _now = now ?? DateTime.now;
 
-  final SourceStorage _storage;
+  final BatchStore _storage;
   final SourceCatalogRepository _catalogRepository;
   final SourceRuleBridge _sourceRuleBridge;
   final SourceSnapshotPublisher _publishSnapshot;
@@ -152,32 +147,28 @@ final class SourceController {
   final BundledCommunitySubscriptionRepository? _communitySubscriptions;
   final String? Function()? _resolveBootstrapEndpoint;
   final http.Client Function()? _bootstrapHttpClient;
-  final bool Function(int)? _isContextCurrent;
+  final AccountScopeGate<SourceController> _gate;
   final RuleHealthProbe _ruleHealthProbe;
   final DateTime Function() _now;
   static const _subscriptionRefreshInterval = Duration(hours: 6);
 
   SourceSnapshot _snapshot = const SourceSnapshot();
-  String? _accountId;
-  var _contextVersion = 0;
-  var _loaded = false;
-  var _loadVersion = 0;
-  var _hydrationVersion = 0;
-  Future<void> _mutationQueue = Future<void>.value();
+  final _mutations = SerialQueue();
   Timer? _subscriptionRefreshTimer;
-  ({String? endpoint, bool manual, Future<bool> result})? _activeBootstrap;
+  var _retirement = Completer<BundledCommunitySubscriptionSeed>();
+  ({_Origin origin, bool manual, Future<bool> result})? _activeBootstrap;
   final Map<String, RuleHealthProbeResult> _lastRuleHealth =
       <String, RuleHealthProbeResult>{};
   int _ruleHealthProbeGeneration = 0;
 
   SourceSnapshot get snapshot => _snapshot;
-  String? get accountId => _accountId;
-  int get contextVersion => _contextVersion;
-  bool get isLoaded => _loaded;
+  String? get accountId => _gate.accountId;
+  int get contextVersion => _gate.contextVersion;
+  bool get isLoaded => _gate.loaded;
   Map<String, RuleHealthProbeResult> get lastRuleHealth =>
       Map.unmodifiable(_lastRuleHealth);
 
-  Future<void> settleWrites() => _mutationQueue;
+  Future<void> settleWrites() => _mutations.settled;
 
   /// Probes enabled, natively executable rules with a small bounded pool.
   /// Results are kept in memory for the management page and never include
@@ -186,10 +177,9 @@ final class SourceController {
     Duration timeout = const Duration(seconds: 5),
     int concurrency = 6,
   }) async {
+    if (!_gate.loaded) return const [];
     final generation = ++_ruleHealthProbeGeneration;
-    final probeAccountId = _accountId;
-    final probeContextVersion = _contextVersion;
-    final probeScopeVersion = _loadVersion;
+    final scope = _gate.capture();
     final current = _snapshot.rulePlugins;
     final repository = repositoryFor(current);
     final visibleRules = visibleUserRules(
@@ -236,15 +226,10 @@ final class SourceController {
       }
     }
 
-    final workerCount = concurrency < 1
-        ? 1
-        : (concurrency > rules.length ? rules.length : concurrency);
     await Future.wait(
-      List<Future<void>>.generate(workerCount, (_) => worker()),
+      List.generate(concurrency.clamp(1, rules.length), (_) => worker()),
     );
-    if (generation != _ruleHealthProbeGeneration ||
-        probeScopeVersion != _loadVersion ||
-        !_isCurrent(probeAccountId, probeContextVersion)) {
+    if (generation != _ruleHealthProbeGeneration || !_gate.isCurrent(scope)) {
       return const <RuleHealthProbeResult>[];
     }
     final completed = results
@@ -258,8 +243,8 @@ final class SourceController {
             statusCode: result.statusCode,
             error: result.error,
             probeGeneration: generation,
-            accountId: probeAccountId,
-            contextVersion: probeContextVersion,
+            accountId: scope.accountId,
+            contextVersion: scope.contextVersion,
           ),
         )
         .toList();
@@ -277,36 +262,49 @@ final class SourceController {
   Future<int> disableFailedRulePlugins(
     Iterable<RuleHealthProbeResult> results,
   ) async {
-    final materialized = results.toList(growable: false);
-    if (materialized.any(
-      (result) =>
-          result.probeGeneration != null &&
-          (result.probeGeneration != _ruleHealthProbeGeneration ||
-              result.accountId != _accountId ||
-              result.contextVersion != _contextVersion),
-    )) {
-      return 0;
-    }
-    final ids = materialized
-        .where((result) => result.shouldDisable)
-        .map((result) => result.ruleId)
-        .toSet();
-    if (ids.isEmpty) return 0;
-    await setInstalledRulePluginsEnabled(ids, false);
-    return ids.length;
+    if (!_gate.loaded) return 0;
+    final scope = _gate.capture();
+    final batch = results.toList(growable: false);
+    return _mutations.run(() async {
+      if (!_gate.isCurrent(scope) ||
+          batch.any(
+            (result) =>
+                result.probeGeneration != null &&
+                (result.probeGeneration != _ruleHealthProbeGeneration ||
+                    result.accountId != scope.accountId ||
+                    result.contextVersion != scope.contextVersion),
+          )) {
+        return 0;
+      }
+      final current = _snapshot.rulePlugins;
+      final ids = {
+        for (final row in batch)
+          if (row.shouldDisable && current.isEnabled(row.ruleId)) row.ruleId,
+      };
+      if (ids.isNotEmpty) {
+        await _replaceRulePlugins(
+          scope,
+          current.copyWith(enabledIds: current.enabledIds.difference(ids)),
+        );
+      }
+      return ids.length;
+    });
   }
 
-  // Friendly names for callers outside the source domain.
-  Future<List<RuleHealthProbeResult>> checkRuleHealth({
-    Duration timeout = const Duration(seconds: 5),
-    int concurrency = 6,
-  }) => probeEnabledRulePlugins(timeout: timeout, concurrency: concurrency);
+  _Origin get _origin => (
+    endpoint: _resolveBootstrapEndpoint?.call(),
+    retired: _retirement.future,
+  );
 
-  Future<int> disableFailedRules(Iterable<RuleHealthProbeResult> results) =>
-      disableFailedRulePlugins(results);
+  // Returning to the same URL does not revive a pending request.
+  void retireBootstrap() {
+    _retirement.complete(const BundledCommunitySubscriptionSeed.empty());
+    _retirement = Completer();
+    _activeBootstrap = null;
+  }
 
-  Future<bool> refreshManagedCommunityRules() => _loaded
-      ? _refreshBootstrap(_scope(), forceRefresh: true, manual: true)
+  Future<bool> refreshManagedCommunityRules() => _gate.loaded
+      ? _refreshBootstrap(_gate.capture(), forceRefresh: true, manual: true)
       : Future.value(false);
 
   RulePluginRepository repositoryFor(RulePluginState state) =>
@@ -317,28 +315,25 @@ final class SourceController {
     required int contextVersion,
   }) async {
     _subscriptionRefreshTimer?.cancel();
-    _activeBootstrap = null;
-    final loadVersion = ++_loadVersion;
+    retireBootstrap();
     _ruleHealthProbeGeneration++;
     _lastRuleHealth.clear();
+
+    // Previously queued writes still belong to the old account. Install
+    // a new owner only after that barrier, even for the same id and version.
+    final scope = await _mutations.run(
+      () => _gate.begin(accountId, contextVersion),
+    );
+    bool loading() =>
+        _gate.isConfigured(scope) &&
+        _gate.isContextCurrent?.call(contextVersion) != false;
     void checkAccount() {
-      if (loadVersion != _loadVersion ||
-          _isContextCurrent?.call(contextVersion) == false) {
+      if (!loading()) {
         throw const AccountException('账号已切换，请重新打开线路管理');
       }
     }
 
-    // Finish local writes before switching, but never hold the write queue
-    // while fetching a new account's initial rules or loading the catalog.
-    await _enqueue(() async {
-      checkAccount();
-      _loaded = false;
-      _accountId = accountId;
-      _contextVersion = contextVersion;
-      _hydrationVersion++;
-    });
     checkAccount();
-
     final stored = _storage.get(
       AccountController.settingsKeyFor(accountId, 'rulePlugins'),
     );
@@ -352,24 +347,17 @@ final class SourceController {
             savedSelection.isEmpty &&
             (rulePlugins.installedIds.isNotEmpty ||
                 rulePlugins.uninstalledIds.isNotEmpty));
-    var seededCommunity = false;
+    final previous = rulePlugins;
+    late final origin = _origin;
     final communitySubscriptions = _communitySubscriptions;
     if (communitySubscriptions != null &&
         (communitySubscriptions.alwaysFetchOnStartup ||
             (!restored &&
                 rulePlugins.communitySeedVersion <
                     currentCommunitySubscriptionSeedVersion))) {
-      final endpoint = _resolveBootstrapEndpoint?.call();
-      BundledCommunitySubscriptionSeed seed;
-      try {
-        seed = await _loadBootstrapSeed(communitySubscriptions, endpoint);
-      } catch (_) {
-        seed = const BundledCommunitySubscriptionSeed.empty();
-      }
+      final seed = await _fetchSeed(origin, optional: true);
       checkAccount();
-      if (!seed.isEmpty &&
-          endpoint == _resolveBootstrapEndpoint?.call() &&
-          rulePlugins.communitySeedVersion < seed.version) {
+      if (!seed.isEmpty && rulePlugins.communitySeedVersion < seed.version) {
         rulePlugins = _normalizeRulePlugins(
           _applyCommunitySubscriptionSeed(
             rulePlugins,
@@ -377,7 +365,6 @@ final class SourceController {
             migrateLegacy: !restored && rulePlugins.communitySeedVersion > 0,
           ),
         );
-        seededCommunity = true;
       }
     }
     final enabledOverrides = _enabledOverridesFromJson(
@@ -393,21 +380,23 @@ final class SourceController {
     } catch (error) {
       loadedCatalog = SourceCatalogState.failed(error);
     }
-    return _enqueue(() async {
+    return _mutations.run(() async {
       checkAccount();
-      if (seededCommunity) {
-        await _storage.put(
-          AccountController.settingsKeyFor(accountId, 'rulePlugins'),
-          rulePlugins.toJson(),
+      if (!identical(previous, rulePlugins)) {
+        final saved = await _saveRules(
+          scope,
+          rulePlugins,
+          () => loading() && origin == _origin,
         );
         checkAccount();
+        if (!saved) rulePlugins = previous;
       }
       final bridge = _sourceRuleBridge.build(loadedCatalog);
       _snapshot = SourceSnapshot(
         rulePlugins: rulePlugins,
         sourceCatalog: bridge.attachTo(loadedCatalog),
       );
-      _loaded = true;
+      _gate.ready(scope);
       return _snapshot;
     });
   }
@@ -415,9 +404,9 @@ final class SourceController {
   /// Start only after the owner has published the loaded account snapshot.
   void startSubscriptionRefresh() {
     _subscriptionRefreshTimer?.cancel();
-    final scope = _scope();
+    final scope = _gate.capture();
     void refreshDue({required bool periodic}) {
-      if (!_isCurrent(scope.accountId, scope.contextVersion)) return;
+      if (!_gate.isCurrent(scope)) return;
       unawaited(
         _refreshBootstrap(
           scope,
@@ -443,137 +432,91 @@ final class SourceController {
 
   void dispose() {
     _subscriptionRefreshTimer?.cancel();
-    _activeBootstrap = null;
+    retireBootstrap();
     _ruleHealthProbeGeneration++;
     _lastRuleHealth.clear();
-    _loaded = false;
-    _loadVersion++;
+    _gate.dispose();
   }
 
-  Future<void> installRulePlugin(String id) {
-    final scope = _scope();
+  Future<void> _changeRules(
+    RulePluginState? Function(RulePluginState state) change,
+  ) {
+    final scope = _gate.capture();
     return _mutate(scope, () async {
-      final current = _snapshot.rulePlugins;
-      final repository = repositoryFor(current);
-      final rule = repository.byId(id);
-      final installed = {...current.installedIds, id};
-      final enabled = {...current.enabledIds};
-      if (rule != null &&
-          rule.canResolveNatively &&
-          repository.canEnableRule(rule, current)) {
-        enabled.add(id);
-      }
-      await _replaceRulePlugins(
-        scope,
-        current.copyWith(
-          installedIds: installed,
-          enabledIds: enabled,
-          uninstalledIds: {...current.uninstalledIds}..remove(id),
-        ),
-      );
+      final next = change(_snapshot.rulePlugins);
+      if (next != null) await _replaceRulePlugins(scope, next);
     });
   }
 
-  Future<void> uninstallRulePlugin(String id) {
-    final scope = _scope();
-    return _mutate(scope, () async {
-      final current = _snapshot.rulePlugins;
-      final installed = {...current.installedIds}..remove(id);
-      final enabled = {...current.enabledIds}..remove(id);
-      final approvals = {...current.approvedPermissionDigests}..remove(id);
-      await _replaceRulePlugins(
-        scope,
-        current.copyWith(
-          installedIds: installed,
-          enabledIds: enabled,
-          approvedPermissionDigests: approvals,
-          uninstalledIds: {...current.uninstalledIds, id},
-        ),
-      );
-    });
-  }
+  // normalizeState applies the same platform, installation and permission
+  // checks to individual and bulk changes before publishing or persisting.
+  Future<void> installRulePlugin(String id) => _changeRules(
+    (state) => state.copyWith(
+      installedIds: {...state.installedIds, id},
+      enabledIds: {...state.enabledIds, id},
+      uninstalledIds: {...state.uninstalledIds}..remove(id),
+    ),
+  );
 
-  Future<void> toggleRulePlugin(String id, bool enabled) {
-    final scope = _scope();
-    return _mutate(scope, () async {
-      final current = _snapshot.rulePlugins;
-      if (!current.installedIds.contains(id)) return;
-      final enabledIds = {...current.enabledIds};
-      if (enabled) {
-        final repository = repositoryFor(current);
-        final rule = repository.byId(id);
-        if (rule == null || !repository.canEnableRule(rule, current)) return;
-        enabledIds.add(id);
-      } else {
-        enabledIds.remove(id);
-      }
-      await _replaceRulePlugins(
-        scope,
-        current.copyWith(enabledIds: enabledIds),
-      );
-    });
-  }
+  Future<void> uninstallRulePlugin(String id) => _changeRules(
+    (state) => state.copyWith(
+      installedIds: {...state.installedIds}..remove(id),
+      enabledIds: {...state.enabledIds}..remove(id),
+      approvedPermissionDigests: {...state.approvedPermissionDigests}
+        ..remove(id),
+      uninstalledIds: {...state.uninstalledIds, id},
+    ),
+  );
 
-  Future<void> approveRulePluginPermissionsAndEnable(String id) {
-    final scope = _scope();
-    return _mutate(scope, () async {
-      final current = _snapshot.rulePlugins;
-      if (!current.installedIds.contains(id)) return;
-      final rule = repositoryFor(current).byId(id);
-      if (rule == null || !rule.canResolveNatively) return;
-      final approvals = {...current.approvedPermissionDigests};
-      if (rule.effectiveManifest.requiresApproval) {
-        approvals[id] = rule.effectiveManifest.permissionDigest;
-      }
-      await _replaceRulePlugins(
-        scope,
-        current.copyWith(
-          enabledIds: {...current.enabledIds, id},
-          approvedPermissionDigests: approvals,
-        ),
-      );
-    });
-  }
+  Future<void> toggleRulePlugin(String id, bool enabled) =>
+      setInstalledRulePluginsEnabled([id], enabled);
+
+  Future<void> approveRulePluginPermissionsAndEnable(String id) =>
+      _changeRules((state) {
+        if (!state.installedIds.contains(id)) return null;
+        final rule = repositoryFor(state).byId(id);
+        if (rule == null || !rule.canResolveNatively) return null;
+        final manifest = rule.effectiveManifest;
+        return state.copyWith(
+          enabledIds: {...state.enabledIds, id},
+          approvedPermissionDigests: {
+            ...state.approvedPermissionDigests,
+            if (manifest.requiresApproval) id: manifest.permissionDigest,
+          },
+        );
+      });
 
   Future<void> setInstalledRulePluginsEnabled(
     Iterable<String> ids,
     bool enabled,
   ) {
-    final scope = _scope();
-    return _mutate(scope, () async {
-      final current = _snapshot.rulePlugins;
-      final targets = ids.toSet().intersection(current.installedIds);
-      if (targets.isEmpty) return;
-      final enabledIds = {...current.enabledIds};
-      if (enabled) {
-        enabledIds.addAll(targets);
-      } else {
-        enabledIds.removeAll(targets);
-      }
-      await _replaceRulePlugins(
-        scope,
-        current.copyWith(enabledIds: enabledIds),
+    final requested = ids.toSet();
+    return _changeRules((state) {
+      final targets = requested.intersection(state.installedIds);
+      if (targets.isEmpty) return null;
+      return state.copyWith(
+        enabledIds: enabled
+            ? state.enabledIds.union(targets)
+            : state.enabledIds.difference(targets),
       );
     });
   }
 
   Future<RuleRepositoryRefreshResult> refreshRuleRepositories() =>
-      _refreshRuleRepositories(_scope(), dueOnly: false);
+      _refreshRuleRepositories(_gate.capture(), dueOnly: false);
 
   Future<RuleRepositoryRefreshResult> _refreshRuleRepositories(
-    ({String? accountId, int contextVersion}) scope, {
+    _SourceScope scope, {
     required bool dueOnly,
   }) async {
     if (!dueOnly) {
-      await _mutate(scope, () async {
-        final current = _snapshot.rulePlugins;
+      _gate.ensureCurrent(scope);
+      await _changeRules((current) {
         final updated = _installNewRecommendedRules(current);
-        if (!identical(current, updated)) {
-          await _replaceRulePlugins(scope, updated);
-        }
+        return identical(current, updated) ? null : updated;
       });
     }
-    _ensureScope(scope);
+    _gate.ensureCurrent(scope);
     final cutoff = _now().subtract(_subscriptionRefreshInterval);
     final repositories = [
       for (final record in _snapshot.rulePlugins.repositories)
@@ -586,7 +529,7 @@ final class SourceController {
     var failedCount = 0;
     var ruleCount = 0;
     for (final repository in repositories) {
-      _ensureScope(scope);
+      _gate.ensureCurrent(scope);
       try {
         final bundle = await _importer.importFromUrl(repository.url);
         final result = await _importRuleBundle(
@@ -610,94 +553,49 @@ final class SourceController {
     );
   }
 
-  Future<void> setAllInstalledRulePluginsEnabled(bool enabled) async {
-    final scope = _scope();
-    final hydration = await _mutate(scope, () async {
-      final currentRules = _snapshot.rulePlugins;
-      final currentCatalog = _snapshot.sourceCatalog;
-      final rulePlugins = _normalizeRulePlugins(
-        currentRules.copyWith(
-          enabledIds: enabled ? {...currentRules.installedIds} : <String>{},
-        ),
-      );
-      final toggledCatalog = currentCatalog.copyWith(
-        sources: [
-          for (final source in currentCatalog.sources)
-            currentCatalog.playbackRuleCountFor(source.id) > 0 ||
-                    _sourceRuleBridge.mayContributePlaybackRules(source)
-                ? source.copyWith(enabled: enabled)
-                : source,
-        ],
-        loadError: currentCatalog.loadError,
-      );
-      final bridge = _sourceRuleBridge.build(toggledCatalog);
-      final sourceCatalog = bridge.attachTo(toggledCatalog);
-      final hydrationVersion = ++_hydrationVersion;
-      _publish(
-        _snapshot.copyWith(
-          rulePlugins: rulePlugins,
-          sourceCatalog: sourceCatalog,
-        ),
-      );
-      await _storage.put(
-        AccountController.settingsKeyFor(scope.accountId, 'rulePlugins'),
-        rulePlugins.toJson(),
-      );
-      await _storage.put(
-        AccountController.settingsKeyFor(scope.accountId, 'sourceEnabled'),
-        sourceCatalog.enabledById,
-      );
-      return (catalog: toggledCatalog, version: hydrationVersion);
-    });
-    await _hydrateAndApply(hydration.catalog, hydration.version, scope);
-  }
+  Future<void> setAllInstalledRulePluginsEnabled(bool enabled) =>
+      _setSources(enabled);
 
   Future<void> resetRulePlugins() {
-    final scope = _scope();
+    final scope = _gate.capture();
+    retireBootstrap();
+    final origin = _origin;
+    bool active() => _gate.isCurrent(scope) && origin == _origin;
     return _mutate(scope, () async {
+      if (!active()) return;
+      // Let queued local edits proceed even if the retired server never replies.
+      final seed = await Future.any([
+        _fetchSeed(origin, optional: true, forceRefresh: true),
+        origin.retired,
+      ]);
+      if (!active()) return;
       final current = _snapshot.rulePlugins;
-      final defaults = RulePluginRepository(
-        extraRules: current.customRules,
-      ).defaultState();
-      var restored = defaults.copyWith(
+      final defaults = repositoryFor(current).defaultState().copyWith(
         customRules: current.customRules,
         repositories: current.repositories,
         communitySeedVersion: current.communitySeedVersion,
       );
-      final communitySubscriptions = _communitySubscriptions;
-      if (communitySubscriptions != null) {
-        BundledCommunitySubscriptionSeed seed;
-        try {
-          seed = await _loadBootstrapSeed(
-            communitySubscriptions,
-            _resolveBootstrapEndpoint?.call(),
-            forceRefresh: true,
-          );
-        } catch (_) {
-          seed = const BundledCommunitySubscriptionSeed.empty();
-        }
-        if (!seed.isEmpty) {
-          restored = _applyCommunitySubscriptionSeed(
-            restored,
-            seed,
-            respectUninstalled: false,
-            forceEnableSeeded: true,
-          );
-        }
-      }
-      await _replaceRulePlugins(scope, restored);
+      final restored = seed.isEmpty
+          ? defaults
+          : _applyCommunitySubscriptionSeed(
+              defaults,
+              seed,
+              respectUninstalled: false,
+              forceEnableSeeded: true,
+            );
+      await _replaceRulePlugins(scope, restored, commitIfCurrent: active);
     });
   }
 
   Future<RuleImportResult> importRuleRepositoryUrl(String url) async {
-    final scope = _scope();
+    final scope = _gate.capture();
     final bundle = await _importer.importFromUrl(url);
-    _ensureScope(scope);
+    _gate.ensureCurrent(scope);
     return _importRuleBundle(bundle, scope: scope);
   }
 
   Future<RuleImportResult> importRuleRepositoryText(String text) {
-    final scope = _scope();
+    final scope = _gate.capture();
     final bundle = _importer.importFromText(text);
     return _importRuleBundle(bundle, scope: scope);
   }
@@ -709,7 +607,7 @@ final class SourceController {
     bool enable = false,
     bool isComplete = true,
   }) {
-    final scope = _scope();
+    final scope = _gate.capture();
     return _importRuleBundle(
       RuleImportBundle(
         name: repositoryName,
@@ -725,48 +623,76 @@ final class SourceController {
   Future<void> toggleVideoSource(String id, bool enabled) =>
       setVideoSourcesEnabled({id}, enabled);
 
-  Future<void> setVideoSourcesEnabled(
-    Iterable<String> ids,
-    bool enabled,
-  ) async {
-    final scope = _scope();
-    final hydration = await _mutate(scope, () async {
-      final current = _snapshot.sourceCatalog;
-      final sourceIds = ids.toSet();
-      if (sourceIds.isEmpty ||
-          !current.sources.any((source) => sourceIds.contains(source.id))) {
-        return null;
-      }
-      final toggledCatalog = current.copyWith(
+  Future<void> setVideoSourcesEnabled(Iterable<String> ids, bool enabled) =>
+      _setSources(enabled, selected: ids.toSet());
+
+  Future<void> _setSources(bool enabled, {Set<String>? selected}) async {
+    final scope = _gate.capture();
+    final published = await _mutate(scope, () async {
+      final catalog = _snapshot.sourceCatalog;
+      bool targets(VideoSource source) =>
+          selected?.contains(source.id) ??
+          (catalog.playbackRuleCountFor(source.id) > 0 ||
+              _sourceRuleBridge.mayContributePlaybackRules(source));
+      if (selected != null && !catalog.sources.any(targets)) return null;
+
+      final updated = catalog.copyWith(
         sources: [
-          for (final source in current.sources)
-            sourceIds.contains(source.id)
-                ? source.copyWith(enabled: enabled)
-                : source,
+          for (final source in catalog.sources)
+            targets(source) ? source.copyWith(enabled: enabled) : source,
         ],
-        loadError: current.loadError,
+        loadError: catalog.loadError,
       );
-      final bridge = _sourceRuleBridge.build(toggledCatalog);
-      final sourceCatalog = bridge.attachTo(toggledCatalog);
-      final hydrationVersion = ++_hydrationVersion;
-      _publish(_snapshot.copyWith(sourceCatalog: sourceCatalog));
-      await _storage.put(
-        AccountController.settingsKeyFor(scope.accountId, 'sourceEnabled'),
-        sourceCatalog.enabledById,
-      );
-      return (catalog: toggledCatalog, version: hydrationVersion);
+      final visible = _sourceRuleBridge.build(updated).attachTo(updated);
+      final rules = _snapshot.rulePlugins;
+      final all = selected == null
+          ? _normalizeRulePlugins(
+              rules.copyWith(
+                enabledIds: enabled ? rules.installedIds : const <String>{},
+              ),
+            )
+          : null;
+      await _storage.putAll({
+        if (all != null)
+          AccountController.settingsKeyFor(scope.accountId, 'rulePlugins'): all
+              .toJson(),
+        AccountController.settingsKeyFor(scope.accountId, 'sourceEnabled'):
+            visible.enabledById,
+      });
+      if (_gate.isCurrent(scope)) {
+        _publish(_snapshot.copyWith(sourceCatalog: visible, rulePlugins: all));
+      }
+      return visible;
     });
-    if (hydration == null) return;
-    await _hydrateAndApply(hydration.catalog, hydration.version, scope);
+    if (published == null) return;
+
+    // One catalog instance per selection. New choices replace that instance,
+    // unrelated rule changes keep it. Slow hydration cannot undo a newer edit.
+    bool current() =>
+        _gate.isCurrent(scope) && identical(_snapshot.sourceCatalog, published);
+    if (!current()) return;
+    final hydrated = (await _sourceRuleBridge.buildHydrated(
+      published,
+    )).attachTo(published);
+    if (hydrated.activePlaybackRuleCount == published.activePlaybackRuleCount &&
+        hydrated.availablePlaybackRuleCount ==
+            published.availablePlaybackRuleCount &&
+        mapEquals(hydrated.playbackRuleCounts, published.playbackRuleCounts)) {
+      return;
+    }
+    await _mutations.run(() {
+      if (!current()) return;
+      _publish(_snapshot.copyWith(sourceCatalog: hydrated));
+    });
   }
 
   Future<RuleImportResult> _importRuleBundle(
     RuleImportBundle bundle, {
-    required ({String? accountId, int contextVersion}) scope,
+    required _SourceScope scope,
     bool enable = false,
     RuleRepositoryRecord? refreshing,
   }) async {
-    _ensureScope(scope);
+    _gate.ensureCurrent(scope);
     final sourceUrl = bundle.sourceUrl.trim();
     final importedBundle = sourceUrl.isNotEmpty
         ? RuleImportBundle(
@@ -917,32 +843,8 @@ final class SourceController {
     });
   }
 
-  Future<void> _hydrateAndApply(
-    SourceCatalogState catalog,
-    int hydrationVersion,
-    ({String? accountId, int contextVersion}) scope,
-  ) async {
-    if (!_isCurrent(scope.accountId, scope.contextVersion) ||
-        hydrationVersion != _hydrationVersion) {
-      return;
-    }
-    final hydrated = await _sourceRuleBridge.buildHydrated(catalog);
-    if (!_isCurrent(scope.accountId, scope.contextVersion) ||
-        hydrationVersion != _hydrationVersion) {
-      return;
-    }
-    await _mutate(scope, () async {
-      if (hydrationVersion != _hydrationVersion) return;
-      _publish(
-        _snapshot.copyWith(
-          sourceCatalog: hydrated.attachTo(_snapshot.sourceCatalog),
-        ),
-      );
-    });
-  }
-
   Future<void> _replaceRulePlugins(
-    ({String? accountId, int contextVersion}) scope,
+    _SourceScope scope,
     RulePluginState value, {
     bool Function()? commitIfCurrent,
   }) async {
@@ -950,8 +852,7 @@ final class SourceController {
     var normalized = _normalizeRulePlugins(value);
     bool sameIds(Set<String> a, Set<String> b) =>
         listEquals(a.toList(), b.toList());
-    if (old.communitySeedVersion != normalized.communitySeedVersion &&
-        identical(old.customRules, value.customRules) &&
+    if (identical(old.customRules, value.customRules) &&
         sameIds(old.installedIds, normalized.installedIds) &&
         sameIds(old.enabledIds, normalized.enabledIds) &&
         sameIds(old.uninstalledIds, normalized.uninstalledIds) &&
@@ -959,23 +860,43 @@ final class SourceController {
           old.approvedPermissionDigests,
           normalized.approvedPermissionDigests,
         )) {
+      if (old.communitySeedVersion == normalized.communitySeedVersion &&
+          identical(old.repositories, value.repositories)) {
+        return;
+      }
       normalized = old.copyWith(
         repositories: normalized.repositories,
         communitySeedVersion: normalized.communitySeedVersion,
       );
     }
-    // Keep the old revision eligible for retry if the bootstrap save fails.
-    void publish() => _publish(_snapshot.copyWith(rulePlugins: normalized));
-    if (commitIfCurrent == null) publish();
-    await _storage.put(
-      AccountController.settingsKeyFor(scope.accountId, 'rulePlugins'),
-      normalized.toJson(),
-    );
-    if (commitIfCurrent?.call() == true) publish();
+    if (await _saveRules(scope, normalized, commitIfCurrent) &&
+        _gate.isCurrent(scope)) {
+      _publish(_snapshot.copyWith(rulePlugins: normalized));
+    }
   }
 
-  // The manifest covers the executable content and permissions. Also check
-  // metadata, ranking, and fields deliberately omitted from persistence.
+  // Only a fetched seed can expire while writing. Restore the exact prior
+  // value inside the same queue before the next load can observe that write.
+  Future<bool> _saveRules(
+    _SourceScope scope,
+    RulePluginState next,
+    bool Function()? current,
+  ) async {
+    if (current?.call() == false) return false;
+    final key = AccountController.settingsKeyFor(
+      scope.accountId,
+      'rulePlugins',
+    );
+    final previous = current == null ? null : _storage.get(key);
+    final value = next.toJson();
+    await _storage.putAll({key: value});
+    if (current?.call() != false) return true;
+    if (identical(_storage.get(key), value)) {
+      await _storage.putAll({key: previous});
+    }
+    return false;
+  }
+
   static bool _sameRuleRevision(RulePlugin a, RulePlugin b) =>
       a.effectiveManifest.permissionDigest ==
           b.effectiveManifest.permissionDigest &&
@@ -1268,48 +1189,52 @@ final class SourceController {
     );
   }
 
-  Future<BundledCommunitySubscriptionSeed> _loadBootstrapSeed(
-    BundledCommunitySubscriptionRepository repository,
-    String? endpoint, {
+  Future<BundledCommunitySubscriptionSeed> _fetchSeed(
+    _Origin origin, {
+    bool optional = false,
     bool forceRefresh = false,
-  }) => repository.loadSeed(
-    backendBaseUrl: endpoint,
-    client: _bootstrapHttpClient?.call(),
-    forceRefresh: forceRefresh,
-  );
+  }) async {
+    final repo = _communitySubscriptions;
+    if (repo != null) {
+      try {
+        return await repo.loadSeed(
+          backendBaseUrl: origin.endpoint,
+          client: _bootstrapHttpClient?.call(),
+          forceRefresh: forceRefresh,
+        );
+      } catch (_) {
+        if (!optional) rethrow;
+      }
+    }
+    return const BundledCommunitySubscriptionSeed.empty();
+  }
 
   // A scheduled poll joins any current fetch. A manual refresh may replace
   // a cached check and is allowed to reapply the same remote revision.
   Future<bool> _refreshBootstrap(
-    ({String? accountId, int contextVersion}) scope, {
+    _SourceScope scope, {
     required bool forceRefresh,
     bool manual = false,
   }) async {
-    final repository = _communitySubscriptions;
-    if (repository == null ||
-        !_isCurrent(scope.accountId, scope.contextVersion)) {
+    if (_communitySubscriptions == null || !_gate.isCurrent(scope)) {
       return false;
     }
-    final endpoint = _resolveBootstrapEndpoint?.call();
+    final origin = _origin;
     final active = _activeBootstrap;
     if (active != null &&
-        active.endpoint == endpoint &&
+        active.origin == origin &&
         (!manual || active.manual)) {
       return active.result;
     }
     late final Future<bool> result;
     bool current() =>
         identical(_activeBootstrap?.result, result) &&
-        _isCurrent(scope.accountId, scope.contextVersion) &&
-        endpoint == _resolveBootstrapEndpoint?.call();
+        _gate.isCurrent(scope) &&
+        origin == _origin;
     Future<bool> refresh() async {
-      final seed = await _loadBootstrapSeed(
-        repository,
-        endpoint,
-        forceRefresh: forceRefresh,
-      );
+      final seed = await _fetchSeed(origin, forceRefresh: forceRefresh);
       if (seed.isEmpty || !current()) return false;
-      return _enqueue(() async {
+      return _mutations.run(() async {
         if (!current()) return false;
         final state = _snapshot.rulePlugins;
         if (seed.version < state.communitySeedVersion ||
@@ -1327,7 +1252,7 @@ final class SourceController {
     }
 
     result = refresh();
-    _activeBootstrap = (endpoint: endpoint, manual: manual, result: result);
+    _activeBootstrap = (origin: origin, manual: manual, result: result);
     try {
       return await result;
     } finally {
@@ -1340,36 +1265,11 @@ final class SourceController {
     _publishSnapshot(value);
   }
 
-  Future<T> _mutate<T>(
-    ({String? accountId, int contextVersion}) scope,
-    Future<T> Function() action,
-  ) => _enqueue(() async {
-    _ensureScope(scope);
-    return action();
-  });
-
-  Future<T> _enqueue<T>(Future<T> Function() action) {
-    final operation = _mutationQueue.then((_) => action());
-    _mutationQueue = operation.then<void>((_) {}, onError: (_, _) {});
-    return operation;
-  }
-
-  ({String? accountId, int contextVersion}) _scope() {
-    if (!_loaded) throw StateError('SourceController has not been loaded');
-    return (accountId: _accountId, contextVersion: _contextVersion);
-  }
-
-  bool _isCurrent(String? accountId, int contextVersion) =>
-      _loaded &&
-      _accountId == accountId &&
-      _contextVersion == contextVersion &&
-      _isContextCurrent?.call(contextVersion) != false;
-
-  void _ensureScope(({String? accountId, int contextVersion}) scope) {
-    if (!_isCurrent(scope.accountId, scope.contextVersion)) {
-      throw const AccountException('账号已切换，请在当前账号下重新操作');
-    }
-  }
+  Future<T> _mutate<T>(_SourceScope scope, Future<T> Function() action) =>
+      _mutations.run(() async {
+        _gate.ensureCurrent(scope);
+        return action();
+      });
 }
 
 Map<String, bool> _enabledOverridesFromJson(Object? value) {

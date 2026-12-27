@@ -28,6 +28,53 @@ AnimeSubject _subject({
 );
 
 void main() {
+  test(
+    'a mutable type label cannot freeze the local key of an external work',
+    () {
+      final tags = <AnimeTag>[];
+      final subject = _subject(
+        id: 2,
+        title: '冬日序曲',
+        originalTitle: '',
+        date: '2024',
+        source: 'bangumi',
+      ).copyWith(totalEpisodes: 1, tags: tags);
+      final card = CatalogCandidate(
+        subject: subject,
+        externalIds: const {'imdb': 'tt1234'},
+      );
+      final external = card.workKey;
+      final original = card.subjectWorkKey;
+      expect(original, isNot(external));
+      expect(original, canonicalWorkKey(subject));
+      tags.add(const AnimeTag(name: '电影'));
+      final movie = canonicalWorkKey(subject);
+      expect(movie, isNot(original));
+      expect(card.workKey, external);
+      expect(card.matchesWorkKey((key) => key == movie), isTrue);
+      expect(card.matchesWorkKey((key) => key == original), isFalse);
+      tags.clear();
+      expect(card.subjectWorkKey, original);
+    },
+  );
+
+  test('a restored explicit key stays distinct from the local subject', () {
+    final subject = _subject(
+      id: 3,
+      title: '山谷物语',
+      originalTitle: '',
+      date: '2023',
+      source: 'bangumi',
+    );
+    final candidate = CatalogCandidate(subject: subject, workKey: 'remote:42');
+    expect(candidate.matchesWorkKey((k) => k == 'remote:42'), isTrue);
+    expect(
+      candidate.matchesWorkKey((k) => k == canonicalWorkKey(subject)),
+      isTrue,
+    );
+    expect(candidate.matchesWorkKey((k) => k == 'remote:43'), isFalse);
+  });
+
   test('title and year unify the same work across stable providers', () {
     final bangumi = _subject(
       id: 1,

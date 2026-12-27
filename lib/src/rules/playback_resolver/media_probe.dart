@@ -106,9 +106,8 @@ final class _HlsProbeSamples {
   }
 }
 
-extension _MediaProbe on RulePlaybackResolver {
+extension _MediaProbe on _MediaRequest {
   Future<_PlayableProbeResult> _probePlayableUrl(
-    http.Client client,
     String url,
     Map<String, String> headers, {
     bool enrichMetadata = true,
@@ -143,43 +142,41 @@ extension _MediaProbe on RulePlaybackResolver {
     );
     final requestKey = ruleRequestCacheKey(
       'PROBE${catalog ? '_CATALOG' : ''}${live ? '_LIVE' : ''}'
-      '${_requiresDrpyPublicMediaProbe ? '_DRPY_PUBLIC' : ''}',
+      '${publicHttpOnly ? '_DRPY_PUBLIC' : ''}',
       requestUri,
       requestHeaders,
     );
     final key = (requestKey, enrichMetadata);
     if (!forceRefresh) {
-      final cached = _probeCache[key];
+      final cached = resolver._probeCache[key];
       if (cached != null) {
         if (DateTime.now().isBefore(cached.expiresAt)) return cached.value;
-        _probeCache.remove(key);
+        resolver._probeCache.remove(key);
       }
     }
 
     // Joining requires the same mode, refresh policy and cancellation owner.
-    final pending = _probeRequests.putIfAbsent(requestKey, _PendingProbes.new);
-    final scope = (
-      _activeRulePlaybackResolveContext,
-      enrichMetadata,
-      forceRefresh,
+    final pending = resolver._probeRequests.putIfAbsent(
+      requestKey,
+      _PendingProbes.new,
     );
+    final scope = (this, enrichMetadata, forceRefresh);
     final existing = pending.active[scope];
     if (existing != null && existing.id >= pending.published) {
       return existing.work;
     }
     final id = ++pending.issued;
-    final cacheGeneration = _cacheGeneration;
+    final cacheGeneration = resolver._cacheGeneration;
     final limiter = forceRefresh
-        ? _foregroundProbeLimiter
-        : _playableProbeLimiter;
+        ? resolver._foregroundProbeLimiter
+        : resolver._playableProbeLimiter;
     final observeCaption = LocalRouteRanker.instance.captionObserver(
       target,
       headers: headers,
-      publicHttpOnly: _requiresDrpyPublicMediaProbe,
+      publicHttpOnly: publicHttpOnly,
     );
     final request = limiter.run(
       () => _performPlayableProbe(
-        client,
         generation: cacheGeneration,
         sourceUri: target,
         requestUri: requestUri,
@@ -196,19 +193,20 @@ extension _MediaProbe on RulePlaybackResolver {
     try {
       final result = await request;
       _throwIfLookupCancelled(requestUri);
-      if (cacheGeneration == _cacheGeneration && id > pending.published) {
+      if (cacheGeneration == resolver._cacheGeneration &&
+          id > pending.published) {
         pending.published = id;
         // Opposite modes never share successes or refresh each other's TTL.
         final other = (requestKey, !enrichMetadata);
-        final previous = _probeCache[other];
+        final previous = resolver._probeCache[other];
         if (previous != null &&
             (!DateTime.now().isBefore(previous.expiresAt) ||
                 result.conflicts(previous.value))) {
-          _probeCache.remove(other);
+          resolver._probeCache.remove(other);
         }
         // When budgets select different renditions, a clean segment from one
         // cannot revoke a stronger, still-current observation from the other.
-        final peer = _probeCache[other]?.value.captionEvidence;
+        final peer = resolver._probeCache[other]?.value.captionEvidence;
         if (result.available &&
             result.inspectedSegment &&
             !live &&
@@ -219,42 +217,26 @@ extension _MediaProbe on RulePlaybackResolver {
         final ttl = result.available && !result.usedFallback
             ? _availableProbeCacheTtl
             : _failedProbeCacheTtl;
-        _probeCache.remove(key);
-        _probeCache[key] = (value: result, expiresAt: DateTime.now().add(ttl));
-        if (_probeCache.length > _maxProbeCacheEntries) {
-          _probeCache.remove(_probeCache.keys.first);
+        resolver._probeCache.remove(key);
+        resolver._probeCache[key] = (
+          value: result,
+          expiresAt: DateTime.now().add(ttl),
+        );
+        if (resolver._probeCache.length > _maxProbeCacheEntries) {
+          resolver._probeCache.remove(resolver._probeCache.keys.first);
         }
       }
       return result;
     } finally {
       if (pending.active[scope]?.id == id) pending.active.remove(scope);
       if (pending.active.isEmpty &&
-          identical(_probeRequests[requestKey], pending)) {
-        _probeRequests.remove(requestKey);
+          identical(resolver._probeRequests[requestKey], pending)) {
+        resolver._probeRequests.remove(requestKey);
       }
     }
   }
 
-  Future<_PlayableProbeResult> _playableCandidateStatus(
-    http.Client client,
-    String url,
-    Map<String, String> headers, {
-    required bool verifyPlayable,
-    bool verifyExplicitMedia = false,
-  }) {
-    // A URL-looking string is only a candidate. Even the quick path performs
-    // a bounded media probe so dead CDN links and HTML error pages never leave
-    // the resolver as `available=true`.
-    return _probePlayableUrl(
-      client,
-      url,
-      headers,
-      enrichMetadata: verifyPlayable || verifyExplicitMedia,
-    );
-  }
-
-  Future<_PlayableProbeResult> _performPlayableProbe(
-    http.Client client, {
+  Future<_PlayableProbeResult> _performPlayableProbe({
     required int generation,
     required Uri sourceUri,
     required Uri requestUri,
@@ -275,7 +257,6 @@ extension _MediaProbe on RulePlaybackResolver {
 
     try {
       var sample = await _sendPlayableProbe(
-        client,
         requestUri,
         headers,
         timeout: _playableProbeTimeout,
@@ -287,7 +268,6 @@ extension _MediaProbe on RulePlaybackResolver {
                 sample.startsWithManifest)) {
           try {
             final expandedSample = await _sendPlayableProbe(
-              client,
               ruleRequestUri(sourceUri),
               ruleRequestHeaders(
                 sourceUri,
@@ -358,7 +338,6 @@ extension _MediaProbe on RulePlaybackResolver {
         ReviewedHls? reviewedHls;
         if (metadata.format == 'HLS') {
           final hlsFailure = await _verifyHlsMediaReachability(
-            client,
             sourceUri: playlistUri,
             sourceHeaders: moved?.headers ?? sourceHeaders,
             metadata: metadata,
@@ -419,7 +398,6 @@ extension _MediaProbe on RulePlaybackResolver {
         }
         if (metadata.format == 'DASH') {
           final dashFailure = await _verifyDashMediaReachability(
-            client,
             sourceUri: sourceUri,
             sourceHeaders: sourceHeaders,
             metadata: metadata,
@@ -523,8 +501,7 @@ extension _MediaProbe on RulePlaybackResolver {
 
   // A media URL without an extension or MIME type can still return a
   // playlist. Recognize it before treating a short range as a full response.
-  Future<String?> _verifyHlsMediaReachability(
-    http.Client client, {
+  Future<String?> _verifyHlsMediaReachability({
     required Uri sourceUri,
     required Map<String, String> sourceHeaders,
     required _ProbeMediaMetadata metadata,
@@ -534,7 +511,6 @@ extension _MediaProbe on RulePlaybackResolver {
     final variants = metadata.variants;
     if (variants.isEmpty) {
       return _verifyHlsSegments(
-        client,
         credentialSourceUri: sourceUri,
         sourceHeaders: sourceHeaders,
         metadata: metadata,
@@ -558,7 +534,6 @@ extension _MediaProbe on RulePlaybackResolver {
         );
         Future<_PlayableProbeResponse> fetch(Duration timeout) =>
             _sendPlayableProbe(
-              client,
               ruleRequestUri(variant.uri),
               ruleRequestHeaders(
                 variant.uri,
@@ -574,7 +549,7 @@ extension _MediaProbe on RulePlaybackResolver {
         _PlayableProbeResponse? early;
         if (enrichMetadata && index == 0) {
           try {
-            early = await _metadataProbeLimiter.runIfAvailable(
+            early = await resolver._metadataProbeLimiter.runIfAvailable(
               () => fetch(_metadataEnrichmentBudget),
             );
           } on TimeoutException {
@@ -596,7 +571,6 @@ extension _MediaProbe on RulePlaybackResolver {
           variantSample,
         );
         final failure = await _verifyHlsSegments(
-          client,
           credentialSourceUri: playlistUri,
           sourceHeaders: moved?.headers ?? variantHeaders,
           metadata: mediaMetadata,
@@ -644,8 +618,7 @@ extension _MediaProbe on RulePlaybackResolver {
     return lastFailure ?? 'HLS 主清单内没有可播放的子清单。';
   }
 
-  Future<String?> _verifyHlsSegments(
-    http.Client client, {
+  Future<String?> _verifyHlsSegments({
     required Uri credentialSourceUri,
     required Map<String, String> sourceHeaders,
     required _ProbeMediaMetadata metadata,
@@ -658,7 +631,6 @@ extension _MediaProbe on RulePlaybackResolver {
     var timedOut = false;
     Future<_PlayableProbeResponse> read(Uri uri, [HlsByteRange? range]) =>
         _probeChildResource(
-          client,
           credentialSourceUri,
           uri,
           sourceHeaders,
@@ -768,7 +740,6 @@ extension _MediaProbe on RulePlaybackResolver {
   }
 
   Future<_PlayableProbeResponse> _probeChildResource(
-    http.Client client,
     Uri source,
     Uri uri,
     Map<String, String> headers, {
@@ -779,15 +750,13 @@ extension _MediaProbe on RulePlaybackResolver {
       child['Range'] = 'bytes=${range.start}-${_probeEnd(range)}';
     }
     return _sendPlayableProbe(
-      client,
       ruleRequestUri(uri),
       ruleRequestHeaders(uri, child),
       timeout: _playlistMetadataTimeout,
     );
   }
 
-  Future<String?> _verifyDashMediaReachability(
-    http.Client client, {
+  Future<String?> _verifyDashMediaReachability({
     required Uri sourceUri,
     required Map<String, String> sourceHeaders,
     required _ProbeMediaMetadata metadata,
@@ -798,7 +767,6 @@ extension _MediaProbe on RulePlaybackResolver {
     for (final resource in metadata.dashResources.take(3)) {
       try {
         final sample = await _probeChildResource(
-          client,
           sourceUri,
           resource.uri,
           sourceHeaders,
@@ -841,7 +809,6 @@ extension _MediaProbe on RulePlaybackResolver {
   }
 
   Future<_PlayableProbeResponse> _sendPlayableProbe(
-    http.Client client,
     Uri requestUri,
     Map<String, String> headers, {
     required Duration timeout,
@@ -849,7 +816,6 @@ extension _MediaProbe on RulePlaybackResolver {
   }) async {
     final stopwatch = Stopwatch()..start();
     final first = await _sendPlayableProbeOnce(
-      client,
       requestUri,
       headers,
       timeout: timeout,
@@ -866,7 +832,6 @@ extension _MediaProbe on RulePlaybackResolver {
     final remaining = timeout - stopwatch.elapsed;
     if (remaining <= Duration.zero) return first;
     return _sendPlayableProbeOnce(
-      client,
       requestUri,
       withoutRuleHeader(headers, 'range'),
       timeout: remaining,
@@ -875,21 +840,17 @@ extension _MediaProbe on RulePlaybackResolver {
   }
 
   Future<_PlayableProbeResponse> _sendPlayableProbeOnce(
-    http.Client client,
     Uri requestUri,
     Map<String, String> headers, {
     required Duration timeout,
     required bool manifest,
   }) async {
-    final drpyPublicOnly = _requiresDrpyPublicMediaProbe;
-    final sandboxedRule = _activeRulePlaybackResolveContext?.rule != null;
+    final sandboxedRule = rule != null;
     final abortTrigger = Completer<void>();
     void abort() {
       if (!abortTrigger.isCompleted) abortTrigger.complete();
     }
 
-    final cancellationToken =
-        _activeRulePlaybackResolveContext?.cancellationToken;
     final unregisterCancellation = cancellationToken?.register(abort);
     final operation = () async {
       final stopwatch = Stopwatch()..start();
@@ -901,8 +862,8 @@ extension _MediaProbe on RulePlaybackResolver {
         if (sandboxedRule) {
           _ensureSandboxedRuleUri(currentUri, RuleUrlPurpose.media);
         }
-        if (drpyPublicOnly) {
-          await _drpyRuntime.ensurePublicUri(
+        if (publicHttpOnly) {
+          await resolver._drpyRuntime.ensurePublicUri(
             ruleProxyUpstreamUri(currentUri) ?? currentUri,
           );
         }
@@ -926,7 +887,7 @@ extension _MediaProbe on RulePlaybackResolver {
         // The client is shared; only this response belongs to the probe.
         final subscription = response.stream.listen(null);
         await subscription.cancel();
-        final redirectLimit = drpyPublicOnly
+        final redirectLimit = publicHttpOnly
             ? _maxDrpyMediaRedirects
             : _maxRuleRedirects;
         if (redirect >= redirectLimit) {
@@ -937,8 +898,8 @@ extension _MediaProbe on RulePlaybackResolver {
         if (sandboxedRule) {
           _ensureSandboxedRuleUri(nextUri, RuleUrlPurpose.media);
         }
-        if (drpyPublicOnly) {
-          await _drpyRuntime.ensurePublicUri(
+        if (publicHttpOnly) {
+          await resolver._drpyRuntime.ensurePublicUri(
             ruleProxyUpstreamUri(nextUri) ?? nextUri,
           );
         }
@@ -1102,10 +1063,7 @@ class _PlayableProbeResponse {
   // A large VOD playlist is validated and parsed from the same lines.
   // Neither this text nor the original bytes enter the result cache.
   late final text = utf8.decode(sample, allowMalformed: true);
-  late final lines = const LineSplitter()
-      .convert(text)
-      .map((s) => s.trim())
-      .toList(growable: false);
+  late final lines = hlsLines(text);
   bool get startsWithManifest {
     final prefix = text.trimLeft();
     return prefix.startsWith('#EXTM3U') || prefix.startsWith('<MPD');

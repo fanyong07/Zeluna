@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart' show parseHttpDate;
 
+import '../domain/hls_playlist.dart';
 import '../player/video/hls_ad_cleaner.dart' show openingBreakChecks;
 
 /// Sent only after the current native request has matched the verified master.
@@ -365,8 +366,7 @@ final class VerifiedVodManifests {
           if (variant != null && line.startsWith('#EXT-X-STREAM-INF:') ||
               variant == null && line.startsWith('#EXTINF:')) {
             if (variant == null && tags == 0 && entries == 0) {
-              firstSeconds =
-                  double.tryParse(line.substring(8).split(',').first) ?? 0;
+              firstSeconds = hlsSegmentSeconds(line) ?? 0;
             }
             tags++;
             continue;

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -139,6 +140,7 @@ void main() {
     Map<String, String> headers = const {},
     String? etag,
     bool hls = false,
+    bool unbound = false,
   }) =>
       IoMediaDownloadBackend(
         directoryProvider: () async => root,
@@ -157,13 +159,542 @@ void main() {
           targetPath: target,
           format: hls ? 'HLS' : 'MP4',
           temporaryPath: partial,
+          unboundCheckpoint: unbound,
           etag: etag,
         ),
         control: control ?? MediaDownloadControl(),
         onProgress: onProgress ?? (_) {},
       );
 
+  for (final interrupted in ['notify', 'stale snapshot', 'pause', 'cancel']) {
+    test('a restarted file owns its validators after $interrupted', () async {
+      final previous = File('${root.path}/one.part');
+      await previous.writeAsBytes(List.filled(24, 11), flush: true);
+      final stale = interrupted == 'stale snapshot';
+      final expected = stale ? 11 : 22;
+      final wanted = stale ? '"A"' : '"B"';
+      final control = MediaDownloadControl();
+      var requests = 0;
+      http.Client client() => MockClient.streaming((request, _) async {
+        if (requests++ == 0) {
+          expect(request.headers['range'], 'bytes=24-');
+          expect(request.headers['if-range'], '"A"');
+          return http.StreamedResponse(
+            Stream.value(List.filled(stale ? 24 : 48, 22)),
+            200,
+            contentLength: 48,
+            headers: {'etag': '"B"'},
+          );
+        }
+        final resume =
+            request.headers['range'] == 'bytes=24-' &&
+            request.headers['if-range'] == wanted;
+        return http.StreamedResponse(
+          Stream.value(List.filled(resume ? 24 : 48, expected)),
+          resume ? 206 : 200,
+          contentLength: resume ? 24 : 48,
+          headers: {
+            'etag': wanted,
+            if (resume) 'content-range': 'bytes 24-47/48',
+          },
+        );
+      });
+
+      final first = await run(
+        client,
+        control: control,
+        partial: previous.path,
+        etag: '"A"',
+        onProgress: (event) {
+          if (event.etag != '"B"' || event.downloadedBytes != 0) return;
+          if (interrupted == 'notify') throw StateError('interrupted progress');
+          if (interrupted == 'pause') control.pause();
+          if (interrupted == 'cancel') control.cancel();
+        },
+      );
+      if (interrupted == 'cancel') {
+        expect(first.cancelled, isTrue);
+        expect(await root.list().toList(), isEmpty);
+        return;
+      }
+      expect(
+        first.outcome,
+        interrupted == 'pause'
+            ? MediaDownloadOutcome.paused
+            : MediaDownloadOutcome.failed,
+      );
+      final restored = await run(
+        client,
+        partial: stale ? previous.path : first.temporaryPath,
+        etag: stale ? '"A"' : first.etag,
+      );
+      expect(restored.success, isTrue, reason: restored.message);
+      expect(
+        await File(restored.path!).readAsBytes(),
+        List.filled(48, expected),
+      );
+      if (!stale) {
+        expect(
+          await root.list().where((p) => p.path.endsWith('.part')).toList(),
+          isEmpty,
+        );
+      }
+    });
+  }
+
+  for (final change in [
+    'none',
+    'tag',
+    'length',
+    'date',
+    'distinct',
+    'untagged',
+  ]) {
+    test('HLS shared ranges check resource revision ($change)', () async {
+      final same = change != 'distinct';
+      final conflict = ['tag', 'length', 'date'].contains(change);
+      final playlist =
+          '#EXTM3U\n#EXT-X-TARGETDURATION:8\n'
+          '#EXT-X-MAP:URI="a.mp4",BYTERANGE="16@0"\n'
+          '#EXTINF:8,\n#EXT-X-BYTERANGE:16@16\n'
+          '${same ? "a" : "b"}.mp4\n#EXT-X-ENDLIST\n';
+      var retrying = false;
+      http.Client client() => MockClient((request) async {
+        if (request.url.path.endsWith('.m3u8')) {
+          return http.Response(playlist, 200);
+        }
+        final start = request.headers['range'] == 'bytes=0-15' ? 0 : 16;
+        final differs = retrying || start == 16;
+        final total = differs && change == 'length' ? 40 : 32;
+        final tag = differs && (change == 'tag' || !same) ? '"B"' : '"A"';
+        return http.Response.bytes(
+          List.filled(16, differs ? 22 : 11),
+          206,
+          headers: {
+            'content-type': 'video/mp4',
+            'content-range': 'bytes $start-${start + 15}/$total',
+            if (change != 'untagged') 'etag': tag,
+            if (change == 'date') 'last-modified': differs ? 'new' : 'prior',
+          },
+        );
+      });
+      final first = await run(client, hls: true);
+      expect(first.success, !conflict, reason: first.message);
+      if (!conflict) return;
+      expect(first.outcome, MediaDownloadOutcome.failed);
+      retrying = true;
+      final result = await run(client, hls: true, partial: first.temporaryPath);
+      expect(result.success, isTrue, reason: result.message);
+      final init = File(
+        '${File(result.path!).parent.path}/video/segments/init_00000.mp4',
+      );
+      expect(await init.readAsBytes(), List.filled(16, 22));
+    });
+  }
+
+  for (final hls in [false, true]) {
+    test(
+      'release rejected responses without reading a body (HLS=$hls)',
+      () async {
+        var released = 0;
+        final response = StreamController<List<int>>(
+          onCancel: () {
+            released++;
+          },
+        );
+        final result = await run(
+          () => MockClient.streaming(
+            (_, _) async => http.StreamedResponse(response.stream, 503),
+          ),
+          hls: hls,
+        );
+        expect(result.outcome, MediaDownloadOutcome.failed);
+        expect(released, 1);
+        await response.close();
+      },
+    );
+
+    test(
+      'unbound checkpoint never loans its bytes to a new request (HLS=$hls)',
+      () async {
+        final hold = MediaDownloadControl();
+        final ranges = <String?>[];
+        final nextPaths = <String>[];
+        var stage = 0;
+        http.Client client() => MockClient.streaming((request, _) async {
+          if (stage == 1) {
+            return http.StreamedResponse(const Stream.empty(), 503);
+          }
+          if (request.url.path.endsWith('.m3u8')) {
+            return http.StreamedResponse(
+              Stream.value(
+                ascii.encode('#EXTM3U\n#EXTINF:8,\nitem.ts\n#EXT-X-ENDLIST\n'),
+              ),
+              200,
+              headers: {if (stage == 0) 'etag': '"old-manifest"'},
+            );
+          }
+          ranges.add(request.headers['range']);
+          final resume = request.headers['range'] == 'bytes=24-';
+          Stream<List<int>> body() async* {
+            if (stage == 0) {
+              yield List.filled(24, 0x47);
+              hold.pause();
+            }
+            yield List.filled(resume || stage == 0 ? 24 : 48, 22);
+          }
+
+          return http.StreamedResponse(
+            body(),
+            resume ? 206 : 200,
+            contentLength: resume ? 24 : 48,
+            headers: {
+              'etag': '"same"',
+              if (resume) 'content-range': 'bytes 24-47/48',
+            },
+          );
+        });
+        final paused = await run(client, hls: hls, control: hold);
+        expect(paused.paused, isTrue);
+        final prior = paused.temporaryPath!;
+        final part = File(
+          hls ? '$prior/video/segments/segment_000000.ts.part' : prior,
+        );
+        expect(await part.readAsBytes(), List.filled(24, 0x47));
+        Future<MediaDownloadResult> restart() => run(
+          client,
+          hls: hls,
+          partial: prior,
+          etag: paused.etag,
+          unbound: true,
+          onProgress: (event) => nextPaths.add(event.temporaryPath),
+        );
+        stage = 1;
+        final failed = await restart();
+        expect(failed.outcome, MediaDownloadOutcome.failed);
+        expect(failed.temporaryPath, prior);
+        expect(failed.etag, paused.etag);
+        expect(await part.readAsBytes(), List.filled(24, 0x47));
+        stage = 2;
+        nextPaths.clear();
+        final completed = await restart();
+        expect(completed.success, isTrue, reason: completed.message);
+        expect(completed.etag, hls ? isNull : '"same"');
+        final output = File(completed.path!);
+        final bytes = hls
+            ? File('${output.parent.path}/video/segments/segment_000000.ts')
+            : output;
+        expect(await bytes.readAsBytes(), List.filled(48, 22));
+        expect(ranges, [null, null]);
+        expect(nextPaths, isNotEmpty);
+        expect(nextPaths, isNot(contains(prior)));
+        expect(await part.exists(), isFalse);
+      },
+    );
+  }
+
+  for (final change in ['same', 'tag', 'length', 'lost checkpoint']) {
+    test('HLS range proof survives interruption ($change)', () async {
+      const playlist =
+          '#EXTM3U\n#EXT-X-TARGETDURATION:8\n'
+          '#EXT-X-MAP:URI="v.mp4",BYTERANGE="16@0"\n'
+          '#EXTINF:8,\n#EXT-X-BYTERANGE:16@16\nv.mp4\n#EXT-X-ENDLIST\n';
+      var recovering = false;
+      final ranges = <String?>[];
+      http.Client client() => MockClient((request) async {
+        if (request.url.path.endsWith('.m3u8')) {
+          return http.Response(playlist, 200);
+        }
+        final start = request.headers['range'] == 'bytes=0-15' ? 0 : 16;
+        ranges.add(request.headers['range']);
+        if (start != 0 && !recovering) return http.Response('interrupted', 503);
+        final changed = recovering && change != 'same';
+        final total = changed && change == 'length' ? 40 : 32;
+        return http.Response.bytes(
+          List.filled(16, changed ? 88 : 77),
+          206,
+          headers: {
+            'etag': changed && change != 'length' ? '"B"' : '"A"',
+            'content-range': 'bytes $start-${start + 15}/$total',
+          },
+        );
+      });
+      final first = await run(client, hls: true);
+      expect(first.outcome, MediaDownloadOutcome.failed);
+      expect(first.completedUnits, 1);
+      if (change == 'lost checkpoint') {
+        // Simulate the initial active-transfer checkpoint persisting after
+        // process death. Only the ordinary playlist and its fingerprint remain.
+        final marker = File('${first.temporaryPath}/download.json');
+        final state = jsonDecode(await marker.readAsString()) as Map;
+        await marker.writeAsString(
+          jsonEncode({
+            'version': 2,
+            'fingerprint': state['fingerprint'],
+            'playlistValidators': state['playlistValidators'],
+            'validators': {},
+          }),
+        );
+      }
+      recovering = true;
+      ranges.clear();
+      final retry = await run(client, hls: true, partial: first.temporaryPath);
+      final valid = change == 'same' || change == 'lost checkpoint';
+      expect(retry.success, valid, reason: retry.message);
+      if (!valid) return;
+      final init = File(
+        '${File(retry.path!).parent.path}/video/segments/init_00000.mp4',
+      );
+      expect(
+        await init.readAsBytes(),
+        List.filled(16, change == 'same' ? 77 : 88),
+      );
+      expect(ranges, [
+        if (change == 'lost checkpoint') 'bytes=0-15',
+        'bytes=16-31',
+      ]);
+    });
+  }
+
+  test(
+    'HLS validates the whole package before replacing an old target',
+    () async {
+      var retry = false;
+      http.Client client() => MockClient((request) async {
+        if (request.url.path.endsWith('.m3u8')) {
+          return http.Response(
+            '#EXTM3U\n#EXTINF:4,\npart.ts\n#EXT-X-ENDLIST\n',
+            200,
+          );
+        }
+        return retry
+            ? http.Response.bytes([7, 8, 9], 200)
+            : http.Response('', 503);
+      });
+      final failed = await run(client, hls: true);
+      expect(failed.outcome, MediaDownloadOutcome.failed);
+      final original = File(failed.path!);
+      await original.parent.create(recursive: true);
+      await original.writeAsString(
+        '#EXTM3U\n#EXTINF:4,\nold.ts\n#EXT-X-ENDLIST\n',
+      );
+      final old = File('${original.parent.path}/old.ts');
+      await old.writeAsBytes([1, 2, 3]);
+      final expected = await original.readAsBytes();
+      await File('${failed.temporaryPath}/unexpected.ts').writeAsBytes([1]);
+      retry = true;
+      final result = await run(
+        client,
+        hls: true,
+        partial: failed.temporaryPath,
+        target: failed.path,
+      );
+      expect(result.outcome, MediaDownloadOutcome.failed);
+      expect(await original.exists(), isTrue);
+      expect(await original.readAsBytes(), expected);
+      expect(await old.readAsBytes(), [1, 2, 3]);
+    },
+  );
+
+  for (final hls in [false, true]) {
+    test(
+      'interrupted small chunks flush an exact resumable prefix (HLS=$hls)',
+      () async {
+        final media = List.generate(146127, (i) => 0x41 + i % 26);
+        const cut = 130283;
+        final ranges = <String?>[];
+        http.Client client() => MockClient.streaming((request, _) async {
+          if (request.url.path.endsWith('.m3u8')) {
+            return http.StreamedResponse(
+              Stream.value(
+                ascii.encode('#EXTM3U\n#EXTINF:4,\npart.ts\n#EXT-X-ENDLIST\n'),
+              ),
+              200,
+            );
+          }
+          final resume = ranges.isNotEmpty;
+          ranges.add(request.headers['range']);
+          Stream<List<int>> bytes() async* {
+            final end = resume ? media.length : cut;
+            for (var i = resume ? cut : 0; i < end; i += 213) {
+              yield media.sublist(i, (i + 213).clamp(i, end));
+            }
+            if (!resume) throw const SocketException('interrupted');
+          }
+
+          return http.StreamedResponse(
+            bytes(),
+            resume ? 206 : 200,
+            contentLength: media.length - (resume ? cut : 0),
+            headers: {
+              'etag': '"same"',
+              if (resume)
+                'content-range':
+                    'bytes $cut-${media.length - 1}/${media.length}',
+            },
+          );
+        });
+        final first = await run(client, hls: hls);
+        expect(first.outcome, MediaDownloadOutcome.failed);
+        expect(first.bytes, cut);
+        final result = await run(
+          client,
+          hls: hls,
+          partial: first.temporaryPath,
+          etag: first.etag,
+        );
+        expect(result.success, isTrue, reason: result.message);
+        expect(ranges, [null, 'bytes=$cut-']);
+        final output = hls
+            ? File(
+                '${File(result.path!).parent.path}/video/segments/segment_000000.ts',
+              )
+            : File(result.path!);
+        expect(await output.readAsBytes(), media);
+      },
+    );
+  }
+
+  test('a final HLS pause retains proven shared ranges', () async {
+    final ranges = <String?>[];
+    final hold = MediaDownloadControl();
+    http.Client client() => MockClient((request) async {
+      if (request.url.path.endsWith('.m3u8')) {
+        return http.Response(
+          '#EXTM3U\n#EXT-X-MAP:URI="media.mp4",BYTERANGE="16@0"\n'
+          '#EXTINF:8,\n#EXT-X-BYTERANGE:16@16\nmedia.mp4\n#EXT-X-ENDLIST\n',
+          200,
+        );
+      }
+      final range = request.headers['range'];
+      ranges.add(range);
+      final start = range == 'bytes=0-15' ? 0 : 16;
+      return http.Response.bytes(
+        List.filled(16, 77),
+        206,
+        headers: {
+          'content-range': 'bytes $start-${start + 15}/32',
+          'etag': '"stable"',
+        },
+      );
+    });
+    final paused = await run(
+      client,
+      hls: true,
+      control: hold,
+      onProgress: (progress) {
+        if (progress.downloadedBytes > 32) hold.pause();
+      },
+    );
+    expect(paused.paused, isTrue);
+    final restored = await run(
+      client,
+      hls: true,
+      partial: paused.temporaryPath,
+    );
+    expect(restored.success, isTrue);
+    expect(ranges, ['bytes=0-15', 'bytes=16-31']);
+  });
+
+  test('HLS single range checks total before resuming a prefix', () async {
+    final hold = MediaDownloadControl();
+    var recovering = false;
+    final ranges = <String?>[];
+    http.Client client() => MockClient.streaming((request, _) async {
+      if (request.url.path.endsWith('.m3u8')) {
+        const playlist =
+            '#EXTM3U\n#EXTINF:4,\n#EXT-X-BYTERANGE:16@0\nasset.ts\n#EXT-X-ENDLIST\n';
+        return http.StreamedResponse(Stream.value(ascii.encode(playlist)), 200);
+      }
+      final start = request.headers['range'] == 'bytes=8-15' ? 8 : 0;
+      ranges.add(request.headers['range']);
+      Stream<List<int>> body() async* {
+        if (!recovering) {
+          yield List.filled(8, 77);
+          hold.pause();
+        }
+        yield List.filled(recovering ? 16 - start : 8, 88);
+      }
+
+      return http.StreamedResponse(
+        body(),
+        206,
+        contentLength: 16 - start,
+        headers: {
+          'content-range': 'bytes $start-15/${recovering ? 40 : 32}',
+          'etag': '"same"',
+        },
+      );
+    });
+    final paused = await run(client, hls: true, control: hold);
+    expect(paused.paused, isTrue);
+    recovering = true;
+    final result = await run(client, hls: true, partial: paused.temporaryPath);
+    expect(result.success, isTrue, reason: result.message);
+    final file = File(
+      '${File(result.path!).parent.path}/video/segments/segment_000000.ts',
+    );
+    expect(await file.readAsBytes(), List.filled(16, 88));
+    expect(ranges, ['bytes=0-15', 'bytes=8-15', 'bytes=0-15']);
+  });
+
   const hiddenPlaylist = '\ufeff \n#EXTM3U\n#EXTINF:5,\npart.ts\n';
+  test('HLS master comments cannot hide the chosen rendition', () async {
+    final seen = <String>[];
+    final result = await run(
+      () => MockClient((request) async {
+        final path = request.url.path;
+        seen.add(path);
+        if (path == '/movie.m3u8') {
+          return http.Response('''#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=640x360
+low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,CODECS="avc1,mp4a"
+# note from the origin
+
+high.m3u8
+''', 200);
+        }
+        if (path.endsWith('.m3u8')) {
+          return http.Response(
+            '#EXTM3U\n#EXTINF:4,\npart.ts\n#EXT-X-ENDLIST\n',
+            200,
+          );
+        }
+        return http.Response.bytes([0x47, 2, 3], 200);
+      }),
+      hls: true,
+    );
+    expect(result.success, isTrue);
+    expect(seen, ['/movie.m3u8', '/high.m3u8', '/part.ts']);
+  });
+
+  test('orphan master tag does not hide a complete download variant', () async {
+    final seen = <String>[];
+    final result = await run(
+      () => MockClient((request) async {
+        final path = request.url.path;
+        seen.add(path);
+        return switch (path) {
+          '/movie.m3u8' => http.Response(
+            '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=3000000\nhigh.m3u8\n',
+            200,
+          ),
+          '/high.m3u8' => http.Response(
+            '#EXTM3U\n#EXTINF:4,\npart.ts\n#EXT-X-ENDLIST\n',
+            200,
+          ),
+          '/part.ts' => http.Response.bytes([0x47, 2, 3], 200),
+          _ => throw StateError('unexpected $path'),
+        };
+      }),
+      hls: true,
+    );
+    expect(result.success, isTrue);
+    expect(seen, ['/movie.m3u8', '/high.m3u8', '/part.ts']);
+  });
+
   test('a split playlist cannot replace a completed movie', () async {
     final bytes = utf8.encode(hiddenPlaylist);
     final saved = File('${root.path}/One_one.mp4');
@@ -512,6 +1043,35 @@ void main() {
   );
 
   for (final hls in [false, true]) {
+    for (final (status, headers) in [
+      (200, {'content-range': 'bytes 2-3/4'}),
+      (206, {'content-encoding': 'gzip', 'content-range': 'bytes 0-1/2'}),
+    ]) {
+      test(
+        'ambiguous response must never replace a download $status HLS=$hls',
+        () async {
+          final saved = File(
+            '${root.path}/One_one.${hls ? "hls/old.ts" : "mp4"}',
+          );
+          await saved.create(recursive: true);
+          await saved.writeAsBytes([9, 9]);
+          final result = await run(
+            () => MockClient((request) async {
+              if (request.url.path.endsWith('.m3u8')) {
+                return http.Response(
+                  '#EXTM3U\n#EXTINF:4,\ns.ts\n#EXT-X-ENDLIST\n',
+                  200,
+                );
+              }
+              return http.Response.bytes([1, 2], status, headers: headers);
+            }),
+            hls: hls,
+          );
+          expect(result.outcome, MediaDownloadOutcome.failed);
+          expect(await saved.readAsBytes(), [9, 9]);
+        },
+      );
+    }
     for (final response in [
       (status: 206, bytes: [1, 2], range: 'bytes 0-0/2'),
       (status: 206, bytes: [1, 2], range: 'bytes 0-1/*'),

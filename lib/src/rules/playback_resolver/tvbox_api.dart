@@ -2,22 +2,14 @@ part of '../rule_playback_resolver.dart';
 
 // TVBox JSON/XML catalog search and episode resolution.
 
-extension _TvBoxApiResolution on RulePlaybackResolver {
-  Future<List<PlaybackLine>> _resolveTvBoxApi(
-    http.Client client,
-    RulePlugin rule,
-    AnimeSubject subject,
-    AnimeEpisode episode,
-    Stopwatch started, {
-    required bool xml,
-    required bool verifyPlayable,
-  }) async {
+extension _TvBoxApiResolution on _RuleLookup {
+  Future<List<PlaybackLine>> _resolveTvBoxApi({required bool xml}) async {
     final _TvBoxPage Function(String) decodePage = xml
         ? (text) => (items: _tvBoxXmlItems(text), pages: 1)
         : _tvBoxJsonPage;
     final endpoint = Uri.tryParse(rule.baseUrl.trim());
     if (endpoint == null || !endpoint.hasScheme || endpoint.host.isEmpty) {
-      return [_unavailableLine(rule, subject, episode, '这个来源的地址不对，用不了。')];
+      return _unavailable('这个来源的地址不对，用不了。');
     }
 
     final searches = <Future<_RankedResult<_TvBoxHit>?>>[];
@@ -29,22 +21,13 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
         action: rule.rawConfig['searchAction']?.toString(),
       )) {
         searches.add(
-          _searchTvBoxItem(
-            client,
-            rule,
-            subject,
-            episode,
-            endpoint,
-            searchUri,
-            preference++,
-            decodePage,
-          ),
+          _searchTvBoxItem(endpoint, searchUri, preference++, decodePage),
         );
       }
     }
     final hit = await _firstConfidentResult(searches);
     if (hit == null) {
-      return [_unavailableLine(rule, subject, episode, '接口没有匹配到当前条目。')];
+      return _unavailable('接口没有匹配到当前条目。');
     }
     var item = hit.item;
     if (_tvBoxPlayUrl(item).isEmpty) {
@@ -53,11 +36,7 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
         for (final detailUri in _tvBoxDetailUris(endpoint, vodId)) {
           try {
             final details = decodePage(
-              await _get(
-                client,
-                detailUri,
-                _headers(rule: rule, referer: endpoint.toString()),
-              ),
+              await _get(detailUri, _headers(referer: endpoint.toString())),
             ).items;
             if (details.isEmpty) continue;
             // Some feeds return several records or reveal category/year only
@@ -84,73 +63,72 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
     final broadcast = type == SubjectContentType.anime
         ? broadcastNumbering(subject, _tvBoxTitle(item))
         : null;
-    final lookup = playbackChapterTarget(
-      subject,
-      broadcast == null
-          ? hit.lookup ?? _seasonLookupForItem(item, episode, type)
-          : episode,
-    );
+    final lookup = playbackChapterTarget(subject, hit.lookup ?? episode);
+    final sourceSeason = episode.seasonNumber == null
+        ? null
+        : seasonNumberInLabel(
+            _tvBoxTitle(item),
+            animeTitle: type == SubjectContentType.anime,
+          );
+    final localNumbering =
+        broadcast == null &&
+        (hit.lookup != null ||
+            sourceSeason != null && sourceSeason == episode.seasonNumber);
     final selections = [
       for (final group in groups)
         _pickTvBoxEpisode(
           group.episodes,
           lookup,
           movie: movie,
+          localNumbering: localNumbering,
           broadcast: broadcast,
         ),
     ];
     if (groups.isNotEmpty && selections.every((entry) => entry == null)) {
-      return [_unavailableLine(rule, subject, episode, '已匹配作品，但来源缺少本集。')];
+      return _unavailable('已匹配作品，但来源缺少本集。');
     }
-    final lines = await _collectPlaybackCandidates(
-      [
-        for (var index = 0; index < groups.length; index++)
-          () => _resolveTvBoxLine(
-            client,
-            rule,
-            episode,
-            endpoint,
-            groups[index],
-            started,
-            selected: selections[index],
-            verifyPlayable: verifyPlayable,
-          ),
-      ],
-      verifyPlayable: verifyPlayable,
-      candidateTimeout: timeout >= const Duration(seconds: 5)
-          ? timeout + const Duration(seconds: 5)
-          : timeout,
-      pendingCandidate: (index) {
-        final group = groups[index];
+    final referer = endpoint.toString();
+    final lines = await _directRoutes(
+      groups.length,
+      referer,
+      (index) {
         final selected = selections[index];
         if (selected == null) return null;
-        final url = _normalizePlayableUrl(selected.url, endpoint.toString());
+        final group = groups[index];
+        final url = _normalizePlayableUrl(selected.url, referer);
         if (!_looksPlayable(url)) return null;
-        return _deadLine(
-          rule,
-          episode,
+        return (
           url: url,
-          title: '${selected.title} · ${group.name}',
-          latency: null,
-          message: '线路验证未完成，仍保留在完整列表中，可重新查找。',
-          headers: _headers(rule: rule, referer: endpoint.toString()),
-          routeKey: '${group.index}:${group.name}',
+          title: group.name.trim().isEmpty
+              ? selected.title
+              : '${selected.title} · ${group.name}',
+          key: '${group.index}:${group.name}',
+          headers: _headers(referer: referer),
         );
       },
+      failureTimer: lookupTimer,
+      budget: timeout >= const Duration(seconds: 5)
+          ? timeout + const Duration(seconds: 5)
+          : timeout,
+      // Only anonymous HTTPS catalogues on Windows may pass the first
+      // manifest to the native relay.
+      allowHandoff:
+          !kIsWeb &&
+          defaultTargetPlatform == TargetPlatform.windows &&
+          rule.requestHeaders.isEmpty &&
+          !rule.requiresPrivateAuth &&
+          !rule.requiresManualVerification &&
+          endpoint.isScheme('https') &&
+          endpoint.userInfo.isEmpty &&
+          !endpoint.hasQuery,
     );
     if (lines.isEmpty) {
-      return [
-        _unavailableLine(rule, subject, episode, '已找到条目，但当前集没有可直接播放的地址。'),
-      ];
+      return _unavailable('已找到条目，但当前集没有可直接播放的地址。');
     }
     return lines;
   }
 
   Future<_RankedResult<_TvBoxHit>?> _searchTvBoxItem(
-    http.Client client,
-    RulePlugin rule,
-    AnimeSubject subject,
-    AnimeEpisode episode,
     Uri endpoint,
     Uri searchUri,
     int preference,
@@ -167,16 +145,11 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
       String? lastPage;
       var uri = searchUri;
       for (var page = 1; page <= 3; page++) {
-        if (_activeRulePlaybackResolveContext?.cancellationToken?.isCancelled ==
-            true) {
+        if (cancelled) {
           return null;
         }
         final response = decodePage(
-          await _get(
-            client,
-            uri,
-            _headers(rule: rule, referer: endpoint.toString()),
-          ),
+          await _get(uri, _headers(referer: endpoint.toString())),
         );
         final items = response.items;
         final season = _splitSeriesHit(items, subject, episode);
@@ -224,88 +197,6 @@ extension _TvBoxApiResolution on RulePlaybackResolver {
     } catch (_) {
       // TVBox 聚合接口格式并不完全一致，单个查询失败时让其他查询继续。
       return null;
-    }
-  }
-
-  Future<PlaybackLine?> _resolveTvBoxLine(
-    http.Client client,
-    RulePlugin rule,
-    AnimeEpisode episode,
-    Uri endpoint,
-    _TvBoxPlayGroup group,
-    Stopwatch started, {
-    required _EpisodeLink? selected,
-    required bool verifyPlayable,
-  }) async {
-    if (selected == null) return null;
-    final playableUrl = _normalizePlayableUrl(
-      selected.url,
-      endpoint.toString(),
-    );
-    if (!_looksPlayable(playableUrl)) return null;
-    final headers = _headers(rule: rule, referer: endpoint.toString());
-    final title = group.name.trim().isEmpty
-        ? selected.title
-        : '${selected.title} · ${group.name}';
-    final routeKey = '${group.index}:${group.name}';
-    try {
-      // Only anonymous public catalogues on the Windows relay can reuse
-      // their just-verified response. Keep the wire identity identical.
-      final handoff =
-          !kIsWeb &&
-              defaultTargetPlatform == TargetPlatform.windows &&
-              rule.requestHeaders.isEmpty &&
-              !rule.requiresPrivateAuth &&
-              !rule.requiresManualVerification &&
-              endpoint.isScheme('https') &&
-              endpoint.userInfo.isEmpty &&
-              !endpoint.hasQuery &&
-              playableUrl.endsWith('.m3u8')
-          ? _HlsProbeSamples()
-          : null;
-      if (handoff != null) headers['Accept'] = '*/*';
-      final generation = _cacheGeneration;
-      final probe = await _probePlayableUrl(
-        client,
-        playableUrl,
-        headers,
-        enrichMetadata: verifyPlayable,
-        handoff: handoff,
-      );
-      final line = _lineFromProbe(
-        rule,
-        episode,
-        probe,
-        url: playableUrl,
-        title: title,
-        referer: endpoint.toString(),
-        headers: headers,
-        routeKey: routeKey,
-      );
-      if (generation == _cacheGeneration &&
-          _activeRulePlaybackResolveContext?.cancellationToken?.isCancelled !=
-              true) {
-        final start = handoff?.forOpen(line, headers);
-        if (start != null) _rememberVod(line, start);
-      }
-      return line;
-    } catch (error) {
-      if (_activeRulePlaybackResolveContext?.cancellationToken?.isCancelled ==
-          true) {
-        return null;
-      }
-      // Keep the route and explain policy/network failures; never relax its
-      // media permissions just to make an inventory entry appear playable.
-      return _deadLine(
-        rule,
-        episode,
-        url: playableUrl,
-        title: title,
-        latency: started.elapsed,
-        message: _friendlyError(error),
-        headers: headers,
-        routeKey: routeKey,
-      );
     }
   }
 }
@@ -409,37 +300,6 @@ String _xmlChildText(XmlElement parent, List<String> names) {
 
 typedef _TvBoxHit = ({Map<String, dynamic> item, AnimeEpisode? lookup});
 
-// Local numbering belongs only to matching the selected season. Never
-// replace the episode used to identify the line, progress, or next warmup.
-AnimeEpisode _seasonLookup(AnimeEpisode episode, int season, int local) =>
-    AnimeEpisode.fromJson({
-      ...episode.toJson(),
-      'number': local,
-      'seasonNumber': season,
-      'seasonEpisodeNumber': local,
-    });
-
-AnimeEpisode _seasonLookupForItem(
-  Map<String, dynamic> item,
-  AnimeEpisode episode,
-  SubjectContentType type,
-) {
-  final local = episode.seasonEpisodeNumber;
-  final season = episode.seasonNumber;
-  if (local == null ||
-      local <= 0 ||
-      season == null ||
-      season <= 0 ||
-      seasonNumberInLabel(
-            _tvBoxTitle(item),
-            animeTitle: type == SubjectContentType.anime,
-          ) !=
-          season) {
-    return episode;
-  }
-  return _seasonLookup(episode, season, local);
-}
-
 final _seasonSuffix = RegExp(
   r'(?:第\s*[0-9０-９一二三四五六七八九十两兩]+\s*季|season\s*[0-9０-９]+|s[0-9０-９]+)$',
   caseSensitive: false,
@@ -501,7 +361,7 @@ _TvBoxHit? _splitSeriesHit(
     for (final group in groups) {
       if (group.episodes.length != count) return null;
       for (final (i, entry) in group.episodes.indexed) {
-        if (entry.title.length > 32) return null;
+        if (entry.url.isEmpty || entry.title.length > 32) return null;
         final ordinal = _seriesOrdinal.firstMatch(entry.title);
         if (ordinal == null || int.tryParse(ordinal[1]!) != i + 1) return null;
       }
@@ -522,7 +382,10 @@ _TvBoxHit? _splitSeriesHit(
     previousYear = season.year;
     final local = episode.number - offset;
     if (local > 0 && local <= season.count) {
-      hit = (item: season.item, lookup: _seasonLookup(episode, n, local));
+      hit = (
+        item: season.item,
+        lookup: episode.withSeasonMetadata(season: n, local: local),
+      );
     }
     offset += season.count;
   }
@@ -701,7 +564,7 @@ List<_TvBoxPlayGroup> _tvBoxPlayGroups(Map<String, dynamic>? item) {
       final separator = raw.indexOf(r'$');
       final title = separator < 0 ? '' : raw.substring(0, separator).trim();
       final url = separator < 0 ? raw : raw.substring(separator + 1).trim();
-      if (url.isEmpty) continue;
+      // A missing link cannot shift a later unnumbered title into its slot.
       episodes.add(_EpisodeLink(title: title, url: url));
     }
     if (episodes.isEmpty) continue;
@@ -734,10 +597,6 @@ final _filmVariant = RegExp(
   r'(?:[ _.-]*(?:国语|國語|粤语|粵語|普通话|原声|原聲|中英双字|双语|雙語|中字|中文字幕|版|高清|无删减|未删减|(?:720|1080|2160)P))*$',
   caseSensitive: false,
 );
-final _seriesEntry = RegExp(
-  r'第\s*\d+\s*[集话話回期]|^(?:s\d+\s*)?(?:ep(?:isode)?|e)\s*\d+',
-  caseSensitive: false,
-);
 
 List<_TvBoxPlayGroup> _filmGroups(List<_TvBoxPlayGroup> groups) {
   // A secondary language edition can use a different CDN. Keep distinct
@@ -757,8 +616,15 @@ List<_TvBoxPlayGroup> _filmGroups(List<_TvBoxPlayGroup> groups) {
         .take(3)
         .toList();
     if (editions.isEmpty) {
-      if (!group.episodes.any((item) => _seriesEntry.hasMatch(item.title)) ||
-          group.episodes.length == 1) {
+      if (group.episodes.length == 1 ||
+          !group.episodes.any(
+            (item) =>
+                episodeLabelNumber(
+                  normalizeOrdinalDigits(item.title),
+                  movie: true,
+                ) !=
+                null,
+          )) {
         result.add(group);
       }
       continue;
@@ -780,6 +646,7 @@ _EpisodeLink? _pickTvBoxEpisode(
   List<_EpisodeLink> candidates,
   AnimeEpisode episode, {
   bool movie = false,
+  bool localNumbering = false,
   BroadcastNumbering? broadcast,
 }) => matchingEpisodes(
   candidates,
@@ -787,7 +654,8 @@ _EpisodeLink? _pickTvBoxEpisode(
   (item) => item.title,
   broadcast: broadcast,
   movie: movie,
-).firstOrNull;
+  localNumbering: localNumbering,
+).where((item) => item.url.isNotEmpty).firstOrNull;
 
 class _TvBoxPlayGroup {
   const _TvBoxPlayGroup({

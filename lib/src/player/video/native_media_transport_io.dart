@@ -16,6 +16,7 @@ import '../../playback/verified_vod_manifests.dart';
 import '../../rules/rule_http_policy.dart';
 import '../playback_budget.dart';
 import '../playback_line_display.dart' show publicWorkerResumeBuffer;
+import '../../domain/hls_playlist.dart';
 import 'hls_ad_cleaner.dart';
 import 'hls_timeline.dart';
 import 'media_transport_failure.dart';
@@ -709,8 +710,7 @@ class NativeMediaBridge {
         recoverPublicMp4 &&
         NativeMediaTransport._canOpenFile(source) &&
         VerifiedVodManifests.isPlainResource(source, safeHeaders)) {
-      final transfer = _Transfer(bridge._leaseClient(), bridge._releaseClient);
-      bridge._transfers.add(transfer);
+      final transfer = _Transfer(bridge);
       final read = bridge._openingFile = _AheadRead(transfer, 'bytes=0-');
       read.ready = read.start(
         bridge._resources[root]!,
@@ -928,8 +928,7 @@ class NativeMediaBridge {
     if (_pending[resource]?.opening == true) {
       _dropAhead(_pending.remove(resource)!);
     }
-    final transfer =
-        continued?.transfer ?? _Transfer(_leaseClient(), _releaseClient);
+    final transfer = continued?.transfer ?? _Transfer(this);
     var watchingIndex = false;
     var upstreamComplete = false;
     _Mp4Stream? initial;
@@ -937,13 +936,7 @@ class NativeMediaBridge {
       if (initial?.park() != true) await transfer.cancel();
     }
 
-    _transfers.add(transfer);
-    unawaited(
-      request.response.done.then<void>(
-        (_) => stop(),
-        onError: (Object _) => stop(),
-      ),
-    );
+    request.response.done.whenComplete(stop).ignore();
     try {
       var target = resource.uri;
       var headers = Map<String, String>.from(resource.headers);
@@ -984,7 +977,7 @@ class NativeMediaBridge {
         if (text != null) {
           request.response.headers.set('cache-control', 'no-store');
           await transfer.finish(reusable: true);
-          if (_disposed || transfer.cancelled) return;
+          if (transfer.cancelled) return;
           await sendPlaylist(
             text,
             first: _verifiedVod?.takeOpeningSegment(),
@@ -1053,7 +1046,6 @@ class NativeMediaBridge {
               !resource.playlist ||
               request.method != 'GET' ||
               redirected ||
-              _disposed ||
               transfer.cancelled ||
               sent.elapsed >= const Duration(seconds: 8) ||
               _failureKind(error) != MediaTransportFailureKind.connection ||
@@ -1064,19 +1056,36 @@ class NativeMediaBridge {
           _segmentEvents?.send('manifest_reconnect');
           response = await send();
         }
-        if (live == null) transfer.reader = StreamIterator(response.stream);
-        if (transfer.cancelled) {
-          await transfer.reader!.cancel();
-          return;
-        }
-        if (!const {301, 302, 303, 307, 308}.contains(response.statusCode)) {
+        final status = response.statusCode;
+        if (status == 200 || status == 206) {
+          if (live == null && transfer.attach(response) == null) return;
           break;
         }
+        // A redirect reuses this client. Release the unconsumed response
+        // before the next hop. An HTTP rejection keeps its original status.
+        final close = response.stream.listen(null).cancel();
+        if (!const {301, 302, 303, 307, 308}.contains(status)) {
+          close.ignore();
+          if (transfer.cancelled) return;
+          _reportFailure(
+            resource,
+            MediaTransportFailure(
+              MediaTransportFailureKind.http,
+              manifest:
+                  resource.playlist || resource.uri.path.endsWith('.m3u8'),
+              status: status,
+            ),
+            retryAfter: response.headers['retry-after'],
+          );
+          await _reject(request, status == 416 ? 416 : 502);
+          return;
+        }
+        await close;
+        if (transfer.cancelled) return;
         final location = response.headers['location'];
         if (redirects >= 5 || location == null || location.isEmpty) {
           throw const NetworkSecurityException('Media redirect limit reached.');
         }
-        await transfer.reader!.cancel();
         final next = target.resolve(location);
         live = null;
         redirected = true;
@@ -1087,20 +1096,6 @@ class NativeMediaBridge {
       }
       final reader = transfer.reader!;
       request.response.headers.set('cache-control', 'no-store');
-      if (response.statusCode != 200 && response.statusCode != 206) {
-        final failure = MediaTransportFailure(
-          MediaTransportFailureKind.http,
-          manifest: resource.playlist || resource.uri.path.endsWith('.m3u8'),
-          status: response.statusCode,
-        );
-        _reportFailure(
-          resource,
-          failure,
-          retryAfter: response.headers['retry-after'],
-        );
-        await _reject(request, response.statusCode == 416 ? 416 : 502);
-        return;
-      }
       if (request.method == 'HEAD') {
         request.response.statusCode = response.statusCode;
         _copyMediaHeaders(response, request.response);
@@ -1155,7 +1150,7 @@ class NativeMediaBridge {
         // while the playlist request waits for the result.
         if (_manifestOnly || _readAhead) {
           await transfer.finish(reusable: true);
-          if (_disposed || transfer.cancelled) return;
+          if (transfer.cancelled) return;
         }
         final plan = rootRead && !redirected ? _verifiedVod : null;
         final original = utf8.decode(bytes).replaceFirst('\uFEFF', '');
@@ -1165,7 +1160,7 @@ class NativeMediaBridge {
           if (_prefersFirst != first) {
             _prefersFirst = first;
             await _applyVariantOrder(VerifiedHlsOrder(first));
-            if (_disposed || transfer.cancelled) return;
+            if (transfer.cancelled) return;
           }
         }
         await sendPlaylist(
@@ -1517,7 +1512,7 @@ class NativeMediaBridge {
           if ((canPair || cursor.coversReserve) &&
               trimmed.startsWith('#EXTINF:')) {
             final enough =
-                (_segmentSeconds(trimmed) ?? 0) >
+                (hlsSegmentSeconds(trimmed) ?? 0) >
                 publicWorkerResumeBuffer.inSeconds;
             cursor.coversReserve = cursor.coversReserve && enough;
             longPart = canPair && enough;
@@ -1575,8 +1570,7 @@ class NativeMediaBridge {
         target.userInfo.isNotEmpty) {
       return null;
     }
-    final transfer = _Transfer(_leaseClient(), _releaseClient);
-    _transfers.add(transfer);
+    final transfer = _Transfer(this);
     staging?.active = transfer;
     var consumed = false;
     Future<List<int>?> read() async {
@@ -1585,11 +1579,8 @@ class NativeMediaBridge {
         ..headers['Accept-Encoding'] = 'identity'
         ..headers['Range'] = 'bytes=0-${hlsSignatureBytes - 1}';
       final response = await transfer.client.send(request);
-      final reader = transfer.reader = StreamIterator(response.stream);
-      if (_disposed || transfer.cancelled) {
-        await reader.cancel();
-        return null;
-      }
+      final reader = transfer.attach(response);
+      if (reader == null) return null;
       if (staging != null &&
           (_openingRejected(target, response, manifest: false) ||
               !VerifiedVodManifests.canStageBody(response))) {
@@ -1611,8 +1602,7 @@ class NativeMediaBridge {
       }
       final bytes = <int>[];
       while (await reader.moveNext()) {
-        if (_disposed ||
-            transfer.cancelled ||
+        if (transfer.cancelled ||
             bytes.length + reader.current.length > hlsSignatureBytes) {
           return null;
         }
@@ -1736,12 +1726,24 @@ class _Resource {
 }
 
 class _Transfer {
-  _Transfer(this.client, this._release);
+  _Transfer(this._bridge) : client = _bridge._leaseClient() {
+    _bridge._transfers.add(this);
+  }
+
+  final NativeMediaBridge _bridge;
   http.Client client;
-  final void Function(http.Client, bool) _release;
   StreamIterator<List<int>>? reader;
-  bool cancelled = false;
+  bool _disconnected = false;
   bool _finished = false;
+
+  bool get cancelled => _disconnected || _bridge._disposed;
+
+  // Do not subscribe just to cancel a speculative or restricted success.
+  // If it was never claimed, its private lease will be closed without a read.
+  StreamIterator<List<int>>? attach(http.StreamedResponse response) {
+    if (_finished || cancelled) return null;
+    return reader = StreamIterator(response.stream);
+  }
 
   // Let a speculative read finish only if bytes are actually arriving.
   // The decoder must never inherit its eight-second idle timeout.
@@ -1772,12 +1774,11 @@ class _Transfer {
     other.reader = previousReader;
   }
 
-  Future<void> cancel() async {
-    // response.done can arrive after a successful lease was handed back. It
-    // must not close that lease once a later transfer has acquired it.
-    if (_finished) return;
-    cancelled = true;
-    await finish(reusable: false);
+  Future<void> cancel() {
+    // A disconnect still stops an HLS retry after the failed lease was
+    // returned. Only the first finish can release or close that lease.
+    _disconnected = true;
+    return finish(reusable: false);
   }
 
   Future<void> finish({required bool reusable}) async {
@@ -1788,6 +1789,6 @@ class _Transfer {
     } catch (_) {
       reusable = false;
     }
-    _release(client, reusable && !cancelled);
+    _bridge._releaseClient(client, reusable);
   }
 }

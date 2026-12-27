@@ -12,6 +12,8 @@ import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
 import '../domain/episode_matching.dart';
 import '../domain/subject_content_type.dart';
+import 'async_single_flight.dart';
+import 'catalog_json.dart';
 import 'danmaku_response_decoder.dart';
 
 /// A positively identified transport failure, not an empty or unmatched source.
@@ -36,6 +38,12 @@ class ManualDanmakuCandidate {
   final String provider;
   final int? seasonId;
 }
+
+typedef _OfficialPage = ({
+  int statusCode,
+  Object? body,
+  List<DanmakuMatch> matches,
+});
 
 class DanmakuRepository {
   /// Limits apply only to retained timelines, not to comments returned to the
@@ -87,8 +95,8 @@ class DanmakuRepository {
   final int _maxCachedTimelines;
   final int _maxCachedComments;
   // Insertion order is recency order: the first entry is the next eviction.
-  final _cache = <Record, _TimedTimeline>{};
-  final _inFlight = <Record, Future<DanmakuTimeline>>{};
+  final _cache = <Record, ({DanmakuTimeline timeline, DateTime expiresAt})>{};
+  final _inFlight = AsyncSingleFlight<Record, DanmakuTimeline>();
   var _cachedCommentCount = 0;
   var _generation = 0;
   var _closed = false;
@@ -118,22 +126,12 @@ class DanmakuRepository {
       _cache[key] = cached;
       return Future.value(cached.timeline);
     }
-    final active = _inFlight[key];
-    if (active != null) return active;
-
-    final generation = _generation;
-    late final Future<DanmakuTimeline> future;
-    future = _loadTimeline(subject, episode, settings)
-        .then((timeline) {
-          if (generation != _generation) return timeline;
-          _cacheTimeline(key, timeline);
-          return timeline;
-        })
-        .whenComplete(() {
-          if (identical(_inFlight[key], future)) _inFlight.remove(key);
-        });
-    _inFlight[key] = future;
-    return future;
+    return _inFlight.run(key, () async {
+      final generation = _generation;
+      final timeline = await _loadTimeline(subject, episode, settings);
+      if (generation == _generation) _cacheTimeline(key, timeline);
+      return timeline;
+    });
   }
 
   Future<List<ManualDanmakuCandidate>> searchManualCandidates(
@@ -218,7 +216,7 @@ class DanmakuRepository {
             _cachedCommentCount + commentCount > _maxCachedComments)) {
       _removeCachedTimeline(_cache.keys.first);
     }
-    _cache[key] = _TimedTimeline(
+    _cache[key] = (
       timeline: timeline,
       expiresAt: now.add(
         timeline.sources.any((source) => !source.available)
@@ -267,32 +265,46 @@ class DanmakuRepository {
     AnimeEpisode episode,
     ExternalServiceSettings settings,
   ) async {
-    final loaders = <Future<_DanmakuSourceResult?>>[
-      _loadOfficial(subject, episode, settings),
-      if (settings.bilibiliDanmakuEnabled) _loadBilibili(subject, episode),
-    ];
-
-    final customEndpoint = settings.customDanmakuEndpoint.trim();
-    if (settings.customDanmakuEnabled && customEndpoint.isNotEmpty) {
-      loaders.add(_loadCustom(customEndpoint, subject, episode));
-    }
-
-    final results = (await Future.wait(
-      loaders,
-    )).whereType<_DanmakuSourceResult>();
-    return _timelineFromResults(results);
+    final endpoint = settings.customDanmakuEndpoint.trim();
+    return _timelineFromResults(
+      await Future.wait([
+        _loadOfficial(subject, episode, settings),
+        if (settings.bilibiliDanmakuEnabled) _loadBilibili(subject, episode),
+        if (settings.customDanmakuEnabled && endpoint.isNotEmpty)
+          _loadCustom(endpoint, subject, episode),
+      ]),
+    );
   }
 
+  static final _whitespace = RegExp(r'\s+');
   DanmakuTimeline _timelineFromResults(Iterable<_DanmakuSourceResult> results) {
-    final sources = results
-        .expand((result) => result.matches)
-        .toList(growable: false);
-    final comments = _mergeDanmakuComments(
-      results.expand((result) => result.comments),
-    );
+    final sources = <DanmakuMatch>[];
+    final comments = <DanmakuComment>[];
+    final seen = <(int, String)>{};
+    // Sources are sorted separately. Keep the first provider for duplicates
+    // and only sort again if multiple streams overlap in time.
+    var sorted = true;
+    for (final result in results) {
+      sources.addAll(result.matches);
+      for (final comment in result.comments) {
+        final text = comment.text
+            .trim()
+            .replaceAll(_whitespace, ' ')
+            .toLowerCase();
+        final bucket = (comment.time.inMilliseconds / 100).round();
+        if (!seen.add((bucket, text))) continue;
+        if (sorted &&
+            comments.isNotEmpty &&
+            _compareComments(comments.last, comment) >= 0) {
+          sorted = false;
+        }
+        comments.add(comment);
+      }
+    }
+    if (!sorted) comments.sort(_compareComments);
     return DanmakuTimeline(
       sources: List.unmodifiable(sources),
-      comments: comments,
+      comments: List.unmodifiable(comments),
     );
   }
 
@@ -359,9 +371,8 @@ class DanmakuRepository {
           transient: _transientHttpStatuses.contains(response.statusCode),
         );
       }
-      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-      final comments = parseZelunaDanmaku(decoded);
-      final matches = parseZelunaDanmakuSources(decoded);
+      final comments = parseZelunaDanmaku(response.body);
+      final matches = response.matches;
       return _DanmakuSourceResult.multiple(
         matches: matches.isEmpty
             ? [
@@ -400,13 +411,13 @@ class DanmakuRepository {
   // between the player and its source panel. Never retry authorization, rate
   // limits, validation failures, or network-policy rejections. One monotonic
   // eight-second budget includes token lookup, backoff and anonymous fallback.
-  Future<http.Response> _getOfficialWithRetry(
+  Future<_OfficialPage> _getOfficialWithRetry(
     Uri uri, {
     required Map<String, String> headers,
     required Stopwatch budget,
   }) async {
     const delays = [Duration(milliseconds: 500), Duration(seconds: 1)];
-    http.Response? lastPartial;
+    _OfficialPage? lastPartial;
     for (var attempt = 0; ; attempt++) {
       final remaining = _requestTimeout - budget.elapsed;
       if (remaining <= Duration.zero) {
@@ -417,26 +428,23 @@ class DanmakuRepository {
         final response = await _officialClient
             .get(uri, headers: headers)
             .timeout(remaining);
-        final partial =
-            response.statusCode == 200 &&
-            parseZelunaDanmakuSources(
-              jsonDecode(utf8.decode(response.bodyBytes)),
-            ).any((source) => source is TransientDanmakuFailure);
-        if (partial) lastPartial = response;
-        if ((!partial &&
-                !_transientHttpStatuses.contains(response.statusCode)) ||
-            attempt == delays.length) {
-          return lastPartial != null &&
-                  _transientHttpStatuses.contains(response.statusCode)
-              ? lastPartial
-              : response;
+        final code = response.statusCode;
+        final body = code == 200 ? decodeCatalogJson(response) : null;
+        final page = (
+          statusCode: code,
+          body: body,
+          matches: parseZelunaDanmakuSources(body),
+        );
+        if (page.matches.any((source) => source is TransientDanmakuFailure)) {
+          lastPartial = page;
+        } else if (!_transientHttpStatuses.contains(code)) {
+          return page;
         }
-      } on TimeoutException {
-        if (attempt == delays.length) {
-          if (lastPartial != null) return lastPartial;
+        if (attempt == delays.length) return lastPartial ?? page;
+      } catch (error) {
+        if (error is! TimeoutException && error is! http.ClientException) {
           rethrow;
         }
-      } on http.ClientException {
         if (attempt == delays.length) {
           if (lastPartial != null) return lastPartial;
           rethrow;
@@ -772,9 +780,7 @@ class DanmakuRepository {
           ),
         );
       }
-      final comments = parseCustomDanmaku(
-        jsonDecode(utf8.decode(response.bodyBytes)),
-      );
+      final comments = parseCustomDanmaku(decodeCatalogJson(response));
       return _DanmakuSourceResult(
         match: DanmakuMatch(
           provider: '自建弹幕库',
@@ -854,19 +860,9 @@ class DanmakuRepository {
 }
 
 List<DanmakuComment> parseBilibiliDanmakuXml(String source) {
-  try {
-    return _parseBilibiliXmlDocument(XmlDocument.parse(source));
-  } on XmlParserException {
-    return _parseBilibiliXmlFallback(source);
-  }
-}
-
-List<DanmakuComment> _parseBilibiliXmlDocument(XmlDocument document) {
   final comments = <DanmakuComment>[];
   var index = 0;
-  for (final element in document.findAllElements('d')) {
-    final packed = element.getAttribute('p');
-    final text = element.innerText.trim();
+  void add(String? packed, String text) {
     final comment = _parsePackedDanmaku(
       packed,
       text,
@@ -875,79 +871,66 @@ List<DanmakuComment> _parseBilibiliXmlDocument(XmlDocument document) {
     );
     if (comment != null) comments.add(comment);
   }
-  comments.sort(_compareComments);
-  return List.unmodifiable(comments);
-}
 
-List<DanmakuComment> _parseBilibiliXmlFallback(String source) {
-  final comments = <DanmakuComment>[];
-  final pattern = RegExp(
-    r'<d\s+[^>]*\bp="([^"]*)"[^>]*>([\s\S]*?)</d>',
-    caseSensitive: false,
-  );
-  var index = 0;
-  for (final match in pattern.allMatches(source)) {
-    final comment = _parsePackedDanmaku(
-      match.group(1),
-      _plainText(match.group(2)),
-      provider: 'Bilibili',
-      fallbackId: 'bilibili-${index++}',
+  try {
+    for (final element in XmlDocument.parse(source).findAllElements('d')) {
+      add(element.getAttribute('p'), element.innerText.trim());
+    }
+  } on XmlParserException {
+    final pattern = RegExp(
+      r'<d\s+[^>]*\bp="([^"]*)"[^>]*>([\s\S]*?)</d>',
+      caseSensitive: false,
     );
-    if (comment != null) comments.add(comment);
+    for (final match in pattern.allMatches(source)) {
+      add(match.group(1), _plainText(match.group(2)));
+    }
   }
-  comments.sort(_compareComments);
-  return List.unmodifiable(comments);
+  return List.unmodifiable(comments..sort(_compareComments));
 }
 
-List<DanmakuComment> parseDandanplayDanmaku(Object? source) {
-  final root = source is Map ? source : const {};
-  final rawComments = root['comments'] ?? root['data'];
-  if (rawComments is! List) return const [];
-  final comments = <DanmakuComment>[];
-  var index = 0;
-  for (final item in rawComments.whereType<Map>()) {
-    final text = _firstText([item['m'], item['text'], item['content']]);
-    final comment = _parsePackedDanmaku(
-      item['p']?.toString(),
-      text,
-      provider: '弹弹play',
-      fallbackId: item['cid']?.toString() ?? 'dandanplay-${index++}',
-    );
-    if (comment != null) comments.add(comment);
-  }
-  comments.sort(_compareComments);
-  return List.unmodifiable(comments);
-}
+List<DanmakuComment> parseDandanplayDanmaku(Object? source) =>
+    _parseJsonComments(source, custom: false);
 
-List<DanmakuComment> parseCustomDanmaku(Object? source) {
-  final rawComments = source is List
-      ? source
-      : source is Map
+List<DanmakuComment> parseCustomDanmaku(Object? source) =>
+    _parseJsonComments(source, custom: true);
+
+List<DanmakuComment> _parseJsonComments(
+  Object? source, {
+  required bool custom,
+}) {
+  final rawComments = source is Map
       ? source['comments'] ?? source['data']
+      : custom
+      ? source
       : null;
   if (rawComments is! List) return const [];
+  final provider = custom ? '自建弹幕库' : '弹弹play';
   final comments = <DanmakuComment>[];
   var index = 0;
   for (final item in rawComments.whereType<Map>()) {
     final packed = item['p']?.toString();
     final text = _firstText([item['m'], item['text'], item['content']]);
     DanmakuComment? comment;
-    if (packed != null && packed.isNotEmpty) {
+    if (!custom || (packed != null && packed.isNotEmpty)) {
       comment = _parsePackedDanmaku(
         packed,
         text,
-        provider: '自建弹幕库',
-        fallbackId: item['id']?.toString() ?? 'custom-${index++}',
+        provider: provider,
+        fallbackId: custom
+            ? item['id']?.toString() ?? 'custom-${index++}'
+            : item['cid']?.toString() ?? 'dandanplay-${index++}',
       );
     } else {
       final seconds = _doubleValue(item['time'] ?? item['timeSeconds']);
       final progress = _doubleValue(item['progress']);
-      final time = seconds ?? (progress == null ? null : progress / 1000);
-      if (time != null && time >= 0 && text.isNotEmpty) {
+      final time = _commentTime(
+        seconds ?? (progress == null ? null : progress / 1000),
+      );
+      if (time != null && text.isNotEmpty) {
         comment = DanmakuComment(
           id: item['id']?.toString() ?? 'custom-${index++}',
           provider: '自建弹幕库',
-          time: Duration(milliseconds: (time * 1000).round()),
+          time: time,
           mode: _danmakuMode(_intValue(item['mode']) ?? 1),
           color: _colorValue(item['color']) ?? 0xFFFFFF,
           text: text,
@@ -956,8 +939,7 @@ List<DanmakuComment> parseCustomDanmaku(Object? source) {
     }
     if (comment != null) comments.add(comment);
   }
-  comments.sort(_compareComments);
-  return List.unmodifiable(comments);
+  return List.unmodifiable(comments..sort(_compareComments));
 }
 
 List<DanmakuComment> parseZelunaDanmaku(Object? source) {
@@ -970,18 +952,12 @@ List<DanmakuComment> parseZelunaDanmaku(Object? source) {
         ? item['provider'].toString().trim()
         : 'Zeluna';
     final text = item['text']?.toString().trim() ?? '';
-    final seconds = _doubleValue(item['time_seconds']);
+    final time = _commentTime(_doubleValue(item['time_seconds']));
     final color = _colorValue(item['color']);
-    if (rawId.isEmpty ||
-        text.isEmpty ||
-        seconds == null ||
-        !seconds.isFinite ||
-        seconds < 0 ||
-        color == null) {
+    if (rawId.isEmpty || text.isEmpty || time == null || color == null) {
       continue;
     }
-    final author = item['author'];
-    final authorMap = author is Map ? author : const <Object?, Object?>{};
+    final authorMap = catalogObject(item['author']);
     final id = provider == 'Zeluna' && !rawId.startsWith('zeluna-')
         ? 'zeluna-$rawId'
         : rawId;
@@ -989,7 +965,7 @@ List<DanmakuComment> parseZelunaDanmaku(Object? source) {
       DanmakuComment(
         id: id,
         provider: provider,
-        time: Duration(milliseconds: (seconds * 1000).round()),
+        time: time,
         mode: switch (item['mode']?.toString()) {
           'top' => DanmakuMode.top,
           'bottom' => DanmakuMode.bottom,
@@ -1004,8 +980,7 @@ List<DanmakuComment> parseZelunaDanmaku(Object? source) {
       ),
     );
   }
-  comments.sort(_compareComments);
-  return List.unmodifiable(comments);
+  return List.unmodifiable(comments..sort(_compareComments));
 }
 
 List<DanmakuMatch> parseZelunaDanmakuSources(Object? source) {
@@ -1057,20 +1032,14 @@ List<DanmakuMatch> parseZelunaDanmakuSources(Object? source) {
   return List.unmodifiable(matches);
 }
 
-List<DanmakuComment> _mergeDanmakuComments(
-  Iterable<DanmakuComment> candidates,
-) {
-  final unique = <String, DanmakuComment>{};
-  for (final comment in candidates) {
-    final normalizedText = comment.text
-        .trim()
-        .replaceAll(RegExp(r'\s+'), ' ')
-        .toLowerCase();
-    final timeBucket = (comment.time.inMilliseconds / 100).round();
-    unique.putIfAbsent('$timeBucket|$normalizedText', () => comment);
-  }
-  final comments = unique.values.toList()..sort(_compareComments);
-  return List.unmodifiable(comments);
+Duration? _commentTime(double? seconds) {
+  if (seconds == null || seconds < 0) return null;
+  final milliseconds = seconds * Duration.millisecondsPerSecond;
+  if (!milliseconds.isFinite) return null;
+  // Converting milliseconds to microseconds can overflow a Duration.
+  final rounded = milliseconds.round();
+  final time = Duration(milliseconds: rounded);
+  return time.inMilliseconds == rounded ? time : null;
 }
 
 DanmakuComment? _parsePackedDanmaku(
@@ -1082,15 +1051,15 @@ DanmakuComment? _parsePackedDanmaku(
   if (packed == null || text.isEmpty) return null;
   final fields = packed.split(',');
   if (fields.length < 3) return null;
-  final seconds = double.tryParse(fields[0].trim());
-  if (seconds == null || !seconds.isFinite || seconds < 0) return null;
+  final time = _commentTime(double.tryParse(fields[0].trim()));
+  if (time == null) return null;
   final mode = int.tryParse(fields[1].trim()) ?? 1;
   final color = _colorValue(fields.length >= 8 ? fields[3] : fields[2]);
   final rowId = fields.length > 7 ? fields[7].trim() : '';
   return DanmakuComment(
     id: rowId.isEmpty ? fallbackId : '$provider-$rowId',
     provider: provider,
-    time: Duration(milliseconds: (seconds * 1000).round()),
+    time: time,
     mode: _danmakuMode(mode),
     color: color ?? 0xFFFFFF,
     text: text,
@@ -1184,17 +1153,13 @@ int? _colorValue(Object? value) {
 }
 
 class _DanmakuSourceResult {
-  _DanmakuSourceResult({
-    required DanmakuMatch match,
-    List<DanmakuComment> comments = const [],
-  }) : matches = List.unmodifiable([match]),
-       comments = List.unmodifiable(comments);
+  _DanmakuSourceResult({required DanmakuMatch match, this.comments = const []})
+    : matches = [match];
 
-  _DanmakuSourceResult.multiple({
-    required List<DanmakuMatch> matches,
-    List<DanmakuComment> comments = const [],
-  }) : matches = List.unmodifiable(matches),
-       comments = List.unmodifiable(comments);
+  const _DanmakuSourceResult.multiple({
+    required this.matches,
+    this.comments = const [],
+  });
 
   final List<DanmakuMatch> matches;
   final List<DanmakuComment> comments;
@@ -1301,7 +1266,7 @@ Future<BilibiliEpisodeMatch?> resolveBilibiliEpisode(
   AnimeSubject subject,
   AnimeEpisode episode,
   Iterable<Map> hits,
-  Future<http.Response> Function(Uri) get, {
+  Future<Object?> Function(Uri) get, {
   ({int id, int number})? manual,
 }) async {
   final type = subjectContentTypeOf(subject);
@@ -1340,11 +1305,15 @@ Future<BilibiliEpisodeMatch?> resolveBilibiliEpisode(
   unmarked.removeAll(conflicts);
   final id = manual?.id ?? (exact.isEmpty ? unmarked : exact).singleOrNull;
   if (id == null) return null;
-  final response = await get(
+  // Public catalog readers can share decoded documents. The player keeps
+  // its own transport and request budget.
+  var decoded = await get(
     Uri.https('api.bilibili.com', '/pgc/view/web/season', {'season_id': '$id'}),
   );
-  if (response.statusCode != 200) return null;
-  final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+  if (decoded is http.Response) {
+    if (decoded.statusCode != 200) return null;
+    decoded = decodeCatalogJson(decoded);
+  }
   if (decoded is! Map ||
       (decoded['code'] != null && _intValue(decoded['code']) != 0)) {
     return null;
@@ -1430,11 +1399,4 @@ class _BilibiliLookupException implements Exception {
   const _BilibiliLookupException(this.message);
 
   final String message;
-}
-
-class _TimedTimeline {
-  const _TimedTimeline({required this.timeline, required this.expiresAt});
-
-  final DanmakuTimeline timeline;
-  final DateTime expiresAt;
 }

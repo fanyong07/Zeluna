@@ -84,6 +84,19 @@ Future<void> main() async {
         .read(animeControllerProvider.future)
         .timeout(const Duration(seconds: 45));
     final detail = account.detailBundle;
+    // Loading a player can fetch a backdrop before the first frame.
+    // This playback-only observer has no artwork traffic budget.
+    final metadata = detail.subject.toJson()
+      ..['coverUrl'] = null
+      ..['bannerUrl'] = null;
+    final subject = AnimeSubject.fromJson({
+      ...metadata,
+      'stableKey': detail.subject.stableKey,
+    });
+    if (detail.subject.searchAliases.isNotEmpty ||
+        jsonEncode(subject.toJson()) != jsonEncode(metadata)) {
+      throw StateError('Playback metadata changed');
+    }
     final ep = detail.episodes.singleWhere(
       (e) => e.number == int.parse(fields[2]),
     );
@@ -125,7 +138,7 @@ Future<void> main() async {
           theme: ThemeData.dark(),
           home: PlayerPage(
             request: PlaySessionRequest(
-              subject: detail.subject,
+              subject: subject,
               episodes: detail.episodes,
               episode: ep,
             ),

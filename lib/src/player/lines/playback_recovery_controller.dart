@@ -39,8 +39,8 @@ final class PlaybackRecoveryController {
   bool _wasBuffering = false;
   bool lastRecoveryWasRepeatedBuffering = false;
   bool _autoSwitching = false;
-  Future<void> Function(Duration resumePosition)? _pendingAutoSwitchAttempt;
-  Duration? _pendingAutoSwitchResumePosition;
+  ({Future<void> Function(Duration) attempt, Duration position})?
+  _pendingSwitch;
   bool _disposed = false;
 
   DateTime? _nativeFrameAt;
@@ -463,45 +463,35 @@ final class PlaybackRecoveryController {
     required Future<void> Function(Duration resumePosition) attempt,
   }) async {
     if (_disposed) return;
+    final pending = _pendingSwitch?.position ?? Duration.zero;
+    final position = playbackRecoveryPosition(resumePosition ?? pending);
     if (_autoSwitching) {
-      _pendingAutoSwitchAttempt = attempt;
-      final pending = playbackRecoveryPosition(resumePosition ?? Duration.zero);
-      if (pending > (_pendingAutoSwitchResumePosition ?? Duration.zero)) {
-        _pendingAutoSwitchResumePosition = pending;
-      }
+      _pendingSwitch = (
+        attempt: attempt,
+        position: position > pending ? position : pending,
+      );
       return;
     }
-    final targetResumePosition = playbackRecoveryPosition(
-      resumePosition ?? _pendingAutoSwitchResumePosition ?? Duration.zero,
-    );
     clearPendingAutoSwitch();
     _autoSwitching = true;
     try {
-      await attempt(targetResumePosition);
+      await attempt(position);
     } finally {
       _autoSwitching = false;
-      if (_pendingAutoSwitchAttempt != null && !_disposed) {
+      if (_pendingSwitch != null && !_disposed) {
         scheduleMicrotask(() {
           // Keep pending work revocable until dispatch, including manual resets.
-          final pendingAttempt = _pendingAutoSwitchAttempt;
-          if (_disposed || pendingAttempt == null) return;
-          final pendingResumePosition = _pendingAutoSwitchResumePosition;
-          clearPendingAutoSwitch();
+          final next = _pendingSwitch;
+          if (_disposed || next == null) return;
           unawaited(
-            runAutoSwitch(
-              resumePosition: pendingResumePosition,
-              attempt: pendingAttempt,
-            ),
+            runAutoSwitch(resumePosition: next.position, attempt: next.attempt),
           );
         });
       }
     }
   }
 
-  void clearPendingAutoSwitch() {
-    _pendingAutoSwitchAttempt = null;
-    _pendingAutoSwitchResumePosition = null;
-  }
+  void clearPendingAutoSwitch() => _pendingSwitch = null;
 
   void startStallWatchdog(Duration interval, void Function() onTick) {
     _stallWatchdogTimer?.cancel();

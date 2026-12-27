@@ -9,6 +9,41 @@ import 'package:http/testing.dart';
 
 void main() {
   group('M3uSourceAdapter', () {
+    test('a malformed inline header cannot discard neighbouring channels', () {
+      final channels = const M3uPlaylistParser().parse(
+        source: _goodM3uSource,
+        playlistUri: Uri.parse(_goodM3uSource.importUrl),
+        text:
+            '#EXTM3U\n'
+            '#EXTINF:-1,First\nfirst.m3u8\n'
+            '#EXTINF:-1,Broken\n#EXTHTTP:{"X-From":"broken"}\n'
+            'second.m3u8|X-Test=%zz\n'
+            '#EXTINF:-1,Next\nthird.m3u8\n',
+      );
+      expect(channels.map((channel) => channel.name), ['First', 'Next']);
+      expect(channels.last.headers, isNot(contains('X-From')));
+    });
+
+    test(
+      'timeout releases a stalled playlist body without closing a borrowed client',
+      () async {
+        final client = _StalledPlaylistClient();
+        addTearDown(() => client.body.close());
+        final adapter = M3uSourceAdapter(
+          client: client,
+          timeout: const Duration(milliseconds: 30),
+        );
+        addTearDown(adapter.close);
+        final result = await adapter.search(
+          sources: const [_goodM3uSource],
+          query: 'CCTV',
+        );
+        expect(result.failures.single.message, contains('超时'));
+        expect(client.body.hasListener, isFalse);
+        expect(client.closed, isFalse);
+      },
+    );
+
     for (final oldFails in [false, true]) {
       test(
         'clear while loading isolates late success or failure ($oldFails)',
@@ -789,4 +824,18 @@ class _TransientPolicy extends SourceUriPolicy {
     }
     super.ensureAllowed(uri, allowedHosts: allowedHosts);
   }
+}
+
+class _StalledPlaylistClient extends http.BaseClient {
+  final body = StreamController<List<int>>();
+  bool closed = false;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    body.add(utf8.encode('#EXTM3U\n'));
+    return http.StreamedResponse(body.stream, 200);
+  }
+
+  @override
+  void close() => closed = true;
 }

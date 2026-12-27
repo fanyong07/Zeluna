@@ -132,8 +132,8 @@ bool playbackLineNeedsPreDisplayVerification(PlaybackLine line) {
       !expiresAt.isAfter(DateTime.now().add(const Duration(seconds: 15)))) {
     return true;
   }
+  if (line.needsDeviceCheck) return true;
   if (line.clientVerified) return false;
-  if (line.requiresClientProbe || line.cacheState == 'stale') return true;
   if (line.serverVerified || line.providerId.startsWith('zeluna:')) {
     return false;
   }
@@ -146,8 +146,7 @@ bool playbackLineNeedsPreDisplayVerification(PlaybackLine line) {
 /// player immediately. Their inventory probe runs in the background so route
 /// timing never blocks the first frame.
 bool playbackLineCanStartImmediately(PlaybackLine line) {
-  return line.available &&
-      (line.url?.trim().isNotEmpty ?? false) &&
+  return line.availableWithUrl &&
       !playbackLineNeedsPreDisplayVerification(line);
 }
 
@@ -176,9 +175,7 @@ List<PlaybackLine> playablePlaybackLinesInSourceOrder(
   Iterable<PlaybackLine> lines,
 ) {
   return List<PlaybackLine>.unmodifiable(
-    lines.where(
-      (line) => line.available && (line.url?.trim().isNotEmpty ?? false),
-    ),
+    lines.where((line) => line.availableWithUrl),
   );
 }
 
@@ -187,9 +184,7 @@ Iterable<PlaybackLine> selectablePlaybackLines(
   Set<PlaybackRequestKey> failedRequests,
 ) => lines.where(
   (line) =>
-      line.available &&
-      line.url?.trim().isNotEmpty == true &&
-      !playbackRequestFailed(line, failedRequests),
+      line.availableWithUrl && !playbackRequestFailed(line, failedRequests),
 );
 
 List<PlaybackLine> selectablePlaybackLinesForDisplay(
@@ -238,7 +233,8 @@ PlaybackSourceDiagnosticSummary summarizePlaybackSourceDiagnostics(
         status.isEmpty &&
         (line.available || line.serverVerified || line.requiresClientProbe);
     if (line.queried ??
-        (_diagnosticStatusWasQueried(status) || legacyResolved)) {
+        ((status.isNotEmpty && !inactivePlaybackSources.contains(status)) ||
+            legacyResolved)) {
       queried.add(key);
     }
     if (line.matched == true ||
@@ -246,7 +242,7 @@ PlaybackSourceDiagnosticSummary summarizePlaybackSourceDiagnostics(
         legacyResolved) {
       matched.add(key);
     }
-    if (line.available && (line.url?.trim().isNotEmpty ?? false)) {
+    if (line.availableWithUrl) {
       playable.add(key);
     }
   }
@@ -267,15 +263,16 @@ String playbackSourceIdentityKey(PlaybackLine line) {
   return '${line.providerName.trim().toLowerCase()}|${line.id}';
 }
 
-bool _diagnosticStatusWasQueried(String status) {
-  return status.isNotEmpty &&
-      status != PlaybackDiscoveryStatus.notQueried &&
-      status != PlaybackDiscoveryStatus.sourceDisabled &&
-      status != PlaybackDiscoveryStatus.candidateUnadmitted &&
-      status != PlaybackDiscoveryStatus.compatibilityInactive &&
-      status != PlaybackDiscoveryStatus.quarantined &&
-      status != PlaybackDiscoveryStatus.retired;
-}
+// Untouched catalogue entries should neither count as queries nor
+// displace actual results in the source drawer.
+const inactivePlaybackSources = {
+  PlaybackDiscoveryStatus.notQueried,
+  PlaybackDiscoveryStatus.sourceDisabled,
+  PlaybackDiscoveryStatus.candidateUnadmitted,
+  PlaybackDiscoveryStatus.compatibilityInactive,
+  PlaybackDiscoveryStatus.quarantined,
+  PlaybackDiscoveryStatus.retired,
+};
 
 bool _diagnosticStatusWasMatched(String status) {
   return const <String>{
@@ -302,72 +299,40 @@ PlaybackLineDiagnosticGroups groupPlaybackLinesForDiagnostics(
   Iterable<PlaybackLine> lines, {
   PlaybackLine? selectedLine,
 }) {
-  final ordered = allPlaybackLinesForDisplay(lines);
-  final sourceCards = _playbackSourceCardsForDisplay(
-    ordered,
-    selectedLine: selectedLine,
-  );
-  final indexedPrimary = <(int, int, PlaybackLine)>[];
-  final other = <PlaybackLine>[];
-  for (var index = 0; index < sourceCards.length; index++) {
-    final line = sourceCards[index];
-    final priority = _diagnosticPrimaryPriority(line);
-    if (priority == null) {
-      other.add(line);
-    } else {
-      indexedPrimary.add((priority, index, line));
-    }
-  }
-  indexedPrimary.sort((left, right) {
-    final statusOrder = left.$1.compareTo(right.$1);
-    return statusOrder != 0 ? statusOrder : left.$2.compareTo(right.$2);
-  });
-  return PlaybackLineDiagnosticGroups(
-    primary: List<PlaybackLine>.unmodifiable(
-      indexedPrimary.map((entry) => entry.$3),
-    ),
-    other: List<PlaybackLine>.unmodifiable(other),
-  );
-}
-
-List<PlaybackLine> _playbackSourceCardsForDisplay(
-  Iterable<PlaybackLine> lines, {
-  PlaybackLine? selectedLine,
-}) {
-  final grouped = <String, List<PlaybackLine>>{};
-  for (final line in lines) {
-    grouped
-        .putIfAbsent(_playbackSourceCardIdentityKey(line), () => [])
-        .add(line);
-  }
-  final cards = <PlaybackLine>[];
-  for (final candidates in grouped.values) {
-    // A pending chapter resolver and a failed matched candidate still describe
-    // distinct routes, even before they have a media URL. Collapse only source
-    // inventory placeholders; never hide those candidates behind another route.
-    final routes = <Object, PlaybackLine>{
-      for (final line in candidates)
-        if (line.url?.trim().isNotEmpty == true ||
-            line.clientResolver != null ||
-            line.diagnosticStatus ==
-                PlaybackDiscoveryStatus.clientResolverRequired ||
-            line.diagnosticStatus == PlaybackDiscoveryStatus.routeUnavailable)
-          playbackRouteKey(line): line,
-    };
-    if (routes.isNotEmpty) {
-      cards.addAll(routes.values);
-      continue;
-    }
-    var best = candidates.first;
-    for (final line in candidates.skip(1)) {
-      if (_playbackSourceCardPriority(line, selectedLine: selectedLine) >
-          _playbackSourceCardPriority(best, selectedLine: selectedLine)) {
-        best = line;
+  // Keep every resolved or pending route, even if a source has several.
+  // A placeholder represents a source only until it supplies its first route.
+  final routes = <String, Map<Object, PlaybackLine>>{};
+  final placeholders = <String, PlaybackLine>{};
+  for (final line in allPlaybackLinesForDisplay(lines)) {
+    final key = _playbackSourceCardIdentityKey(line);
+    final group = routes[key] ??= {};
+    if (line.hasRouteUrl ||
+        line.isChapterResolution ||
+        line.diagnosticStatus == PlaybackDiscoveryStatus.routeUnavailable) {
+      group[playbackRouteKey(line)] = line;
+    } else if (group.isEmpty) {
+      final previous = placeholders[key];
+      if (previous == null ||
+          _placeholderPriority(line, selectedLine) >
+              _placeholderPriority(previous, selectedLine)) {
+        placeholders[key] = line;
       }
     }
-    cards.add(best);
   }
-  return List<PlaybackLine>.unmodifiable(cards);
+  final sourceCards = routes.entries.expand(
+    (entry) =>
+        entry.value.isEmpty ? [placeholders[entry.key]!] : entry.value.values,
+  );
+  final primary = List.generate(3, (_) => <PlaybackLine>[]);
+  final other = <PlaybackLine>[];
+  for (final line in sourceCards) {
+    final priority = _diagnosticPrimaryPriority(line);
+    (priority == null ? other : primary[priority]).add(line);
+  }
+  return PlaybackLineDiagnosticGroups(
+    primary: List<PlaybackLine>.unmodifiable(primary.expand((rows) => rows)),
+    other: List<PlaybackLine>.unmodifiable(other),
+  );
 }
 
 String _playbackSourceCardIdentityKey(PlaybackLine line) {
@@ -381,12 +346,8 @@ String _playbackSourceCardIdentityKey(PlaybackLine line) {
   return '$providerId|$sourceName';
 }
 
-int _playbackSourceCardPriority(
-  PlaybackLine line, {
-  PlaybackLine? selectedLine,
-}) {
+int _placeholderPriority(PlaybackLine line, PlaybackLine? selectedLine) {
   if (samePlaybackRoute(line, selectedLine)) return 2000;
-  if (line.available && (line.url?.trim().isNotEmpty ?? false)) return 1000;
   if (line.serverVerified) return 950;
   if (line.requiresClientProbe) return 850;
   return switch (line.diagnosticStatus) {
@@ -404,7 +365,6 @@ int _playbackSourceCardPriority(
     PlaybackDiscoveryStatus.notQueried => 100,
     PlaybackDiscoveryStatus.quarantined => 50,
     PlaybackDiscoveryStatus.retired => 0,
-    _ when line.url?.trim().isNotEmpty == true => 450,
     _ => 10,
   };
 }
@@ -453,8 +413,7 @@ List<PlaybackLine> mergePlaybackLineSnapshot({
   late final resolved = {
     // The first candidate in source order takes the old placeholder's spot.
     for (final entry in updates.entries.toList(growable: false).reversed)
-      if (entry.value.url?.trim().isNotEmpty == true)
-        playbackSourceSlot(entry.value): entry.key,
+      if (entry.value.hasRouteUrl) playbackSourceSlot(entry.value): entry.key,
   };
   late final corrections = ReviewedRequests.corrections(updates.values);
   for (var previous in currentLines) {
@@ -805,7 +764,7 @@ PlaybackLineValidationDecision decidePlaybackLineAfterValidation({
               (currentFailed ||
                   currentLine == null ||
                   !currentLine.available ||
-                  currentLine.url?.trim().isNotEmpty != true)));
+                  !currentLine.hasRouteUrl)));
   final shouldStop = currentLineRemoved && targetLine == null;
   if (shouldOpen) {
     return PlaybackLineValidationDecision(
@@ -832,39 +791,15 @@ PlaybackLineValidationDecision decidePlaybackLineAfterValidation({
 
 List<PlaybackLine> sortPlaybackLinesForDisplay(Iterable<PlaybackLine> lines) {
   final ranker = LocalRouteRanker.instance;
-  final sorted =
-      [
-        for (final (index, line) in lines.indexed)
-          (
-            index: index,
-            line: line,
-            rank: _availabilityRank(line),
-            risk: line.available ? ranker.adRisk(line).index : 0,
-            networkTier: ranker.networkOrder(line),
-            tier: line.available ? ranker.cleanlinessTierOf(line).index : 0,
-            latencyUs: (ranker.predictedLatency(line.url) ?? line.latency)
-                ?.inMicroseconds,
-          ),
-      ]..sort((left, right) {
-        final availability = left.rank.compareTo(right.rank);
-        if (availability != 0) return availability;
-        final risk = left.risk.compareTo(right.risk);
-        if (risk != 0) return risk;
-        final networkTier = left.networkTier.compareTo(right.networkTier);
-        if (networkTier != 0) return networkTier;
-        final cleanliness = left.tier.compareTo(right.tier);
-        if (cleanliness != 0) return cleanliness;
-        final leftLatency = left.latencyUs;
-        final rightLatency = right.latencyUs;
-        if (leftLatency == null && rightLatency != null) return 1;
-        if (leftLatency != null && rightLatency == null) return -1;
-        if (leftLatency != null && rightLatency != null) {
-          final latency = leftLatency.compareTo(rightLatency);
-          if (latency != 0) return latency;
-        }
-        return left.index.compareTo(right.index);
-      });
-  return List<PlaybackLine>.unmodifiable(sorted.map((item) => item.line));
+  return PlaybackTier.order(
+    lines,
+    (line) => PlaybackTier(
+      availability: _availabilityRank(line),
+      risk: line.available ? ranker.adRisk(line).index : 0,
+      network: ranker.networkOrder(line),
+      cleanliness: line.available ? ranker.cleanlinessTierOf(line).index : 0,
+    ),
+  );
 }
 
 /// Quality chip text for the player chrome, or null when the source carries
@@ -1049,8 +984,7 @@ String playbackLineLatencyLabel(PlaybackLine line) {
   if (latency != null && latency >= Duration.zero) {
     return '${latency.inMilliseconds}ms';
   }
-  if (line.clientResolver != null ||
-      line.diagnosticStatus == PlaybackDiscoveryStatus.clientResolverRequired) {
+  if (line.isChapterResolution) {
     return '本机解析中';
   }
   if (line.requiresClientProbe) return '检查中';
@@ -1062,8 +996,7 @@ String playbackLineLatencyLabel(PlaybackLine line) {
 /// A chapter resolver/page task is not a video URL, even if a malformed input
 /// happens to fill in both fields. Do not offer that page as a media copy action.
 String? playbackLineMediaUrl(PlaybackLine line) {
-  if (line.clientResolver != null ||
-      line.diagnosticStatus == PlaybackDiscoveryStatus.clientResolverRequired) {
+  if (line.isChapterResolution) {
     return null;
   }
   final value = line.url?.trim() ?? '';
@@ -1106,51 +1039,38 @@ String playbackLineFailureLabel(PlaybackLine line) {
     PlaybackDiscoveryStatus.retired => '已停用',
     _ => null,
   };
-  if (diagnosticReason != null) {
-    final latency = line.latency;
-    return latency == null
-        ? diagnosticReason
-        : '$diagnosticReason · ${latency.inMilliseconds}ms';
-  }
-  final message = (line.message ?? '').toLowerCase();
-  String reason;
-  if (message.contains('403') || message.contains('拒绝')) {
-    reason = '访问被拒绝';
-  } else if (message.contains('404') || message.contains('失效')) {
-    reason = '线路失效';
-  } else if (message.contains('超时') || message.contains('timeout')) {
-    reason = '连接超时';
-  } else if (message.contains('分片') || message.contains('segment')) {
-    reason = '视频加载失败';
-  } else if (message.contains('清单') || message.contains('manifest')) {
-    reason = '线路无效';
-  } else if (message.contains('网页') || message.contains('媒体内容')) {
-    reason = '不是视频';
-  } else if (message.contains('验证码')) {
-    reason = '需要验证';
-  } else if (message.contains('执行器') || message.contains('不支持')) {
-    reason = '当前不支持';
-  } else if (message.contains('会员') || message.contains('vip')) {
-    // Worth keeping distinct: the viewer can act on this one.
-    reason = '需要站点会员';
-  } else if (message.contains('地区') || message.contains('防盗链')) {
-    reason = '来源限制访问';
-  } else if (message.contains('未匹配') ||
-      message.contains('没有找到') ||
-      message.contains('没有匹配') ||
-      message.contains('没找到')) {
-    reason = '未找到匹配';
-  } else if (message.contains('没有这一集') || message.contains('缺少本集')) {
-    reason = '缺少本集';
-  } else if (message.contains('无法访问') ||
-      message.contains('连不上') ||
-      message.contains('网络')) {
-    reason = '网络异常';
-  } else {
-    reason = '暂时不可用';
-  }
+  final reason = diagnosticReason ?? _legacyFailureReason(line.message);
   final latency = line.latency;
   return latency == null ? reason : '$reason · ${latency.inMilliseconds}ms';
+}
+
+// Preserve precedence when a legacy provider returns several hints.
+// Only curated labels reach the UI, never the raw response.
+String _legacyFailureReason(String? message) {
+  const phrases = [
+    ('访问被拒绝', ['403', '拒绝']),
+    ('线路失效', ['404', '失效']),
+    ('连接超时', ['超时', 'timeout']),
+    ('视频加载失败', ['分片', 'segment']),
+    ('线路无效', ['清单', 'manifest']),
+    ('不是视频', ['网页', '媒体内容']),
+    ('需要验证', ['验证码']),
+    ('当前不支持', ['执行器', '不支持']),
+    ('需要站点会员', ['会员', 'vip']),
+    ('来源限制访问', ['地区', '防盗链']),
+    ('未找到匹配', ['未匹配', '没有找到', '没有匹配', '没找到']),
+    ('缺少本集', ['没有这一集', '缺少本集']),
+    ('网络异常', ['无法访问', '连不上', '网络']),
+  ];
+  if (message != null && message.isNotEmpty) {
+    final text = message.toLowerCase();
+    for (final (reason, words) in phrases) {
+      for (final word in words) {
+        if (text.contains(word)) return reason;
+      }
+    }
+  }
+  return '暂时不可用';
 }
 
 /// Curated explanations never display resolver payloads, URLs or private headers.
@@ -1192,11 +1112,10 @@ String playbackLineMediaLabel(PlaybackLine line) {
 
 int _availabilityRank(PlaybackLine line) {
   if (line.available) return 0;
-  final hasUrl = line.url?.trim().isNotEmpty ?? false;
+  final hasUrl = line.hasRouteUrl;
   if (line.requiresClientProbe ||
-      line.clientResolver != null ||
+      line.isChapterResolution ||
       line.diagnosticStatus == PlaybackDiscoveryStatus.clientProbeRequired ||
-      line.diagnosticStatus == PlaybackDiscoveryStatus.clientResolverRequired ||
       line.diagnosticStatus == PlaybackDiscoveryStatus.searching ||
       line.diagnosticStatus == PlaybackDiscoveryStatus.matched) {
     return 1;

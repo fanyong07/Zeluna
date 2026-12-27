@@ -120,6 +120,7 @@ class _SettingsDisclosureState extends State<SettingsDisclosure> {
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: 2,
                       children: [
                         Text(
                           widget.title,
@@ -129,7 +130,6 @@ class _SettingsDisclosureState extends State<SettingsDisclosure> {
                                 fontWeight: FontWeight.w700,
                               ),
                         ),
-                        const SizedBox(height: 2),
                         Text(
                           widget.subtitle,
                           maxLines: 1,
@@ -271,6 +271,7 @@ class SettingsReadonlyRow extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         child: Row(
+          spacing: 12,
           children: [
             Expanded(
               child: Text(
@@ -281,7 +282,6 @@ class SettingsReadonlyRow extends StatelessWidget {
                 ),
               ),
             ),
-            const SizedBox(width: 12),
             Flexible(
               child: Text(
                 value,
@@ -447,6 +447,7 @@ class _SettingsChoiceRowState<T> extends State<SettingsChoiceRow<T>> {
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 2,
                   children: [
                     Text(
                       widget.labelOf(option),
@@ -457,7 +458,6 @@ class _SettingsChoiceRowState<T> extends State<SettingsChoiceRow<T>> {
                             : FontWeight.w500,
                       ),
                     ),
-                    const SizedBox(height: 2),
                     Text(
                       describe(option),
                       style: text.bodySmall?.copyWith(
@@ -614,9 +614,9 @@ class SettingsSwitchRow extends StatelessWidget {
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             child: Row(
+              spacing: 10,
               children: [
                 _rowLabels(context, title, subtitle),
-                const SizedBox(width: 10),
                 Switch(
                   key: ValueKey('setting_switch_$title'),
                   value: value,

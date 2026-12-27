@@ -6,12 +6,174 @@ import 'package:anime/src/domain/reviewed_hls.dart';
 import 'package:anime/src/playback/local_route_ranker.dart';
 import 'package:anime/src/player/lines/playback_line_controller.dart';
 import 'package:anime/src/player/lines/playback_line_repository.dart';
+import 'package:anime/src/player/lines/playback_route_selector.dart';
 import 'package:anime/src/rules/rule_playback_resolver.dart';
 import 'package:anime/src/rules/rule_models.dart';
 import 'package:anime/src/rules/rule_plugin_repository.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'interactive verification skips failed work and stops on a clean hit',
+    () async {
+      final parent = RulePlaybackCancellationToken();
+      final attempted = <String>[];
+      final result = await selectFirstReadyPlaybackRoute(
+        [
+          for (final id in ['throws', 'timeout', 'ready', 'extra'])
+            _line(id, host: 'bytecdn.example', requiresClientProbe: true),
+        ],
+        parent: parent,
+        concurrency: 1,
+        verify: (line, _) {
+          attempted.add(line.id);
+          if (line.id == 'throws') throw StateError('synchronous failure');
+          if (line.id == 'timeout') {
+            return Future.error(TimeoutException('late'));
+          }
+          return Future.value(
+            _line(line.id, host: 'bytecdn.example', clientVerified: true),
+          );
+        },
+      );
+      expect(result.map((line) => line.id), ['ready']);
+      expect(attempted, ['throws', 'timeout', 'ready']);
+      expect(parent.isCancelled, isFalse);
+    },
+  );
+
+  test(
+    'reentry while cancelling a quick lookup preserves the newest owner',
+    () async {
+      final old = Completer<List<PlaybackLine>>();
+      final current = _line('newest', clientVerified: true);
+      var calls = 0;
+      final repository = _repository(
+        loadQuickLines: (_, _, _) async =>
+            ++calls == 1 ? old.future : [current],
+      );
+      addTearDown(repository.dispose);
+      Future<PlaybackLineInventory?> lookup() => repository.lookupQuick(
+        subject: _subject,
+        episode: _episode,
+        progressive: true,
+      );
+      final previous = lookup();
+      late Future<PlaybackLineInventory?> latest;
+      repository.activeCancellationToken!.register(() => latest = lookup());
+      final replaced = lookup();
+      old.complete([_line('old', clientVerified: true)]);
+      expect(await previous, isNull);
+      expect(await replaced, isNull);
+      expect((await latest)?.lines, [current]);
+      expect(repository.lines, [current]);
+      expect(calls, 2);
+    },
+  );
+
+  test(
+    'a reset during subscription cannot leave a retired scan attached',
+    () async {
+      late final PlaybackLineRepository repository;
+      final stream = StreamController<PlaybackLineLookupUpdate>(
+        onListen: () => repository.resetForEpisode(
+          episodeId: _episode.id,
+          lookupInProgress: false,
+        ),
+      );
+      repository = _repository(loadExpandedLines: (_, _, _) => stream.stream);
+      addTearDown(() async {
+        await repository.dispose();
+        await stream.close();
+      });
+      final started = repository.startExpandedLookup(
+        subject: _subject,
+        episode: _episode,
+        hasActivePlayableLine: false,
+        preserveLoadedLine: (lines) => lines,
+        onUpdate: (_) => fail('retired update'),
+        onError: (_, _) => fail('retired error'),
+        onDone: () => fail('retired completion'),
+      );
+      expect(started, isFalse);
+      expect(repository.hasExpandedLookup, isFalse);
+      expect(stream.hasListener, isFalse);
+    },
+  );
+
+  test(
+    'a new open does not wait for a retired source to acknowledge closure',
+    () async {
+      final release = Completer<void>();
+      final source = StreamController<PlaybackLineLookupUpdate>(
+        onCancel: () => release.future,
+      );
+      final current = _line('newest', clientVerified: true);
+      var started = false;
+      final repository = _repository(
+        loadExpandedLines: (_, _, _) => source.stream,
+        loadQuickLines: (_, _, _) async {
+          started = true;
+          return [current];
+        },
+      );
+      addTearDown(repository.dispose);
+      repository.startExpandedLookup(
+        subject: _subject,
+        episode: _episode,
+        hasActivePlayableLine: false,
+        preserveLoadedLine: (lines) => lines,
+        onUpdate: (_) => fail('retired update'),
+        onError: (_, _) => fail('retired error'),
+        onDone: () => fail('retired completion'),
+      );
+      final old = repository.activeCancellationToken!;
+      final latest = repository.lookupQuick(
+        subject: _subject,
+        episode: _episode,
+        progressive: true,
+      );
+      await Future<void>.delayed(Duration.zero);
+      final concurrent = started && old.isCancelled && !source.hasListener;
+      release.complete();
+      expect((await latest)?.lines, [current]);
+      await source.close();
+      expect(concurrent, isTrue);
+    },
+  );
+
+  test('resetting the same episode retires both scans and reserves', () async {
+    final old = Completer<List<PlaybackLine>>();
+    final primary = _line('new', clientVerified: true);
+    final repository = _repository(
+      loadQuickLines: (_, _, _) => old.future,
+      loadSingleBackup: (_, _, _, _) => old.future,
+    );
+    addTearDown(repository.dispose);
+    final lookup = repository.lookupQuick(
+      subject: _subject,
+      episode: _episode,
+      progressive: true,
+    );
+    final backup = repository.prepareSingleBackup(
+      subject: _subject,
+      episode: _episode,
+      currentLine: primary,
+      preserveLoadedLine: (rows) => rows,
+    );
+    repository.resetForEpisode(
+      episodeId: _episode.id,
+      initialLines: [primary],
+      lookupInProgress: false,
+    );
+    old.complete([_line('old', clientVerified: true)]);
+    expect(await lookup, isNull);
+    expect(await backup, isNull);
+    expect(repository.lines, [primary]);
+    expect(repository.lookupInProgress, isFalse);
+    expect(repository.backupInProgress, isFalse);
+  });
+
   test(
     'first inventory, parser, reserves and UI share one reviewed view',
     () async {

@@ -9,42 +9,223 @@ class _EpisodeLink {
   final String url;
 }
 
-extension _CandidateLines on RulePlaybackResolver {
-  PlaybackLine _lineFromProbe(
-    RulePlugin rule,
-    AnimeEpisode episode,
-    _PlayableProbeResult probe, {
-    required String url,
-    required String title,
-    required String referer,
-    required Map<String, String> headers,
-    String? routeKey,
-    String? quality,
-    bool requiresClientProbe = false,
-  }) => probe.available
-      ? _availableLine(
-          rule,
-          episode,
-          url: url,
-          title: title,
-          probe: probe,
+typedef _DirectRoute = ({
+  String url,
+  String title,
+  String key,
+  Map<String, String> headers,
+});
+
+extension _CandidateLines on _RuleLookup {
+  /// Build candidates lazily. A quick lookup often uses just the first three
+  /// slots. A complete lookup must preserve every advertised route on timeout.
+  Future<List<PlaybackLine>> _directRoutes(
+    int count,
+    String referer,
+    _DirectRoute? Function(int) select, {
+    bool allowHandoff = false,
+    Stopwatch? failureTimer,
+    Duration? budget,
+  }) {
+    PlaybackLine line(_DirectRoute route, _PlayableProbeResult probe) =>
+        _lineFromProbe(
+          probe,
+          url: route.url,
+          title: route.title,
           referer: referer,
-          quality: quality,
-          headers: headers,
-          routeKey: routeKey,
-        )
-      : _deadLine(
-          rule,
-          episode,
-          url: url,
-          title: title,
-          latency: probe.latency,
-          message: probe.message,
-          headers: headers,
-          routeKey: routeKey,
-          errorCategory: requiresClientProbe ? probe.errorCategory : '',
-          requiresClientProbe: requiresClientProbe,
+          headers: route.headers,
+          routeKey: route.key,
         );
+
+    Future<PlaybackLine?> verify(int index) async {
+      final route = select(index);
+      if (route == null) return null;
+      try {
+        final handoff = allowHandoff && route.url.endsWith('.m3u8')
+            ? _HlsProbeSamples()
+            : null;
+        if (handoff != null) route.headers['Accept'] = '*/*';
+        final generation = resolver._cacheGeneration;
+        final probe = await _probePlayableUrl(
+          route.url,
+          route.headers,
+          enrichMetadata: verifyPlayable,
+          handoff: handoff,
+        );
+        final result = line(route, probe);
+        if (generation == resolver._cacheGeneration && !cancelled) {
+          final start = handoff?.forOpen(result, route.headers);
+          if (start != null) resolver._rememberVod(result, start);
+        }
+        return result;
+      } catch (error) {
+        if (cancelled) return null;
+        return line(
+          route,
+          _PlayableProbeResult(
+            false,
+            _friendlyError(error),
+            latency: failureTimer?.elapsed,
+          ),
+        );
+      }
+    }
+
+    return _collectPlaybackCandidates(
+      count,
+      verify,
+      budget: budget,
+      pendingCandidate: (index) {
+        final route = select(index);
+        if (route == null) return null;
+        return line(
+          route,
+          const _PlayableProbeResult(false, '线路验证未完成，仍保留在完整列表中，可重新查找。'),
+        );
+      },
+    );
+  }
+
+  Future<List<PlaybackLine>> _collectPlaybackCandidates(
+    int count,
+    Future<PlaybackLine?> Function(int index) request, {
+    Duration? budget,
+    bool Function(PlaybackLine line)? preferredQuickCandidate,
+    PlaybackLine? Function(int index)? pendingCandidate,
+  }) async {
+    if (count == 0) return const [];
+    if (verifyPlayable) {
+      final candidateTimeout = budget ?? timeout;
+      final results = List<PlaybackLine?>.filled(count, null);
+      var nextIndex = 0;
+      var expired = false;
+      Future<void> worker() async {
+        while (!expired && nextIndex < count && !cancelled) {
+          final index = nextIndex++;
+          try {
+            results[index] = await request(index).timeout(candidateTimeout);
+          } catch (_) {
+            // One slow/broken route must not erase the other returned routes.
+          }
+        }
+      }
+
+      final work = Future.wait(
+        List.generate(count < 4 ? count : 4, (_) => worker()),
+      );
+      if (pendingCandidate == null) {
+        await work;
+      } else {
+        // Direct API inventories are known before probes. Return every known
+        // route within the rule budget, keeping pending ones non-playable.
+        await work.timeout(
+          candidateTimeout,
+          onTimeout: () {
+            expired = true;
+            return <void>[];
+          },
+        );
+      }
+      return [
+        for (var index = 0; index < results.length; index++)
+          ?(results[index] ?? pendingCandidate?.call(index)),
+      ];
+    }
+
+    // The startup lookup only needs one usable route. Waiting for every road in
+    // the same rule made one slow play page hold back faster siblings and often
+    // pushed the whole rule beyond the outer quick-lookup budget. Start at most
+    // three roads at once and stop once a preferred choice is available.
+    const concurrency = 3;
+    final ranker = LocalRouteRanker.instance;
+    final result = Completer<List<PlaybackLine>>();
+    PlaybackLine? firstUnavailable;
+    ({PlaybackLine line, int rank})? best;
+    Timer? deadline;
+    Timer? retry;
+    int? extraEnd;
+    var next = 0;
+    var active = 0;
+
+    void finish(PlaybackLine? line) {
+      if (result.isCompleted) return;
+      deadline?.cancel();
+      retry?.cancel();
+      result.complete([?line]);
+    }
+
+    void consider(PlaybackLine? line) {
+      if (result.isCompleted || line == null) return;
+      if (!line.available) {
+        firstUnavailable ??= line;
+        return;
+      }
+      final preferred = preferredQuickCandidate?.call(line) ?? true;
+      final rank = ranker.autoplayPenalty(line) * 2 + (preferred ? 0 : 1);
+      if (rank == 0) return finish(line);
+      if (best == null || rank < best!.rank) best = (line: line, rank: rank);
+      final remaining =
+          RulePlaybackResolver.quickRuleTimeout -
+          const Duration(milliseconds: 100) -
+          lookupTimer.elapsed;
+      final allowance = ranker.isLastResort(line)
+          ? LocalRouteRanker.alternativeWait
+          : const Duration(milliseconds: 1100);
+      final grace = remaining < allowance ? remaining : allowance;
+      if (grace <= Duration.zero) return finish(best!.line);
+      deadline ??= Timer(grace, () => finish(best!.line));
+    }
+
+    // Keep three slots busy until we have a fallback. Only a last-resort
+    // match may open one extra batch while waiting for a better candidate.
+    void dispatch({bool expand = false}) {
+      if (result.isCompleted) return;
+      final fallback = best?.line;
+      if (fallback != null) {
+        if (!ranker.isLastResort(fallback)) {
+          if (active == 0) finish(fallback);
+          return;
+        }
+        if (extraEnd == null && next < count) {
+          if (!expand && active > 0) {
+            retry ??= Timer(
+              const Duration(milliseconds: 300),
+              () => dispatch(expand: true),
+            );
+            return;
+          }
+          extraEnd = next + concurrency;
+        }
+      }
+      Future<void> run(int index) async {
+        try {
+          consider(await request(index));
+        } catch (_) {
+          // A failed provider slot must not cancel the other candidates.
+        } finally {
+          active--;
+          dispatch();
+        }
+      }
+
+      while (!result.isCompleted &&
+          active < concurrency &&
+          next < count &&
+          next < (extraEnd ?? count)) {
+        active++;
+        unawaited(run(next++));
+      }
+      if (active == 0) finish(best?.line ?? firstUnavailable);
+    }
+
+    final unlink = cancellationToken?.register(() => finish(null));
+    try {
+      dispatch();
+      return await result.future;
+    } finally {
+      unlink?.call();
+    }
+  }
 }
 
 class _RankedResult<T> {
@@ -57,185 +238,6 @@ class _RankedResult<T> {
   final T value;
   final int score;
   final int preference;
-}
-
-Future<List<PlaybackLine>> _collectPlaybackCandidates(
-  List<Future<PlaybackLine?> Function()> requests, {
-  required bool verifyPlayable,
-  Duration candidateTimeout = const Duration(seconds: 10),
-  bool Function(PlaybackLine line)? preferredQuickCandidate,
-  PlaybackLine? Function(int index)? pendingCandidate,
-}) async {
-  if (requests.isEmpty) return const [];
-  if (verifyPlayable) {
-    final results = List<PlaybackLine?>.filled(requests.length, null);
-    var nextIndex = 0;
-    var expired = false;
-    Future<void> worker() async {
-      while (!expired &&
-          nextIndex < requests.length &&
-          _activeRulePlaybackResolveContext?.cancellationToken?.isCancelled !=
-              true) {
-        final index = nextIndex++;
-        try {
-          results[index] = await requests[index]().timeout(candidateTimeout);
-        } catch (_) {
-          // One slow/broken route must not erase the other returned routes.
-        }
-      }
-    }
-
-    final work = Future.wait(
-      List.generate(requests.length < 4 ? requests.length : 4, (_) => worker()),
-    );
-    if (pendingCandidate == null) {
-      await work;
-    } else {
-      // Direct API inventories are known before probes. Return every known
-      // route within the rule budget, keeping pending ones non-playable.
-      await work.timeout(
-        candidateTimeout,
-        onTimeout: () {
-          expired = true;
-          return <void>[];
-        },
-      );
-    }
-    return [
-      for (var index = 0; index < results.length; index++)
-        ?(results[index] ?? pendingCandidate?.call(index)),
-    ];
-  }
-
-  // The startup lookup only needs one usable route. Waiting for every road in
-  // the same rule made one slow play page hold back faster siblings and often
-  // pushed the whole rule beyond the outer quick-lookup budget. Start at most
-  // three roads at once and stop once a preferred choice is available.
-  const concurrency = 3;
-  const preferredCandidateGrace = Duration(milliseconds: 1100);
-  final completer = Completer<List<PlaybackLine>>();
-  PlaybackLine? firstUnavailable;
-  PlaybackLine? fallbackAvailable;
-  int? fallbackRank;
-  Timer? preferenceTimer;
-  Timer? extraBatchTimer;
-  int? extraBatchEnd;
-  var nextIndex = 0;
-  var active = 0;
-  var completed = 0;
-
-  void finish(PlaybackLine? line) {
-    if (completer.isCompleted) return;
-    preferenceTimer?.cancel();
-    extraBatchTimer?.cancel();
-    completer.complete(<PlaybackLine>[?line]);
-  }
-
-  final token = _activeRulePlaybackResolveContext?.cancellationToken;
-  bool hasNext() =>
-      nextIndex < requests.length &&
-      (extraBatchEnd == null || nextIndex < extraBatchEnd!);
-
-  late void Function() dispatch;
-
-  void tryExtraBatch() {
-    final fallback = fallbackAvailable;
-    if (completer.isCompleted ||
-        fallback == null ||
-        !LocalRouteRanker.instance.isLastResort(fallback)) {
-      return;
-    }
-    extraBatchEnd ??= nextIndex + concurrency;
-    dispatch();
-  }
-
-  Future<void> run(Future<PlaybackLine?> Function() start) async {
-    try {
-      final line = await start();
-      if (line != null && line.available && !completer.isCompleted) {
-        // A single rule can race multiple hosts. The outer lookup only
-        // sees our winner, so a captioned HLS mirror must not hide another
-        // route already in flight. Apply format preference within each tier.
-        final preferred = preferredQuickCandidate?.call(line) ?? true;
-        final rank =
-            LocalRouteRanker.instance.autoplayPenalty(line) * 2 +
-            (preferred ? 0 : 1);
-        if (rank == 0) {
-          finish(line);
-        } else {
-          if (fallbackRank == null || rank < fallbackRank!) {
-            fallbackRank = rank;
-            fallbackAvailable = line;
-          }
-          final elapsed =
-              _activeRulePlaybackResolveContext?.lookupTimer.elapsed ??
-              Duration.zero;
-          final remaining =
-              RulePlaybackResolver.quickRuleTimeout -
-              const Duration(milliseconds: 100) -
-              elapsed;
-          final allowance = LocalRouteRanker.instance.isLastResort(line)
-              ? LocalRouteRanker.alternativeWait
-              : preferredCandidateGrace;
-          final grace = remaining < allowance ? remaining : allowance;
-          if (grace <= Duration.zero) {
-            finish(fallbackAvailable);
-          } else {
-            preferenceTimer ??= Timer(grace, () {
-              finish(fallbackAvailable);
-            });
-          }
-        }
-      } else if (line != null) {
-        firstUnavailable ??= line;
-      }
-    } catch (_) {
-      // A failed road must not delay another road that is already playable.
-    } finally {
-      active--;
-      completed++;
-      if (!completer.isCompleted) {
-        final fallback = fallbackAvailable;
-        if (fallback != null) {
-          // Don't let a stalled peer consume the entire fallback window.
-          // Give fast siblings a head start, then use free slots for at most
-          // one extra batch under the original deadline and concurrency cap.
-          if (hasNext() && LocalRouteRanker.instance.isLastResort(fallback)) {
-            if (active == 0 || extraBatchEnd != null) {
-              tryExtraBatch();
-            } else {
-              extraBatchTimer ??= Timer(
-                const Duration(milliseconds: 300),
-                tryExtraBatch,
-              );
-            }
-          } else if (active == 0) {
-            finish(fallback);
-          }
-        } else if (completed == requests.length) {
-          finish(firstUnavailable);
-        } else {
-          dispatch();
-        }
-      }
-    }
-  }
-
-  dispatch = () {
-    while (!completer.isCompleted && active < concurrency && hasNext()) {
-      final start = requests[nextIndex++];
-      active++;
-      unawaited(run(start));
-    }
-  };
-
-  final unlink = token?.register(() => finish(null));
-  try {
-    dispatch();
-    return await completer.future;
-  } finally {
-    unlink?.call();
-  }
 }
 
 bool _isHlsPlaybackLine(PlaybackLine line) =>

@@ -109,24 +109,14 @@ class _BangumiSettingsState extends ConsumerState<_BangumiSettings> {
     final version = controller.accountContextVersion;
     final account = widget.account;
     if (clear) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('清除 Bangumi 令牌？'),
-          content: const Text('不会删除本地追番和历史记录。'),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('清除'),
-            ),
-          ],
-        ),
+      final confirmed = await confirmAction(
+        context,
+        title: '清除 Bangumi 令牌？',
+        message: '不会删除本地追番和历史记录。',
+        confirm: '清除',
+        emphasize: false,
       );
-      if (confirmed != true ||
+      if (!confirmed ||
           !mounted ||
           !controller.isAccountContextCurrent(version)) {
         return '';

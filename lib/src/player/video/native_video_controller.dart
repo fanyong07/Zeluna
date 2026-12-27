@@ -44,6 +44,14 @@ final class NativeMediaEventGuard {
     _ready = false;
   }
 
+  static String? currentUri(PlayerState state) {
+    final playlist = state.playlist;
+    final index = playlist.index;
+    return index >= 0 && index < playlist.medias.length
+        ? playlist.medias[index].uri
+        : null;
+  }
+
   bool isCurrent({
     required int currentOpenSerial,
     required String? playerMediaUri,
@@ -62,11 +70,7 @@ final class NativeMediaEventGuard {
     bool decodedFrame = false,
     bool receivingMedia = false,
   }) {
-    final playlist = playerState.playlist;
-    final index = playlist.index;
-    final uri = index >= 0 && index < playlist.medias.length
-        ? playlist.medias[index].uri
-        : null;
+    final uri = currentUri(playerState);
     final current = isCurrent(
       currentOpenSerial: currentOpenSerial,
       playerMediaUri: uri,
@@ -1099,14 +1103,14 @@ final class NativeVideoController {
         return false;
       }
       if (segmented &&
-          _activeSerial >= 0 &&
+          _activeSerial == serial &&
           _decodedFrame &&
           _mediaTransport.usesPublicWorker &&
           resumeSeek.setPreroll != null &&
           position >= const Duration(seconds: 10) &&
           player.state.duration > position + const Duration(seconds: 3)) {
         resumeSeek.arm(
-          openSerial: _activeSerial,
+          openSerial: serial,
           position: position,
           startRequested: true,
           segmented: true,
@@ -1139,7 +1143,7 @@ final class NativeVideoController {
   final NativeMediaTransport _mediaTransport = NativeMediaTransport();
   void Function()? _onHlsCorrection;
   NativeMediaPreparer? _prepareMediaForTesting;
-  int _activeSerial = -1;
+  int get _activeSerial => events._openSerial ?? -1;
   String _probeReason = 'not_sampled';
   int _probeCount = 0;
   String? _lastProbeSignature;
@@ -1303,7 +1307,6 @@ final class NativeVideoController {
     await _configurePublicWorker(isCurrent, request);
     if (_disposed || !isCurrent()) return false;
     events.beginOpen(openSerial: serial, mediaUri: media.uri);
-    _activeSerial = serial;
     if (!request.isLive &&
         request.privateLibraryOrigin == null &&
         (request.publicHttpOnly || request.serverVerified)) {
@@ -1333,8 +1336,9 @@ final class NativeVideoController {
       play: false,
     );
     if (_disposed || !isCurrent() || !canPlay()) return false;
-    await playNativeIfCurrent(
+    await setNativePlayingIfCurrent(
       player,
+      playing: true,
       isCurrent: () => !_disposed && isCurrent() && canPlay(),
     );
     if (_disposed || !isCurrent() || !canPlay()) return false;
@@ -1363,10 +1367,7 @@ final class NativeVideoController {
             path.contains('/api/v3/playlist/'),
       );
       if (useNativeStart) {
-        final list = player.state.playlist;
-        if (list.index >= 0 &&
-            list.index < list.medias.length &&
-            list.medias[list.index].uri == media.uri) {
+        if (NativeMediaEventGuard.currentUri(player.state) == media.uri) {
           resumeSeek.handleProgress(player.state.position);
         }
       }
@@ -1377,11 +1378,7 @@ final class NativeVideoController {
   /// Only decoded-video failure warrants changing the decoder. A missing URL,
   /// DNS failure or inaccessible CDN is not fixed by software decoding.
   Future<bool> trySoftwareDecoding({required int serial}) async {
-    final playlist = player.state.playlist;
-    final index = playlist.index;
-    final uri = index >= 0 && index < playlist.medias.length
-        ? playlist.medias[index].uri
-        : null;
+    final uri = NativeMediaEventGuard.currentUri(player.state);
     if (!events.isCurrent(currentOpenSerial: serial, playerMediaUri: uri)) {
       return false;
     }

@@ -24,8 +24,7 @@ extension _PublicMediaRelay on NativeMediaBridge {
   }
 
   _Transfer? _beginReadTrial(_Transfer active, Uri target, Uri? endpoint) {
-    if (_disposed ||
-        active.cancelled ||
+    if (active.cancelled ||
         !_canCompareRedirect(endpoint) ||
         !_backoff.canPrefetch(target) ||
         _transfers.length >= NativeMediaBridge.maxConcurrentRequests ||
@@ -36,9 +35,7 @@ extension _PublicMediaRelay on NativeMediaBridge {
     _readTrialCooldown
       ..reset()
       ..start();
-    final trial = _Transfer(_leaseClient(), _releaseClient);
-    _transfers.add(trial);
-    return trial;
+    return _Transfer(this);
   }
 
   bool get _hasPlaybackReserve =>
@@ -68,8 +65,8 @@ extension _PublicMediaRelay on NativeMediaBridge {
         ..headers.addAll(headers)
         ..headers.addAll(range);
       final tail = await trial.client.send(request).timeout(limit);
-      final reader = trial.reader = StreamIterator(tail.stream);
-      if (_disposed || active.cancelled || trial.cancelled) return null;
+      final reader = trial.attach(tail);
+      if (reader == null || active.cancelled) return null;
       if (tail.statusCode >= 400 || tail.headers.containsKey('retry-after')) {
         final failure = MediaTransportFailure(
           MediaTransportFailureKind.http,
@@ -119,7 +116,7 @@ extension _PublicMediaRelay on NativeMediaBridge {
         if (left <= Duration.zero || !await reader.moveNext().timeout(left)) {
           return null;
         }
-        if (_disposed || active.cancelled || trial.cancelled) return null;
+        if (active.cancelled || trial.cancelled) return null;
         // A moving file reader can no longer be replaced after 2.4 s.
         // Stop duplicate traffic then. A completely silent one may use the
         // remaining trial time, with the same full burst and overlap checks.
@@ -234,14 +231,14 @@ extension _PublicMediaRelay on NativeMediaBridge {
     var rescueUntil = 0;
     List<int> previous = const [];
     for (final chunk in prefix) {
-      if (transfer.cancelled || _disposed) return;
+      if (transfer.cancelled) return;
       sent += chunk.length;
       previous = chunk;
       handoff?.add(chunk);
       _recordDelivery(chunk.length);
       yield chunk;
     }
-    while (!transfer.cancelled && !_disposed) {
+    while (!transfer.cancelled) {
       var reader = transfer.reader!;
       var compare = false;
       try {
@@ -294,7 +291,7 @@ extension _PublicMediaRelay on NativeMediaBridge {
               break;
             }
             waiting?.stop();
-            if (transfer.cancelled || _disposed) return;
+            if (transfer.cancelled) return;
             previous = reader.current;
             handoff?.add(previous);
             if (handoff?.detached == true) return;
@@ -361,7 +358,7 @@ extension _PublicMediaRelay on NativeMediaBridge {
                 final next = outstanding ?? reader.moveNext().timeout(idle);
                 outstanding = null;
                 final winner = await Future.any<Object?>([next, pending]);
-                if (_disposed || transfer.cancelled) return;
+                if (transfer.cancelled) return;
                 if (winner is _ReadTrial &&
                     !trial.cancelled &&
                     (comparisonEndpoint == null ||
@@ -394,7 +391,7 @@ extension _PublicMediaRelay on NativeMediaBridge {
                   exhausted = true;
                   break;
                 }
-                if (_disposed || transfer.cancelled) return;
+                if (transfer.cancelled) return;
                 fileWait?.stop();
                 final more = reader.current;
                 sent += more.length;
@@ -427,7 +424,7 @@ extension _PublicMediaRelay on NativeMediaBridge {
           rethrow;
         }
       }
-      if (transfer.cancelled || _disposed) return;
+      if (transfer.cancelled) return;
       if (handoff?.detached == true) return;
       // A reconstructed header or index cannot authorize a handoff.
       _mp4Stream?.discard();
@@ -437,7 +434,7 @@ extension _PublicMediaRelay on NativeMediaBridge {
         throw const HttpException('Incomplete media response');
       }
       await reader.cancel();
-      if (transfer.cancelled || _disposed) return;
+      if (transfer.cancelled) return;
       if (segment && _backoff.isBlocked(target)) {
         throw const HttpException('Segment requests suspended');
       }
@@ -452,14 +449,10 @@ extension _PublicMediaRelay on NativeMediaBridge {
       } catch (_) {
         // A cancelled async generator can no longer report an error to its
         // subscriber. A late socket-close from that request belongs to it.
-        if (transfer.cancelled || _disposed) return;
+        if (transfer.cancelled) return;
         rethrow;
       }
-      transfer.reader = StreamIterator(remaining.stream);
-      if (transfer.cancelled || _disposed) {
-        await transfer.reader!.cancel();
-        return;
-      }
+      if (transfer.attach(remaining) == null) return;
       if (remaining.statusCode >= 400) {
         throw _ResumeHttpFailure(
           remaining.statusCode,

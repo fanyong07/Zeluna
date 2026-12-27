@@ -40,6 +40,96 @@ http.Response _json(Object body) =>
     http.Response.bytes(utf8.encode(jsonEncode(body)), 200);
 
 void main() {
+  test('a part numbered 39 to 50 counts only its own aired episodes', () async {
+    final repo = BangumiMetadataRepository(
+      client: MockClient(
+        (_) async => _json({
+          'data': [
+            for (var i = 1; i <= 12; i++)
+              {
+                'id': 9000 + i,
+                'ep': i,
+                'sort': i + 38,
+                'airdate': '2025-01-01',
+              },
+          ],
+          'total': 12,
+        }),
+      ),
+    );
+    final tracker = FollowingUpdateTracker(repo, clock: () => _today);
+    addTearDown(tracker.dispose);
+    final subject = _subject(1);
+    final episodes = await repo.episodesForSubject(subject);
+    expect(episodes.first.number, 39);
+    await tracker.refreshForSubjects([subject]);
+    final current = LibraryEntry(
+      subject: subject,
+      updatedAt: _today,
+      episode: episodes.last,
+      watchStage: EpisodeWatchStage.completed,
+    );
+    final history = current.copyWith(
+      previousEpisodes: {
+        for (final episode in episodes.take(11))
+          current.checkpointKey(episode): current.checkpoint,
+      },
+    );
+    final status = tracker.statusFor(current, [history]);
+    expect(status.unwatchedCount, 0);
+    expect(status.shortBadge, '已追平');
+    expect(tracker.statusFor(current, [current]).unwatchedCount, 11);
+  });
+
+  test(
+    'unstarted split works and legacy prefixes count only published episodes',
+    () async {
+      final repo = BangumiMetadataRepository(
+        client: MockClient(
+          (_) async => _json({
+            'data': [
+              for (var i = 39; i <= 50; i++)
+                {
+                  'id': 9000 + i,
+                  'sort': i,
+                  'airdate': i < 50 ? '2025-01-01' : '2026-04-01',
+                },
+            ],
+            'total': 12,
+          }),
+        ),
+      );
+      final tracker = FollowingUpdateTracker(repo, clock: () => _today);
+      addTearDown(tracker.dispose);
+      final entry = _entry(1);
+      final eps = await repo.episodesForSubject(entry.subject);
+      await tracker.refreshForSubjects([entry.subject]);
+      expect(tracker.statusFor(entry, []).unwatchedCount, 11);
+      final old = entry.copyWith(episode: eps[2]);
+      expect(tracker.statusFor(entry, [old]).unwatchedCount, 8);
+      final current = old.copyWith(
+        watchStage: EpisodeWatchStage.completed,
+        previousEpisodes: {
+          old.checkpointKey(eps[0]): EpisodeCheckpoint(
+            0,
+            120,
+            EpisodeWatchStage.completed,
+            _today,
+          ),
+          old.checkpointKey(eps.last): EpisodeCheckpoint(
+            0,
+            120,
+            EpisodeWatchStage.completed,
+            _today,
+          ),
+          old.checkpointKey(eps[1].withSeasonMetadata(season: 2, local: 2)):
+              EpisodeCheckpoint(0, 120, EpisodeWatchStage.completed, _today),
+        },
+      );
+      expect(tracker.statusFor(entry, [current]).unwatchedCount, 9);
+    },
+  );
+
   test(
     'aired dates include today and exclude future, unknown dates and specials',
     () {
@@ -174,6 +264,69 @@ void main() {
   );
 
   testWidgets(
+    'a 39-50 tail filters by exact keys and reacts to a same-size replay map',
+    (tester) async {
+      final repo = BangumiMetadataRepository(
+        client: MockClient(
+          (_) async => _json({
+            'data': [
+              for (var i = 39; i <= 50; i++)
+                {'id': i, 'ep': i - 38, 'sort': i, 'airdate': '2000-01-01'},
+            ],
+            'total': 12,
+          }),
+        ),
+      );
+      final episodes = await repo.episodesForSubject(_subject(1));
+      final current = _entry(1).copyWith(
+        episode: episodes.last,
+        watchStage: EpisodeWatchStage.completed,
+      );
+      final checkpoints = {
+        for (final ep in episodes.take(11))
+          current.checkpointKey(ep): current.checkpoint,
+      };
+      final library = _LibraryController();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            animeControllerProvider.overrideWith(() => library),
+            bangumiMetadataRepositoryProvider.overrideWithValue(repo),
+          ],
+          child: MaterialApp(
+            home: LibraryPage(
+              title: '追番列表',
+              emptyTitle: '还没有追番',
+              emptyMessage: '加入追番后查看',
+              showFollowingUpdates: true,
+              entriesOf: (s) => s.following,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      library.showHistory(current.copyWith(previousEpisodes: checkpoints));
+      await tester.pumpAndSettle();
+      expect(find.text('已追平 · 共 12 集'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('followingFilterUpdated')));
+      await tester.pumpAndSettle();
+      expect(find.text('作品1'), findsNothing);
+      final other = episodes.first.withSeasonMetadata(season: 2, local: 1);
+      library.showHistory(
+        current.copyWith(
+          previousEpisodes: {
+            ...checkpoints,
+            current.checkpointKey(other): current.checkpoint,
+          }..remove(current.checkpointKey(episodes.first)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('更新至第 12 集 · 未看 1 集'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'following filters react to cached air dates, manual refresh and empty results',
     (tester) async {
       var aired = 4;
@@ -230,6 +383,12 @@ void main() {
 }
 
 class _LibraryController extends AnimeController {
+  void showHistory(LibraryEntry row) {
+    state = AsyncData(
+      state.requireValue.copyWith(history: [row, _entry(2, ep: 2)]),
+    );
+  }
+
   @override
   Future<AnimeState> build() async => AnimeState(
     homeFeed: AnimeHomeFeed.fromJson({'hero': _subject(1).toJson()}),

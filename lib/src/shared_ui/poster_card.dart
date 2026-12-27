@@ -273,7 +273,7 @@ class PosterArt extends StatefulWidget {
   const PosterArt({
     super.key,
     required this.coverUrl,
-    required this.title,
+    this.title = '',
     this.fallbackCoverUrl,
     this.fit = BoxFit.cover,
     this.alignment = Alignment.center,
@@ -410,12 +410,10 @@ class BackdropArt extends StatelessWidget {
     super.key,
     required this.bannerUrl,
     required this.posterUrl,
-    required this.title,
   });
 
   final String? bannerUrl;
   final String? posterUrl;
-  final String title;
 
   @override
   Widget build(BuildContext context) {
@@ -425,12 +423,11 @@ class BackdropArt extends StatelessWidget {
       return PosterArt(
         coverUrl: banner,
         fallbackCoverUrl: poster,
-        title: title,
         allowHtmlFallback: false,
       );
     }
     if (poster == null) {
-      return PosterArt(coverUrl: null, title: title);
+      return const PosterArt(coverUrl: null);
     }
     final isMobile =
         !kIsWeb &&
@@ -438,11 +435,7 @@ class BackdropArt extends StatelessWidget {
             defaultTargetPlatform == TargetPlatform.iOS);
     final background = Transform.scale(
       scale: isMobile ? 1.08 : 1.16,
-      child: PosterArt(
-        coverUrl: poster,
-        title: title,
-        allowHtmlFallback: false,
-      ),
+      child: PosterArt(coverUrl: poster, allowHtmlFallback: false),
     );
     return Stack(
       fit: StackFit.expand,
@@ -463,7 +456,6 @@ class BackdropArt extends StatelessWidget {
             heightFactor: 0.86,
             child: PosterArt(
               coverUrl: poster,
-              title: title,
               fit: BoxFit.contain,
               allowHtmlFallback: false,
             ),
@@ -500,65 +492,69 @@ class PosterPlaceholder extends StatelessWidget {
           ],
         ),
       ),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final shortest = constraints.biggest.shortestSide;
-          if (!shortest.isFinite || shortest <= 10) {
-            return const SizedBox.shrink();
-          }
-          if (loading) {
-            return Center(
-              child: Icon(
-                Icons.image_outlined,
-                size: (shortest * 0.28).clamp(14.0, 26.0),
-                color: Colors.white.withValues(alpha: 0.62),
-              ),
-            );
-          }
+      // The backdrop already has a title and controls over it.
+      child: title.isEmpty
+          ? null
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                final shortest = constraints.biggest.shortestSide;
+                if (!shortest.isFinite || shortest <= 10) {
+                  return const SizedBox.shrink();
+                }
+                if (loading) {
+                  return Center(
+                    child: Icon(
+                      Icons.image_outlined,
+                      size: (shortest * 0.28).clamp(14.0, 26.0),
+                      color: Colors.white.withValues(alpha: 0.62),
+                    ),
+                  );
+                }
 
-          final showTitle =
-              constraints.maxHeight >= 82 && constraints.maxWidth >= 72;
-          final iconSize = (shortest * 0.30).clamp(14.0, 28.0);
-          if (!showTitle) {
-            return Center(
-              child: Icon(
-                Icons.movie_filter_rounded,
-                size: iconSize,
-                color: Colors.white.withValues(alpha: 0.68),
-              ),
-            );
-          }
-          return Center(
-            child: Padding(
-              padding: const EdgeInsets.all(AppSpacing.md),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.movie_filter_rounded,
-                    size: iconSize,
-                    color: Colors.white.withValues(alpha: 0.78),
-                  ),
-                  const SizedBox(height: AppSpacing.sm),
-                  Flexible(
-                    child: Text(
-                      title,
-                      maxLines: 3,
-                      overflow: TextOverflow.ellipsis,
-                      textAlign: TextAlign.center,
-                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w800,
-                        height: 1.25,
-                      ),
+                final showTitle =
+                    constraints.maxHeight >= 82 && constraints.maxWidth >= 72;
+                final iconSize = (shortest * 0.30).clamp(14.0, 28.0);
+                if (!showTitle) {
+                  return Center(
+                    child: Icon(
+                      Icons.movie_filter_rounded,
+                      size: iconSize,
+                      color: Colors.white.withValues(alpha: 0.68),
+                    ),
+                  );
+                }
+                return Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(AppSpacing.md),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.movie_filter_rounded,
+                          size: iconSize,
+                          color: Colors.white.withValues(alpha: 0.78),
+                        ),
+                        const SizedBox(height: AppSpacing.sm),
+                        Flexible(
+                          child: Text(
+                            title,
+                            maxLines: 3,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: Theme.of(context).textTheme.titleSmall
+                                ?.copyWith(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w800,
+                                  height: 1.25,
+                                ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                ],
-              ),
+                );
+              },
             ),
-          );
-        },
-      ),
     );
   }
 }

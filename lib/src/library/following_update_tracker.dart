@@ -15,12 +15,14 @@ class FollowingUpdateStatus {
     required this.watchedEpisode,
     this.watchingEpisode,
     this.watchedCount,
+    this.airedCount,
   });
 
   final int latestAiredEpisode;
   final int watchedEpisode;
   final int? watchingEpisode;
   final int? watchedCount;
+  final int? airedCount;
 
   @override
   bool operator ==(Object other) =>
@@ -28,6 +30,7 @@ class FollowingUpdateStatus {
       latestAiredEpisode == other.latestAiredEpisode &&
       watchedEpisode == other.watchedEpisode &&
       watchedCount == other.watchedCount &&
+      airedCount == other.airedCount &&
       watchingEpisode == other.watchingEpisode;
 
   @override
@@ -36,11 +39,13 @@ class FollowingUpdateStatus {
     watchedEpisode,
     watchingEpisode,
     watchedCount,
+    airedCount,
   );
 
   int get unwatchedCount {
     final count = watchedCount ?? watchedEpisode;
-    return latestAiredEpisode > count ? latestAiredEpisode - count : 0;
+    final total = airedCount ?? latestAiredEpisode;
+    return total > count ? total - count : 0;
   }
 
   bool get hasUpdates => unwatchedCount > 0;
@@ -49,7 +54,7 @@ class FollowingUpdateStatus {
     if (latestAiredEpisode > 0) {
       return hasUpdates
           ? '更新至第 $latestAiredEpisode 集 · 未看 $unwatchedCount 集'
-          : '已追平 · 共 $latestAiredEpisode 集';
+          : '已追平 · 共 ${airedCount ?? latestAiredEpisode} 集';
     }
     if (watchingEpisode != null) return '看到第 $watchingEpisode 集';
     if (watchedEpisode > 0) return '已看到第 $watchedEpisode 集';
@@ -68,36 +73,48 @@ int latestAiredEpisodeNumber(
   DateTime? now,
   int fallbackTotal = 0,
 }) {
-  final local = (now ?? DateTime.now()).toLocal();
+  return _airedEpisodes(episodes, now ?? DateTime.now(), fallbackTotal).latest;
+}
+
+// Absolute source numbers address playback. A split part can start at 39
+// and have only twelve regular episodes. Count the actual aired identities.
+({int latest, List<AnimeEpisode> episodes}) _airedEpisodes(
+  List<AnimeEpisode> episodes,
+  DateTime now,
+  int fallback,
+) {
+  final local = now.toLocal();
   final tomorrow = DateTime(local.year, local.month, local.day + 1);
-  var largest = 0;
-  int? aired;
-  for (final episode in episodes) {
-    if (episode.number <= 0) continue;
-    if (episode.number > largest) largest = episode.number;
+  final regular = episodes.where((e) => e.number > 0).toList();
+  final aired = <AnimeEpisode>[];
+  var dated = false;
+  for (final episode in regular) {
     final raw = episode.airdate;
     if (raw == null) continue;
     final day = DateTime.tryParse(raw);
-    // tryParse normalizes impossible calendar dates, e.g. 2026-02-30.
     if (day == null ||
         (raw.length == 10 && !day.toIso8601String().startsWith('${raw}T'))) {
       continue;
     }
-    aired ??= 0;
-    if (day.isBefore(tomorrow) && episode.number > aired) {
-      aired = episode.number;
-    }
+    dated = true;
+    if (day.isBefore(tomorrow)) aired.add(episode);
   }
-  return aired ?? (largest > 0 ? largest : fallbackTotal);
+  final visible = dated ? aired : regular;
+  var latest = regular.isEmpty ? fallback : 0;
+  for (final ep in visible) {
+    if (ep.displayNumber > latest) latest = ep.displayNumber;
+  }
+  return (latest: latest, episodes: visible);
 }
 
 FollowingUpdateStatus computeFollowingUpdateStatus({
   required LibraryEntry followingEntry,
   LibraryEntry? historyEntry,
   int? latestAiredEpisodeOverride,
+  Map<String, int>? airedKeys,
 }) {
   final source = historyEntry ?? followingEntry;
-  final number = source.episode?.number ?? 0;
+  final number = source.episode?.displayNumber ?? 0;
   final progress = source.playbackProgress;
   final inProgress =
       source.isFirstFrameOnly ||
@@ -112,17 +129,35 @@ FollowingUpdateStatus computeFollowingUpdateStatus({
         (point) =>
             point.stage != null && point.stage != EpisodeWatchStage.imported,
       );
+  final active = source.episode;
+  final activeKey = active == null ? null : source.checkpointKey(active);
+  final ordinal = airedKeys?[activeKey];
+  var watched = 0;
+  if (exact) {
+    for (final point in source.previousEpisodes.entries) {
+      if (point.key != activeKey &&
+          point.value.watched &&
+          (airedKeys == null || airedKeys.containsKey(point.key))) {
+        watched++;
+      }
+    }
+    if (active != null &&
+        source.checkpoint.watched &&
+        (airedKeys == null || ordinal != null)) {
+      watched++;
+    }
+  } else if (ordinal != null) {
+    watched = inProgress ? ordinal - 1 : ordinal;
+  }
   return FollowingUpdateStatus(
-    watchedCount: exact
-        ? source.previousEpisodes.values
-                  .where((point) => point.watched)
-                  .length +
-              (source.checkpoint.watched ? 1 : 0)
+    airedCount: active == null || exact || ordinal != null
+        ? airedKeys?.length
         : null,
+    watchedCount: exact || ordinal != null ? watched : null,
     latestAiredEpisode:
         latestAiredEpisodeOverride ?? followingEntry.subject.totalEpisodes,
     watchedEpisode: inProgress ? (number - 1).clamp(0, 9999) : number,
-    watchingEpisode: inProgress ? source.episode?.number : null,
+    watchingEpisode: inProgress ? source.episode?.displayNumber : null,
   );
 }
 
@@ -138,7 +173,8 @@ class FollowingUpdateTracker extends ChangeNotifier {
 
   final BangumiMetadataRepository _repository;
   final DateTime Function() _clock;
-  final _cache = <String, ({int aired, DateTime expires})>{};
+  final _cache =
+      <String, ({int aired, Map<String, int>? keys, DateTime expires})>{};
   final _pending = <String, Completer<void>>{};
   final _queue = Queue<AnimeSubject>();
   int _workers = 0;
@@ -155,13 +191,26 @@ class FollowingUpdateTracker extends ChangeNotifier {
   FollowingUpdateStatus statusFor(
     LibraryEntry entry,
     List<LibraryEntry> history,
-  ) => computeFollowingUpdateStatus(
-    followingEntry: entry,
-    historyEntry: history
+  ) => statusForEntry(
+    entry,
+    history
         .where((item) => sameSubjectIdentity(item.subject, entry.subject))
         .firstOrNull,
-    latestAiredEpisodeOverride: latestAiredFor(entry.subject.identityKey),
   );
+
+  FollowingUpdateStatus statusForEntry(
+    LibraryEntry entry,
+    LibraryEntry? history,
+  ) {
+    final key = entry.subject.identityKey;
+    final latest = latestAiredFor(key);
+    return computeFollowingUpdateStatus(
+      followingEntry: entry,
+      historyEntry: history,
+      latestAiredEpisodeOverride: latest,
+      airedKeys: latest == null ? null : _cache[key]?.keys,
+    );
+  }
 
   Future<void> refreshForSubjects(
     Iterable<AnimeSubject> subjects, {
@@ -196,13 +245,17 @@ class FollowingUpdateTracker extends ChangeNotifier {
       try {
         if (_disposed) continue;
         final episodes = await _repository.episodesForSubject(subject);
-        final aired = latestAiredEpisodeNumber(
-          episodes,
-          now: _clock(),
-          fallbackTotal: subject.totalEpisodes,
-        );
+        final aired = _airedEpisodes(episodes, _clock(), subject.totalEpisodes);
+        final ordinals = <String, int>{};
+        for (final ep in aired.episodes) {
+          ordinals.putIfAbsent(
+            ep.scopedKey(subjectKey: key),
+            () => ordinals.length + 1,
+          );
+        }
         _cache[key] = (
-          aired: aired,
+          aired: aired.latest,
+          keys: ordinals.isEmpty ? null : ordinals,
           expires: _clock().add(const Duration(minutes: 15)),
         );
       } on Exception {

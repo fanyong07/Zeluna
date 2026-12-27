@@ -5,6 +5,24 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('missing backdrop artwork leaves foreground text legible', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Stack(
+          fit: StackFit.expand,
+          children: [
+            BackdropArt(bannerUrl: null, posterUrl: null),
+            Text('测试片名'),
+          ],
+        ),
+      ),
+    );
+    expect(find.text('测试片名'), findsOneWidget);
+    expect(find.byIcon(Icons.movie_filter_rounded), findsNothing);
+  });
+
   test(
     'native Bangumi artwork uses catalog relay without moving video or other images',
     () {

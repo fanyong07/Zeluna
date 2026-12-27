@@ -1,13 +1,13 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
 
 import '../core/identity/stable_identity.dart';
+import '../core/network/bounded_response.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/source_host_policy.dart';
 import '../data/async_single_flight.dart';
@@ -251,7 +251,7 @@ class M3uPlaylistParser {
     required String text,
   }) {
     final normalized = _stripBom(text);
-    final lines = const LineSplitter().convert(normalized);
+    final lines = LineSplitter.split(normalized);
     final hasHeader = lines.any(
       (line) => line.trimLeft().toUpperCase().startsWith('#EXTM3U'),
     );
@@ -259,6 +259,15 @@ class M3uPlaylistParser {
       throw const SourceAdapterException('返回内容不是有效的 M3U 播放列表。');
     }
 
+    final sourceUri = _sourceUri(source);
+    final origin =
+        sourceUri != null &&
+            sourceUri.host.isNotEmpty &&
+            const {'http', 'https'}.contains(sourceUri.scheme)
+        ? sourceUri.origin
+        : null;
+    final localHeaders = _sanitizeHeaders(source.headers);
+    final publicHeaders = _sourceRedirectHeaders(localHeaders);
     final channels = <M3uChannel>[];
     final seen = <String>{};
     _PendingM3uEntry? pending;
@@ -267,63 +276,63 @@ class M3uPlaylistParser {
     for (final rawLine in lines) {
       final line = rawLine.trim();
       if (line.isEmpty) continue;
-      final upper = line.toUpperCase();
-      if (upper.startsWith('#EXTINF:')) {
-        pending = _parseExtInf(line);
-        continue;
-      }
-      if (upper.startsWith('#EXTGRP:')) {
-        final group = line.substring(line.indexOf(':') + 1).trim();
-        if (pending != null && group.isNotEmpty) pending.group = group;
-        continue;
-      }
-      if (upper.startsWith('#EXTVLCOPT:')) {
-        if (pending != null) _applyVlcOption(pending.headers, line);
-        continue;
-      }
-      if (upper.startsWith('#EXTHTTP:')) {
-        if (pending != null) _applyExtHttp(pending.headers, line);
-        continue;
-      }
-      if (line.startsWith('#')) continue;
-
-      final split = _splitStreamUrlAndHeaders(line);
-      final streamUri = _resolvePublicUri(split.url, playlistUri, uriPolicy);
-      if (streamUri == null) {
-        pending = null;
+      if (line.startsWith('#')) {
+        final colon = line.indexOf(':');
+        if (colon < 0) continue;
+        final value = line.substring(colon + 1).trim();
+        switch (line.substring(0, colon).toUpperCase()) {
+          case '#EXTINF':
+            pending = _parseExtInf(line);
+          case '#EXTGRP':
+            if (pending != null && value.isNotEmpty) pending.group = value;
+          case '#EXTVLCOPT':
+            if (pending != null) _applyOption(pending.headers, value);
+          case '#EXTHTTP':
+            if (pending != null) _applyExtHttp(pending.headers, value);
+        }
         continue;
       }
 
       final item = pending;
-      final channelName = (item?.name ?? '').trim().isNotEmpty
-          ? item!.name.trim()
-          : (item?.attributes['tvg-name'] ?? '').trim().isNotEmpty
-          ? item!.attributes['tvg-name']!.trim()
-          : '频道 ${++looseIndex}';
-      final group = (item?.group ?? item?.attributes['group-title'] ?? '')
-          .trim();
-      final tvgId = (item?.attributes['tvg-id'] ?? '').trim();
-      final logo = _safeOptionalHttpUrl(
+      pending = null;
+      final separator = line.indexOf('|');
+      final url = separator > 0 ? line.substring(0, separator) : line;
+      final streamUri = _resolvePublicUri(url, playlistUri, uriPolicy);
+      if (streamUri == null) continue;
+      final headers = {
+        ...(origin == streamUri.origin ? localHeaders : publicHeaders),
+        ...?item?.headers,
+      };
+      if (separator > 0) {
+        try {
+          for (final pair in line.substring(separator + 1).split('&')) {
+            _applyOption(headers, pair, encoded: true);
+          }
+        } on ArgumentError {
+          continue;
+        } on FormatException {
+          continue;
+        }
+      }
+
+      final channelName =
+          _blankToNull(item?.name ?? '') ??
+          _blankToNull(item?.attributes['tvg-name'] ?? '') ??
+          '频道 ${++looseIndex}';
+      final group = item?.group ?? '';
+      final tvgId = item?.attributes['tvg-id'] ?? '';
+      final logo = _resolvePublicUri(
         item?.attributes['tvg-logo'],
         playlistUri,
         uriPolicy,
-      );
+      )?.toString();
       final identityKey = _m3uChannelIdentity(
         sourceId: source.id,
         tvgId: tvgId,
         name: channelName,
         group: group,
       );
-      if (!seen.add(identityKey)) {
-        pending = null;
-        continue;
-      }
-
-      final headers = _sanitizeHeaders({
-        ..._sourceHeadersForStream(source, streamUri),
-        ...?item?.headers,
-        ...split.headers,
-      });
+      if (!seen.add(identityKey)) continue;
       channels.add(
         M3uChannel(
           id: _stableToken(identityKey),
@@ -337,7 +346,6 @@ class M3uPlaylistParser {
           headers: headers,
         ),
       );
-      pending = null;
       if (channels.length >= maxChannels) break;
     }
 
@@ -383,8 +391,90 @@ abstract class _CachedSourceAdapter<T, V extends Object>
   final _requests = AsyncSingleFlight<String, V>();
   int _generation = 0;
 
-  _SafeTextFetcher get _fetcher =>
-      _SafeTextFetcher(client: _client, uriPolicy: uriPolicy);
+  Future<({String text, Uri finalUri})> _fetchText(
+    Uri initialUri, {
+    required int maxBytes,
+    required String accept,
+    required Map<String, String> headers,
+    Set<String> allowedHosts = const {},
+  }) async {
+    final watch = Stopwatch()..start();
+    Duration remaining() => timeout - watch.elapsed;
+    var current = initialUri;
+    var requestHeaders = _sanitizeHeaders({'Accept': accept, ...headers});
+    final usesSourceProxy =
+        sourceProxyUri(initialUri, allowedHosts: allowedHosts) != initialUri;
+    final proxySession = usesSourceProxy && headers.isNotEmpty
+        ? await createSourceProxySession(
+            target: initialUri,
+            headers: headers,
+            client: _client,
+          ).timeout(remaining())
+        : null;
+    for (var redirectCount = 0; ; redirectCount++) {
+      uriPolicy.ensureAllowed(current, allowedHosts: allowedHosts);
+      final requestUri = sourceProxyUri(
+        current,
+        allowedHosts: allowedHosts,
+        session: proxySession,
+      );
+      final usesProxy = requestUri != current;
+      final response = await getWithoutRedirects(
+        _client,
+        requestUri,
+        usesProxy ? {'Accept': accept} : requestHeaders,
+        remaining(),
+      );
+      if (_isRedirect(response.statusCode)) {
+        final location = response.headers['location'];
+        await response.stream.listen(null).cancel().timeout(remaining());
+        if (location == null || location.trim().isEmpty) {
+          throw const SourceAdapterException('数据源重定向缺少目标地址。');
+        }
+        if (redirectCount >= 4) {
+          throw const SourceAdapterException('数据源重定向次数过多。');
+        }
+        final next = current.resolve(location.trim());
+        if (current.origin != next.origin) {
+          requestHeaders = _sourceRedirectHeaders(requestHeaders);
+        }
+        current = next;
+        continue;
+      }
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        final status = response.statusCode;
+        await response.stream.listen(null).cancel().timeout(remaining());
+        throw SourceAdapterException('数据源返回 HTTP $status。');
+      }
+      final contentLength =
+          int.tryParse(response.headers['content-length'] ?? '') ??
+          response.contentLength;
+      if (contentLength != null && contentLength > maxBytes) {
+        await response.stream.listen(null).cancel().timeout(remaining());
+        throw const SourceAdapterException('数据源响应超过安全读取上限。');
+      }
+      final bytes = await readBoundedBody(
+        response,
+        timeout: remaining(),
+        maxBytes: maxBytes,
+        tooLarge: const SourceAdapterException('数据源响应超过安全读取上限。'),
+      );
+      var finalUri = current;
+      if (usesProxy) {
+        final reported = Uri.tryParse(
+          response.headers['x-source-final-url']?.trim() ?? '',
+        );
+        if (reported != null) {
+          uriPolicy.ensureAllowed(reported, allowedHosts: allowedHosts);
+          finalUri = reported;
+        }
+      }
+      return (
+        text: utf8.decode(bytes, allowMalformed: true),
+        finalUri: finalUri,
+      );
+    }
+  }
 
   Future<V> _fetch(VideoSource source, String keyword);
 
@@ -538,11 +628,11 @@ class M3uSourceAdapter extends _CachedSourceAdapter<M3uChannel, _M3uPlaylist> {
   @override
   Future<_M3uPlaylist> _fetch(VideoSource source, String keyword) async {
     final uri = _sourceUri(source);
+    if (uri == null) throw const SourceAdapterException('数据源地址格式不正确。');
     uriPolicy.ensureAllowed(uri);
-    final fetched = await _fetcher.get(
+    final fetched = await _fetchText(
       uri,
       headers: _sanitizeHeaders(source.headers),
-      timeout: timeout,
       maxBytes: maxPlaylistBytes,
       accept:
           'application/vnd.apple.mpegurl,application/x-mpegURL,text/plain,*/*',
@@ -554,15 +644,6 @@ class M3uSourceAdapter extends _CachedSourceAdapter<M3uChannel, _M3uPlaylist> {
         text: fetched.text,
       ),
     );
-  }
-
-  Uri _sourceUri(VideoSource source) {
-    final value = source.importUrl.trim().isNotEmpty
-        ? source.importUrl.trim()
-        : source.baseUrl.trim();
-    final uri = Uri.tryParse(value);
-    if (uri == null) throw const SourceAdapterException('数据源地址格式不正确。');
-    return uri;
   }
 }
 
@@ -592,10 +673,11 @@ class DmhySearchParser {
         continue;
       }
 
-      final detailUri = _safeDmhyDetailUri(
+      final detailUri = _resolvePublicUri(
         titleLink?.attributes['href'],
         searchUri,
         uriPolicy,
+        allowedHosts: DmhySearchParser.allowedHosts,
       );
       results.add(
         TorrentResource(
@@ -702,7 +784,7 @@ class DmhySourceAdapter
     }
     final uri = _dmhySearchUri(source, keyword);
     uriPolicy.ensureAllowed(uri, allowedHosts: DmhySearchParser.allowedHosts);
-    final fetched = await _fetcher.get(
+    final fetched = await _fetchText(
       uri,
       allowedHosts: DmhySearchParser.allowedHosts,
       headers: _sanitizeHeaders({
@@ -711,7 +793,6 @@ class DmhySourceAdapter
             'AppleWebKit/537.36 Chrome/124 Safari/537.36',
         ...source.headers,
       }),
-      timeout: timeout,
       maxBytes: maxResponseBytes,
       accept: 'text/html,application/xhtml+xml',
     );
@@ -754,128 +835,6 @@ class SourceAdapterException implements Exception {
   String toString() => message;
 }
 
-class _SafeTextFetcher {
-  const _SafeTextFetcher({required this.client, required this.uriPolicy});
-
-  final http.Client client;
-  final SourceUriPolicy uriPolicy;
-
-  Future<_FetchedSourceText> get(
-    Uri initialUri, {
-    required Duration timeout,
-    required int maxBytes,
-    required String accept,
-    Map<String, String> headers = const {},
-    Set<String> allowedHosts = const {},
-  }) {
-    return _getFollowingRedirects(
-      initialUri,
-      maxBytes: maxBytes,
-      accept: accept,
-      headers: headers,
-      allowedHosts: allowedHosts,
-    ).timeout(
-      timeout,
-      onTimeout: () => throw const SourceAdapterException('数据源请求超时。'),
-    );
-  }
-
-  Future<_FetchedSourceText> _getFollowingRedirects(
-    Uri initialUri, {
-    required int maxBytes,
-    required String accept,
-    required Map<String, String> headers,
-    required Set<String> allowedHosts,
-  }) async {
-    var current = initialUri;
-    var requestHeaders = _sanitizeHeaders({'Accept': accept, ...headers});
-    final usesSourceProxy =
-        sourceProxyUri(initialUri, allowedHosts: allowedHosts) != initialUri;
-    final proxySession = usesSourceProxy && headers.isNotEmpty
-        ? await createSourceProxySession(
-            target: initialUri,
-            headers: headers,
-            client: client,
-          )
-        : null;
-    for (var redirectCount = 0; redirectCount <= 4; redirectCount++) {
-      uriPolicy.ensureAllowed(current, allowedHosts: allowedHosts);
-      final requestUri = sourceProxyUri(
-        current,
-        allowedHosts: allowedHosts,
-        session: proxySession,
-      );
-      final usesProxy = requestUri != current;
-      final request = http.Request('GET', requestUri)
-        ..followRedirects = false
-        ..maxRedirects = 0
-        ..headers.addAll(
-          usesProxy ? <String, String>{'Accept': accept} : requestHeaders,
-        );
-      final response = await client.send(request);
-      if (_isRedirect(response.statusCode)) {
-        final location = response.headers['location'];
-        await _cancelResponse(response);
-        if (location == null || location.trim().isEmpty) {
-          throw const SourceAdapterException('数据源重定向缺少目标地址。');
-        }
-        if (redirectCount >= 4) {
-          throw const SourceAdapterException('数据源重定向次数过多。');
-        }
-        final next = current.resolve(location.trim());
-        if (current.origin != next.origin) {
-          requestHeaders = _sourceRedirectHeaders(requestHeaders);
-        }
-        current = next;
-        continue;
-      }
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        final status = response.statusCode;
-        await _cancelResponse(response);
-        throw SourceAdapterException('数据源返回 HTTP $status。');
-      }
-      final contentLength = int.tryParse(
-        response.headers['content-length'] ?? '',
-      );
-      if (contentLength != null && contentLength > maxBytes) {
-        await _cancelResponse(response);
-        throw const SourceAdapterException('数据源响应超过安全读取上限。');
-      }
-      final bytes = BytesBuilder(copy: false);
-      var total = 0;
-      await for (final chunk in response.stream) {
-        total += chunk.length;
-        if (total > maxBytes) {
-          throw const SourceAdapterException('数据源响应超过安全读取上限。');
-        }
-        bytes.add(chunk);
-      }
-      var finalUri = current;
-      if (usesProxy) {
-        final reported = Uri.tryParse(
-          response.headers['x-source-final-url']?.trim() ?? '',
-        );
-        if (reported != null) {
-          uriPolicy.ensureAllowed(reported, allowedHosts: allowedHosts);
-          finalUri = reported;
-        }
-      }
-      return _FetchedSourceText(
-        text: _decodeText(bytes.takeBytes()),
-        finalUri: finalUri,
-      );
-    }
-    throw const SourceAdapterException('数据源重定向次数过多。');
-  }
-}
-
-class _FetchedSourceText {
-  const _FetchedSourceText({required this.text, required this.finalUri});
-
-  final String text;
-  final Uri finalUri;
-}
-
 class _TtlCache<V> {
   _TtlCache({required SourceAdapterClock clock, required this.maxEntries})
     : _clock = clock;
@@ -916,20 +875,6 @@ class _PendingM3uEntry {
   final Map<String, String> attributes;
   final Map<String, String> headers = {};
   String group;
-}
-
-class _StreamUrlParts {
-  const _StreamUrlParts(this.url, this.headers);
-
-  final String url;
-  final Map<String, String> headers;
-}
-
-class _ValidatedMagnet {
-  const _ValidatedMagnet(this.uri, this.infoHash);
-
-  final Uri uri;
-  final String infoHash;
 }
 
 class _M3uPlaylist {
@@ -1038,76 +983,56 @@ int _unquotedCommaIndex(String value) {
   return -1;
 }
 
-void _applyVlcOption(Map<String, String> headers, String line) {
-  final value = line.substring(line.indexOf(':') + 1);
-  final separator = value.indexOf('=');
-  if (separator <= 0) return;
-  final name = _canonicalHeaderName(value.substring(0, separator));
-  final headerValue = value.substring(separator + 1).trim();
-  if (name != null && _safeHeaderValue(headerValue)) {
-    headers[name] = headerValue;
+void _applyOption(
+  Map<String, String> headers,
+  String pair, {
+  bool encoded = false,
+}) {
+  final equals = pair.indexOf('=');
+  if (equals <= 0) return;
+  String decode(String text) =>
+      encoded ? Uri.decodeQueryComponent(text) : text.trim();
+  final name = _canonicalHeaderName(decode(pair.substring(0, equals)));
+  final value = decode(pair.substring(equals + 1));
+  if (name == null || !_safeHeaderValue(value)) return;
+  final trimmed = value.trim();
+  if (trimmed.isEmpty) {
+    headers.remove(name);
+  } else {
+    headers[name] = trimmed;
   }
 }
 
-void _applyExtHttp(Map<String, String> headers, String line) {
-  final value = line.substring(line.indexOf(':') + 1).trim();
+void _applyExtHttp(Map<String, String> headers, String value) {
   try {
     final decoded = jsonDecode(value);
-    if (decoded is Map) {
-      for (final entry in decoded.entries) {
-        final name = _canonicalHeaderName(entry.key.toString());
-        final headerValue = entry.value?.toString().trim() ?? '';
-        if (name != null && _safeHeaderValue(headerValue)) {
-          headers[name] = headerValue;
-        }
-      }
-    }
-  } catch (_) {
-    // Ignore malformed optional per-channel headers.
+    if (decoded is Map) headers.addAll(_sanitizeHeaders(decoded));
+  } on FormatException {
+    // Ignore malformed optional metadata.
   }
 }
 
-_StreamUrlParts _splitStreamUrlAndHeaders(String line) {
-  final separator = line.indexOf('|');
-  if (separator <= 0) return _StreamUrlParts(line.trim(), const {});
-  final url = line.substring(0, separator).trim();
-  final headers = <String, String>{};
-  for (final pair in line.substring(separator + 1).split('&')) {
-    final equals = pair.indexOf('=');
-    if (equals <= 0) continue;
-    final rawName = Uri.decodeQueryComponent(pair.substring(0, equals));
-    final rawValue = Uri.decodeQueryComponent(pair.substring(equals + 1));
-    final name = _canonicalHeaderName(rawName);
-    if (name != null && _safeHeaderValue(rawValue)) headers[name] = rawValue;
-  }
-  return _StreamUrlParts(url, headers);
-}
-
-Uri? _resolvePublicUri(String value, Uri baseUri, SourceUriPolicy policy) {
-  final text = value.trim();
+Uri? _resolvePublicUri(
+  String? value,
+  Uri baseUri,
+  SourceUriPolicy policy, {
+  Set<String> allowedHosts = const {},
+}) {
+  final text = value?.trim() ?? '';
   if (text.isEmpty) return null;
   try {
     final uri = baseUri.resolve(text);
-    return policy.isAllowed(uri) ? uri : null;
+    return policy.isAllowed(uri, allowedHosts: allowedHosts) ? uri : null;
   } catch (_) {
     return null;
   }
 }
 
-String? _safeOptionalHttpUrl(
-  String? value,
-  Uri baseUri,
-  SourceUriPolicy policy,
-) {
-  if (value == null || value.trim().isEmpty) return null;
-  return _resolvePublicUri(value, baseUri, policy)?.toString();
-}
-
-Map<String, String> _sanitizeHeaders(Map<String, String> headers) {
+Map<String, String> _sanitizeHeaders(Map headers) {
   final result = <String, String>{};
   for (final entry in headers.entries) {
-    final name = _canonicalHeaderName(entry.key);
-    final value = entry.value.trim();
+    final name = _canonicalHeaderName(entry.key.toString());
+    final value = entry.value?.toString().trim() ?? '';
     if (name != null && _safeHeaderValue(value)) result[name] = value;
   }
   return result;
@@ -1127,28 +1052,8 @@ Map<String, String> _sourceRedirectHeaders(Map<String, String> headers) {
   };
 }
 
-Map<String, String> _sourceHeadersForStream(VideoSource source, Uri streamUri) {
-  final headers = _sanitizeHeaders(source.headers);
-  final configuredUri = _configuredSourceUri(source);
-  if (configuredUri != null && configuredUri.origin == streamUri.origin) {
-    return headers;
-  }
-  return _sourceRedirectHeaders(headers);
-}
-
-Uri? _configuredSourceUri(VideoSource source) {
-  final value = source.importUrl.trim().isNotEmpty
-      ? source.importUrl.trim()
-      : source.baseUrl.trim();
-  final uri = Uri.tryParse(value);
-  if (uri == null ||
-      !uri.hasAuthority ||
-      (uri.scheme.toLowerCase() != 'http' &&
-          uri.scheme.toLowerCase() != 'https')) {
-    return null;
-  }
-  return uri;
-}
+Uri? _sourceUri(VideoSource source) =>
+    Uri.tryParse(_blankToNull(source.importUrl) ?? source.baseUrl.trim());
 
 String? _canonicalHeaderName(String value) {
   final normalized = value.trim().toLowerCase().replaceAll('_', '-');
@@ -1165,11 +1070,6 @@ String? _canonicalHeaderName(String value) {
   return switch (normalized) {
     'http-referrer' || 'referrer' || 'referer' => 'Referer',
     'http-user-agent' || 'user-agent' => 'User-Agent',
-    'authorization' => 'Authorization',
-    'cookie' => 'Cookie',
-    'origin' => 'Origin',
-    'accept' => 'Accept',
-    'range' => 'Range',
     _ =>
       normalized
           .split('-')
@@ -1227,7 +1127,7 @@ String _normalizeSearchText(String value) {
   return lower.replaceAll(strip, '');
 }
 
-_ValidatedMagnet? _validatedMagnet(String? value) {
+({Uri uri, String infoHash})? _validatedMagnet(String? value) {
   if (value == null || value.trim().isEmpty) return null;
   final uri = Uri.tryParse(value.trim());
   if (uri == null || uri.scheme.toLowerCase() != 'magnet') return null;
@@ -1242,19 +1142,7 @@ _ValidatedMagnet? _validatedMagnet(String? value) {
     r'^urn:btih:([A-Fa-f0-9]{40}|[A-Za-z2-7]{32})$',
   ).firstMatch(xt ?? '');
   if (match == null) return null;
-  return _ValidatedMagnet(uri, match.group(1)!.toLowerCase());
-}
-
-Uri? _safeDmhyDetailUri(String? value, Uri searchUri, SourceUriPolicy policy) {
-  if (value == null || value.trim().isEmpty) return null;
-  try {
-    final uri = searchUri.resolve(value.trim());
-    return policy.isAllowed(uri, allowedHosts: DmhySearchParser.allowedHosts)
-        ? uri
-        : null;
-  } catch (_) {
-    return null;
-  }
+  return (uri: uri, infoHash: match.group(1)!.toLowerCase());
 }
 
 String _cleanDomText(dom.Element? element) {
@@ -1280,28 +1168,12 @@ int? _nullableCount(String value) {
   return match == null ? null : int.tryParse(match.group(0)!);
 }
 
-String _decodeText(Uint8List bytes) {
-  var offset = 0;
-  if (bytes.length >= 3 &&
-      bytes[0] == 0xef &&
-      bytes[1] == 0xbb &&
-      bytes[2] == 0xbf) {
-    offset = 3;
-  }
-  return utf8.decode(bytes.sublist(offset), allowMalformed: true);
-}
-
 String _stripBom(String value) {
   return value.replaceFirst(RegExp(r'^\s*\uFEFF'), '');
 }
 
 bool _isRedirect(int statusCode) {
   return const {301, 302, 303, 307, 308}.contains(statusCode);
-}
-
-Future<void> _cancelResponse(http.StreamedResponse response) async {
-  final subscription = response.stream.listen(null);
-  await subscription.cancel();
 }
 
 String _safeErrorMessage(Object error) {

@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
 import '../accounts/account_controller.dart';
+import '../core/serial_queue.dart';
 import '../domain/anime_models.dart';
 
 const playbackLineMemorySettingsKey = 'playbackLineMemory.v1';
@@ -25,7 +26,7 @@ final class PlaybackLineMemoryStore {
   String? _accountId;
   var _contextVersion = 0;
   var _loaded = false;
-  Future<void> _writeQueue = Future<void>.value();
+  final _writeQueue = SerialQueue();
 
   void loadForAccount({
     required String? accountId,
@@ -73,7 +74,7 @@ final class PlaybackLineMemoryStore {
     return _enqueueWrite(_accountId, _contextVersion);
   }
 
-  Future<void> settleWrites() => _writeQueue;
+  Future<void> settleWrites() => _writeQueue.settled;
 
   Map<String, dynamic> debugSnapshot() => <String, dynamic>{
     'version': 1,
@@ -94,12 +95,10 @@ final class PlaybackLineMemoryStore {
 
   Future<void> _enqueueWrite(String? accountId, int contextVersion) {
     final snapshot = debugSnapshot();
-    final write = _writeQueue.then((_) async {
+    return _writeQueue.run(() async {
       if (!_isCurrentScope(accountId, contextVersion)) return;
       await _settings.put(_key(accountId), snapshot);
     });
-    _writeQueue = write.then<void>((_) {}, onError: (_, _) {});
-    return write;
   }
 
   bool _isCurrent(int expectedContextVersion) =>

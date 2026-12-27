@@ -79,9 +79,8 @@ class AnimeSubject {
   final List<int> legacyIds;
 
   String get identityKey {
-    final explicit = stableKey?.trim() ?? '';
-    if (explicit.isNotEmpty) return explicit;
-    return stableSubjectKey(source: source, identifier: id);
+    return _blankToNull(stableKey) ??
+        stableSubjectKey(source: source, identifier: id);
   }
 
   String get year {
@@ -104,6 +103,8 @@ class AnimeSubject {
   }
 
   AnimeSubject copyWith({
+    String? title,
+    String? originalTitle,
     bool? animation,
     String? summary,
     String? status,
@@ -117,8 +118,8 @@ class AnimeSubject {
   }) {
     return AnimeSubject(
       id: id,
-      title: title,
-      originalTitle: originalTitle,
+      title: title ?? this.title,
+      originalTitle: originalTitle ?? this.originalTitle,
       searchAliases: searchAliases,
       animation:
           animation ??
@@ -177,9 +178,9 @@ class AnimeSubject {
       originalTitle: json['originalTitle']?.toString() ?? '',
       animation: json['animation'] is bool ? json['animation'] as bool : null,
       summary: json['summary']?.toString() ?? '',
-      coverUrl: _blankToNull(json['coverUrl']?.toString()),
-      bannerUrl: _blankToNull(json['bannerUrl']?.toString()),
-      date: _blankToNull(json['date']?.toString()),
+      coverUrl: _blankToNull(json['coverUrl']),
+      bannerUrl: _blankToNull(json['bannerUrl']),
+      date: _blankToNull(json['date']),
       platform: json['platform']?.toString() ?? 'TV',
       language: json['language']?.toString() ?? '日语',
       region: json['region']?.toString() ?? '日本',
@@ -191,7 +192,7 @@ class AnimeSubject {
       ratingRank: _nullableIntFromJson(json['ratingRank']),
       ratingTotal: _nullableIntFromJson(json['ratingTotal']),
       source: json['source']?.toString() ?? 'bangumi',
-      stableKey: _blankToNull(json['stableKey']?.toString()),
+      stableKey: _blankToNull(json['stableKey']),
       legacyId: _nullableIntFromJson(json['legacyId']),
       legacyIds: _intListFromJson(json['legacyIds']),
     );
@@ -203,17 +204,10 @@ bool sameSubjectIdentity(AnimeSubject first, AnimeSubject second) {
   if (first.source.trim().toLowerCase() != second.source.trim().toLowerCase()) {
     return false;
   }
-  final firstIds = <int>{
-    first.id,
-    if (first.legacyId != null) first.legacyId!,
-    ...first.legacyIds,
-  };
-  final secondIds = <int>{
-    second.id,
-    if (second.legacyId != null) second.legacyId!,
-    ...second.legacyIds,
-  };
-  return firstIds.any(secondIds.contains);
+  final ids = {first.id, ?first.legacyId, ...first.legacyIds};
+  return ids.contains(second.id) ||
+      ids.contains(second.legacyId) ||
+      second.legacyIds.any(ids.contains);
 }
 
 class AnimeEpisode {
@@ -248,14 +242,20 @@ class AnimeEpisode {
   final int? seasonEpisodeNumber;
 
   String identityKey({String? subjectKey}) {
-    final explicit = stableKey?.trim() ?? '';
-    if (explicit.isNotEmpty) return explicit;
-    return stableEpisodeKey(
-      subjectKey: subjectKey?.trim().isNotEmpty == true
-          ? subjectKey!.trim()
-          : 'legacy-subject:$subjectId',
-      normalizedNumber: number,
-    );
+    return _blankToNull(stableKey) ??
+        stableEpisodeKey(
+          subjectKey: _blankToNull(subjectKey) ?? 'legacy-subject:$subjectId',
+          normalizedNumber: number,
+        );
+  }
+
+  /// Local records must distinguish seasons even on providers that reuse
+  /// episode ids. Keep the original identity for the legacy wire protocol.
+  String scopedKey({required String subjectKey}) {
+    final key = identityKey(subjectKey: subjectKey);
+    final season = seasonNumber;
+    if (season == null || season <= 0) return key;
+    return 'season:$season|${seasonEpisodeNumber ?? 0}|$key';
   }
 
   // TMDB TV supplies minutes. Bangumi can label minutes with m or min. The
@@ -337,11 +337,11 @@ class AnimeEpisode {
       subjectId: _intFromJson(json['subjectId']),
       number: _intFromJson(json['number']),
       title: json['title']?.toString() ?? '',
-      airdate: _blankToNull(json['airdate']?.toString()),
+      airdate: _blankToNull(json['airdate']),
       duration: json['duration']?.toString() ?? '',
       description: json['description']?.toString() ?? '',
-      thumbnailUrl: _blankToNull(json['thumbnailUrl']?.toString()),
-      stableKey: _blankToNull(json['stableKey']?.toString()),
+      thumbnailUrl: _blankToNull(json['thumbnailUrl']),
+      stableKey: _blankToNull(json['stableKey']),
       legacyId: _nullableIntFromJson(json['legacyId']),
       seasonNumber: _nullableIntFromJson(json['seasonNumber']),
       seasonEpisodeNumber: _nullableIntFromJson(json['seasonEpisodeNumber']),
@@ -354,7 +354,7 @@ class AnimeEpisode {
 List<AnimeEpisode> inferSeasonEpisodeNumbers(List<AnimeEpisode> episodes) {
   if (episodes.length < 2 ||
       episodes.any((e) => e.seasonEpisodeNumber != null) ||
-      episodes.any((e) => e.seasonNumber == null || e.seasonNumber! < 1) ||
+      (episodes.first.seasonNumber ?? 0) <= 1 ||
       episodes.map((e) => e.seasonNumber).toSet().length != 1) {
     return episodes;
   }
@@ -400,6 +400,37 @@ abstract final class PlaybackDiscoveryStatus {
   static const compatibilityInactive = 'compatibility_inactive';
   static const unsupportedContentType = 'unsupported_content_type';
   static const clientResolverRequired = 'client_resolver_required';
+
+  static const _inventory = {
+    notQueried,
+    sourceDisabled,
+    candidateUnadmitted,
+    compatibilityInactive,
+    quarantined,
+    retired,
+  };
+  static const _known = {
+    ..._inventory,
+    unsupportedContentType,
+    clientResolverRequired,
+    searching,
+    searchTimeout,
+    searchError,
+    searchMiss,
+    searchHitNoMatch,
+    matched,
+    matchedNoEpisode,
+    circuitSuppressed,
+    routeUnavailable,
+    clientProbeRequired,
+    serverVerified,
+  };
+
+  static String fromServer(Object? raw, {required bool inventory}) {
+    final status = raw?.toString().trim().toLowerCase() ?? '';
+    if (inventory) return _inventory.contains(status) ? status : notQueried;
+    return _known.contains(status) ? status : '';
+  }
 }
 
 enum ClientProbeOutcome { passed, retryable, unavailable, rejected }
@@ -859,8 +890,13 @@ String tmdbGenreLabel(String raw) {
   return name;
 }
 
-class AnimeCategory {
-  const AnimeCategory({required this.name, this.count = 0, this.imageUrl});
+abstract class _CatalogFacet {
+  const _CatalogFacet({required this.name, this.count = 0, this.imageUrl});
+
+  _CatalogFacet.fromJson(Map<String, dynamic> json)
+    : name = json['name']?.toString() ?? '',
+      count = _intFromJson(json['count']),
+      imageUrl = _blankToNull(json['imageUrl']);
 
   final String name;
   final int count;
@@ -871,36 +907,18 @@ class AnimeCategory {
     'count': count,
     'imageUrl': imageUrl,
   };
-
-  factory AnimeCategory.fromJson(Map<String, dynamic> json) {
-    return AnimeCategory(
-      name: json['name']?.toString() ?? '',
-      count: _intFromJson(json['count']),
-      imageUrl: _blankToNull(json['imageUrl']?.toString()),
-    );
-  }
 }
 
-class AnimeTag {
-  const AnimeTag({required this.name, this.count = 0, this.imageUrl});
+class AnimeCategory extends _CatalogFacet {
+  const AnimeCategory({required super.name, super.count, super.imageUrl});
 
-  final String name;
-  final int count;
-  final String? imageUrl;
+  AnimeCategory.fromJson(super.json) : super.fromJson();
+}
 
-  Map<String, dynamic> toJson() => {
-    'name': name,
-    'count': count,
-    'imageUrl': imageUrl,
-  };
+class AnimeTag extends _CatalogFacet {
+  const AnimeTag({required super.name, super.count, super.imageUrl});
 
-  factory AnimeTag.fromJson(Map<String, dynamic> json) {
-    return AnimeTag(
-      name: json['name']?.toString() ?? '',
-      count: _intFromJson(json['count']),
-      imageUrl: _blankToNull(json['imageUrl']?.toString()),
-    );
-  }
+  AnimeTag.fromJson(super.json) : super.fromJson();
 }
 
 class AnimeHomeFeed {
@@ -914,6 +932,7 @@ class AnimeHomeFeed {
     this.seriesHighlights = const [],
     this.movieHighlights = const [],
     this.hiddenBannerSubjectKeys = const {},
+    this.pinnedPicks,
   });
 
   final AnimeSubject hero;
@@ -927,12 +946,27 @@ class AnimeHomeFeed {
 
   // Account-specific display state. Do not serialize it into catalog caches.
   final Set<String> hiddenBannerSubjectKeys;
+  final List<AnimeSubject>? pinnedPicks;
 
-  Iterable<AnimeSubject> get visiblePicks sync* {
-    if (recommended.isEmpty) return;
-    yield hero;
-    yield* recommended;
-  }
+  List<AnimeSubject> get visiblePicks =>
+      pinnedPicks ?? (recommended.isEmpty ? const [] : [hero, ...recommended]);
+
+  AnimeHomeFeed keepPicks(AnimeHomeFeed pinned) =>
+      withPicks(pinned.visiblePicks, pinned.hiddenBannerSubjectKeys);
+
+  AnimeHomeFeed withPicks(List<AnimeSubject> picks, Set<String> hidden) =>
+      AnimeHomeFeed(
+        hero: picks.firstOrNull ?? hero,
+        recommended: picks.skip(1).toList(growable: false),
+        hiddenBannerSubjectKeys: hidden,
+        pinnedPicks: picks,
+        recent: recent,
+        index: index,
+        categories: categories,
+        tags: tags,
+        seriesHighlights: seriesHighlights,
+        movieHighlights: movieHighlights,
+      );
 
   Map<String, dynamic> toJson() => {
     'hero': hero.toJson(),
@@ -1042,6 +1076,21 @@ class PlaySessionRequest {
 
 const episodeWatchedThreshold = 0.85;
 
+/// A credits window alone cannot finish a short clip. Check the original
+/// playback clock before converting to whole seconds for local storage.
+bool playbackReachedEnd(
+  Duration position,
+  Duration duration, {
+  required double ratio,
+  required Duration margin,
+}) {
+  if (duration <= Duration.zero || position <= Duration.zero) return false;
+  if (position >= duration) return true;
+  final progress = position.inMicroseconds / duration.inMicroseconds;
+  return progress >= ratio ||
+      (progress >= episodeWatchedThreshold && duration - position <= margin);
+}
+
 /// A null stage denotes a legacy row, where 0/0 was also used for imported
 /// watch counts. New first-frame records always carry an explicit stage.
 enum EpisodeWatchStage { firstFrame, watching, watched, completed, imported }
@@ -1124,14 +1173,8 @@ class LibraryEntry {
     updatedAt,
   );
 
-  // A provider may reuse even its explicit episode key between seasons.
-  // Qualify local checkpoints without changing the v1 cloud record ID.
-  String checkpointKey(AnimeEpisode candidate) {
-    final key = candidate.identityKey(subjectKey: subject.identityKey);
-    final season = candidate.seasonNumber;
-    if (season == null || season <= 0) return key;
-    return 'season:$season|${candidate.seasonEpisodeNumber ?? 0}|$key';
-  }
+  String checkpointKey(AnimeEpisode candidate) =>
+      candidate.scopedKey(subjectKey: subject.identityKey);
 
   EpisodeCheckpoint? checkpointFor(AnimeEpisode candidate) =>
       matchesEpisode(candidate)
@@ -1334,11 +1377,11 @@ class UserProfileSettings {
   };
 
   factory UserProfileSettings.fromJson(Map<String, dynamic> json) {
-    return UserProfileSettings(
-      nickname: json['nickname']?.toString() ?? '游客',
-      uid: json['uid']?.toString() ?? '',
-      density: _intFromJson(json['density'], fallback: 0),
-      coins: _intFromJson(json['coins'], fallback: 0),
+    return const UserProfileSettings().copyWith(
+      nickname: json['nickname']?.toString(),
+      uid: json['uid']?.toString(),
+      density: _nullableIntFromJson(json['density']),
+      coins: _nullableIntFromJson(json['coins']),
     );
   }
 }
@@ -1370,14 +1413,11 @@ class HomePreferences {
 
   factory HomePreferences.fromJson(Map<String, dynamic> json) {
     final tabName = json['defaultTab']?.toString();
-    final tab = AnimeHomeTab.values.firstWhere(
-      (item) => item.name == tabName,
-      orElse: () => AnimeHomeTab.recommended,
-    );
-    return HomePreferences(
-      defaultTab: tab,
-      personalizedRecommendations:
-          json['personalizedRecommendations'] as bool? ?? true,
+    return const HomePreferences().copyWith(
+      defaultTab: AnimeHomeTab.values
+          .where((item) => item.name == tabName)
+          .firstOrNull,
+      personalizedRecommendations: json['personalizedRecommendations'] as bool?,
     );
   }
 }
@@ -1452,16 +1492,15 @@ class AppearanceSettings {
   };
 
   factory AppearanceSettings.fromJson(Map<String, dynamic> json) {
-    return AppearanceSettings(
-      followSystem: json['followSystem'] as bool? ?? false,
-      darkMode: json['darkMode'] as bool? ?? true,
-      pureBlackOled: json['pureBlackOled'] as bool? ?? false,
+    return const AppearanceSettings().copyWith(
+      followSystem: json['followSystem'] as bool?,
+      darkMode: json['darkMode'] as bool?,
+      pureBlackOled: json['pureBlackOled'] as bool?,
       accentMode: ThemeAccentMode.fromName(json['accentMode'] as String?),
-      accentColorValue:
-          (json['accentColorValue'] as num?)?.toInt() ?? 0xFF3B82F6,
-      tintedSurfaces: json['tintedSurfaces'] as bool? ?? false,
-      compactMode: json['compactMode'] as bool? ?? false,
-      reduceMotion: json['reduceMotion'] as bool? ?? false,
+      accentColorValue: (json['accentColorValue'] as num?)?.toInt(),
+      tintedSurfaces: json['tintedSurfaces'] as bool?,
+      compactMode: json['compactMode'] as bool?,
+      reduceMotion: json['reduceMotion'] as bool?,
     );
   }
 
@@ -1563,26 +1602,26 @@ class DanmakuSettings {
   };
 
   factory DanmakuSettings.fromJson(Map<String, dynamic> json) {
-    double number(String key, double fallback, double min, double max) {
-      final raw = json[key];
-      final value = raw is num ? raw.toDouble() : fallback;
-      return (value.isFinite ? value : fallback).clamp(min, max).toDouble();
+    double? number(String key, double min, double max) {
+      final value = json[key];
+      if (value is! num || !value.isFinite) return null;
+      return value.clamp(min, max).toDouble();
     }
 
-    return DanmakuSettings(
-      enabled: json['enabled'] as bool? ?? true,
-      opacity: number('opacity', .86, .2, 1),
-      fontSize: number('fontSize', 18, 12, 28),
-      displayArea: number('displayArea', .75, .25, 1),
-      speed: number('speed', 1, .5, 2),
-      timeOffsetSeconds: number('timeOffsetSeconds', 0, -10, 10),
+    return const DanmakuSettings().copyWith(
+      enabled: json['enabled'] as bool?,
+      opacity: number('opacity', .2, 1),
+      fontSize: number('fontSize', 12, 28),
+      displayArea: number('displayArea', .25, 1),
+      speed: number('speed', .5, 2),
+      timeOffsetSeconds: number('timeOffsetSeconds', -10, 10),
       maxOnScreen: switch (json['maxOnScreen']) {
         int n when n > 0 => n,
         _ => 0,
       },
-      blockTop: json['blockTop'] as bool? ?? false,
-      blockBottom: json['blockBottom'] as bool? ?? false,
-      blockScroll: json['blockScroll'] as bool? ?? false,
+      blockTop: json['blockTop'] as bool?,
+      blockBottom: json['blockBottom'] as bool?,
+      blockScroll: json['blockScroll'] as bool?,
       blockKeywords: _stringListFromJson(json['blockKeywords']),
     );
   }
@@ -1629,11 +1668,11 @@ class MiscSettings {
   };
 
   factory MiscSettings.fromJson(Map<String, dynamic> json) {
-    return MiscSettings(
-      autoCheckUpdates: json['autoCheckUpdates'] as bool? ?? true,
-      wifiOnlyCache: json['wifiOnlyCache'] as bool? ?? true,
-      keepScreenOn: json['keepScreenOn'] as bool? ?? true,
-      saveCrashLog: json['saveCrashLog'] as bool? ?? true,
+    return const MiscSettings().copyWith(
+      autoCheckUpdates: json['autoCheckUpdates'] as bool?,
+      wifiOnlyCache: json['wifiOnlyCache'] as bool?,
+      keepScreenOn: json['keepScreenOn'] as bool?,
+      saveCrashLog: json['saveCrashLog'] as bool?,
       bangumiAutoSyncProgress: json['bangumiAutoSyncProgress'] == true,
     );
   }
@@ -1800,43 +1839,35 @@ class ExternalServiceSettings {
 
   factory ExternalServiceSettings.fromJson(Map<String, dynamic> json) {
     final playbackEndpoint =
-        (json['playbackBackendEndpoint']?.toString().trim().isNotEmpty ?? false)
-        ? json['playbackBackendEndpoint'].toString().trim()
-        : defaultPlaybackBackendEndpoint;
+        _blankToNull(json['playbackBackendEndpoint']) ??
+        defaultPlaybackBackendEndpoint;
     final selfHosted =
         json['playbackBackendSelfHosted'] as bool? ??
         playbackEndpoint != defaultPlaybackBackendEndpoint;
-    return ExternalServiceSettings(
-      mediaMetadataEnabled: json['mediaMetadataEnabled'] as bool? ?? true,
-      mediaMetadataProvider:
-          json['mediaMetadataProvider']?.toString() ??
-          'TMDB + Cinemeta + TVMaze',
-      tmdbEnabled: json['tmdbEnabled'] as bool? ?? true,
-      cinemetaEnabled: json['cinemetaEnabled'] as bool? ?? true,
-      // Keep reading legacy settings JSON, but permanently migrate the
-      // Retired external platform-link integration stays disabled.
+    return const ExternalServiceSettings().copyWith(
+      mediaMetadataEnabled: json['mediaMetadataEnabled'] as bool?,
+      mediaMetadataProvider: json['mediaMetadataProvider']?.toString(),
+      tmdbEnabled: json['tmdbEnabled'] as bool?,
+      cinemetaEnabled: json['cinemetaEnabled'] as bool?,
+      // Legacy platform links stay disabled even if a stored switch is true.
       watchHubEnabled: false,
-      peerTubeEnabled: json['peerTubeEnabled'] as bool? ?? true,
-      wikimediaCommonsEnabled: json['wikimediaCommonsEnabled'] as bool? ?? true,
-      anilistEnabled: json['anilistEnabled'] as bool? ?? true,
-      jikanEnabled: json['jikanEnabled'] as bool? ?? true,
-      kitsuEnabled: json['kitsuEnabled'] as bool? ?? true,
-      bangumiEnabled: json['bangumiEnabled'] as bool? ?? true,
-      preferBangumiChinese: json['preferBangumiChinese'] as bool? ?? true,
-      publicCollectionSyncEnabled:
-          json['publicCollectionSyncEnabled'] as bool? ?? true,
-      bilibiliSubtitleEnabled: json['bilibiliSubtitleEnabled'] as bool? ?? true,
-      subtitleLanguage: json['subtitleLanguage']?.toString() ?? 'zh-CN',
-      autoMatchSubtitle: json['autoMatchSubtitle'] as bool? ?? true,
-      dandanplayDanmakuEnabled:
-          json['dandanplayDanmakuEnabled'] as bool? ?? true,
-      bilibiliDanmakuEnabled: json['bilibiliDanmakuEnabled'] as bool? ?? true,
-      customDanmakuEnabled: json['customDanmakuEnabled'] as bool? ?? false,
-      customDanmakuEndpoint: json['customDanmakuEndpoint']?.toString() ?? '',
-      danmakuTimelineSync: json['danmakuTimelineSync'] as bool? ?? true,
-      playbackBackendEnabled:
-          json['playbackBackendEnabled'] as bool? ??
-          _defaultPlaybackBackendEnabled,
+      peerTubeEnabled: json['peerTubeEnabled'] as bool?,
+      wikimediaCommonsEnabled: json['wikimediaCommonsEnabled'] as bool?,
+      anilistEnabled: json['anilistEnabled'] as bool?,
+      jikanEnabled: json['jikanEnabled'] as bool?,
+      kitsuEnabled: json['kitsuEnabled'] as bool?,
+      bangumiEnabled: json['bangumiEnabled'] as bool?,
+      preferBangumiChinese: json['preferBangumiChinese'] as bool?,
+      publicCollectionSyncEnabled: json['publicCollectionSyncEnabled'] as bool?,
+      bilibiliSubtitleEnabled: json['bilibiliSubtitleEnabled'] as bool?,
+      subtitleLanguage: json['subtitleLanguage']?.toString(),
+      autoMatchSubtitle: json['autoMatchSubtitle'] as bool?,
+      dandanplayDanmakuEnabled: json['dandanplayDanmakuEnabled'] as bool?,
+      bilibiliDanmakuEnabled: json['bilibiliDanmakuEnabled'] as bool?,
+      customDanmakuEnabled: json['customDanmakuEnabled'] as bool?,
+      customDanmakuEndpoint: json['customDanmakuEndpoint']?.toString(),
+      danmakuTimelineSync: json['danmakuTimelineSync'] as bool?,
+      playbackBackendEnabled: json['playbackBackendEnabled'] as bool?,
       playbackBackendEndpoint: playbackEndpoint,
       playbackBackendSelfHosted: selfHosted,
       allowInsecurePlaybackBackend:
@@ -2063,7 +2094,7 @@ class PlaybackSettings {
   }
 
   static Map<String, SkipTiming> _readSubjectSkips(Object? raw) {
-    if (raw is! Map) return const {};
+    if (raw is! Map || raw.isEmpty) return const {};
     final entries = <String, SkipTiming>{};
     for (final entry in raw.entries) {
       if (entry case MapEntry(key: String key, value: Map value)) {
@@ -2191,9 +2222,9 @@ class PlaybackSettings {
   };
 
   factory PlaybackSettings.fromJson(Map<String, dynamic> json) {
-    return PlaybackSettings(
-      volumeBoost: (json['volumeBoost'] as num?)?.toDouble() ?? 0.26,
-      superResolution: json['superResolution'] as bool? ?? false,
+    return const PlaybackSettings().copyWith(
+      volumeBoost: (json['volumeBoost'] as num?)?.toDouble(),
+      superResolution: json['superResolution'] as bool?,
       superResolutionTier: _normalizeSuperResolutionTier(
         json['superResolutionTier'] ?? json['superResolutionProfile'],
       ),
@@ -2203,14 +2234,14 @@ class PlaybackSettings {
       superResolutionCustomShaders: _stringListFromJson(
         json['superResolutionCustomShaders'],
       ),
-      videoScale: json['videoScale'] as String? ?? '适应',
-      speed: (json['speed'] as num?)?.toDouble() ?? 1.0,
-      defaultSpeed: (json['defaultSpeed'] as num?)?.toDouble() ?? 1.0,
-      holdSpeed: (json['holdSpeed'] as num?)?.toDouble() ?? 2.0,
-      edgeDoubleTap: json['edgeDoubleTap'] as bool? ?? true,
-      rewindSeconds: json['rewindSeconds'] as int? ?? 10,
-      forwardSeconds: json['forwardSeconds'] as int? ?? 10,
-      compatibilityMode: json['compatibilityMode'] as bool? ?? true,
+      videoScale: json['videoScale'] as String?,
+      speed: (json['speed'] as num?)?.toDouble(),
+      defaultSpeed: (json['defaultSpeed'] as num?)?.toDouble(),
+      holdSpeed: (json['holdSpeed'] as num?)?.toDouble(),
+      edgeDoubleTap: json['edgeDoubleTap'] as bool?,
+      rewindSeconds: json['rewindSeconds'] as int?,
+      forwardSeconds: json['forwardSeconds'] as int?,
+      compatibilityMode: json['compatibilityMode'] as bool?,
       skipIntroStartSeconds: _absoluteSeconds(json['skipIntroStartSeconds']),
       skipOutroStartSeconds: _absoluteSeconds(json['skipOutroStartSeconds']),
       skipOutroEndSeconds: _absoluteSeconds(json['skipOutroEndSeconds']),
@@ -2221,18 +2252,17 @@ class PlaybackSettings {
           : _skipSeconds(json['skipIntroSeconds']),
       skipOutroSeconds: _skipSeconds(json['skipOutroSeconds']),
       subjectSkipTimings: _readSubjectSkips(json['subjectSkipTimings']),
-      autoNext: json['autoNext'] as bool? ?? true,
-      autoSwitchLine: json['autoSwitchLine'] as bool? ?? true,
-      autoFullscreen: json['autoFullscreen'] as bool? ?? false,
-      rememberLine: json['rememberLine'] as bool? ?? true,
-      keyboardShortcutsEnabled:
-          json['keyboardShortcutsEnabled'] as bool? ?? true,
-      shortcutPlayPause: json['shortcutPlayPause'] as bool? ?? true,
-      shortcutSeek: json['shortcutSeek'] as bool? ?? true,
-      shortcutVolume: json['shortcutVolume'] as bool? ?? true,
-      shortcutFullscreen: json['shortcutFullscreen'] as bool? ?? true,
-      shortcutMute: json['shortcutMute'] as bool? ?? true,
-      shortcutReload: json['shortcutReload'] as bool? ?? true,
+      autoNext: json['autoNext'] as bool?,
+      autoSwitchLine: json['autoSwitchLine'] as bool?,
+      autoFullscreen: json['autoFullscreen'] as bool?,
+      rememberLine: json['rememberLine'] as bool?,
+      keyboardShortcutsEnabled: json['keyboardShortcutsEnabled'] as bool?,
+      shortcutPlayPause: json['shortcutPlayPause'] as bool?,
+      shortcutSeek: json['shortcutSeek'] as bool?,
+      shortcutVolume: json['shortcutVolume'] as bool?,
+      shortcutFullscreen: json['shortcutFullscreen'] as bool?,
+      shortcutMute: json['shortcutMute'] as bool?,
+      shortcutReload: json['shortcutReload'] as bool?,
     );
   }
 
@@ -2241,12 +2271,12 @@ class PlaybackSettings {
   static String _normalizeSuperResolutionTier(Object? value) {
     final tier = value?.toString();
     return switch (tier) {
-      'quality' || 'balance' || 'efficiency' || 'custom' => tier!,
+      'balance' || 'efficiency' || 'custom' => tier!,
       // Legacy profile values.
       'performance' => 'efficiency',
       'balanced' => 'balance',
       'advanced' => 'custom',
-      'auto' || 'clear' || 'soft' || 'low_resolution' || 'strong' => 'quality',
+      // Legacy auto, clear, soft, low_resolution, strong and unknown values.
       _ => 'quality',
     };
   }
@@ -2260,11 +2290,7 @@ class PlaybackSettings {
   }
 }
 
-int _intFromJson(Object? value, {int fallback = 0}) {
-  if (value is int) return value;
-  if (value is num) return value.round();
-  return int.tryParse(value?.toString() ?? '') ?? fallback;
-}
+int _intFromJson(Object? value) => _nullableIntFromJson(value) ?? 0;
 
 int? _nullableIntFromJson(Object? value) {
   if (value == null) return null;
@@ -2273,8 +2299,8 @@ int? _nullableIntFromJson(Object? value) {
   return int.tryParse(value.toString());
 }
 
-String? _blankToNull(String? value) {
-  final text = value?.trim();
+String? _blankToNull(Object? value) {
+  final text = value?.toString().trim();
   if (text == null || text.isEmpty) return null;
   return text;
 }
@@ -2284,14 +2310,14 @@ List<T> _listFromJson<T>(
   T Function(Map<String, dynamic> json) convert,
 ) {
   if (value is! List) return const [];
-  return value
-      .whereType<Map>()
-      .map((item) => convert(item.cast<String, dynamic>()))
-      .toList();
+  return [
+    for (final item in value)
+      if (item is Map) convert(item.cast<String, dynamic>()),
+  ];
 }
 
 List<String> _stringListFromJson(Object? value) {
-  if (value is List) return value.map((item) => item.toString()).toList();
+  if (value is List) return [for (final item in value) item.toString()];
   if (value is String && value.trim().isNotEmpty) {
     return value
         .split(RegExp(r'[,，\n]'))
@@ -2304,9 +2330,6 @@ List<String> _stringListFromJson(Object? value) {
 
 List<int> _intListFromJson(Object? value) {
   if (value is! List) return const [];
-  return value
-      .map(_nullableIntFromJson)
-      .whereType<int>()
-      .toSet()
-      .toList(growable: false);
+  final ids = {for (final item in value) ?_nullableIntFromJson(item)};
+  return ids.toList(growable: false);
 }

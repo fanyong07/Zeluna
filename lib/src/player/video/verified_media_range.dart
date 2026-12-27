@@ -2,6 +2,8 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
+import '../../core/network/media_byte_range.dart';
+
 /// Measures time spent waiting for upstream bytes. A paused decoder or a
 /// completed prefetch sitting in the queue must not trigger another GET.
 final class MediaReadWindow {
@@ -76,16 +78,12 @@ final class VerifiedMediaRange {
   /// origin, resource and headers. A validator isn't unique across URLs.
   bool sameRepresentation(VerifiedMediaRange other) =>
       total == other.total && _tag == other._tag;
-  static final _strongTag = RegExp(r'^"[\x21\x23-\x7e\x80-\xff]+"$');
-  static final _contentRange = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$');
-
   static VerifiedMediaRange? parse(http.BaseResponse response) {
     final length = response.contentLength;
-    final tag = response.headers['etag'];
+    final tag = strongMediaTag(response.headers['etag']);
     if (length == null ||
         length <= 0 ||
         tag == null ||
-        !_strongTag.hasMatch(tag) ||
         response.headers.containsKey('content-encoding')) {
       return null;
     }
@@ -95,22 +93,9 @@ final class VerifiedMediaRange {
       return VerifiedMediaRange._(0, length - 1, length, tag);
     }
     if (response.statusCode != 206) return null;
-    final range = _contentRange.firstMatch(
-      response.headers['content-range'] ?? '',
-    );
-    if (range == null) return null;
-    final first = int.tryParse(range[1]!);
-    final last = int.tryParse(range[2]!);
-    final total = int.tryParse(range[3]!);
-    if (first == null ||
-        last == null ||
-        total == null ||
-        first < 0 ||
-        last >= total ||
-        last - first + 1 != length) {
-      return null;
-    }
-    return VerifiedMediaRange._(first, last, total, tag);
+    final range = mediaRange(response);
+    if (range == null || range.total == null) return null;
+    return VerifiedMediaRange._(range.first, range.last, range.total!, tag);
   }
 
   // A local timing hint, never permission to cache, resume or replay bytes.

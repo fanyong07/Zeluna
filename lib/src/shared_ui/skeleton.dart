@@ -21,6 +21,11 @@ class _SkeletonPulseState extends State<SkeletonPulse>
     duration: const Duration(milliseconds: 1100),
   );
 
+  late final _opacity = Tween<double>(
+    begin: 0.5,
+    end: 0.95,
+  ).chain(CurveTween(curve: Curves.easeInOut)).animate(_controller);
+
   @override
   void dispose() {
     _controller.dispose();
@@ -34,13 +39,7 @@ class _SkeletonPulseState extends State<SkeletonPulse>
       return Opacity(opacity: 0.72, child: widget.child);
     }
     if (!_controller.isAnimating) _controller.repeat(reverse: true);
-    return FadeTransition(
-      opacity: Tween<double>(
-        begin: 0.5,
-        end: 0.95,
-      ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeInOut)),
-      child: widget.child,
-    );
+    return FadeTransition(opacity: _opacity, child: widget.child);
   }
 }
 
@@ -118,34 +117,6 @@ class _PosterCellSkeleton extends StatelessWidget {
         const SizedBox(height: 6),
         const SkeletonBox(width: 64, height: 11),
         const SizedBox(height: 4),
-      ],
-    );
-  }
-}
-
-/// Search results placeholder: scope chips strip plus a poster wall.
-class SearchPageSkeleton extends StatelessWidget {
-  const SearchPageSkeleton({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(24, 12, 8, 4),
-          child: SkeletonPulse(
-            child: Row(
-              children: [
-                for (var i = 0; i < 4; i++) ...[
-                  const SkeletonBox(width: 64, height: 30, radius: 999),
-                  const SizedBox(width: 8),
-                ],
-              ],
-            ),
-          ),
-        ),
-        const Expanded(child: PosterGridSkeleton(count: 10)),
       ],
     );
   }

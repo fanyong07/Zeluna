@@ -614,6 +614,8 @@ class _ThemeSurfaces {
 class _GentlePageTransitionsBuilder extends PageTransitionsBuilder {
   const _GentlePageTransitionsBuilder();
 
+  static final _forward = CurveTween(curve: Curves.easeOutCubic);
+  static final _reverse = CurveTween(curve: Curves.easeInCubic);
   static final Animatable<Offset> _slideTween = Tween<Offset>(
     begin: const Offset(0.045, 0),
     end: Offset.zero,
@@ -628,10 +630,8 @@ class _GentlePageTransitionsBuilder extends PageTransitionsBuilder {
     Widget child,
   ) {
     if (MediaQuery.disableAnimationsOf(context)) return child;
-    final curved = CurvedAnimation(
-      parent: animation,
-      curve: Curves.easeOutCubic,
-      reverseCurve: Curves.easeInCubic,
+    final curved = animation.drive(
+      animation.status == AnimationStatus.reverse ? _reverse : _forward,
     );
     return FadeTransition(
       opacity: curved,

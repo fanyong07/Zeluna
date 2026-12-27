@@ -1,11 +1,202 @@
 import 'dart:async';
 
 import 'package:anime/src/accounts/account_controller.dart';
+import 'package:anime/src/core/local_store.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/settings/settings_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  for (final revert in [false, true]) {
+    test(
+      'service effects follow the last visible endpoint (revert=$revert)',
+      () async {
+        final storage = _MemorySettingsStorage();
+        final changes = <ExternalServicesChange>[];
+        final controller = SettingsController(
+          storage: storage,
+          publishSnapshot: (_) {},
+          applyKeepScreenOn: (_) async {},
+          onExternalServicesChanged: (change) async => changes.add(change),
+        );
+        final initial = controller
+            .loadForAccount(accountId: 'a', contextVersion: 3)
+            .services;
+        final gate = storage.blockNextWrite();
+        final next = initial.copyWith(
+          playbackBackendEndpoint: 'https://next.example',
+        );
+        final first = controller.updateServices(next);
+        await gate.started.future;
+        final second = controller.updateServices(
+          (revert ? initial : next).copyWith(danmakuTimelineSync: false),
+        );
+        gate.release.complete();
+        await Future.wait([first, second]);
+        if (revert) {
+          expect(changes, isEmpty);
+        } else {
+          expect(
+            changes.single.previous.playbackBackendEndpoint,
+            initial.playbackBackendEndpoint,
+          );
+          expect(
+            changes.single.current.playbackBackendEndpoint,
+            next.playbackBackendEndpoint,
+          );
+          expect(changes.single.current.danmakuTimelineSync, isFalse);
+        }
+      },
+    );
+  }
+
+  test(
+    'a reentrant edit from the journal cannot reverse a later setting',
+    () async {
+      final storage = _MemorySettingsStorage();
+      late final SettingsController controller;
+      late Future<void> nested;
+      final observed = <double>[];
+      controller = SettingsController(
+        storage: storage,
+        publishSnapshot: (value) => observed.add(value.playback.speed),
+        applyKeepScreenOn: (_) async {},
+        onExternalServicesChanged: (_) async {},
+        syncPlayback: (_, _, value) async {
+          if (value.speed == 1.25) {
+            nested = controller.updatePlayback(
+              const PlaybackSettings(speed: 2),
+            );
+          }
+          return true;
+        },
+      );
+      controller.loadForAccount(accountId: 'a', contextVersion: 3);
+      await controller.updatePlayback(const PlaybackSettings(speed: 1.25));
+      await nested;
+      await controller.settleWrites();
+      expect(observed.last, 2);
+      expect(controller.snapshot.playback.speed, 2);
+      final saved = controller.loadForAccount(
+        accountId: 'a',
+        contextVersion: 4,
+      );
+      expect(saved.playback.speed, 2);
+    },
+  );
+
+  test(
+    'a blocked local setting does not delay journaling another change',
+    () async {
+      final storage = _MemorySettingsStorage();
+      final logged = <bool>[];
+      final controller = SettingsController(
+        storage: storage,
+        publishSnapshot: (_) {},
+        applyKeepScreenOn: (_) async {},
+        onExternalServicesChanged: (_) async {},
+        syncAppearance: (_, _, next) async {
+          logged.add(next.compactMode);
+          throw StateError('offline');
+        },
+      );
+      controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      final gate = storage.blockNextWrite();
+      final first = controller.updateMisc(
+        const MiscSettings(keepScreenOn: false),
+      );
+      await gate.started.future;
+      final second = controller.updateAppearance(
+        const AppearanceSettings(compactMode: true),
+      );
+      await Future<void>.delayed(Duration.zero);
+      final beforeRelease = logged.length;
+      gate.release.complete();
+      await Future.wait([first, second]);
+      expect(beforeRelease, 1);
+      expect(logged, [true]);
+      expect(
+        controller
+            .loadForAccount(accountId: 'a', contextVersion: 2)
+            .appearance
+            .compactMode,
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'empty local settings rows decode to the same defaults as new installs',
+    () {
+      expect(
+        PlaybackSettings.fromJson({}).toJson(),
+        const PlaybackSettings().toJson(),
+      );
+      expect(
+        HomePreferences.fromJson({}).toJson(),
+        const HomePreferences().toJson(),
+      );
+      expect(
+        AppearanceSettings.fromJson({}).toJson(),
+        const AppearanceSettings().toJson(),
+      );
+      expect(
+        DanmakuSettings.fromJson({}).toJson(),
+        const DanmakuSettings().toJson(),
+      );
+      expect(MiscSettings.fromJson({}).toJson(), const MiscSettings().toJson());
+      expect(
+        ExternalServiceSettings.fromJson({}).toJson(),
+        const ExternalServiceSettings().toJson(),
+      );
+    },
+  );
+
+  test(
+    'journal latency cannot reverse settings or let settle return early',
+    () async {
+      final storage = _MemorySettingsStorage();
+      final gate = _WriteGate();
+      final controller = SettingsController(
+        storage: storage,
+        publishSnapshot: (_) {},
+        applyKeepScreenOn: (_) async {},
+        onExternalServicesChanged: (_) async {},
+        syncPlayback: (account, version, settings) async {
+          if (settings.speed == 1.25) {
+            gate.started.complete();
+            await gate.release.future;
+          }
+          return true;
+        },
+      );
+      controller.loadForAccount(accountId: 'a', contextVersion: 3);
+      final first = controller.updatePlayback(
+        const PlaybackSettings(speed: 1.25),
+      );
+      await gate.started.future;
+      final second = controller.updatePlayback(
+        const PlaybackSettings(speed: 2),
+      );
+      var settled = false;
+      final barrier = controller.settleWrites().then((_) => settled = true);
+      await Future<void>.delayed(Duration.zero);
+      final returnedEarly = settled;
+      expect(controller.snapshot.playback.speed, 2);
+      gate.release.complete();
+      await Future.wait([first, second]);
+      await barrier;
+      expect(
+        controller
+            .loadForAccount(accountId: 'a', contextVersion: 4)
+            .playback
+            .speed,
+        2,
+      );
+      expect(returnedEarly, isFalse);
+    },
+  );
+
   test(
     'home preferences keep personalized recommendations on for old JSON',
     () {
@@ -298,7 +489,7 @@ final class _WriteGate {
   final release = Completer<void>();
 }
 
-final class _MemorySettingsStorage implements SettingsStorage {
+final class _MemorySettingsStorage implements ValueStore {
   _MemorySettingsStorage([Map<String, Object?>? seed]) : values = {...?seed};
 
   final Map<String, Object?> values;

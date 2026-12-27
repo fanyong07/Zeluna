@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:anime/src/accounts/cloud_account_repository.dart';
 import 'package:anime/src/accounts/local_account_repository.dart';
+import 'package:anime/src/core/local_store.dart';
 import 'package:anime/src/core/network/network_security.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/sync/cloud_sync_transport.dart';
@@ -13,6 +14,114 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  test('a nested base path preserves auth, sync and danmaku routes', () async {
+    final store = _MemoryTokenStore()..value = 'fixture';
+    final calls = <String>[];
+    final codes = <Object?>[];
+    final client = MockClient((request) async {
+      calls.add('${request.method} ${request.url.path}');
+      if (request.url.path.endsWith('/code')) {
+        codes.add(jsonDecode(request.body));
+        return http.Response('', 204);
+      }
+      if (request.url.path.endsWith('/pull')) {
+        expect(request.url.queryParameters, {
+          'after_revision': '8',
+          'limit': '27',
+        });
+        return http.Response('[]', 200);
+      }
+      if (request.url.path.endsWith('/profile')) {
+        return http.Response(
+          jsonEncode({
+            'user': {
+              'id': '10',
+              'email': ' EXAMPLE@EXAMPLE.COM ',
+              'nickname': ' label ',
+              'created_at': 0,
+              'updated_at': 2.0008,
+            },
+          }),
+          200,
+        );
+      }
+      return http.Response('[]', 200);
+    });
+    addTearDown(client.close);
+    final repository = CloudAccountRepository(
+      baseUrl: 'https://api.example/site%20one//v2/',
+      client: client,
+      tokenStore: store,
+    );
+    addTearDown(repository.close);
+    await repository.requestRegistrationCode(' TEST@EXAMPLE.COM ');
+    await repository.requestPasswordResetCode(' TEST@EXAMPLE.COM ');
+    final user = await repository.updateNickname(' label ');
+    expect(user.email, 'example@example.com');
+    expect(user.nickname, 'label');
+    expect(user.createdAt, DateTime.fromMillisecondsSinceEpoch(0, isUtc: true));
+    expect(
+      user.lastLoginAt,
+      DateTime.fromMillisecondsSinceEpoch(2001, isUtc: true),
+    );
+    await repository.deleteDanmaku('zeluna-22');
+    await expectLater(
+      repository.pull(afterRevision: 8, limit: 27),
+      throwsA(isA<CloudSyncProtocolException>()),
+    );
+    expect(calls, [
+      'POST /site%20one/v2/api/v1/auth/code',
+      'POST /site%20one/v2/api/v1/auth/code',
+      'PATCH /site%20one/v2/api/v1/auth/profile',
+      'DELETE /site%20one/v2/api/v3/danmaku/22',
+      'GET /site%20one/v2/api/v1/sync/pull',
+    ]);
+    expect(codes, [
+      {'email': 'test@example.com', 'purpose': 'register'},
+      {'email': 'test@example.com', 'purpose': 'reset_password'},
+    ]);
+  });
+
+  test(
+    'ordinary empty replies and strict sync replies keep their own schema',
+    () async {
+      final store = _MemoryTokenStore()..value = 'fixture';
+      var input = <int>[];
+      final client = MockClient(
+        (request) async => http.Response.bytes(input, 200),
+      );
+      addTearDown(client.close);
+      final repository = CloudAccountRepository(
+        baseUrl: 'https://api.example',
+        client: client,
+        tokenStore: store,
+      );
+      addTearDown(repository.close);
+      for (final text in ['', 'null', '[]', '7', '"not a map"']) {
+        input = utf8.encode(text);
+        await repository.requestRegistrationCode('user@example.com');
+        await expectLater(
+          repository.pull(afterRevision: 0),
+          throwsA(isA<CloudSyncProtocolException>()),
+        );
+      }
+      for (final bytes in [
+        utf8.encode('{'),
+        [255],
+      ]) {
+        input = bytes;
+        await expectLater(
+          repository.requestRegistrationCode('user@example.com'),
+          throwsA(isA<AccountException>()),
+        );
+        await expectLater(
+          repository.pull(afterRevision: 0),
+          throwsA(isA<CloudSyncProtocolException>()),
+        );
+      }
+    },
+  );
+
   test(
     'a legacy fallback cannot transfer an old queue after an account switch',
     () async {
@@ -782,8 +891,20 @@ void main() {
       expect(request.method, 'POST');
       expect(request.url.path, '/api/v1/sync/push');
       expect(request.headers['Authorization'], 'Bearer session-token');
+      const public = {
+        'followSystem': false,
+        'darkMode': true,
+        'compactMode': true,
+        'reduceMotion': false,
+      };
+      expect(
+        mutation.toJson()['payload'],
+        const AppearanceSettings(compactMode: true).toJson(),
+      );
       expect(jsonDecode(request.body), {
-        'mutations': [mutation.toJson()],
+        'mutations': [
+          {...mutation.toJson(), 'payload': public},
+        ],
       });
       return http.Response(
         jsonEncode({
@@ -792,7 +913,7 @@ void main() {
               'type': 'settings_appearance',
               'record_id': 'settings:appearance',
               'schema_version': 1,
-              'payload': const AppearanceSettings(compactMode: true).toJson(),
+              'payload': public,
               'deleted': false,
               'client_mutation_id': mutation.mutationId,
               'server_revision': 7,
@@ -818,6 +939,11 @@ void main() {
       CloudSyncRecordType.appearanceSettings,
     );
     expect(result.acknowledged.single.payload['compactMode'], isTrue);
+    const local = AppearanceSettings(pureBlackOled: true, tintedSurfaces: true);
+    expect(
+      result.acknowledged.single.appearanceSettingsOver(local),
+      local.copyWith(compactMode: true),
+    );
     expect(tokens.value, 'session-token');
   });
 
@@ -1035,7 +1161,7 @@ class _MemoryCredentialStore
   }
 }
 
-class _SyncTestStorage implements SyncStorage {
+class _SyncTestStorage implements ValueStore {
   final values = <String, Object?>{
     'account.a.syncState.v1': {
       'schemaVersion': 1,

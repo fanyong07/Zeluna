@@ -934,6 +934,288 @@ void main() {
       ]);
     },
   );
+  test(
+    'OpenList does not use a show file without an episode to fill a gap',
+    () async {
+      final loaded = <String>[];
+      final adapter = MediaLibraryAdapter(
+        createClient: () => MockClient((request) async {
+          if (request.url.path.endsWith('/search')) {
+            return http.Response(
+              jsonEncode({
+                'items': [
+                  for (final file in [
+                    'Sample Series.mkv',
+                    'Sample Series [03].mkv',
+                    'Sample Series [04].mkv',
+                  ])
+                    {'name': file, 'parent': '/anime'},
+                ],
+              }),
+              200,
+            );
+          }
+          loaded.add(jsonDecode(request.body)['path'] as String);
+          return http.Response(jsonEncode({'raw_url': '/stream.mkv'}), 200);
+        }),
+      );
+      await adapter.saveLibrary(
+        name: 'Fixture',
+        kind: MediaLibraryKind.alist,
+        endpoint: 'https://example.invalid/',
+        secret: '',
+      );
+      final subject = _subject('Sample Series', source: 'tmdb:series:88');
+      expect(
+        await adapter.lookup(subject, _episode(number: 3)).toList(),
+        hasLength(1),
+      );
+      expect(
+        await adapter.lookup(subject, _episode(number: 1)).toList(),
+        isEmpty,
+      );
+      expect(loaded, ['/anime/Sample Series [03].mkv']);
+    },
+  );
+
+  test(
+    'OpenList chooses the requested bracket episode inside a show folder',
+    () async {
+      final loaded = <String>[];
+      final adapter = MediaLibraryAdapter(
+        createClient: () => MockClient((request) async {
+          if (request.url.path.endsWith('/search')) {
+            return http.Response(
+              jsonEncode({
+                'data': {
+                  'items': [
+                    for (final file in ['[03][1080p].mkv', '[05][1080p].mkv'])
+                      {'name': file, 'parent': '/anime/Frieren/Season 2'},
+                  ],
+                },
+              }),
+              200,
+            );
+          }
+          loaded.add(jsonDecode(request.body)['path'] as String);
+          return http.Response(jsonEncode({'raw_url': '/episode.mkv'}), 200);
+        }),
+      );
+      await adapter.saveLibrary(
+        name: 'Fixture',
+        kind: MediaLibraryKind.alist,
+        endpoint: 'https://example.invalid/',
+        secret: '',
+      );
+      final subject = _subject('Frieren', source: 'bangumi');
+      for (final episode in [5, 4, 3]) {
+        final lines = await adapter
+            .lookup(
+              subject,
+              _episode(number: 28 + episode, season: 2, seasonEpisode: episode),
+            )
+            .toList();
+        expect(lines.length, episode == 4 ? 0 : 1);
+      }
+      expect(loaded, [
+        '/anime/Frieren/Season 2/[05][1080p].mkv',
+        '/anime/Frieren/Season 2/[03][1080p].mkv',
+      ]);
+    },
+  );
+
+  test(
+    'a known film year cannot fall back to a differently dated release',
+    () async {
+      final adapter = MediaLibraryAdapter(
+        createClient: () => MockClient(
+          (_) async => _dav([
+            for (final year in [2014, 2020])
+              _davEntry('/${Uri.encodeComponent("Sample Film ($year).mp4")}'),
+          ]),
+        ),
+      );
+      await _add(
+        adapter,
+        kind: MediaLibraryKind.webdav,
+        endpoint: 'https://example.invalid/',
+      );
+      expect(await adapter.lookup(_movie(), _episode()).toList(), isEmpty);
+      final dated = AnimeSubject.fromJson({
+        ..._movie().toJson(),
+        'date': '2020-05-10',
+      });
+      final selected = await adapter.lookup(dated, _episode()).single;
+      expect(Uri.decodeFull(selected.url!), endsWith('Sample Film (2020).mp4'));
+    },
+  );
+
+  test(
+    'cancellation of an older DAV scan preserves the refreshed scan',
+    () async {
+      final clients = <_HeldLibraryClient>[];
+      final adapter = MediaLibraryAdapter(
+        createClient: () {
+          final client = _HeldLibraryClient();
+          clients.add(client);
+          return client;
+        },
+      );
+      addTearDown(() {
+        for (final client in clients) {
+          client.release();
+        }
+      });
+      await _add(
+        adapter,
+        kind: MediaLibraryKind.webdav,
+        endpoint: 'https://example.invalid/',
+      );
+      StreamSubscription<MediaLibraryPlaybackLine> start({
+        bool refresh = false,
+      }) => adapter
+          .lookup(_movie(), _episode(), forceRefresh: refresh)
+          .listen((_) {});
+      final old = start();
+      await Future<void>.delayed(Duration.zero);
+      final refreshed = start(refresh: true);
+      await Future<void>.delayed(Duration.zero);
+      expect(clients, hasLength(2));
+      await old.cancel();
+      final shared = start();
+      await Future<void>.delayed(Duration.zero);
+      expect(clients, hasLength(2));
+      await refreshed.cancel();
+      expect(clients.map((client) => client.closes), [1, 0]);
+      await shared.cancel();
+      expect(clients.map((client) => client.closes), [1, 1]);
+    },
+  );
+
+  test(
+    'an unnumbered OpenList entry is allowed for a one-episode title only',
+    () async {
+      final requests = <String>[];
+      final adapter = MediaLibraryAdapter(
+        createClient: () => MockClient((request) async {
+          if (request.url.path.endsWith('/search')) {
+            return http.Response(
+              jsonEncode({
+                'data': {
+                  'items': [
+                    {'name': 'One Shot.mkv', 'parent': '/'},
+                  ],
+                },
+              }),
+              200,
+            );
+          }
+          requests.add(jsonDecode(request.body)['path'] as String);
+          return http.Response(jsonEncode({'raw_url': '/stream.mkv'}), 200);
+        }),
+      );
+      await adapter.saveLibrary(
+        name: 'Fixture',
+        kind: MediaLibraryKind.alist,
+        endpoint: 'https://example.invalid/',
+        secret: '',
+      );
+      final subject = _subject('One Shot', source: 'bangumi');
+      expect(await adapter.lookup(subject, _episode()).toList(), isEmpty);
+      final single = subject.copyWith(totalEpisodes: 1);
+      expect(await adapter.lookup(single, _episode()).toList(), hasLength(1));
+      expect(requests, ['/One Shot.mkv']);
+    },
+  );
+
+  test(
+    'DAV root and child scans share the 400-directory and six-request caps',
+    () async {
+      var active = 0;
+      var peak = 0;
+      final visited = <String>[];
+      final adapter = MediaLibraryAdapter(
+        createClient: () => MockClient((request) async {
+          visited.add(request.url.path);
+          active++;
+          if (active > peak) peak = active;
+          await Future<void>.delayed(Duration.zero);
+          active--;
+          return _dav([
+            if (request.url.path == '/')
+              for (var i = 0; i < 405; i++) _davEntry('/d$i/', directory: true),
+          ]);
+        }),
+      );
+      await _add(
+        adapter,
+        kind: MediaLibraryKind.webdav,
+        endpoint: 'https://example.invalid/',
+      );
+      expect(await adapter.lookup(_movie(), _episode()).toList(), isEmpty);
+      expect(visited.first, '/');
+      expect(visited.length, 400);
+      expect(visited.toSet(), hasLength(400));
+      expect(peak, 6);
+    },
+  );
+
+  for (final kind in MediaLibraryKind.values) {
+    test('cancelled lookup releases only its active $kind request', () async {
+      final transport = _HeldLibraryClient();
+      addTearDown(transport.release);
+      final adapter = MediaLibraryAdapter(createClient: () => transport);
+      await _add(adapter, kind: kind, endpoint: 'https://example.invalid/');
+      final subscription = adapter
+          .lookup(_movie(), _episode())
+          .listen((_) => fail('retired result'));
+      await transport.started.future;
+      await subscription.cancel().timeout(const Duration(seconds: 1));
+      expect(transport.closes, 1);
+      await Future<void>.delayed(Duration.zero);
+      expect(transport.closes, 1, reason: 'a late task must not close twice');
+    });
+  }
+
+  test(
+    'an overlapping DAV scan lives until its last observer cancels',
+    () async {
+      final clients = <_HeldLibraryClient>[];
+      final adapter = MediaLibraryAdapter(
+        createClient: () {
+          final transport = _HeldLibraryClient();
+          clients.add(transport);
+          return transport;
+        },
+      );
+      addTearDown(() {
+        for (final transport in clients) {
+          transport.release();
+        }
+      });
+      await _add(
+        adapter,
+        kind: MediaLibraryKind.webdav,
+        endpoint: 'https://example.invalid/',
+      );
+      StreamSubscription<MediaLibraryPlaybackLine> start() =>
+          adapter.lookup(_movie(), _episode()).listen((_) {});
+      final first = start();
+      final second = start();
+      await Future<void>.delayed(Duration.zero);
+      expect(clients, hasLength(1));
+      await clients.single.started.future;
+      await first.cancel();
+      expect(clients.single.closes, 0);
+      await second.cancel();
+      expect(clients.single.closes, 1);
+      final third = start();
+      await Future<void>.delayed(Duration.zero);
+      expect(clients, hasLength(2));
+      await third.cancel();
+      expect(clients.last.closes, 1);
+    },
+  );
 }
 
 Future<void> _add(
@@ -1045,5 +1327,29 @@ class _FailingStorage extends FlutterSecureStorage {
     WindowsOptions? wOptions,
   }) async {
     throw StateError('Fixture secure storage unavailable');
+  }
+}
+
+final class _HeldLibraryClient extends http.BaseClient {
+  final started = Completer<void>();
+  final _response = Completer<http.StreamedResponse>();
+  var closes = 0;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    if (!started.isCompleted) started.complete();
+    return _response.future;
+  }
+
+  void release() {
+    if (!_response.isCompleted) {
+      _response.complete(http.StreamedResponse(const Stream.empty(), 503));
+    }
+  }
+
+  @override
+  void close() {
+    closes++;
+    release();
   }
 }

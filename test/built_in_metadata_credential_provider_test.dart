@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/bangumi_credential_store.dart';
+import 'package:anime/src/data/credential_backend.dart';
 import 'package:anime/src/data/tmdb_credential_store.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/sources/source_catalog_models.dart';
@@ -441,8 +442,7 @@ AnimeSubject _tmdbProbeSubject() => const AnimeSubject(
   source: 'tmdb:movie',
 );
 
-class _MemoryCredentialBackend
-    implements BangumiCredentialBackend, TmdbCredentialBackend {
+class _MemoryCredentialBackend implements CredentialBackend {
   final Map<String, String> _values = {};
 
   @override

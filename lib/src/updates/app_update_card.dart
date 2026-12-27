@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../shared_ui/app_navigation.dart';
 import '../shared_ui/settings_ui.dart';
 import 'app_update_controller.dart';
 import 'app_update_models.dart';
@@ -269,28 +270,15 @@ class _AppUpdateCardState extends ConsumerState<AppUpdateCard> {
     _confirming = true;
     try {
       final executable = release.artifactKind == UpdateArtifactKind.windowsExe;
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          title: Text(executable ? '启动 Windows 安装器' : '打开 Windows 更新包'),
-          content: Text(
-            executable
-                ? '将从 GitHub 重新获取官方清单，校验 ${release.displayVersion} 的安装包。安装器启动后应用会自动退出，并在安装完成后重启。'
-                : '将从 GitHub 重新获取官方清单，校验 ${release.displayVersion} 的 ZIP 并打开所在目录。请关闭 Zeluna 后手动解压。',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: Text(executable ? '确认启动' : '确认打开'),
-            ),
-          ],
-        ),
+      final confirmed = await confirmAction(
+        context,
+        title: executable ? '启动 Windows 安装器' : '打开 Windows 更新包',
+        message: executable
+            ? '将从 GitHub 重新获取官方清单，校验 ${release.displayVersion} 的安装包。安装器启动后应用会自动退出，并在安装完成后重启。'
+            : '将从 GitHub 重新获取官方清单，校验 ${release.displayVersion} 的 ZIP 并打开所在目录。请关闭 Zeluna 后手动解压。',
+        confirm: executable ? '确认启动' : '确认打开',
       );
-      if (confirmed == true &&
+      if (confirmed &&
           context.mounted &&
           identical(controller.release, release)) {
         await controller.install();

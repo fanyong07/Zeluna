@@ -3,11 +3,12 @@ import 'package:media_kit_video/media_kit_video.dart';
 
 Future<void> drainNativeVideoOutput(VideoController video) async {}
 
-Future<void> playNativeIfCurrent(
+Future<void> setNativePlayingIfCurrent(
   Player player, {
+  required bool playing,
   required bool Function() isCurrent,
 }) async {
-  if (isCurrent()) await player.play();
+  if (isCurrent()) await (playing ? player.play() : player.pause());
 }
 
 Future<void> seekNativeIfCurrent(

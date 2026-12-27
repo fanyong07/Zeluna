@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:anime/src/app/app_theme.dart';
 import 'package:anime/src/catalog/catalog_controller.dart';
 import 'package:anime/src/catalog/catalog_page.dart';
+import 'package:anime/src/core/local_store.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/zeluna_backend_catalog_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
@@ -282,7 +283,7 @@ final _fallbackFeed = AnimeHomeFeed(
   tags: const [AnimeTag(name: 'TV', count: 1)],
 );
 
-class _MemoryCatalogStorage implements CatalogStorage {
+class _MemoryCatalogStorage implements CacheStore {
   final Map<String, Object?> _values = {};
 
   @override

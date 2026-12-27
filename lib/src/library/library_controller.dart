@@ -1,31 +1,13 @@
 import 'dart:async';
 
-import 'package:hive_ce_flutter/hive_flutter.dart';
-
 import '../accounts/account_controller.dart';
 import '../accounts/local_account_repository.dart';
 import '../core/identity/account_scope.dart';
 import '../core/identity/stable_identity.dart';
+import '../core/local_store.dart';
+import '../core/serial_queue.dart';
 import '../domain/anime_models.dart';
 import '../sync/cloud_sync_transport.dart';
-
-abstract interface class LibraryStorage {
-  Object? get(String key);
-
-  Future<void> put(String key, Object? value);
-}
-
-final class HiveLibraryStorage implements LibraryStorage {
-  const HiveLibraryStorage(this._box);
-
-  final Box<dynamic> _box;
-
-  @override
-  Object? get(String key) => _box.get(key);
-
-  @override
-  Future<void> put(String key, Object? value) => _box.put(key, value);
-}
 
 final class LibraryMutationContext {
   const LibraryMutationContext({
@@ -72,18 +54,25 @@ final class LibrarySnapshot {
   final List<LocalFeedback> feedbacks;
 
   LibrarySnapshot copyWith({
-    List<LibraryEntry>? favorites,
-    List<LibraryEntry>? history,
-    List<LibraryEntry>? following,
-    List<LibraryEntry>? imageFavorites,
-    List<LocalFeedback>? feedbacks,
-  }) => LibrarySnapshot(
-    favorites: favorites ?? this.favorites,
-    history: history ?? this.history,
-    following: following ?? this.following,
-    imageFavorites: imageFavorites ?? this.imageFavorites,
-    feedbacks: feedbacks ?? this.feedbacks,
-  );
+    Iterable<LibraryEntry>? favorites,
+    Iterable<LibraryEntry>? history,
+    Iterable<LibraryEntry>? following,
+    Iterable<LibraryEntry>? imageFavorites,
+    Iterable<LocalFeedback>? feedbacks,
+  }) {
+    List<T> replace<T>(Iterable<T>? rows, List<T> previous) =>
+        rows == null || identical(rows, previous)
+        ? previous
+        : List<T>.unmodifiable(rows);
+
+    return LibrarySnapshot(
+      favorites: replace(favorites, this.favorites),
+      history: replace(history, this.history),
+      following: replace(following, this.following),
+      imageFavorites: replace(imageFavorites, this.imageFavorites),
+      feedbacks: replace(feedbacks, this.feedbacks),
+    );
+  }
 }
 
 /// Owns account-scoped local library state and ordered persistence.
@@ -92,7 +81,7 @@ final class LibrarySnapshot {
 /// consume mutations without taking ownership of local Hive state.
 final class LibraryController {
   LibraryController({
-    required LibraryStorage storage,
+    required BatchStore storage,
     required LibrarySnapshotPublisher publishSnapshot,
     required LibraryHistorySynchronizer syncHistory,
     LibraryCloudMutationWriter? writeCloudMutation,
@@ -107,7 +96,7 @@ final class LibraryController {
        _writeHistoryClear = writeHistoryClear,
        _now = now ?? DateTime.now;
 
-  final LibraryStorage _storage;
+  final BatchStore _storage;
   final LibrarySnapshotPublisher _publishSnapshot;
   final LibraryHistorySynchronizer _syncHistory;
   final LibraryCloudMutationWriter? _writeCloudMutation;
@@ -122,7 +111,7 @@ final class LibraryController {
     interrupted: () => const AccountException('账号已切换，请重新打开媒体库'),
     stale: () => const AccountException('账号已切换，请在当前账号下重新操作'),
   );
-  Future<void> _mutationQueue = Future<void>.value();
+  final _mutationQueue = SerialQueue();
 
   LibrarySnapshot get snapshot => _snapshot;
   String? get accountId => _scope.accountId;
@@ -134,51 +123,49 @@ final class LibraryController {
     required int contextVersion,
   }) async {
     final scope = _scope.begin(accountId, contextVersion);
-    await _mutationQueue;
+    await _mutationQueue.settled;
     _scope.ensureConfigured(scope);
-    _snapshot = _freeze(
-      LibrarySnapshot(
-        favorites: _readEntries(scope, 'favorites'),
-        history: _readHistory(scope),
-        following: _readEntries(scope, 'following'),
-        imageFavorites: _readEntries(scope, 'imageFavorites'),
-        feedbacks: _readFeedbacks(scope),
+    _snapshot = const LibrarySnapshot().copyWith(
+      favorites: _readEntries(scope, 'favorites'),
+      history: _readHistory(scope),
+      following: _readEntries(scope, 'following'),
+      imageFavorites: _readEntries(scope, 'imageFavorites'),
+      feedbacks: _read(
+        scope,
+        'feedbacks',
+        LocalFeedback.fromJson,
+        (value) => value.title,
       ),
     );
     _scope.ready(scope);
     return _snapshot;
   }
 
-  Future<bool> toggleFavorite(AnimeSubject subject) => _mutate((scope) async {
-    final previous = _entryForSubject(_snapshot.favorites, subject);
-    final next = _toggleSubject(_snapshot.favorites, subject, _now());
-    _publish(scope, _snapshot.copyWith(favorites: next));
-    final current = _entryForSubject(next, subject);
-    await _recordCloudLibrary(
-      scope,
-      CloudSyncRecordType.favorite,
-      current ?? previous!,
-      deleted: current == null,
-    );
-    await _persistEntries(scope, 'favorites', next);
-    _scope.ensureCurrent(scope);
-    return next.any((item) => sameSubjectIdentity(item.subject, subject));
-  });
+  Future<bool> toggleFavorite(AnimeSubject subject) =>
+      _toggle(subject, CloudSyncRecordType.favorite);
 
-  Future<bool> toggleFollowing(AnimeSubject subject) => _mutate((scope) async {
-    final previous = _entryForSubject(_snapshot.following, subject);
-    final next = _toggleSubject(_snapshot.following, subject, _now());
-    _publish(scope, _snapshot.copyWith(following: next));
-    final current = _entryForSubject(next, subject);
-    await _recordCloudLibrary(
+  Future<bool> toggleFollowing(AnimeSubject subject) =>
+      _toggle(subject, CloudSyncRecordType.following);
+
+  Future<bool> _toggle(
+    AnimeSubject subject,
+    CloudSyncRecordType type,
+  ) => _mutate((scope) async {
+    final favorite = type == CloudSyncRecordType.favorite;
+    final rows = favorite ? _snapshot.favorites : _snapshot.following;
+    final previous = _entryForSubject(rows, subject);
+    final entry = previous ?? LibraryEntry(subject: subject, updatedAt: _now());
+    final next = previous == null
+        ? [entry, ...rows]
+        : rows.where((row) => !sameSubjectIdentity(row.subject, subject));
+    await _recordCloudLibrary(scope, type, entry, deleted: previous != null);
+    await _commit(
       scope,
-      CloudSyncRecordType.following,
-      current ?? previous!,
-      deleted: current == null,
+      favorite
+          ? _snapshot.copyWith(favorites: next)
+          : _snapshot.copyWith(following: next),
     );
-    await _persistEntries(scope, 'following', next);
-    _scope.ensureCurrent(scope);
-    return next.any((item) => sameSubjectIdentity(item.subject, subject));
+    return previous == null;
   });
 
   Future<bool> addHistory(
@@ -212,24 +199,10 @@ final class LibraryController {
       ..._snapshot.history.where(
         (item) => !sameSubjectIdentity(item.subject, subject),
       ),
-    ].take(80).toList(growable: false);
-    _publish(scope, _snapshot.copyWith(history: next));
-    await _recordCloudLibrary(
-      scope,
-      CloudSyncRecordType.history,
-      entry,
-      deleted: false,
-    );
-    await _persistEntries(scope, 'history', next);
-    _scope.ensureCurrent(scope);
-    await _syncHistory(
-      LibraryMutationContext(
-        accountId: scope.accountId,
-        contextVersion: scope.contextVersion,
-      ),
-      subject,
-      episode,
-    );
+    ].take(80);
+    await _recordCloudLibrary(scope, CloudSyncRecordType.history, entry);
+    await _commit(scope, _snapshot.copyWith(history: next));
+    await _syncHistory(_context(scope), subject, episode);
     return _scope.isCurrent(scope);
   });
 
@@ -244,14 +217,20 @@ final class LibraryController {
         expectedContextVersion != scope.contextVersion) {
       return;
     }
-    var positionSeconds = position.inSeconds;
-    final durationSeconds = duration.inSeconds;
-    if (positionSeconds < 5) return;
-    if (durationSeconds > 0 &&
-        (positionSeconds >= durationSeconds - 15 ||
-            positionSeconds / durationSeconds >= 0.98)) {
-      positionSeconds = 0;
-    }
+    final ended = duration > Duration.zero && position >= duration;
+    if (!ended && position.inSeconds < 5) return;
+    final completed = playbackReachedEnd(
+      position,
+      duration,
+      ratio: 0.98,
+      margin: const Duration(seconds: 15),
+    );
+    final positionSeconds = completed ? 0 : position.inSeconds;
+    // Round the offset down and total up so stored seconds cannot manufacture
+    // completion. A real sub-second EOF still needs a positive v1 duration.
+    final durationSeconds = duration <= Duration.zero
+        ? 0
+        : (duration.inMicroseconds / Duration.microsecondsPerSecond).ceil();
     final rows = _snapshot.history;
     final index = rows.indexWhere(
       (item) =>
@@ -273,9 +252,12 @@ final class LibraryController {
       updatedAt: _now(),
     );
     final next = rows.toList(growable: false)..[index] = updated;
-    _publish(scope, _snapshot.copyWith(history: next));
-    await _recordCloudPlayback(scope, updated);
-    await _saveProgress(scope, updated);
+    // Suppress identical ticks only after the local checkpoint is durable.
+    await _commit(scope, _snapshot.copyWith(history: next), progress: updated);
+    await _journal(
+      scope,
+      (context) => _writePlaybackMutation?.call(context, updated),
+    );
   });
 
   Future<void> addImageFavorite(AnimeSubject subject) => _mutate((scope) async {
@@ -284,53 +266,34 @@ final class LibraryController {
       ..._snapshot.imageFavorites.where(
         (item) => !sameSubjectIdentity(item.subject, subject),
       ),
-    ].take(80).toList(growable: false);
-    _publish(scope, _snapshot.copyWith(imageFavorites: next));
-    await _persistEntries(scope, 'imageFavorites', next);
+    ].take(80);
+    await _commit(scope, _snapshot.copyWith(imageFavorites: next));
   });
 
   Future<void> clear(String key) => _mutate((scope) async {
-    final previousHistory = key == 'history'
-        ? _snapshot.history
-        : const <LibraryEntry>[];
     final next = switch (key) {
-      'history' => _snapshot.copyWith(history: const []),
-      'imageFavorites' => _snapshot.copyWith(imageFavorites: const []),
-      'feedbacks' => _snapshot.copyWith(feedbacks: const []),
+      'history' => _snapshot.copyWith(history: []),
+      'imageFavorites' => _snapshot.copyWith(imageFavorites: []),
+      'feedbacks' => _snapshot.copyWith(feedbacks: []),
       _ => null,
     };
     if (next == null) return;
-    _publish(scope, next);
-    final writeClear = _writeHistoryClear;
-    if (key == 'history' && scope.accountId != null && writeClear != null) {
-      try {
-        await writeClear(
-          LibraryMutationContext(
-            accountId: scope.accountId,
-            contextVersion: scope.contextVersion,
-          ),
-          previousHistory,
-        );
-      } catch (_) {
-        // The local clear is independent from the cloud transport.
-      }
-      _scope.ensureCurrent(scope);
-    } else {
-      for (final entry in previousHistory) {
-        await _recordCloudLibrary(
-          scope,
-          CloudSyncRecordType.history,
-          entry,
-          deleted: true,
-        );
+    if (key == 'history' && scope.accountId != null) {
+      final clear = _writeHistoryClear;
+      if (clear != null) {
+        await _journal(scope, (context) => clear(context, _snapshot.history));
+      } else {
+        for (final entry in _snapshot.history) {
+          await _recordCloudLibrary(
+            scope,
+            CloudSyncRecordType.history,
+            entry,
+            deleted: true,
+          );
+        }
       }
     }
-    if (key == 'history') {
-      await _persistEntries(scope, key, const []);
-      return;
-    }
-    await _storage.put(_storageKey(scope.accountId, key), const []);
-    _scope.ensureCurrent(scope);
+    await _commit(scope, next);
   });
 
   Future<void> submitFeedback({
@@ -348,49 +311,37 @@ final class LibraryController {
       createdAt: timestamp,
       subject: subject,
     );
-    final next = <LocalFeedback>[
-      feedback,
-      ..._snapshot.feedbacks,
-    ].take(80).toList(growable: false);
-    _publish(scope, _snapshot.copyWith(feedbacks: next));
-    await _storage.put(
-      _storageKey(scope.accountId, 'feedbacks'),
-      next.map((item) => item.toJson()).toList(growable: false),
-    );
-    _scope.ensureCurrent(scope);
+    final next = <LocalFeedback>[feedback, ..._snapshot.feedbacks].take(80);
+    await _commit(scope, _snapshot.copyWith(feedbacks: next));
   });
 
-  Future<void> settleWrites() => _mutationQueue;
+  Future<void> settleWrites() => _mutationQueue.settled;
 
   Future<void> applyRemoteRecord(CloudSyncRecord record) =>
       applyRemoteRecords([record]);
 
-  /// One serialized library mutation per received page. Parse first, version
-  /// check each write, publish once. A partial storage failure leaves the sync
+  /// One serialized library mutation per received page. Parse first, check the
+  /// account scope and publish once. A partial storage failure leaves the sync
   /// cursor untouched and the same page can be applied again without echo.
   Future<void> applyRemoteRecords(
     Iterable<CloudSyncRecord> records,
   ) => _mutate((scope) async {
-    final changes = <String, Map<String, LibraryEntry>>{};
+    Map<String, LibraryEntry>? favorites, following, history;
+    Map<String, LibraryEntry> index(List<LibraryEntry> rows) => {
+      for (final row in rows.reversed) row.subject.identityKey: row,
+    };
     for (final record in records) {
-      final key = switch (record.type) {
-        CloudSyncRecordType.favorite => 'favorites',
-        CloudSyncRecordType.following => 'following',
-        CloudSyncRecordType.history ||
-        CloudSyncRecordType.playbackPosition => 'history',
+      final items = switch (record.type) {
+        CloudSyncRecordType.favorite => favorites ??= index(
+          _snapshot.favorites,
+        ),
+        CloudSyncRecordType.following => following ??= index(
+          _snapshot.following,
+        ),
+        CloudSyncRecordType.history || CloudSyncRecordType.playbackPosition =>
+          history ??= index(_snapshot.history),
         _ => throw ArgumentError.value(record.type, 'record'),
       };
-      final items = changes.putIfAbsent(key, () {
-        final current = switch (key) {
-          'favorites' => _snapshot.favorites,
-          'following' => _snapshot.following,
-          _ => _snapshot.history,
-        };
-        return {
-          for (final entry in current.reversed)
-            entry.subject.identityKey: entry,
-        };
-      });
       final position = record.type == CloudSyncRecordType.playbackPosition;
       if (record.deleted && !position) {
         final current = items[record.recordId];
@@ -401,7 +352,7 @@ final class LibraryController {
             cutoff == null ||
             !current.updatedAt.isAfter(cutoff)) {
           items.remove(record.recordId);
-        } else if (key == 'history') {
+        } else if (identical(items, history)) {
           // An episode watched after another device cleared history can arrive
           // first. Preserve it while retiring the older resume checkpoints.
           items[record.recordId] = current.copyWith(
@@ -421,7 +372,7 @@ final class LibraryController {
       if (id != record.recordId) {
         throw const FormatException('Remote library identity mismatch.');
       }
-      if (key == 'history') {
+      if (identical(items, history)) {
         final result = _mergeHistory(items[subjectKey], entry, record);
         if (result != null) items[subjectKey] = result;
       } else {
@@ -429,25 +380,17 @@ final class LibraryController {
         items[subjectKey] = entry;
       }
     }
-    if (changes.isEmpty) return;
-    var next = _snapshot;
-    for (final change in changes.entries) {
-      final key = change.key;
-      final entries = change.value.values.toList(growable: false);
-      if (key == 'history') {
-        entries.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-      }
-      final rows = key == 'history'
-          ? entries.take(80).toList(growable: false)
-          : entries.reversed.toList(growable: false);
-      await _persistEntries(scope, key, rows);
-      next = switch (key) {
-        'favorites' => next.copyWith(favorites: rows),
-        'following' => next.copyWith(following: rows),
-        _ => next.copyWith(history: rows),
-      };
-    }
-    _publish(scope, next);
+    if (favorites == null && following == null && history == null) return;
+    final recent = history?.values.toList()
+      ?..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    await _commit(
+      scope,
+      _snapshot.copyWith(
+        favorites: favorites?.values.toList().reversed,
+        following: following?.values.toList().reversed,
+        history: recent?.take(80),
+      ),
+    );
   });
 
   void dispose() {
@@ -457,178 +400,161 @@ final class LibraryController {
 
   Future<T> _mutate<T>(Future<T> Function(_LibraryScope scope) action) {
     final scope = _scope.capture();
-    final completer = Completer<T>();
-    final operation = _mutationQueue.then((_) async {
-      try {
-        _scope.ensureCurrent(scope);
-        completer.complete(await action(scope));
-      } catch (error, stackTrace) {
-        completer.completeError(error, stackTrace);
-      }
+    return _mutationQueue.run(() {
+      _scope.ensureCurrent(scope);
+      return action(scope);
     });
-    _mutationQueue = operation.then<void>((_) {}, onError: (_, _) {});
-    return completer.future;
   }
 
   // Position ticks change just the first row in normal playback. The compact
   // checkpoint names its exact persisted base, so a crash, import, older app
   // write or replacement of the episode can never apply it to another row.
-  LibraryEntry? _historyBase;
+  List<Object?>? _historyBase;
   String _checkpointKey(_LibraryScope scope) =>
       _storageKey(scope.accountId, historyCheckpointKey);
 
-  List<LibraryEntry> _readHistory(_LibraryScope scope) {
-    final entries = _readEntries(scope, 'history');
-    final head = _historyBase = entries.firstOrNull;
-    final episode = head?.episode;
-    if (head == null || episode == null) return entries;
-    if (_storage.get(_checkpointKey(scope)) case [
-      final subject,
-      final key,
-      final id,
-      final base,
-      final oldPosition,
-      final rawPoint,
-    ]) {
-      final point = EpisodeCheckpoint.tryRead(rawPoint);
-      if (point != null &&
-          point.stage != null &&
-          head.subject.identityKey == subject &&
-          head.checkpointKey(episode) == key &&
-          storedMediaId(episode.id) == id &&
-          head.updatedAt.microsecondsSinceEpoch == base &&
-          head.positionSeconds == oldPosition) {
-        entries[0] = head.copyWith(
-          positionSeconds: point.position,
-          durationSeconds: point.duration,
-          watchStage: point.stage,
-          updatedAt: point.time,
-        );
-      }
-    }
-    return entries;
+  List<Object?>? _baseFor(LibraryEntry? row) {
+    final episode = row?.episode;
+    if (row == null || episode == null) return null;
+    return [
+      row.subject.identityKey,
+      row.checkpointKey(episode),
+      storedMediaId(episode.id),
+      row.updatedAt.microsecondsSinceEpoch,
+      row.positionSeconds,
+    ];
   }
 
-  Future<void> _saveProgress(_LibraryScope scope, LibraryEntry updated) async {
-    _scope.ensureCurrent(scope);
-    final base = _historyBase;
-    final episode = updated.episode!;
-    if (base == null ||
-        base.episode?.id != episode.id ||
-        !identical(_snapshot.history.firstOrNull, updated) ||
-        base.subject.identityKey != updated.subject.identityKey ||
-        !base.matchesEpisode(episode) ||
-        updated.positionSeconds == 0) {
-      await _persistEntries(scope, 'history', _snapshot.history);
-      return;
+  List<LibraryEntry> _readHistory(_LibraryScope scope) {
+    final entries = _readEntries(scope, 'history');
+    final base = _historyBase = _baseFor(entries.firstOrNull);
+    if (base == null) return entries;
+    final raw = _storage.get(_checkpointKey(scope));
+    if (raw is! List || raw.length != base.length + 1) return entries;
+    for (final (i, field) in base.indexed) {
+      if (raw[i] != field) return entries;
     }
-    await _storage.put(_checkpointKey(scope), [
-      updated.subject.identityKey,
-      updated.checkpointKey(episode),
-      storedMediaId(episode.id),
-      base.updatedAt.microsecondsSinceEpoch,
-      base.positionSeconds,
-      updated.checkpoint.toJson(),
-    ]);
-    _scope.ensureCurrent(scope);
+    final point = EpisodeCheckpoint.tryRead(raw.last);
+    if (point != null && point.stage != null) {
+      entries[0] = entries.first.copyWith(
+        positionSeconds: point.position,
+        durationSeconds: point.duration,
+        watchStage: point.stage,
+        updatedAt: point.time,
+      );
+    }
+    return entries;
   }
 
   // Fold back into the v1 list once when the player leaves, for legacy builds.
   Future<void> flushProgress() => _mutate((scope) async {
     if (_storage.get(_checkpointKey(scope)) != null) {
-      await _persistEntries(scope, 'history', _snapshot.history);
+      await _commit(scope, _snapshot, flush: true);
     }
   });
 
-  List<LibraryEntry> _readEntries(_LibraryScope scope, String key) {
-    final value = _storage.get(_storageKey(scope.accountId, key));
-    if (value is! List) return const [];
-    final entries = <LibraryEntry>[];
-    for (final raw in value.whereType<Map>()) {
-      try {
-        final entry = LibraryEntry.fromJson(raw.cast<String, dynamic>());
-        if (entry.subject.title.trim().isNotEmpty) entries.add(entry);
-      } catch (_) {
-        // Preserve malformed persisted data; loading skips only the bad row.
-      }
-    }
-    return entries;
-  }
+  List<LibraryEntry> _readEntries(_LibraryScope scope, String key) =>
+      _read(scope, key, LibraryEntry.fromJson, (value) => value.subject.title);
 
-  List<LocalFeedback> _readFeedbacks(_LibraryScope scope) {
-    final value = _storage.get(_storageKey(scope.accountId, 'feedbacks'));
-    if (value is! List) return const [];
-    final feedbacks = <LocalFeedback>[];
-    for (final raw in value.whereType<Map>()) {
-      try {
-        final feedback = LocalFeedback.fromJson(raw.cast<String, dynamic>());
-        if (feedback.title.trim().isNotEmpty) feedbacks.add(feedback);
-      } catch (_) {
-        // Preserve malformed persisted data; loading skips only the bad row.
-      }
-    }
-    return feedbacks;
-  }
-
-  Future<void> _persistEntries(
+  List<T> _read<T>(
     _LibraryScope scope,
     String key,
-    List<LibraryEntry> entries,
-  ) async {
-    await _storage.put(
-      _storageKey(scope.accountId, key),
-      entries.map((item) => item.toJson()).toList(growable: false),
-    );
-    _scope.ensureCurrent(scope);
-    if (key == 'history') {
-      _historyBase = entries.firstOrNull;
-      if (_storage.get(_checkpointKey(scope)) != null) {
-        await _storage.put(_checkpointKey(scope), null);
-        _scope.ensureCurrent(scope);
+    T Function(Map<String, dynamic>) decode,
+    String Function(T) title,
+  ) {
+    final value = _storage.get(_storageKey(scope.accountId, key));
+    final rows = <T>[];
+    if (value is! List) return rows;
+    for (final raw in value.whereType<Map>()) {
+      try {
+        final row = decode(raw.cast<String, dynamic>());
+        if (title(row).trim().isNotEmpty) rows.add(row);
+      } catch (_) {
+        // Ignore one damaged row without dropping the rest.
       }
     }
+    return rows;
   }
+
+  // A page gets one Hive write. Frames can still be torn between keys, so
+  // keep the history base check and only publish after the full write succeeds.
+  Future<void> _commit(
+    _LibraryScope scope,
+    LibrarySnapshot next, {
+    LibraryEntry? progress,
+    bool flush = false,
+  }) async {
+    _scope.ensureCurrent(scope);
+    String key(String name) => _storageKey(scope.accountId, name);
+    List<Object?> encode(List<LibraryEntry> rows) =>
+        rows.map((item) => item.toJson()).toList(growable: false);
+    final base = _historyBase;
+    final overlay =
+        base != null &&
+            progress != null &&
+            progress.positionSeconds != 0 &&
+            identical(progress, next.history.firstOrNull)
+        ? [...base, progress.checkpoint.toJson()]
+        : null;
+    final replaceHistory =
+        overlay == null &&
+        (flush || !identical(next.history, _snapshot.history));
+    final writes = {
+      if (!identical(next.favorites, _snapshot.favorites))
+        key('favorites'): encode(next.favorites),
+      if (!identical(next.following, _snapshot.following))
+        key('following'): encode(next.following),
+      if (!identical(next.imageFavorites, _snapshot.imageFavorites))
+        key('imageFavorites'): encode(next.imageFavorites),
+      if (!identical(next.feedbacks, _snapshot.feedbacks))
+        key('feedbacks'): next.feedbacks
+            .map((item) => item.toJson())
+            .toList(growable: false),
+      if (replaceHistory) key('history'): encode(next.history),
+      if (overlay != null ||
+          replaceHistory && _storage.get(_checkpointKey(scope)) != null)
+        _checkpointKey(scope): overlay,
+    };
+    await _storage.putAll(writes);
+    _scope.ensureCurrent(scope);
+    if (replaceHistory) _historyBase = _baseFor(next.history.firstOrNull);
+    if (!flush) {
+      _snapshot = next;
+      _publishSnapshot(_snapshot);
+      _scope.ensureCurrent(scope);
+    }
+  }
+
+  LibraryMutationContext _context(_LibraryScope scope) =>
+      LibraryMutationContext(
+        accountId: scope.accountId,
+        contextVersion: scope.contextVersion,
+      );
 
   Future<void> _recordCloudLibrary(
     _LibraryScope scope,
     CloudSyncRecordType type,
     LibraryEntry entry, {
-    required bool deleted,
-  }) async {
-    final writer = _writeCloudMutation;
-    if (writer == null || scope.accountId == null) return;
-    try {
-      await writer(
-        LibraryMutationContext(
-          accountId: scope.accountId,
-          contextVersion: scope.contextVersion,
-        ),
-        type,
-        deleted ? entry.copyWith(updatedAt: _now()) : entry,
-        deleted: deleted,
-      );
-    } catch (_) {
-      // Local persistence remains authoritative while sync reports its error.
-    }
-    _scope.ensureCurrent(scope);
-  }
+    bool deleted = false,
+  }) => _journal(
+    scope,
+    (context) => _writeCloudMutation?.call(
+      context,
+      type,
+      deleted ? entry.copyWith(updatedAt: _now()) : entry,
+      deleted: deleted,
+    ),
+  );
 
-  Future<void> _recordCloudPlayback(
+  Future<void> _journal(
     _LibraryScope scope,
-    LibraryEntry entry,
+    Future<bool>? Function(LibraryMutationContext) write,
   ) async {
-    final writer = _writePlaybackMutation;
-    if (writer == null || scope.accountId == null) return;
+    if (scope.accountId == null) return;
     try {
-      await writer(
-        LibraryMutationContext(
-          accountId: scope.accountId,
-          contextVersion: scope.contextVersion,
-        ),
-        entry,
-      );
+      await write(_context(scope));
     } catch (_) {
-      // Playback resume remains locally persisted when cloud sync is offline.
+      // Keep local edits available. The sync domain reports journal failures.
     }
     _scope.ensureCurrent(scope);
   }
@@ -754,45 +680,11 @@ final class LibraryController {
     );
   }
 
-  void _publish(_LibraryScope scope, LibrarySnapshot snapshot) {
-    _scope.ensureCurrent(scope);
-    _snapshot = _freeze(snapshot);
-    _publishSnapshot(_snapshot);
-  }
-
-  LibrarySnapshot _freeze(LibrarySnapshot value) {
-    List<T> freeze<T>(List<T> rows, List<T> previous) =>
-        identical(rows, previous) ? previous : List<T>.unmodifiable(rows);
-    return LibrarySnapshot(
-      favorites: freeze(value.favorites, _snapshot.favorites),
-      history: freeze(value.history, _snapshot.history),
-      following: freeze(value.following, _snapshot.following),
-      imageFavorites: freeze(value.imageFavorites, _snapshot.imageFavorites),
-      feedbacks: freeze(value.feedbacks, _snapshot.feedbacks),
-    );
-  }
-
   String _storageKey(String? accountId, String key) =>
       AccountController.libraryKeyFor(accountId, key);
 }
 
 typedef _LibraryScope = AccountScope<LibraryController>;
-
-List<LibraryEntry> _toggleSubject(
-  List<LibraryEntry> entries,
-  AnimeSubject subject,
-  DateTime timestamp,
-) {
-  final exists = entries.any(
-    (item) => sameSubjectIdentity(item.subject, subject),
-  );
-  if (exists) {
-    return entries
-        .where((item) => !sameSubjectIdentity(item.subject, subject))
-        .toList(growable: false);
-  }
-  return [LibraryEntry(subject: subject, updatedAt: timestamp), ...entries];
-}
 
 LibraryEntry? _entryForSubject(
   List<LibraryEntry> entries,

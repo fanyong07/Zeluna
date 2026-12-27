@@ -1,8 +1,7 @@
-import 'dart:async';
 import 'dart:convert';
 
-import 'package:crypto/crypto.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import '../core/serial_queue.dart';
+import 'credential_backend.dart';
 
 enum BangumiCredentialHealth {
   notConfigured,
@@ -49,47 +48,19 @@ class BangumiCredentialStatus {
   }
 }
 
-abstract interface class BangumiCredentialBackend {
-  Future<String?> read(String key);
-
-  Future<void> write(String key, String value);
-
-  Future<void> delete(String key);
-}
-
-class FlutterSecureBangumiCredentialBackend
-    implements BangumiCredentialBackend {
-  const FlutterSecureBangumiCredentialBackend({
-    this.storage = const FlutterSecureStorage(),
-  });
-
-  final FlutterSecureStorage storage;
-
-  @override
-  Future<String?> read(String key) => storage.read(key: key);
-
-  @override
-  Future<void> write(String key, String value) =>
-      storage.write(key: key, value: value);
-
-  @override
-  Future<void> delete(String key) => storage.delete(key: key);
-}
-
 class BangumiCredentialStore {
   BangumiCredentialStore({
-    BangumiCredentialBackend? backend,
+    CredentialBackend? backend,
     DateTime Function()? clock,
     this.validity = const Duration(days: 365),
-  }) : _backend = backend ?? const FlutterSecureBangumiCredentialBackend(),
+  }) : _backend = backend ?? const FlutterSecureCredentialBackend(),
        _clock = clock ?? DateTime.now;
 
   static const _recordPrefix = 'anime.bangumi.credential.v1';
-  static const _guestScope = 'guest';
   static const _expiringSoonWindow = Duration(days: 30);
-  static Future<void> _mutationQueue = Future<void>.value();
+  static final _mutationQueue = SerialQueue();
 
-  final BangumiCredentialBackend _backend;
+  final CredentialBackend _backend;
   final DateTime Function() _clock;
   final Duration validity;
 
@@ -120,7 +91,7 @@ class BangumiCredentialStore {
         RegExp(r'\s').hasMatch(normalized)) {
       throw const FormatException('令牌格式不正确');
     }
-    return _serializeMutation(() async {
+    return _mutationQueue.run(() async {
       final savedAt = _clock().toUtc();
       final record = _BangumiCredentialRecord(
         token: normalized,
@@ -130,7 +101,7 @@ class BangumiCredentialStore {
         username: _clean(username),
         displayName: _clean(displayName),
       );
-      final scope = _scopeFor(accountId);
+      final scope = credentialScope(accountId);
       final key = _recordKey(scope);
       await _backend.write(key, jsonEncode(record.toJson()));
       return _statusFor(record);
@@ -138,7 +109,7 @@ class BangumiCredentialStore {
   }
 
   Future<void> markRejected({String? accountId}) =>
-      _serializeMutation(() async {
+      _mutationQueue.run(() async {
         final record = await _readRecord(accountId);
         if (record == null || record.rejectedAt != null) return;
         await _markRecordRejected(accountId, record);
@@ -147,7 +118,7 @@ class BangumiCredentialStore {
   Future<void> markRejectedToken({
     String? accountId,
     required String rejectedToken,
-  }) => _serializeMutation(() async {
+  }) => _mutationQueue.run(() async {
     final record = await _readRecord(accountId);
     if (record == null ||
         record.rejectedAt != null ||
@@ -162,21 +133,21 @@ class BangumiCredentialStore {
     _BangumiCredentialRecord record,
   ) async {
     final next = record.copyWith(rejectedAt: _clock().toUtc());
-    final scope = _scopeFor(accountId);
+    final scope = credentialScope(accountId);
     await _backend.write(_recordKey(scope), jsonEncode(next.toJson()));
   }
 
-  Future<void> clearAccount(String? accountId) => _serializeMutation(() async {
-    final scope = _scopeFor(accountId);
+  Future<void> clearAccount(String? accountId) => _mutationQueue.run(() async {
+    final scope = credentialScope(accountId);
     await _backend.delete(_recordKey(scope));
   });
 
-  Future<void> migrateGuestToAccount(String accountId) => _serializeMutation(
+  Future<void> migrateGuestToAccount(String accountId) => _mutationQueue.run(
     () async {
-      final targetScope = _scopeFor(accountId);
-      if (targetScope == _guestScope) return;
-      final sourceKey = '$_recordPrefix.$_guestScope';
-      final targetKey = '$_recordPrefix.$targetScope';
+      final targetScope = credentialScope(accountId);
+      if (targetScope == guestCredentialScope) return;
+      final sourceKey = _recordKey(guestCredentialScope);
+      final targetKey = _recordKey(targetScope);
       final source = await _backend.read(sourceKey);
       if (source == null || source.trim().isEmpty) return;
       _decodeRecord(source);
@@ -198,41 +169,14 @@ class BangumiCredentialStore {
     },
   );
 
-  Future<T> _serializeMutation<T>(Future<T> Function() operation) {
-    final result = Completer<T>();
-    final previous = _mutationQueue;
-    _mutationQueue = previous.then<void>(
-      (_) async {
-        try {
-          result.complete(await operation());
-        } catch (error, stackTrace) {
-          result.completeError(error, stackTrace);
-        }
-      },
-      onError: (_, _) async {
-        try {
-          result.complete(await operation());
-        } catch (error, stackTrace) {
-          result.completeError(error, stackTrace);
-        }
-      },
-    );
-    return result.future;
-  }
-
   static String _recordKey(String scope) => '$_recordPrefix.$scope';
 
   Future<_BangumiCredentialRecord?> _readRecord(String? accountId) async {
-    final scope = _scopeFor(accountId);
+    final scope = credentialScope(accountId);
     final raw = await _backend.read(_recordKey(scope));
     if (raw == null || raw.trim().isEmpty) return null;
     try {
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map) return null;
-      final record = _BangumiCredentialRecord.fromJson(
-        decoded.cast<String, dynamic>(),
-      );
-      return record;
+      return _decodeRecord(raw);
     } catch (_) {
       return null;
     }
@@ -256,12 +200,6 @@ class BangumiCredentialStore {
       username: record.username,
       displayName: record.displayName,
     );
-  }
-
-  static String _scopeFor(String? accountId) {
-    final normalized = accountId?.trim() ?? '';
-    if (normalized.isEmpty) return _guestScope;
-    return sha256.convert(utf8.encode(normalized)).toString().substring(0, 24);
   }
 
   static String? _clean(String? value) {

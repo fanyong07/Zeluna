@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:flutter/gestures.dart';
+import 'package:anime/src/accounts/local_account_repository.dart';
 
 import 'package:anime/src/app/anime_app.dart';
 import 'package:anime/src/app/app_theme.dart';
@@ -210,6 +211,8 @@ void main() {
             );
         addTearDown(() => _QueryTrackingController.loader = null);
         await _mountQueryHub(tester, kind: kind, width: width);
+        final countLabel = find.textContaining(RegExp(r'^\d+\s*部$'));
+        expect(countLabel, findsNothing);
         if (width < 760) {
           await tester.tap(find.byKey(const ValueKey('catalog-sort-dropdown')));
           await tester.pumpAndSettle();
@@ -218,6 +221,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(_QueryTrackingController.requests, hasLength(1));
         expect(find.text('加载更多'), findsNothing);
+        expect(countLabel, findsNothing);
 
         final position = _catalogScrollPosition(tester);
         expect(position.maxScrollExtent, greaterThan(650));
@@ -905,6 +909,25 @@ void main() {
     expect(find.text('我的'), findsOneWidget);
     expect(find.text('画廊'), findsNothing);
     expect(find.text('孤独摇滚！'), findsWidgets);
+  });
+
+  testWidgets('a dismissed recommendation stays in its original account', (
+    tester,
+  ) async {
+    final controller = await _mountCatalogView(tester, const CatalogPage());
+    final menu = find.byKey(
+      const ValueKey('recommendation-menu-wikidata:2875'),
+    );
+    await tester.ensureVisible(menu);
+    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('不感兴趣'));
+    await tester.pumpAndSettle();
+    expect(menu, findsNothing);
+    controller.switchFixtureAccount();
+    await tester.pumpAndSettle();
+    expect(menu, findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('home recommendation can be dismissed as not interested', (
@@ -2342,6 +2365,22 @@ class _SlowResourceSearch extends _FakeAnimeController {
 }
 
 class _FakeAnimeController extends AnimeController {
+  void switchFixtureAccount() {
+    final stamp = DateTime.utc(2026, 8, 2);
+    final account = LocalAccount(
+      id: 'other',
+      email: '',
+      nickname: '本地样本',
+      createdAt: stamp,
+      lastLoginAt: stamp,
+    );
+    state = AsyncData(
+      state.requireValue.copyWith(
+        accountSession: LocalAccountSession(current: account),
+      ),
+    );
+  }
+
   void updateHistory(List<LibraryEntry> entries) {
     state = AsyncData(state.requireValue.copyWith(history: entries));
   }

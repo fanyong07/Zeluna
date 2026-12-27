@@ -2,10 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 
+import 'package:http/http.dart' as http;
+
+import '../core/network/media_byte_range.dart';
 import 'media_download_backend.dart';
 import 'media_download_result.dart';
 
@@ -15,10 +19,214 @@ typedef DownloadAvailableBytesProvider =
 const int downloadStorageHeadroomBytes = 64 * 1024 * 1024;
 const MethodChannel _storageChannel = MethodChannel('app.anime.anime/storage');
 
-/// A response to Range can start a new file (200), continue a short
-/// prefix (206), or confirm a complete partial (416). Decide once, before
-/// replacing any bytes. Never interpret a continuation as a new file header.
-class DownloadPrefix {
+class DownloadStopped implements Exception {
+  const DownloadStopped(this.reason);
+  final MediaDownloadStopReason reason;
+}
+
+extension DownloadTransfer on MediaDownloadControl {
+  void checkActive() {
+    if (reason case final stopped?) throw DownloadStopped(stopped);
+  }
+
+  Future<DownloadReply> sendDownload(
+    http.Client client,
+    Uri uri,
+    Map<String, String> headers, {
+    int offset = 0,
+    int? end,
+    DownloadVersion? previous,
+  }) async {
+    checkActive();
+    final request = http.Request('GET', uri);
+    request.headers
+      ..addAll(headers)
+      ..remove('range')
+      ..remove('if-range')
+      ..remove('content-length')
+      ..putIfAbsent('accept-encoding', () => 'identity');
+    if (offset > 0 || end != null) {
+      request.headers['Range'] = 'bytes=$offset-${end ?? ''}';
+      final tag = strongDownloadTag(previous?.etag) ?? previous?.lastModified;
+      if (tag != null) request.headers['If-Range'] = tag;
+    }
+    final result = await untilStopped(
+      client.send(request).timeout(const Duration(seconds: 30)),
+    );
+    if (result is MediaDownloadStopReason) throw DownloadStopped(result);
+    return DownloadReply._(
+      this,
+      client,
+      request.url,
+      result as http.StreamedResponse,
+      offset,
+      end,
+    );
+  }
+}
+
+enum DownloadRevision { unknown, changed, same }
+
+String? _nonBlank(String? value) {
+  final text = value?.trim();
+  return text == null || text.isEmpty ? null : text;
+}
+
+final class DownloadVersion {
+  DownloadVersion(String? tag, String? date, [this.total])
+    : etag = _nonBlank(tag),
+      lastModified = _nonBlank(date);
+
+  factory DownloadVersion.response(http.BaseResponse response, [int? total]) =>
+      DownloadVersion(
+        response.headers['etag'],
+        response.headers['last-modified'],
+        total,
+      );
+
+  final String? etag;
+  final String? lastModified;
+  final int? total;
+
+  /// Full-resource length is independent of a single range's body length.
+  /// A date change invalidates dependent HLS ranges, even with equal tags.
+  DownloadRevision compare(DownloadVersion? previous, {bool hls = true}) {
+    if (previous == null) return DownloadRevision.unknown;
+    final tagged = etag != null && previous.etag != null;
+    if ((tagged && previous.etag != etag) ||
+        (total != null && previous.total != null && total != previous.total) ||
+        ((hls || !tagged) &&
+            lastModified != null &&
+            previous.lastModified != null &&
+            lastModified != previous.lastModified)) {
+      return DownloadRevision.changed;
+    }
+    return tagged && strongDownloadTag(etag) != null
+        ? DownloadRevision.same
+        : DownloadRevision.unknown;
+  }
+
+  DownloadVersion withFallback(DownloadVersion? previous) => DownloadVersion(
+    etag ?? previous?.etag,
+    lastModified ?? previous?.lastModified,
+    total ?? previous?.total,
+  );
+
+  Map<String, Object?> toJson() => {
+    'etag': etag,
+    'lastModified': lastModified,
+    if (total != null) 'total': total,
+  };
+}
+
+final _unsatisfied = RegExp(r'^bytes\s+\*/(\d+)$', caseSensitive: false);
+
+/// One worker per scan keeps file stats off the UI isolate without scheduling
+/// a separate asynchronous operation and wakeup for every tiny HLS segment.
+Iterable<File> _files(Directory folder) =>
+    folder.listSync(recursive: true, followLinks: false).whereType<File>();
+
+int _directoryBytes(Directory folder) =>
+    _files(folder).fold(0, (sum, file) => sum + file.lengthSync());
+
+Future<int> downloadDirectoryBytes(String path) =>
+    Isolate.run(() => _directoryBytes(Directory(path)));
+
+Future<Map<String, int>> downloadPackageFiles(Directory folder) => Isolate.run(
+  () => {for (final file in _files(folder)) file.path: file.lengthSync()},
+);
+
+Future<List<MediaDownloadStorageEntry>> downloadStorageEntries(
+  Directory root,
+) => Isolate.run(() {
+  final entries = <MediaDownloadStorageEntry>[];
+  if (!root.existsSync()) return entries;
+  for (final entry in root.listSync(followLinks: false)) {
+    if (entry is! File && entry is! Directory) continue;
+    final stat = entry.statSync();
+    entries.add(
+      MediaDownloadStorageEntry(
+        path: entry.path,
+        bytes: entry is Directory ? _directoryBytes(entry) : stat.size,
+        modifiedAt: stat.modified,
+      ),
+    );
+  }
+  entries.sort((a, b) => a.path.compareTo(b.path));
+  return entries;
+});
+
+/// Distinguish the body transferred now from the entire remote resource.
+/// A bounded HLS request has a known end even for a total reported as '*'.
+final class DownloadReply {
+  DownloadReply._(
+    this.control,
+    this.client,
+    this.uri,
+    this.response,
+    int offset,
+    int? end,
+  ) {
+    final raw = response.headers['content-range'];
+    int? total = response.contentLength;
+    bodyBytes = total;
+    if (unsatisfied) {
+      final length = _unsatisfied.firstMatch(raw?.trim() ?? '')?[1];
+      total = int.tryParse(length ?? '');
+    } else if (partial || raw != null) {
+      final range = mediaRange(response, download: true);
+      total = range?.total;
+      final start = partial ? offset : 0;
+      if (range == null ||
+          range.first != start ||
+          range.last != (end ?? (total ?? 0) - 1)) {
+        invalidRange = true;
+      } else {
+        bodyBytes = range.last - start + 1;
+      }
+    }
+    version = DownloadVersion.response(response, total);
+  }
+
+  final MediaDownloadControl control;
+  final http.Client client;
+  final Uri uri;
+  final http.StreamedResponse response;
+  Uri get reportedUri => switch (response) {
+    http.BaseResponseWithUrl(:final url) => url,
+    _ => response.request?.url ?? uri,
+  };
+  late final DownloadVersion version;
+  int? bodyBytes;
+  bool invalidRange = false;
+  bool get partial => response.statusCode == HttpStatus.partialContent;
+  bool get unsatisfied =>
+      response.statusCode == HttpStatus.requestedRangeNotSatisfiable;
+  bool confirms(int bytes) => unsatisfied && version.total == bytes;
+
+  // The same stream can turn out to be an MP4 or a playlist. Replay its
+  // sampled chunks once, then consume the rest through one stop-aware reader.
+  StreamIterator<List<int>>? _reader;
+  Future<void>? _closing;
+  List<int>? _first;
+  bool get buffered => _first != null;
+  Future<void> close() =>
+      _closing ??= _reader?.cancel() ?? response.stream.listen(null).cancel();
+
+  Future<List<int>?> take() async {
+    control.checkActive();
+    if (_first case final bytes?) {
+      _first = null;
+      return bytes;
+    }
+    final reader = _reader ??= StreamIterator(
+      response.stream.timeout(const Duration(seconds: 30)),
+    );
+    final next = await control.untilStopped(reader.moveNext());
+    if (next is MediaDownloadStopReason) throw DownloadStopped(next);
+    return next == true ? reader.current : null;
+  }
+
   static const _signature = '#EXTM3U';
   static final _limit = 128 + _signature.length;
   final bytes = <int>[];
@@ -40,82 +248,52 @@ class DownloadPrefix {
         (head.length < _signature.length && _signature.startsWith(head));
   }
 
-  Future<List<int>?> sample(
-    StreamIterator<List<int>> reader,
-    MediaDownloadControl control, {
-    bool mp4 = false,
-    int? length,
-  }) async {
+  Future<List<int>?> sample({bool mp4 = false}) async {
+    if (buffered) return _first;
     final staged = BytesBuilder(copy: false);
     while (mp4 ? bytes.length < 64 : bytes.length < _limit && _ambiguous) {
-      if (await control.untilStopped(reader.moveNext()) != true) {
+      final chunk = await take();
+      if (chunk == null) {
         // A truncated, undecided replacement cannot supersede an old partial.
-        if (staged.length < (length ?? 0)) return null;
+        if (!mp4 && staged.length < (bodyBytes ?? 0)) return null;
         break;
       }
-      final chunk = reader.current;
       bytes.addAll(chunk.take(_limit - bytes.length));
       staged.add(chunk);
     }
-    return staged.isEmpty ? null : staged.takeBytes();
+    return _first = staged.isEmpty ? null : staged.takeBytes();
   }
-}
 
-/// Only a matching strong entity tag proves that two byte ranges belong to
-/// the same representation. Dates and equal lengths alone are insufficient.
-bool downloadRevisionMatches(String? previous, String? current) {
-  final tag = strongDownloadTag(previous);
-  return tag != null && tag == current?.trim();
-}
-
-final _range = RegExp(r'^bytes\s+(\d+)-(\d+)/(\d+|\*)$', caseSensitive: false);
-final _unsatisfied = RegExp(r'^bytes\s+\*/(\d+)$', caseSensitive: false);
-
-String? downloadIfRange(String? etag, String? lastModified) {
-  final tag = strongDownloadTag(etag);
-  if (tag != null) return tag;
-  final date = lastModified?.trim();
-  return date == null || date.isEmpty ? null : date;
-}
-
-/// One worker per scan keeps file stats off the UI isolate without scheduling
-/// a separate asynchronous operation and wakeup for every tiny HLS segment.
-Future<int> downloadDirectoryBytes(String path) => Isolate.run(() {
-  var bytes = 0;
-  for (final entry in Directory(
-    path,
-  ).listSync(recursive: true, followLinks: false)) {
-    if (entry is File) bytes += entry.lengthSync();
+  Future<void> writeTo(
+    File file,
+    int existing,
+    void Function(int) onBytes,
+  ) async {
+    final output = await file.open(
+      mode: existing > 0 ? FileMode.append : FileMode.write,
+    );
+    // Bound outstanding writes, including small network chunks. Preserve
+    // the exact tail on pause or transport errors before returning control.
+    final pending = BytesBuilder(copy: false);
+    try {
+      while (true) {
+        final chunk = await take();
+        if (chunk == null) break;
+        pending.add(chunk);
+        if (pending.length >= 64 * 1024) {
+          await output.writeFrom(pending.takeBytes());
+        }
+        existing += chunk.length;
+        onBytes(existing);
+      }
+    } finally {
+      try {
+        if (pending.isNotEmpty) await output.writeFrom(pending.takeBytes());
+      } finally {
+        await output.close();
+      }
+    }
   }
-  return bytes;
-});
-
-int? downloadUnsatisfiedLength(String? value) {
-  final match = _unsatisfied.firstMatch(value?.trim() ?? '');
-  return match == null ? null : int.tryParse(match[1]!);
-}
-
-/// An open-ended request needs a known end of the object. An HLS byte range
-/// supplies its own end, even if the server does not advertise the object size.
-int? downloadRangeBytes(
-  String? value, {
-  required int offset,
-  required int? contentLength,
-  int? requestedEnd,
-}) {
-  final match = _range.firstMatch(value?.trim() ?? '');
-  if (match == null || int.tryParse(match[1]!) != offset) return null;
-  final end = int.tryParse(match[2]!);
-  final total = int.tryParse(match[3]!);
-  if (end == null ||
-      end < offset ||
-      (total == null && (match[3] != '*' || requestedEnd == null)) ||
-      (total != null && end >= total) ||
-      end != (requestedEnd ?? total! - 1)) {
-    return null;
-  }
-  final count = end - offset + 1;
-  return contentLength == null || contentLength == count ? count : null;
 }
 
 /// Install a flushed checkpoint in a single commit. The caller restores a
@@ -128,21 +306,6 @@ Future<void> writeDownloadCheckpoint(
   final staging = File('${file.path}.next');
   await staging.writeAsString(jsonEncode(data), encoding: utf8, flush: true);
   await atomicReplaceFile(staging, file);
-}
-
-Map<String, String> downloadRequestHeaders(Map<String, String> source) {
-  final headers = <String, String>{};
-  var hasAcceptEncoding = false;
-  for (final entry in source.entries) {
-    final lower = entry.key.toLowerCase();
-    if (lower == 'range' || lower == 'if-range' || lower == 'content-length') {
-      continue;
-    }
-    if (lower == 'accept-encoding') hasAcceptEncoding = true;
-    headers[entry.key] = entry.value;
-  }
-  if (!hasAcceptEncoding) headers['Accept-Encoding'] = 'identity';
-  return headers;
 }
 
 Future<File?> managedDownloadFile(Directory directory, String? path) async {
@@ -214,6 +377,14 @@ String _baseName(String path) {
       .substring(parent.length)
       .replaceFirst(RegExp(r'^[\\/]+'), '')
       .replaceFirst(RegExp(r'[\\/]+$'), '');
+}
+
+// A task ID can recur after restart. Only an explicit checkpoint may
+// select an existing generation; fresh responses own independent paths.
+String freshDownloadStem(Directory root, String taskId) {
+  final id = safeDownloadFileName(taskId, maxLength: 60);
+  final nonce = Random.secure().nextInt(1 << 32).toRadixString(16);
+  return '${root.path}${Platform.pathSeparator}$id.${DateTime.now().microsecondsSinceEpoch}.$nonce';
 }
 
 String safeDownloadFileName(String value, {required int maxLength}) {
@@ -288,84 +459,49 @@ Future<void> ensureDownloadCapacity({
   }
 }
 
-Future<void> recoverInterruptedFileCommit(File target) async {
-  final backup = File(_backupPath(target.path));
-  if (!await backup.exists()) return;
-  if (await target.exists()) {
-    await _deleteFileBestEffort(backup);
-    return;
-  }
-  await backup.rename(target.path);
-}
+Future<void> recoverInterruptedFileCommit(File target) =>
+    _recover(target, File(_backupPath(target.path)));
 
-Future<void> atomicReplaceFile(File temporary, File target) async {
-  await target.parent.create(recursive: true);
-  await recoverInterruptedFileCommit(target);
-  final backup = File(_backupPath(target.path));
-  var movedExisting = false;
-  if (await target.exists()) {
-    await target.rename(backup.path);
-    movedExisting = true;
-  }
-  try {
-    await temporary.rename(target.path);
-  } catch (_) {
-    if (movedExisting && await backup.exists() && !await target.exists()) {
-      await backup.rename(target.path);
-    }
-    rethrow;
-  }
-  await _deleteFileBestEffort(backup);
-}
+Future<void> recoverInterruptedDirectoryCommit(Directory target) =>
+    _recover(target, Directory(_backupPath(target.path)));
 
-Future<void> recoverInterruptedDirectoryCommit(Directory target) async {
-  final backup = Directory(_backupPath(target.path));
-  if (!await backup.exists()) return;
-  if (await target.exists()) {
-    await _deleteDirectoryBestEffort(backup);
-    return;
-  }
-  await backup.rename(target.path);
-}
+Future<void> atomicReplaceFile(File temporary, File target) =>
+    _replace(temporary, target, File(_backupPath(target.path)));
 
-Future<void> atomicReplaceDirectory(
-  Directory temporary,
-  Directory target,
-) async {
-  await target.parent.create(recursive: true);
-  await recoverInterruptedDirectoryCommit(target);
-  final backup = Directory(_backupPath(target.path));
-  var movedExisting = false;
-  if (await target.exists()) {
-    await target.rename(backup.path);
-    movedExisting = true;
-  }
-  try {
-    await temporary.rename(target.path);
-  } catch (_) {
-    if (movedExisting && await backup.exists() && !await target.exists()) {
-      await backup.rename(target.path);
-    }
-    rethrow;
-  }
-  await _deleteDirectoryBestEffort(backup);
-}
+Future<void> atomicReplaceDirectory(Directory temporary, Directory target) =>
+    _replace(temporary, target, Directory(_backupPath(target.path)));
 
 String _backupPath(String targetPath) => '$targetPath.zeluna-replace';
 
-Future<void> _deleteFileBestEffort(File file) async {
+Future<void> _recover(FileSystemEntity target, FileSystemEntity backup) async {
+  if (!await backup.exists()) return;
+  if (!await target.exists()) {
+    await backup.rename(target.path);
+    return;
+  }
   try {
-    if (await file.exists()) await file.delete();
+    await backup.delete(recursive: backup is Directory);
   } on FileSystemException {
-    // The new target is already committed. A later recovery/cleanup pass can
-    // remove the stale backup without invalidating the completed download.
+    // The new target is already committed. A future recovery can clear this backup.
   }
 }
 
-Future<void> _deleteDirectoryBestEffort(Directory directory) async {
+Future<void> _replace(
+  FileSystemEntity temporary,
+  FileSystemEntity target,
+  FileSystemEntity backup,
+) async {
+  await target.parent.create(recursive: true);
+  await _recover(target, backup);
+  final moved = await target.exists();
+  if (moved) await target.rename(backup.path);
   try {
-    if (await directory.exists()) await directory.delete(recursive: true);
-  } on FileSystemException {
-    // See _deleteFileBestEffort.
+    await temporary.rename(target.path);
+  } catch (_) {
+    if (moved && await backup.exists() && !await target.exists()) {
+      await backup.rename(target.path);
+    }
+    rethrow;
   }
+  if (moved) await _recover(target, backup);
 }

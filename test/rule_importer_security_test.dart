@@ -9,6 +9,47 @@ import 'package:http/testing.dart';
 
 void main() {
   test(
+    'header timeout aborts the individual request on a shared transport',
+    () async {
+      var aborted = false;
+      final importer = RuleImporter(
+        timeout: const Duration(milliseconds: 30),
+        client: _StreamClient((request) async {
+          if (request case http.Abortable(:final abortTrigger?)) {
+            abortTrigger.then((_) => aborted = true);
+          }
+          return Completer<http.StreamedResponse>().future;
+        }),
+      );
+      await expectLater(
+        importer.importFromUrl('https://example.com/rules.json'),
+        throwsA(isA<TimeoutException>()),
+      );
+      expect(aborted, isTrue);
+    },
+  );
+
+  test(
+    'timed-out import cancels the outstanding response subscription',
+    () async {
+      final body = StreamController<List<int>>();
+      addTearDown(() => body.close());
+      final importer = RuleImporter(
+        timeout: const Duration(milliseconds: 30),
+        client: _StreamClient((_) async {
+          body.add(utf8.encode('{"rules":['));
+          return http.StreamedResponse(body.stream, 200);
+        }),
+      );
+      await expectLater(
+        importer.importFromUrl('https://example.com/rules.json'),
+        throwsA(isA<TimeoutException>()),
+      );
+      expect(body.hasListener, isFalse);
+    },
+  );
+
+  test(
     'raw URL importer does not prefilter file names or cloud-drive hosts',
     () async {
       var requestCount = 0;

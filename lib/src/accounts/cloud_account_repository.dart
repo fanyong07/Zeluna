@@ -285,25 +285,14 @@ class CloudAccountRepository
     CloudAccountTokenStore? tokenStore,
     this.requestTimeout = const Duration(seconds: 12),
   }) : _baseUri = _normalizeBaseUrl(baseUrl),
-       _client = client == null
-           ? createNetworkHttpClient(
-               NetworkRequestPolicy.forService(
-                 NetworkServiceKind.accountBackend,
-               ),
-             )
-           : PolicyHttpClient(
-               inner: client,
-               ownsInner: false,
-               policy: NetworkRequestPolicy.forService(
-                 NetworkServiceKind.accountBackend,
-               ),
-             ),
-       _ownsClient = true,
+       _client = createNetworkHttpClient(
+         NetworkRequestPolicy.forService(NetworkServiceKind.accountBackend),
+         borrowed: client,
+       ),
        _tokenStore = tokenStore ?? SecureCloudAccountTokenStore();
 
   final Uri _baseUri;
   final http.Client _client;
-  final bool _ownsClient;
   final CloudAccountTokenStore _tokenStore;
   final Duration requestTimeout;
   Future<String?>? _refreshInFlight;
@@ -341,21 +330,17 @@ class CloudAccountRepository
   }
 
   @override
-  Future<void> requestRegistrationCode(String email) async {
-    final normalized = _validateEmail(email);
-    final response = await _post(
-      'code',
-      body: {'email': normalized, 'purpose': 'register'},
-    );
-    _decodeSuccess(response);
-  }
+  Future<void> requestRegistrationCode(String email) =>
+      _requestCode(email, 'register');
 
   @override
-  Future<void> requestPasswordResetCode(String email) async {
-    final normalized = _validateEmail(email);
+  Future<void> requestPasswordResetCode(String email) =>
+      _requestCode(email, 'reset_password');
+
+  Future<void> _requestCode(String email, String purpose) async {
     final response = await _post(
       'code',
-      body: {'email': normalized, 'purpose': 'reset_password'},
+      body: {'email': _validateEmail(email), 'purpose': purpose},
     );
     _decodeSuccess(response);
   }
@@ -411,7 +396,8 @@ class CloudAccountRepository
   @override
   Future<LocalAccount> updateNickname(String nickname) async {
     final token = await _requiredToken();
-    final response = await _patch(
+    final response = await _send(
+      'PATCH',
       'profile',
       token: token,
       body: {'nickname': _validateNickname(nickname)},
@@ -534,7 +520,7 @@ class CloudAccountRepository
       'POST',
       '',
       token: token,
-      uri: _danmakuEndpoint(),
+      uri: _api('v3/danmaku'),
       body: {
         'subject_key': subjectKey,
         'episode_key': episodeKey,
@@ -562,7 +548,7 @@ class CloudAccountRepository
       'DELETE',
       '',
       token: token,
-      uri: _danmakuEndpoint(normalized),
+      uri: _api('v3/danmaku/$normalized'),
     );
     _decodeSuccess(response);
   }
@@ -615,17 +601,22 @@ class CloudAccountRepository
     await _tokenStore.write(token);
   }
 
-  Map<String, dynamic> _decodeJsonBody(http.Response response) {
-    if (response.bodyBytes.isEmpty) {
-      throw const AccountException('账号服务暂时无法使用，请稍后重试');
-    }
+  // Session and sync payloads must be objects. Ordinary account actions
+  // also permit an empty response or another well-formed JSON value.
+  Map<String, dynamic> _decodeJsonBody(
+    http.Response response, {
+    bool requireObject = true,
+  }) {
     try {
-      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-      if (decoded is! Map) throw const FormatException();
-      return decoded.cast<String, dynamic>();
+      if (response.bodyBytes.isNotEmpty) {
+        final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+        if (decoded is Map) return decoded.cast<String, dynamic>();
+      }
+      if (!requireObject) return const {};
     } on Object {
-      throw const AccountException('账号服务暂时无法使用，请稍后重试');
+      // Empty required body, invalid UTF-8, and malformed JSON fail alike.
     }
+    throw const AccountException('账号服务暂时无法使用，请稍后重试');
   }
 
   Future<http.Response> _post(
@@ -633,12 +624,6 @@ class CloudAccountRepository
     Map<String, Object?>? body,
     String? token,
   }) => _send('POST', path, body: body, token: token);
-
-  Future<http.Response> _patch(
-    String path, {
-    required Map<String, Object?> body,
-    String? token,
-  }) => _send('PATCH', path, body: body, token: token);
 
   Future<String?> _refreshSingleFlight(String failedAccessToken) {
     final existing = _refreshInFlight;
@@ -762,15 +747,7 @@ class CloudAccountRepository
   }
 
   Map<String, dynamic> _decodeSuccess(http.Response response) {
-    Map<String, dynamic> body = const {};
-    if (response.bodyBytes.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-        if (decoded is Map) body = decoded.cast<String, dynamic>();
-      } catch (_) {
-        throw const AccountException('账号服务暂时无法使用，请稍后重试');
-      }
-    }
+    final body = _decodeJsonBody(response, requireObject: false);
     if (response.statusCode >= 200 && response.statusCode < 300) return body;
     if (response.statusCode == 401) {
       unawaited(_tokenStore.delete().onError((_, _) {}));
@@ -812,31 +789,19 @@ class CloudAccountRepository
     if (id.isEmpty || email.isEmpty || nickname.isEmpty) {
       throw const AccountException('账号信息读取失败，请稍后重试');
     }
-    final createdSeconds = switch (json['created_at']) {
-      final num value => value.toDouble(),
-      _ => null,
-    };
-    final updatedSeconds = switch (json['updated_at']) {
-      final num value => value.toDouble(),
-      _ => null,
-    };
     final now = DateTime.now().toUtc();
+    DateTime timestamp(Object? value) => value is num
+        ? DateTime.fromMillisecondsSinceEpoch(
+            (value.toDouble() * 1000).round(),
+            isUtc: true,
+          )
+        : now;
     return LocalAccount(
       id: id,
       email: email,
       nickname: nickname,
-      createdAt: createdSeconds == null
-          ? now
-          : DateTime.fromMillisecondsSinceEpoch(
-              (createdSeconds * 1000).round(),
-              isUtc: true,
-            ),
-      lastLoginAt: updatedSeconds == null
-          ? now
-          : DateTime.fromMillisecondsSinceEpoch(
-              (updatedSeconds * 1000).round(),
-              isUtc: true,
-            ),
+      createdAt: timestamp(json['created_at']),
+      lastLoginAt: timestamp(json['updated_at']),
       cloudAuthenticated: true,
     );
   }
@@ -878,23 +843,14 @@ class CloudAccountRepository
     return token;
   }
 
-  Uri _endpoint(String path) => _baseUri.replace(
-    pathSegments: [
-      ..._baseUri.pathSegments.where((segment) => segment.isNotEmpty),
-      'api',
-      'v1',
-      'auth',
-      ...path.split('/').where((segment) => segment.isNotEmpty),
-    ],
-  );
+  Uri _endpoint(String path) => _api('v1/auth/$path');
+  Uri _syncEndpoint(String path) => _api('v1/sync/$path');
 
-  Uri _danmakuEndpoint([String? commentId]) => _baseUri.replace(
+  Uri _api(String path) => _baseUri.replace(
     pathSegments: [
       ..._baseUri.pathSegments.where((segment) => segment.isNotEmpty),
       'api',
-      'v3',
-      'danmaku',
-      ?commentId,
+      ...path.split('/').where((segment) => segment.isNotEmpty),
     ],
   );
 
@@ -959,11 +915,7 @@ class CloudAccountRepository
         if (contexts.isNotEmpty) 'episodeContexts': contexts,
       },
     );
-    try {
-      return CloudSyncPushResult.fromJson(_decodeSyncSuccess(response));
-    } on FormatException {
-      throw const CloudSyncProtocolException();
-    }
+    return _decodeSync(response, CloudSyncPushResult.fromJson);
   }
 
   @override
@@ -978,14 +930,9 @@ class CloudAccountRepository
       queryParameters: {'after_revision': '$afterRevision', 'limit': '$limit'},
     );
     final response = await _sendSync('GET', endpoint);
-    try {
-      final page = CloudSyncPullResult.fromJson(_decodeSyncSuccess(response));
-      _episodeContextSupported =
-          response.headers['x-zeluna-sync-context'] == '1';
-      return page;
-    } on FormatException {
-      throw const CloudSyncProtocolException();
-    }
+    final page = _decodeSync(response, CloudSyncPullResult.fromJson);
+    _episodeContextSupported = response.headers['x-zeluna-sync-context'] == '1';
+    return page;
   }
 
   Future<http.Response> _sendSync(
@@ -1030,7 +977,10 @@ class CloudAccountRepository
     }
   }
 
-  Map<String, dynamic> _decodeSyncSuccess(http.Response response) {
+  T _decodeSync<T>(
+    http.Response response,
+    T Function(Map<String, dynamic>) parse,
+  ) {
     if (response.statusCode == 413) throw const CloudSyncPageTooLarge();
     if (response.statusCode == 401) {
       unawaited(_tokenStore.delete().onError((_, _) {}));
@@ -1044,31 +994,16 @@ class CloudAccountRepository
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw const CloudSyncProtocolException();
     }
-    if (response.bodyBytes.isEmpty) {
-      throw const CloudSyncProtocolException();
-    }
     try {
-      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-      if (decoded is! Map) throw const FormatException();
-      return decoded.cast<String, dynamic>();
-    } catch (_) {
+      return parse(_decodeJsonBody(response));
+    } on AccountException {
+      throw const CloudSyncProtocolException();
+    } on FormatException {
       throw const CloudSyncProtocolException();
     }
   }
 
-  Uri _syncEndpoint(String path) => _baseUri.replace(
-    pathSegments: [
-      ..._baseUri.pathSegments.where((segment) => segment.isNotEmpty),
-      'api',
-      'v1',
-      'sync',
-      ...path.split('/').where((segment) => segment.isNotEmpty),
-    ],
-  );
-
-  void close() {
-    if (_ownsClient) _client.close();
-  }
+  void close() => _client.close();
 }
 
 DateTime? _dateTimeFromSeconds(Object? value) {

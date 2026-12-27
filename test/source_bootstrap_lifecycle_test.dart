@@ -3,8 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:anime/src/accounts/local_account_repository.dart';
+import 'package:anime/src/core/local_store.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/bangumi_credential_store.dart';
+import 'package:anime/src/data/credential_backend.dart';
 import 'package:anime/src/data/tmdb_credential_store.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/rules/bundled_community_subscriptions.dart';
@@ -27,6 +29,281 @@ const _version = currentCommunitySubscriptionSeedVersion;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('a withdrawn reset never starts on its old endpoint', () async {
+    final db = _Store()..save('a', [_rule('original')]);
+    final repo = _Deferred();
+    final c = _open(db, repo);
+    await c.loadForAccount(accountId: 'a', contextVersion: 1);
+    final reset = c.resetRulePlugins();
+    c.retireBootstrap();
+    await Future<void>.delayed(Duration.zero);
+    if (repo.requests.isNotEmpty) repo.respond([_rule('stale')]);
+    await reset;
+    expect(repo.requests, isEmpty);
+    expect(c.snapshot.rulePlugins.enabledIds, ['original']);
+  });
+
+  for (final switchAccount in [false, true]) {
+    test(
+      'retiring a remote reset releases queued work (switchAccount=$switchAccount)',
+      () async {
+        final db = _Store()
+          ..save('a', [_rule('original')])
+          ..save('b', [_rule('other')]);
+        final repo = _Deferred();
+        final c = _open(db, repo);
+        await c.loadForAccount(accountId: 'a', contextVersion: 1);
+        final reset = c.resetRulePlugins();
+        await Future<void>.delayed(Duration.zero);
+        expect(repo.requests, hasLength(1));
+        var completed = false;
+        Future<void> change() async {
+          if (switchAccount) {
+            await c.loadForAccount(accountId: 'b', contextVersion: 2);
+          } else {
+            await c.setAllInstalledRulePluginsEnabled(false);
+          }
+          completed = true;
+        }
+
+        final next = change();
+        if (!switchAccount) c.retireBootstrap();
+        await Future<void>.delayed(Duration.zero);
+        final beforeReply = completed;
+        repo.respond([_rule('stale')]);
+        await Future.wait([reset, next]);
+        expect(beforeReply, isTrue);
+        expect(
+          c.snapshot.rulePlugins.enabledIds,
+          switchAccount ? ['other'] : isEmpty,
+        );
+      },
+    );
+  }
+
+  test(
+    'manual refresh failures preserve choices until a successful retry',
+    () async {
+      final db = _Store()..save('a', [_rule('original')]);
+      final repo = _Deferred();
+      final c = _open(db, repo);
+      final initial = await c.loadForAccount(accountId: 'a', contextVersion: 1);
+      final empty = c.refreshManagedCommunityRules();
+      repo.requests.last.complete(
+        const BundledCommunitySubscriptionSeed.empty(),
+      );
+      expect(await empty, isFalse);
+      final broken = c.refreshManagedCommunityRules();
+      repo.requests.last.completeError(StateError('service unavailable'));
+      await expectLater(broken, throwsStateError);
+      expect(c.snapshot, same(initial));
+      expect((db.values['account.a.rulePlugins'] as Map)['enabledIds'], [
+        'original',
+      ]);
+
+      final retry = c.refreshManagedCommunityRules();
+      repo.respond([_rule('new')]);
+      expect(await retry, isTrue);
+      expect(c.snapshot.rulePlugins.enabledIds, ['new']);
+
+      // An explicit reset still restores local defaults if its server is down.
+      final reset = c.resetRulePlugins();
+      await Future<void>.delayed(Duration.zero);
+      repo.requests.last.completeError(StateError('service unavailable'));
+      await reset;
+      final rules = c.snapshot.rulePlugins;
+      expect(rules.enabledIds, isEmpty);
+      expect(rules.customRules.map((r) => r.id), ['new']);
+    },
+  );
+
+  test('reset does not apply a seed after its endpoint changes', () async {
+    final db = _Store()..save('a', [_rule('original')]);
+    final repo = _Deferred();
+    var endpoint = 'https://one.invalid';
+    final c = _open(db, repo, endpoint: () => endpoint);
+    final initial = await c.loadForAccount(accountId: 'a', contextVersion: 1);
+    final reset = c.resetRulePlugins();
+    await Future<void>.delayed(Duration.zero);
+    endpoint = 'https://two.invalid';
+    repo.respond([_rule('stale')]);
+    await reset;
+    expect(c.snapshot, same(initial));
+    expect((db.values['account.a.rulePlugins'] as Map)['enabledIds'], [
+      'original',
+    ]);
+  });
+
+  for (final mode in [
+    'refresh',
+    'reset',
+    'startup',
+    'empty',
+    'dispose',
+    'reenter',
+    'newer',
+  ]) {
+    test(
+      'a retired seed during $mode storage cannot survive reopening',
+      () async {
+        final db = _Store();
+        if (mode != 'empty') db.save('a', [_rule('original')]);
+        final previous = db.values['account.a.rulePlugins'];
+        final startup = mode == 'startup' || mode == 'empty';
+        final repo = _Deferred(always: startup);
+        var endpoint = 'https://one.invalid';
+        final publications = <SourceSnapshot>[];
+        final c = _open(
+          db,
+          repo,
+          endpoint: () => endpoint,
+          publish: publications.add,
+        );
+        Future<SourceSnapshot> load() =>
+            c.loadForAccount(accountId: 'a', contextVersion: 1);
+        if (!startup) await load();
+        final started = Completer<void>();
+        final resume = Completer<void>();
+        db.onWrite = () {
+          db.onWrite = null;
+          started.complete();
+          return resume.future;
+        };
+        final pending = switch (mode) {
+          'startup' || 'empty' => load().then((s) {
+            expect(s.rulePlugins.enabledIds, isNot(contains('stale')));
+          }),
+          'reset' => c.resetRulePlugins(),
+          _ => c.refreshManagedCommunityRules().then(
+            (applied) => expect(applied, isFalse),
+          ),
+        };
+        await Future<void>.delayed(Duration.zero);
+        repo.respond([_rule('stale')]);
+        await started.future.timeout(const Duration(seconds: 2));
+        Future<SourceSnapshot>? reload;
+        if (mode == 'reenter') {
+          reload = load();
+        } else if (mode == 'dispose') {
+          c.dispose();
+        } else {
+          endpoint = 'https://two.invalid';
+        }
+        if (mode == 'newer') db.save('a', [_rule('outside')]);
+        resume.complete();
+        await pending;
+        expect(publications, isEmpty);
+        if (mode == 'empty') {
+          expect(db.values['account.a.rulePlugins'], isNull);
+        } else {
+          final again =
+              reload ??
+              _open(
+                db,
+                _Deferred(),
+              ).loadForAccount(accountId: 'a', contextVersion: 1);
+          final next = (await again).rulePlugins;
+          expect(next.enabledIds, [mode == 'newer' ? 'outside' : 'original']);
+          if (mode != 'newer') {
+            expect(db.values['account.a.rulePlugins'], previous);
+          }
+        }
+      },
+    );
+  }
+
+  test(
+    'repeated bootstrap write errors preserve the prior state until retry',
+    () async {
+      final db = _Store()..save('a', [_rule('original')]);
+      final repo = _Deferred();
+      final c = _open(db, repo);
+      final original = await c.loadForAccount(
+        accountId: 'a',
+        contextVersion: 1,
+      );
+      for (final fail in [true, true, false]) {
+        db.failWrites = fail;
+        final update = c.refreshManagedCommunityRules();
+        repo.respond([_rule('fresh')]);
+        if (fail) {
+          await expectLater(update, throwsStateError);
+          expect(c.snapshot, same(original));
+          expect((db.values['account.a.rulePlugins'] as Map)['enabledIds'], [
+            'original',
+          ]);
+        } else {
+          expect(await update, isTrue);
+          expect(c.snapshot.rulePlugins.enabledIds, ['fresh']);
+        }
+      }
+    },
+  );
+
+  test('unchanged hydration does not notify listeners twice', () async {
+    final db = _Store()..save('a', [_rule('original')]);
+    final updates = <SourceSnapshot>[];
+    final c = _open(db, _Deferred(), publish: updates.add);
+    await c.loadForAccount(accountId: 'a', contextVersion: 1);
+    await c.setAllInstalledRulePluginsEnabled(false);
+    expect(updates.single.rulePlugins.enabledIds, isEmpty);
+  });
+
+  test(
+    'switching away and back cannot revive a retired endpoint request',
+    () async {
+      final db = _Store()..save('a', [_rule('original')]);
+      final repo = _Deferred();
+      var endpoint = 'https://one.invalid';
+      final c = _open(db, repo, endpoint: () => endpoint);
+      await c.loadForAccount(accountId: 'a', contextVersion: 1);
+      final old = c.refreshManagedCommunityRules();
+      endpoint = 'https://two.invalid';
+      c.retireBootstrap();
+      endpoint = 'https://one.invalid';
+      c.retireBootstrap();
+      final fresh = c.refreshManagedCommunityRules();
+      expect(repo.requests, hasLength(2));
+      repo.respond([_rule('stale')], at: 0);
+      expect(await old, isFalse);
+      repo.respond([_rule('fresh')], at: 1);
+      expect(await fresh, isTrue);
+      expect(c.snapshot.rulePlugins.enabledIds, ['fresh']);
+    },
+  );
+
+  test(
+    'retirement during a real Hive write preserves the previous rules on disk',
+    () async {
+      final root = await Directory.systemTemp.createTemp('source-retire-');
+      Hive.init(root.path);
+      addTearDown(() async {
+        await Hive.close();
+        await root.delete(recursive: true);
+      });
+      const key = 'account.a.rulePlugins';
+      final db = _Store()..save('a', [_rule('original')]);
+      final box = await Hive.openBox<dynamic>('rules');
+      await box.put(key, db.values[key]);
+      var endpoint = 'https://one.invalid';
+      final disk = _AfterWrite(
+        HiveStore(box),
+        () => endpoint = 'https://two.invalid',
+      );
+      final repo = _Deferred();
+      final c = _open(disk, repo, endpoint: () => endpoint);
+      await c.loadForAccount(accountId: 'a', contextVersion: 1);
+      final refresh = c.refreshManagedCommunityRules();
+      repo.respond([_rule('stale')]);
+      expect(await refresh, isFalse);
+      await c.settleWrites();
+      await box.close();
+      final reopened = await Hive.openBox<dynamic>('rules');
+      expect((reopened.get(key) as Map)['enabledIds'], ['original']);
+    },
+  );
+
   for (final oldVersion in [_version, _version + 1]) {
     test(
       'late bootstrap v$oldVersion cannot replace a newer request in the shared cache',
@@ -670,7 +947,7 @@ void main() {
 }
 
 SourceController _open(
-  _Store db,
+  BatchStore db,
   BundledCommunitySubscriptionRepository repo, {
   String? Function()? endpoint,
   bool Function(int)? isCurrent,
@@ -718,8 +995,7 @@ RulePlugin _rule(String id, {String? host, String owner = _managed}) {
   );
 }
 
-final class _EmptyCredentials
-    implements BangumiCredentialBackend, TmdbCredentialBackend {
+final class _EmptyCredentials implements CredentialBackend {
   @override
   Future<void> delete(String key) async {}
   @override
@@ -728,9 +1004,26 @@ final class _EmptyCredentials
   Future<void> write(String key, String value) async {}
 }
 
-final class _Store implements SourceStorage {
+final class _AfterWrite implements BatchStore {
+  _AfterWrite(this.store, this.onWrite);
+
+  final BatchStore store;
+  final void Function() onWrite;
+
+  @override
+  Object? get(String key) => store.get(key);
+
+  @override
+  Future<void> putAll(Map<String, Object?> values) async {
+    await store.putAll(values);
+    onWrite();
+  }
+}
+
+final class _Store implements BatchStore {
   final values = <String, Object?>{};
   bool failWrites = false;
+  Future<void> Function()? onWrite;
   void save(
     String account,
     List<RulePlugin> rules, {
@@ -766,9 +1059,10 @@ final class _Store implements SourceStorage {
   @override
   Object? get(String key) => values[key];
   @override
-  Future<void> put(String key, Object? value) async {
+  Future<void> putAll(Map<String, Object?> entries) async {
     if (failWrites) throw StateError('storage unavailable');
-    values[key] = value;
+    values.addAll(entries);
+    if (onWrite case final callback?) await callback();
   }
 }
 

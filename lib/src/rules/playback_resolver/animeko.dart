@@ -2,36 +2,25 @@ part of '../rule_playback_resolver.dart';
 
 // Animeko selectors, episode extraction, and WebView sniffing.
 
-extension _AnimekoResolution on RulePlaybackResolver {
-  Future<List<PlaybackLine>> _resolveAnimekoWebSelector(
-    http.Client client,
-    RulePlugin rule,
-    AnimeSubject subject,
-    AnimeEpisode episode, {
-    required bool verifyPlayable,
-  }) async {
+extension _AnimekoResolution on _RuleLookup {
+  Future<List<PlaybackLine>> _resolveAnimekoWebSelector() async {
     final config = rule.animeko;
     if (config == null) {
-      return [_unavailableLine(rule, subject, episode, '这个来源的解析设置不全，用不了。')];
+      return _unavailable('这个来源的解析设置不全，用不了。');
     }
 
-    final token = _activeRulePlaybackResolveContext?.cancellationToken;
+    final token = cancellationToken;
     final query = _TitleQuery(subject, episode.seasonNumber);
     final page = await _findDetail(
       _animekoSearchKeywords(subject, config),
-      (word, index) =>
-          _searchAnimekoKeyword(client, rule, config, query, word, index),
+      (word, index) => _searchAnimekoKeyword(config, query, word, index),
     );
     if (token?.isCancelled == true) return const [];
     if (page == null) {
-      return [_unavailableLine(rule, subject, episode, '没有匹配到当前条目的详情页。')];
+      return _unavailable('没有匹配到当前条目的详情页。');
     }
 
-    final detailHtml = await _get(
-      client,
-      page.url,
-      _headers(rule: rule, referer: rule.baseUrl),
-    );
+    final detailHtml = await _get(page.url, _headers(referer: rule.baseUrl));
     final episodeLinks = await parseRulePage(_parseAnimekoEpisodes, (
       detailHtml,
       page,
@@ -41,70 +30,55 @@ extension _AnimekoResolution on RulePlaybackResolver {
     if (token?.isCancelled == true) return const [];
     if (episodeLinks == null) throw TimeoutException('Episode parsing failed');
     if (episodeLinks.isEmpty) {
-      return [_unavailableLine(rule, subject, episode, '详情页缺少本集，没有匹配的播放入口。')];
+      return _unavailable('详情页缺少本集，没有匹配的播放入口。');
     }
     final verifyQuickCandidates = !verifyPlayable && episodeLinks.length > 1;
 
     final lines = await _collectPlaybackCandidates(
-      [
-        for (var index = 0; index < episodeLinks.length; index++)
-          () => _resolveAnimekoLine(
-            client,
-            rule,
-            config,
-            episode,
-            page.url,
-            episodeLinks[index],
-            index,
-            verifyPlayable: verifyPlayable,
-            verifyExplicitMedia: verifyQuickCandidates,
-          ),
-      ],
-      verifyPlayable: verifyPlayable,
-      candidateTimeout: timeout,
+      episodeLinks.length,
+      (index) => _resolveAnimekoLine(
+        config,
+        page.url,
+        episodeLinks[index],
+        index,
+
+        verifyExplicitMedia: verifyQuickCandidates,
+      ),
     );
 
     if (token?.isCancelled == true) return const [];
     if (lines.isEmpty) {
-      return [
-        _unavailableLine(rule, subject, episode, '找到了播放页，但没有解析到 mp4/m3u8 直链。'),
-      ];
+      return _unavailable('找到了播放页，但没有解析到 mp4/m3u8 直链。');
     }
     return lines;
   }
 
   Future<PlaybackLine?> _resolveAnimekoLine(
-    http.Client client,
-    RulePlugin rule,
     AnimekoWebSelectorConfig config,
-    AnimeEpisode episode,
     Uri detailUrl,
     _EpisodeLink link,
     int index, {
-    required bool verifyPlayable,
     bool verifyExplicitMedia = false,
   }) async {
     try {
       final playHtml = await _get(
-        client,
         Uri.parse(link.url),
-        _headers(rule: rule, referer: detailUrl.toString()),
+        _headers(referer: detailUrl.toString()),
       );
       var playableUrl = await _extractAnimekoPlayableUrl(
         rule,
         config,
         playHtml,
         link.url,
-        get: (url, headers) => _get(client, url, headers),
+        get: _get,
+        cancellation: cancellationToken,
       );
-      final token = _activeRulePlaybackResolveContext?.cancellationToken;
+      final token = cancellationToken;
       if (token?.isCancelled == true) return null;
       var sniffedCookie = '';
       if ((playableUrl == null || !_looksPlayable(playableUrl)) &&
-          _animekoWebViewSniffer.supported) {
+          resolver._animekoWebViewSniffer.supported) {
         final sniffed = await _sniffAnimekoPlayableUrl(
-          client,
-          rule,
           config,
           link.url,
           detailUrl.toString(),
@@ -127,16 +101,13 @@ extension _AnimekoResolution on RulePlaybackResolver {
         );
       }
       final probe = await _playableCandidateStatus(
-        client,
         playableUrl,
         headers,
-        verifyPlayable: verifyPlayable,
+
         verifyExplicitMedia: verifyExplicitMedia,
       );
       final quality = config.defaultResolution.trim();
       return _lineFromProbe(
-        rule,
-        episode,
         probe,
         url: playableUrl,
         title:
@@ -151,13 +122,11 @@ extension _AnimekoResolution on RulePlaybackResolver {
   }
 
   Future<({String? url, String cookieHeader})> _sniffAnimekoPlayableUrl(
-    http.Client client,
-    RulePlugin rule,
     AnimekoWebSelectorConfig config,
     String playPageUrl,
     String detailUrl,
   ) async {
-    final parent = _activeRulePlaybackResolveContext?.cancellationToken;
+    final parent = cancellationToken;
     final token = RulePlaybackCancellationToken();
     final unlink = parent?.register(token.cancel);
     // Resource authorization, inspection and nested matching can see the
@@ -183,7 +152,7 @@ extension _AnimekoResolution on RulePlaybackResolver {
 
     final AnimekoWebViewSniffResult? result;
     try {
-      result = await _animekoWebViewSniffer.sniff(
+      result = await resolver._animekoWebViewSniffer.sniff(
         AnimekoWebViewSniffRequest(
           pageUrl: Uri.parse(playPageUrl),
           headers: filterRuleRequestHeaders(
@@ -218,11 +187,7 @@ extension _AnimekoResolution on RulePlaybackResolver {
           result.cookieHeader,
         );
       }
-      final nestedHtml = await _get(
-        client,
-        Uri.parse(nestedUrl),
-        nestedHeaders,
-      );
+      final nestedHtml = await _get(Uri.parse(nestedUrl), nestedHeaders);
       final page = await _matchAnimekoPage(
         nestedHtml,
         nestedUrl,
@@ -236,36 +201,26 @@ extension _AnimekoResolution on RulePlaybackResolver {
   }
 
   Future<_RankedPage?> _searchAnimekoKeyword(
-    http.Client client,
-    RulePlugin rule,
     AnimekoWebSelectorConfig config,
     _TitleQuery query,
     String keyword,
     int preference,
   ) async {
     final searchUri = Uri.parse(_searchUrl(config.searchUrl, keyword));
-    final searchHtml = await _get(
-      client,
-      searchUri,
-      _headers(rule: rule, referer: rule.baseUrl),
-    );
+    final searchHtml = await _get(searchUri, _headers(referer: rule.baseUrl));
     final json =
         config.subjectFormatId.trim().toLowerCase() == 'json-path-indexed';
     final jsonBase = config.rawBaseUrl.trim();
-    return parseRulePage(
-      _parseAnimekoSearch,
-      (
-        searchHtml,
-        json
-            ? (jsonBase.isEmpty ? rule.baseUrl : jsonBase)
-            : searchUri.toString(),
-        json,
-        config,
-        query,
-        preference,
-      ),
-      cancellation: _activeRulePlaybackResolveContext?.cancellationToken,
-    );
+    return parseRulePage(_parseAnimekoSearch, (
+      searchHtml,
+      json
+          ? (jsonBase.isEmpty ? rule.baseUrl : jsonBase)
+          : searchUri.toString(),
+      json,
+      config,
+      query,
+      preference,
+    ), cancellation: cancellationToken);
   }
 
   Map<String, String> _animekoVideoHeaders(
@@ -274,7 +229,6 @@ extension _AnimekoResolution on RulePlaybackResolver {
     String referer,
   ) {
     final headers = _headers(
-      rule: rule,
       referer: referer,
       userAgent: config.videoUserAgent,
     );
@@ -581,8 +535,9 @@ Future<String?> _extractAnimekoPlayableUrl(
   String html,
   String playPageUrl, {
   required Future<String> Function(Uri url, Map<String, String> headers) get,
+  required RulePlaybackCancellationToken? cancellation,
 }) async {
-  final token = _activeRulePlaybackResolveContext?.cancellationToken;
+  final token = cancellation;
   final match = await _matchAnimekoPage(
     html,
     playPageUrl,

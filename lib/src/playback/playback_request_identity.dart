@@ -2,6 +2,21 @@ import '../core/identity/stable_identity.dart';
 import '../domain/anime_models.dart';
 import '../sources/media_library_adapter.dart';
 
+/// Facts about the current row, never a substitute for validating request
+/// identity, access policy, freshness, or a successful device check.
+extension PlaybackRouteFacts on PlaybackLine {
+  bool get hasRouteUrl => url?.trim().isNotEmpty == true;
+  bool get availableWithUrl => available && hasRouteUrl;
+  bool get needsDeviceCheck =>
+      !clientVerified && (requiresClientProbe || cacheState == 'stale');
+
+  // Some providers fill in a chapter page URL as well as a resolver.
+  // It must not become a selectable or copyable media URL.
+  bool get isChapterResolution =>
+      clientResolver != null ||
+      diagnosticStatus == PlaybackDiscoveryStatus.clientResolverRequired;
+}
+
 /// Opaque and short-lived. Never use a logged or persistent key for a live
 /// request: signed queries, all header values and the transport policy matter.
 final class PlaybackRequestKey {
@@ -106,7 +121,7 @@ bool samePlaybackRoute(PlaybackLine? left, PlaybackLine? right) =>
 /// Inventory may coalesce aliases from one source, but its verification
 /// status cannot be borrowed by a different source or trust context.
 Object playbackInventoryKey(PlaybackLine line) {
-  if (line is MediaLibraryPlaybackLine || line.url?.trim().isNotEmpty != true) {
+  if (line is MediaLibraryPlaybackLine || !line.hasRouteUrl) {
     return playbackRouteKey(line);
   }
   return (
@@ -152,7 +167,7 @@ Object? rejectedPlaybackProbeKey(PlaybackLine? line) =>
 bool rememberPlaybackRejection(PlaybackLine submitted, PlaybackLine result) {
   if (result.available ||
       result.url != null ||
-      submitted.url?.trim().isNotEmpty != true ||
+      !submitted.hasRouteUrl ||
       playbackSourceSlot(submitted) != playbackSourceSlot(result)) {
     return false;
   }
@@ -163,11 +178,11 @@ bool rememberPlaybackRejection(PlaybackLine submitted, PlaybackLine result) {
 /// A pending chapter has no final URL or response headers yet. Permit this
 /// one transition within the same supplier, never between resolved siblings.
 bool isPendingPlaybackResolver(PlaybackLine line) =>
-    line.clientResolver != null && line.url?.trim().isNotEmpty != true;
+    line.clientResolver != null && !line.hasRouteUrl;
 
 bool _resolves(PlaybackLine before, PlaybackLine after) =>
     isPendingPlaybackResolver(before) &&
-    after.url?.trim().isNotEmpty == true &&
+    after.hasRouteUrl &&
     playbackSourceSlot(before) == playbackSourceSlot(after);
 
 List<PlaybackLine> upsertPlaybackLine(

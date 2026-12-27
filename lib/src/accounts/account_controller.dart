@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
+import '../core/serial_queue.dart';
 import '../data/bangumi_credential_store.dart';
 import '../data/media_download_result.dart';
 import '../data/search_history_store.dart';
@@ -115,10 +116,23 @@ final class AccountController {
        _clearSubtitleAccount =
            clearSubtitleAccount ?? SubtitleStore.clearAccount;
 
-  static const _pendingBangumiCredentialMigrationKey =
-      'credentials.pending.bangumi.v1';
-  static const _pendingTmdbCredentialMigrationKey =
-      'credentials.pending.tmdb.v1';
+  Iterable<(String, Future<void> Function(String))> get _credentialMigrations =>
+      [
+        (
+          'credentials.pending.bangumi.v1',
+          _bangumiCredentialStore.migrateGuestToAccount,
+        ),
+        (
+          'credentials.pending.tmdb.v1',
+          _tmdbCredentialStore.migrateGuestToAccount,
+        ),
+      ];
+
+  Iterable<(Box<dynamic>, List<String>)> get _accountBoxes => [
+    (_settings, _accountSettingKeys),
+    (_library, _accountLibraryKeys),
+  ];
+
   static const _accountSettingKeys = [
     'playback',
     'profile',
@@ -166,7 +180,7 @@ final class AccountController {
   LocalAccount? _activeAccount;
   var _contextVersion = 0;
   var _initialized = false;
-  Future<void> _operationQueue = Future<void>.value();
+  final _operationQueue = SerialQueue();
 
   LocalAccount? get activeAccount => _activeAccount;
   int get contextVersion => _contextVersion;
@@ -182,7 +196,7 @@ final class AccountController {
       accountId == null ? key : 'account.$accountId.$key';
 
   static String libraryKeyFor(String? accountId, String key) =>
-      accountId == null ? key : 'account.$accountId.$key';
+      settingsKeyFor(accountId, key);
 
   String settingsKey(String key) => settingsKeyFor(_activeAccount?.id, key);
 
@@ -196,7 +210,7 @@ final class AccountController {
     }
   }
 
-  Future<AccountBootstrap> initialize() async {
+  Future<AccountBootstrap> initialize() => _operationQueue.run(() async {
     if (_initialized) {
       return AccountBootstrap(activeAccount: _activeAccount, session: session);
     }
@@ -209,25 +223,12 @@ final class AccountController {
         // Keep the durable marker. The user can retry after startup.
       }
     }
-    try {
-      await _resumePendingBangumiCredentialMigration();
-    } catch (_) {
-      // Secure-storage failures retain the non-secret retry marker.
-    }
-    try {
-      await _resumePendingTmdbCredentialMigration();
-    } catch (_) {
-      // Secure-storage failures retain the non-secret retry marker.
-    }
+    await _migrateCredentials();
 
-    final pendingRegistration = _localRepository.pendingRegistration();
-    LocalAccount? recoveredRegistration;
-    if (pendingRegistration != null) {
-      await _resumePendingRegistration(pendingRegistration);
-      recoveredRegistration = pendingRegistration.account;
-    }
+    final pending = _localRepository.pendingRegistration();
+    if (pending != null) await _resumePendingRegistration(pending);
     final cachedAccount =
-        recoveredRegistration ?? _localRepository.currentCloudAccount();
+        pending?.account ?? _localRepository.currentCloudAccount();
     LocalAccount? restoredAccount;
     try {
       restoredAccount = await _cloudService
@@ -240,23 +241,27 @@ final class AccountController {
       // Never let secure-storage or network startup errors crash app launch.
       restoredAccount = cachedAccount;
     }
+    // Finish the imported data under its original owner. A different restored
+    // identity may replace a stale record with the same email.
+    if (pending != null) {
+      await _localRepository.setActiveAccount(
+        restoredAccount?.id == pending.account.id ? pending.account.id : null,
+      );
+      await _localRepository.finalizeRegistration(pending.account.id);
+    }
     if (restoredAccount != null) {
       await _localRepository.rememberCloudAccount(restoredAccount);
-      if (recoveredRegistration != null) {
-        await _localRepository.finalizeRegistration(restoredAccount.id);
+      if (_localRepository.currentCloudAccount()?.id != restoredAccount.id) {
+        await _localRepository.setActiveAccount(restoredAccount.id);
       }
-    } else {
+    } else if (pending == null) {
       await _localRepository.signOut();
     }
     _activeAccount = restoredAccount;
     _selectCredentialContext(_activeAccount?.id, resetCredentialState: false);
-    if (recoveredRegistration != null) {
-      await _localRepository.setActiveAccount(recoveredRegistration.id);
-      await _localRepository.finalizeRegistration(recoveredRegistration.id);
-    }
     _initialized = true;
     return AccountBootstrap(activeAccount: _activeAccount, session: session);
-  }
+  });
 
   Future<void> register({
     required String email,
@@ -264,7 +269,6 @@ final class AccountController {
     required String password,
     required String verificationCode,
   }) => _runOperation(() async {
-    _requireInitialized();
     final account = await _cloudService.register(
       email: email,
       nickname: nickname,
@@ -298,7 +302,6 @@ final class AccountController {
     required String verificationCode,
     required String newPassword,
   }) => _runOperation(() async {
-    _requireInitialized();
     final normalizedEmail = email.trim().toLowerCase();
     await _cloudService.resetPassword(
       email: normalizedEmail,
@@ -313,7 +316,6 @@ final class AccountController {
 
   Future<void> login({required String email, required String password}) =>
       _runOperation(() async {
-        _requireInitialized();
         final account = await _cloudService.login(
           email: email,
           password: password,
@@ -324,7 +326,6 @@ final class AccountController {
       });
 
   Future<void> signOut() => _runOperation(() async {
-    _requireInitialized();
     await _cloudService.logout();
     await _quiesceDownloads();
     await _activate(null);
@@ -334,7 +335,6 @@ final class AccountController {
     required String currentPassword,
     required String newPassword,
   }) => _runOperation(() async {
-    _requireInitialized();
     if (_activeAccount == null) throw const AccountException('请先登录账号');
     await _cloudService.changePassword(
       currentPassword: currentPassword,
@@ -345,7 +345,6 @@ final class AccountController {
   Future<void> updateProfile(
     UserProfileSettings profile,
   ) => _runOperation(() async {
-    _requireInitialized();
     var normalized = profile;
     final account = _activeAccount;
     if (account != null) {
@@ -373,7 +372,6 @@ final class AccountController {
 
   Future<void> deleteCurrent({required String password}) =>
       _runOperation(() async {
-        _requireInitialized();
         final account = _activeAccount;
         if (account == null) throw const AccountException('请先登录账号');
         await _cloudService.verifyPassword(password);
@@ -406,7 +404,6 @@ final class AccountController {
   Future<AccountDeletionSchedule> requestCloudAccountDeletion({
     required String password,
   }) => _runOperation(() async {
-    _requireInitialized();
     if (_activeAccount == null) throw const AccountException('请先登录账号');
     await _quiesceDownloads();
     final schedule = await _cloudService.requestAccountDeletion(password);
@@ -418,7 +415,6 @@ final class AccountController {
     required String email,
     required String password,
   }) => _runOperation(() async {
-    _requireInitialized();
     await _cloudService.cancelAccountDeletion(email: email, password: password);
     final account = await _cloudService.login(email: email, password: password);
     await _localRepository.rememberCloudAccount(account);
@@ -427,7 +423,6 @@ final class AccountController {
   });
 
   Future<void> retryPendingCleanup() => _runOperation(() async {
-    _requireInitialized();
     final pending = _localRepository.pendingDeletion();
     if (pending != null) await _resumePendingDeletion(pending);
     _publishSession(session);
@@ -477,82 +472,52 @@ final class AccountController {
   ) async {
     final accountId = pending.account.id;
     if (pending.importGuestData) {
-      await _settings.put(_pendingBangumiCredentialMigrationKey, accountId);
-      try {
-        await _bangumiCredentialStore.migrateGuestToAccount(accountId);
-        await _settings.delete(_pendingBangumiCredentialMigrationKey);
-      } catch (_) {
-        // Registration remains usable; startup retries the durable marker.
-      }
-      await _settings.put(_pendingTmdbCredentialMigrationKey, accountId);
-      try {
-        await _tmdbCredentialStore.migrateGuestToAccount(accountId);
-        await _settings.delete(_pendingTmdbCredentialMigrationKey);
-      } catch (_) {
-        // Registration remains usable; startup retries the durable marker.
-      }
+      await _migrateCredentials(accountId);
       await _searchHistoryStore.migrateGuestToAccount(accountId);
-      for (final key in _accountSettingKeys) {
-        if (key == 'profile') continue;
-        final value = _settings.get(key);
-        final target = settingsKeyFor(accountId, key);
-        if (value != null && !_settings.containsKey(target)) {
-          await _settings.put(target, value);
+      // Do not retire any guest data until both boxes have been copied.
+      // Finish both copies before consuming any guest rows. The durable
+      // registration marker makes an interrupted batch safe to replay.
+      for (final (box, keys) in _accountBoxes) {
+        final missing = <String, Object>{};
+        for (final key in keys) {
+          if (key == 'profile') continue;
+          final target = settingsKeyFor(accountId, key);
+          if (box.containsKey(target)) continue;
+          final value = box.get(key);
+          if (value != null) missing[target] = value;
         }
+        if (missing.isNotEmpty) await box.putAll(missing);
       }
-      for (final key in _accountLibraryKeys) {
-        final value = _library.get(key);
-        final target = libraryKeyFor(accountId, key);
-        if (value != null && !_library.containsKey(target)) {
-          await _library.put(target, value);
-        }
-      }
-      for (final key in _accountSettingKeys) {
-        await _settings.delete(key);
-      }
-      for (final key in _accountLibraryKeys) {
-        await _library.delete(key);
+      for (final (box, keys) in _accountBoxes) {
+        await box.deleteAll(keys);
       }
     }
     await _localRepository.completeRegistration(accountId);
   }
 
-  Future<void> _resumePendingBangumiCredentialMigration() async {
-    final accountId = _settings
-        .get(_pendingBangumiCredentialMigrationKey)
-        ?.toString()
-        .trim();
-    if (accountId == null || accountId.isEmpty) return;
-    if (_localRepository.pendingDeletion()?.accountId == accountId) return;
-    final pendingRegistration = _localRepository.pendingRegistration();
-    final accountExists = _localRepository.listCloudAccounts().any(
-      (account) => account.id == accountId,
-    );
-    if (!accountExists && pendingRegistration?.account.id != accountId) {
-      await _settings.delete(_pendingBangumiCredentialMigrationKey);
-      return;
+  Future<void> _migrateCredentials([String? registration]) async {
+    for (final (key, migrate) in _credentialMigrations) {
+      // A new registration needs a durable retry marker before any move.
+      if (registration != null) await _settings.put(key, registration);
+      try {
+        final id = registration ?? _settings.get(key)?.toString().trim();
+        if (id == null ||
+            id.isEmpty ||
+            _localRepository.pendingDeletion()?.accountId == id) {
+          continue;
+        }
+        if (registration != null ||
+            _localRepository.pendingRegistration()?.account.id == id ||
+            _localRepository.listCloudAccounts().any(
+              (account) => account.id == id,
+            )) {
+          await migrate(id);
+        }
+        await _settings.delete(key);
+      } catch (_) {
+        // Keep this marker and still try the other independent provider.
+      }
     }
-    await _bangumiCredentialStore.migrateGuestToAccount(accountId);
-    await _settings.delete(_pendingBangumiCredentialMigrationKey);
-  }
-
-  Future<void> _resumePendingTmdbCredentialMigration() async {
-    final accountId = _settings
-        .get(_pendingTmdbCredentialMigrationKey)
-        ?.toString()
-        .trim();
-    if (accountId == null || accountId.isEmpty) return;
-    if (_localRepository.pendingDeletion()?.accountId == accountId) return;
-    final pendingRegistration = _localRepository.pendingRegistration();
-    final accountExists = _localRepository.listCloudAccounts().any(
-      (account) => account.id == accountId,
-    );
-    if (!accountExists && pendingRegistration?.account.id != accountId) {
-      await _settings.delete(_pendingTmdbCredentialMigrationKey);
-      return;
-    }
-    await _tmdbCredentialStore.migrateGuestToAccount(accountId);
-    await _settings.delete(_pendingTmdbCredentialMigrationKey);
   }
 
   Future<void> _resumePendingDeletion(
@@ -576,26 +541,20 @@ final class AccountController {
     );
     if (pending.paths.isNotEmpty) {
       final owner = libraryKeyFor(pending.accountId, 'offlineTasks');
-      final retained = <String>{
-        for (final key in _library.keys.whereType<String>())
-          if (key != owner && isDownloadTaskKey(key))
-            ...storedDownloadKeys(_library.get(key)),
-      };
+      final retained = registeredDownloadKeys(
+        () => _library.keys.whereType<String>(),
+        _library.get,
+        owner: owner,
+      );
       for (final path in pending.paths) {
         if (!retained.contains(downloadStorageKey(path))) {
           await attempt(() => _deleteDownloadFile(path));
         }
       }
     }
-    for (final key in _accountSettingKeys) {
-      await attempt(
-        () => _settings.delete(settingsKeyFor(pending.accountId, key)),
-      );
-    }
-    for (final key in _accountLibraryKeys) {
-      await attempt(
-        () => _library.delete(libraryKeyFor(pending.accountId, key)),
-      );
+    for (final (box, keys) in _accountBoxes) {
+      final targets = keys.map((key) => settingsKeyFor(pending.accountId, key));
+      await attempt(() => box.deleteAll(targets));
     }
     await attempt(
       () => _bangumiCredentialStore.clearAccount(pending.accountId),
@@ -603,15 +562,10 @@ final class AccountController {
     await attempt(() => _tmdbCredentialStore.clearAccount(pending.accountId));
     await attempt(() => _searchHistoryStore.clearAccount(pending.accountId));
     await attempt(() => _clearSubtitleAccount(pending.accountId));
-    if (_settings.get(_pendingBangumiCredentialMigrationKey)?.toString() ==
-        pending.accountId) {
-      await attempt(
-        () => _settings.delete(_pendingBangumiCredentialMigrationKey),
-      );
-    }
-    if (_settings.get(_pendingTmdbCredentialMigrationKey)?.toString() ==
-        pending.accountId) {
-      await attempt(() => _settings.delete(_pendingTmdbCredentialMigrationKey));
+    for (final (key, _) in _credentialMigrations) {
+      if (_settings.get(key)?.toString() == pending.accountId) {
+        await attempt(() => _settings.delete(key));
+      }
     }
     if (firstError == null) {
       await _localRepository.completeDeletion(pending.accountId);
@@ -621,9 +575,10 @@ final class AccountController {
   }
 
   Future<T> _runOperation<T>(Future<T> Function() action) {
-    final operation = _operationQueue.then((_) => action());
-    _operationQueue = operation.then<void>((_) {}, onError: (_, _) {});
-    return operation;
+    return _operationQueue.run(() {
+      _requireInitialized();
+      return action();
+    });
   }
 
   void _requireInitialized() {

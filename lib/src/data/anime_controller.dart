@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:http/http.dart' as http;
@@ -12,6 +13,7 @@ import '../catalog/catalog_controller.dart';
 import '../catalog/catalog_sorting.dart';
 import '../accounts/cloud_account_repository.dart';
 import '../core/identity/local_identity_migration.dart';
+import '../core/local_store.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
@@ -50,6 +52,7 @@ import 'playback_source_repository.dart';
 import 'search_history_store.dart';
 import 'tmdb_credential_store.dart';
 import 'zeluna_backend_catalog_repository.dart';
+import 'playback_backend_endpoint.dart';
 import 'zeluna_backend_playback_repository.dart';
 
 export '../sources/source_controller.dart'
@@ -306,12 +309,17 @@ final mediaDownloadServiceProvider = Provider<MediaDownloadService>((ref) {
   return service;
 });
 
+final recommendationClockProvider = Provider<DateTime Function()>(
+  (ref) => DateTime.now,
+);
+
 final animeControllerProvider =
     AsyncNotifierProvider<AnimeController, AnimeState>(AnimeController.new);
 
 class AnimeState {
   const AnimeState({
     required this.homeFeed,
+    this.recommendationEpoch = 0,
     this.settings = const PlaybackSettings(),
     this.selectedSubjects = const {},
     this.favorites = const [],
@@ -333,6 +341,7 @@ class AnimeState {
   });
 
   final AnimeHomeFeed homeFeed;
+  final int recommendationEpoch;
   final PlaybackSettings settings;
   final Map<CatalogDetailKey, AnimeDetailBundle> selectedSubjects;
   final List<LibraryEntry> favorites;
@@ -354,6 +363,7 @@ class AnimeState {
 
   AnimeState copyWith({
     AnimeHomeFeed? homeFeed,
+    int? recommendationEpoch,
     PlaybackSettings? settings,
     Map<CatalogDetailKey, AnimeDetailBundle>? selectedSubjects,
     List<LibraryEntry>? favorites,
@@ -375,6 +385,7 @@ class AnimeState {
   }) {
     return AnimeState(
       homeFeed: homeFeed ?? this.homeFeed,
+      recommendationEpoch: recommendationEpoch ?? this.recommendationEpoch,
       settings: settings ?? this.settings,
       selectedSubjects: selectedSubjects ?? this.selectedSubjects,
       favorites: favorites ?? this.favorites,
@@ -412,69 +423,31 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   RecommendationController? _recommendationController;
   PlaybackDiscoveryController? _playbackDiscoveryController;
   SyncController? _syncController;
-  RecommendationDailyRotationState _dailyRotation =
-      RecommendationDailyRotationState.initial(DateTime.now());
-  String? _lastServedRecommendationFingerprint;
-  CatalogSnapshot? _lastCatalogPublication;
+  late DateTime Function() _now;
+  late RecommendationDailyRotationState _day;
+  Future<void>? _openingDay;
+  AnimeHomeFeed? _lastCatalogFeed;
+  final _refreshShelves = <SubjectContentType, Object>{};
   final _activePlayers = <Object, int>{};
-  int? _pendingHomeRefresh;
+  ({int version, CatalogSnapshot? charts})? _pendingHomeRefresh;
 
-  AccountController get _accounts {
-    final controller = _accountController;
-    if (controller == null) throw const AccountException('应用状态尚未准备好');
-    return controller;
-  }
+  T _ready<T extends Object>(T? controller, String name) =>
+      controller ?? (throw StateError('$name尚未准备好'));
 
-  SettingsController get _settingsDomain {
-    final controller = _settingsController;
-    if (controller == null) throw StateError('应用设置尚未准备好');
-    return controller;
-  }
-
-  SourceController get _sourceDomain {
-    final controller = _sourceController;
-    if (controller == null) throw StateError('线路与规则尚未准备好');
-    return controller;
-  }
-
-  DownloadController get _downloadDomain {
-    final controller = _downloadController;
-    if (controller == null) throw StateError('下载管理尚未准备好');
-    return controller;
-  }
-
-  LibraryController get _libraryDomain {
-    final controller = _libraryController;
-    if (controller == null) throw StateError('媒体库尚未准备好');
-    return controller;
-  }
-
-  CatalogController get _catalogDomain {
-    final controller = _catalogController;
-    if (controller == null) throw StateError('内容目录尚未准备好');
-    return controller;
-  }
-
-  RecommendationController get _recommendationDomain {
-    final controller = _recommendationController;
-    if (controller == null) throw StateError('推荐控制器尚未准备好');
-    return controller;
-  }
-
-  PlaybackDiscoveryController get playbackDiscovery {
-    final controller = _playbackDiscoveryController;
-    if (controller == null) throw StateError('播放发现尚未准备好');
-    return controller;
-  }
-
-  SyncController get _syncDomain {
-    final controller = _syncController;
-    if (controller == null) throw StateError('同步控制器尚未准备好');
-    return controller;
-  }
+  AccountController get _accounts =>
+      _accountController ?? (throw const AccountException('应用状态尚未准备好'));
+  SettingsController get _settingsDomain => _ready(_settingsController, '应用设置');
+  SourceController get _sourceDomain => _ready(_sourceController, '线路与规则');
+  DownloadController get _downloadDomain => _ready(_downloadController, '下载管理');
+  LibraryController get _libraryDomain => _ready(_libraryController, '媒体库');
+  CatalogController get _catalogDomain => _ready(_catalogController, '内容目录');
+  RecommendationController get _recommendationDomain =>
+      _ready(_recommendationController, '推荐控制器');
+  PlaybackDiscoveryController get playbackDiscovery =>
+      _ready(_playbackDiscoveryController, '播放发现');
+  SyncController get _syncDomain => _ready(_syncController, '同步控制器');
 
   LocalAccount? get _activeAccount => _accountController?.activeAccount;
-  int get _accountContextVersion => _accountController?.contextVersion ?? 0;
   int get accountContextVersion => _accountController?.contextVersion ?? 0;
   bool allowsRecentRoute(
     AnimeSubject subject,
@@ -500,8 +473,12 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     ]);
     _settings = boxes[0];
     _library = boxes[1];
+    final settingsStore = HiveStore(_settings);
+    final libraryStore = HiveStore(_library);
     _playbackLineMemory = PlaybackLineMemoryStore(_settings);
+    _now = ref.read(recommendationClockProvider);
     _recommendationController = RecommendationController(
+      clock: _now,
       store: _HiveRecommendationEventStore(_library),
     );
     await LocalIdentityMigration(settings: _settings, library: _library).run();
@@ -537,15 +514,8 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       searchHistoryStore: ref.read(searchHistoryStoreProvider),
     );
     final accountBootstrap = await _accounts.initialize();
-    final activeAccount = accountBootstrap.activeAccount;
-    final accountSession = accountBootstrap.session;
-    await _recommendationDomain.loadForAccount(
-      accountId: activeAccount?.id,
-      contextVersion: _accounts.contextVersion,
-    );
-    _dailyRotation = _readDailyRotation(activeAccount?.id);
     _settingsController = SettingsController(
-      storage: HiveSettingsStorage(_settings),
+      storage: settingsStore,
       publishSnapshot: _publishSettingsSnapshot,
       applyKeepScreenOn: (enabled) async {
         await WakelockPlus.toggle(enable: enabled).onError((_, _) {});
@@ -566,54 +536,29 @@ class AnimeController extends AsyncNotifier<AnimeState> {
           ) ??
           Future<bool>.value(false),
     );
-    final settingsSnapshot = _settingsDomain.loadForAccount(
-      accountId: activeAccount?.id,
-      contextVersion: _accounts.contextVersion,
-    );
-    _playbackLineMemory.loadForAccount(
-      accountId: activeAccount?.id,
-      contextVersion: _accounts.contextVersion,
-    );
-    if (!settingsSnapshot.playback.rememberLine) {
-      await _playbackLineMemory.clearForCurrentAccount(
-        expectedContextVersion: _accounts.contextVersion,
-      );
-    }
-    final services = settingsSnapshot.services;
-    final profileJson = _settings.get(_accountSettingsKey('profile'));
     _sourceController = SourceController(
       isContextCurrent: _accounts.isContextCurrent,
-      storage: HiveSourceStorage(_settings),
+      storage: settingsStore,
       catalogRepository: ref.read(sourceCatalogRepositoryProvider),
       sourceRuleBridge: ref.read(sourceRuleBridgeProvider),
       publishSnapshot: _publishSourceSnapshot,
       communitySubscriptions: ref.read(
         bundledCommunitySubscriptionRepositoryProvider,
       ),
-      resolveBootstrapEndpoint: () => _normalizedPlaybackBackendUri(
-        _settingsDomain.snapshot.services,
-      )?.toString(),
+      resolveBootstrapEndpoint: () =>
+          _settingsDomain.snapshot.services.activeBackendUri?.toString(),
       bootstrapHttpClient: () =>
           _playbackBackendClient(_settingsDomain.snapshot.services),
     );
-    final sourceSnapshot = await _sourceDomain.loadForAccount(
-      accountId: activeAccount?.id,
-      contextVersion: _accounts.contextVersion,
-    );
     _downloadController = DownloadController(
-      storage: HiveDownloadStorage(_library),
+      storage: libraryStore,
       service: ref.read(mediaDownloadServiceProvider),
       resolveLines: (subject, episode) =>
           playbackDiscovery.downloadLinesForEpisode(subject, episode),
       publishSnapshot: _publishDownloadSnapshot,
     );
-    final downloadSnapshot = await _downloadDomain.loadForAccount(
-      accountId: activeAccount?.id,
-      contextVersion: _accounts.contextVersion,
-      deferVerification: true,
-    );
     _libraryController = LibraryController(
-      storage: HiveLibraryStorage(_library),
+      storage: libraryStore,
       publishSnapshot: _publishLibrarySnapshot,
       writeHistoryClear: (context, entries) => _syncDomain.enqueueHistoryClear(
         accountId: context.accountId,
@@ -638,21 +583,18 @@ class AnimeController extends AsyncNotifier<AnimeState> {
           ),
       writePlaybackMutation: (context, entry) =>
           _syncDomain.enqueuePlaybackPosition(
+            locallySaved: true,
             accountId: context.accountId,
             contextVersion: context.contextVersion,
             entry: entry,
           ),
-    );
-    final librarySnapshot = await _libraryDomain.loadForAccount(
-      accountId: activeAccount?.id,
-      contextVersion: _accounts.contextVersion,
     );
     final syncRepository = ref.read(externalServiceRepositoryProvider);
     _syncController = SyncController(
       uploadHistory: syncRepository.syncLocalHistory,
       isContextCurrent: _accounts.isContextCurrent,
       cloudTransport: cloudTransport,
-      storage: HiveSyncStorage(_settings),
+      storage: settingsStore,
       readLocalSnapshot: _readSyncLocalSnapshot,
       applyRecord: _applyCloudSyncRecord,
       applyLibraryRecords: _libraryDomain.applyRemoteRecords,
@@ -679,16 +621,10 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       mediaLibrary: ref.read(mediaLibraryAdapterProvider),
       createStartupProbeClient: createTrustedMediaProbeHttpClient,
     );
-    playbackDiscovery.loadForAccount(
-      accountId: activeAccount?.id,
-      contextVersion: _accounts.contextVersion,
-      services: services,
-      ruleState: sourceSnapshot.rulePlugins,
-      history: librarySnapshot.history,
-    );
     final bangumiRepository = ref.read(bangumiMetadataRepositoryProvider);
     _catalogController = CatalogController(
-      storage: HiveCatalogStorage(_library),
+      storage: libraryStore,
+      now: _now,
       publishSnapshot: _publishCatalogSnapshot,
       search: (query, settings, scope) async {
         final repository = _backendCatalogRepositoryFor(settings);
@@ -712,6 +648,11 @@ class AnimeController extends AsyncNotifier<AnimeState> {
         )?.weeklySchedule,
         preferRelay: true,
       ),
+      loadRecommendationPage: (query, settings, cursor) async =>
+          await _backendCatalogRepositoryFor(
+            settings,
+          )?.queryRecommendationPage(query, cursor: cursor) ??
+          const CatalogPageResult(subjects: []),
       loadQuery: (query, settings, cursor) async {
         if (query.contentType == SubjectContentType.anime) {
           final backend = _backendCatalogRepositoryFor(settings);
@@ -740,71 +681,12 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       fallbackSeries: _fallbackExternalSeries,
       fallbackMovies: _fallbackExternalMovies,
     );
-    final catalogLoad = await _catalogDomain.loadForAccount(
-      accountId: activeAccount?.id,
+    final activation = AccountScopeActivation(
+      account: accountBootstrap.activeAccount,
+      session: accountBootstrap.session,
       contextVersion: _accounts.contextVersion,
-      services: services,
-      fallbackHomeFeed: bangumiRepository.fallbackHomeFeed(),
-    );
-    final feed = _composeRecommendedHomeFeed(
-      catalogLoad.snapshot,
-      librarySnapshot: librarySnapshot,
-      preferences: settingsSnapshot.homePreferences,
-    );
-    unawaited(_settingsDomain.applyRuntimeEffects().onError((_, _) {}));
-    final initialContextVersion = _accounts.contextVersion;
-    final initialState = AnimeState(
-      homeFeed: feed,
-      settings: settingsSnapshot.playback,
-      favorites: librarySnapshot.favorites,
-      history: librarySnapshot.history,
-      following: librarySnapshot.following,
-      offlineTasks: downloadSnapshot.tasks,
-      imageFavorites: librarySnapshot.imageFavorites,
-      feedbacks: librarySnapshot.feedbacks,
-      profile: AccountController.profileFromJson(profileJson, activeAccount),
-      accountSession: accountSession,
-      homePreferences: settingsSnapshot.homePreferences,
-      appearance: settingsSnapshot.appearance,
-      danmaku: settingsSnapshot.danmaku,
-      misc: settingsSnapshot.misc,
-      services: services,
-      rulePlugins: sourceSnapshot.rulePlugins,
-      sourceCatalog: sourceSnapshot.sourceCatalog,
-      syncStatus: activeAccount != null && cloudTransport != null
-          ? const SyncStatus(phase: SyncPhase.checking)
-          : const SyncStatus.localOnly(),
     );
     var bootstrapCancelled = false;
-    unawaited(
-      Future<void>.delayed(Duration.zero, () {
-        if (bootstrapCancelled ||
-            !_accounts.isContextCurrent(initialContextVersion)) {
-          return;
-        }
-        _syncDomain.loadForAccount(
-          accountId: activeAccount?.id,
-          contextVersion: initialContextVersion,
-          services: services,
-        );
-        _sourceDomain.startSubscriptionRefresh();
-        unawaited(_downloadDomain.verifyRestoredDownloads());
-      }),
-    );
-    if (!catalogLoad.homeFresh) {
-      unawaited(
-        Future<void>.delayed(
-          Duration.zero,
-          _catalogDomain.refreshHome,
-        ).onError((_, _) {}),
-      );
-    }
-    unawaited(
-      Future<void>.delayed(
-        Duration.zero,
-        _recordCurrentHomeRecommendationsServed,
-      ).onError((_, _) {}),
-    );
     ref.onDispose(() {
       bootstrapCancelled = true;
       _activePlayers.clear();
@@ -817,11 +699,41 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       _playbackDiscoveryController?.dispose();
       _syncController?.dispose();
     });
+    final initialState = await _loadAccount(activation);
+    if (ref.mounted) {
+      final lifecycle = AppLifecycleListener(
+        onResume: () {
+          unawaited(_prepareDay());
+        },
+      );
+      ref.onDispose(lifecycle.dispose);
+    }
+    // Let the provider publish the restored snapshot before background work
+    // can notify listeners. Both a switch and disposal retire this bootstrap.
+    unawaited(
+      Future<void>.delayed(Duration.zero, () {
+        if (!bootstrapCancelled) return _startAccount(activation);
+      }),
+    );
     return initialState;
   }
 
-  Future<void> refreshHome() =>
-      _catalogController?.refreshHome() ?? Future<void>.value();
+  Future<void> refreshHome() async {
+    if (!_currentCatalog) return;
+    final catalog = _catalogDomain;
+    final version = accountContextVersion;
+    if (!_day.isReadyAt(_now())) {
+      await openRecommendations();
+      return;
+    }
+    final prior = _day;
+    await catalog.refreshHome();
+    if (ref.mounted &&
+        identical(_day, prior) &&
+        isAccountContextCurrent(version)) {
+      rotateRecommendations();
+    }
+  }
 
   Future<List<AnimeSubject>> search(
     String keyword, {
@@ -1064,23 +976,14 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     currentLine: currentLine,
     cancellationToken: cancellationToken,
   );
-  Uri? _normalizedPlaybackBackendUri(ExternalServiceSettings services) {
-    if (!services.playbackBackendEnabled) return null;
-    return ZelunaBackendPlaybackRepository.normalizeBaseUrl(
-      services.playbackBackendEndpoint,
-      service: _playbackBackendService(services),
-      allowInsecureSelfHosted: services.allowInsecurePlaybackBackend,
-    );
-  }
-
   ZelunaBackendCatalogRepository? _backendCatalogRepositoryFor(
     ExternalServiceSettings services,
   ) {
-    if (_normalizedPlaybackBackendUri(services) == null) return null;
+    if (services.activeBackendUri == null) return null;
     return ZelunaBackendCatalogRepository(
       baseUrl: services.playbackBackendEndpoint,
       client: _playbackBackendClient(services),
-      service: _playbackBackendService(services),
+      service: services.backendService,
       allowInsecureSelfHosted: services.allowInsecurePlaybackBackend,
     );
   }
@@ -1088,13 +991,12 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   PlaybackSourceRepository? _backendPlaybackRepositoryFor(
     ExternalServiceSettings services,
   ) {
-    if (_normalizedPlaybackBackendUri(services) == null) return null;
+    if (services.activeBackendUri == null) return null;
     return ZelunaBackendPlaybackRepository(
       baseUrl: services.playbackBackendEndpoint,
       client: _playbackBackendClient(services),
-      service: _playbackBackendService(services),
+      service: services.backendService,
       allowInsecureSelfHosted: services.allowInsecurePlaybackBackend,
-      requestTimeout: const Duration(seconds: 18),
     );
   }
 
@@ -1114,12 +1016,12 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     AnimeSubject subject,
     AnimeEpisode episode,
   ) async {
-    final accountContextVersion = _accountContextVersion;
+    final version = accountContextVersion;
     final services = state.value?.services ?? const ExternalServiceSettings();
     final candidates = await ref
         .read(externalServiceRepositoryProvider)
         .searchSubtitles(subject, episode, services);
-    return accountContextVersion == _accountContextVersion
+    return version == accountContextVersion
         ? candidates
         : const <SubtitleCandidate>[];
   }
@@ -1129,7 +1031,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     AnimeEpisode episode, {
     bool forceRefresh = false,
   }) async {
-    final accountContextVersion = _accountContextVersion;
+    final version = accountContextVersion;
     final services = state.value?.services ?? const ExternalServiceSettings();
     final timeline = await ref
         .read(danmakuRepositoryProvider)
@@ -1139,7 +1041,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
           services,
           forceRefresh: forceRefresh,
         );
-    return accountContextVersion == _accountContextVersion
+    return version == accountContextVersion
         ? timeline
         : const DanmakuTimeline();
   }
@@ -1148,7 +1050,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     service: ref.read(cloudDanmakuServiceProvider),
     repository: ref.read(danmakuRepositoryProvider),
     activeAccount: () => _activeAccount,
-    contextVersion: () => _accountContextVersion,
+    contextVersion: () => accountContextVersion,
     ensureContext: _accounts.ensureContext,
   );
   Future<DanmakuComment> publishDanmaku({
@@ -1228,12 +1130,24 @@ class AnimeController extends AsyncNotifier<AnimeState> {
 
   Future<void> retryPendingAccountCleanup() => _accounts.retryPendingCleanup();
 
-  Future<void> updateSettings(PlaybackSettings settings) async {
-    await _settingsDomain.updatePlayback(settings);
-    if (!settings.rememberLine) {
-      await _playbackLineMemory.clearForCurrentAccount(
-        expectedContextVersion: _accountContextVersion,
-      );
+  Future<void> updateSettings(PlaybackSettings settings) =>
+      _savePlayback(settings, remote: false);
+
+  Future<void> _savePlayback(
+    PlaybackSettings settings, {
+    required bool remote,
+  }) async {
+    final version = accountContextVersion;
+    if (remote) {
+      await _settingsDomain.applyRemotePlayback(settings);
+    } else {
+      await _settingsDomain.updatePlayback(settings);
+    }
+    if (settings.rememberLine || !isAccountContextCurrent(version)) return;
+    await _playbackLineMemory.clearForCurrentAccount(
+      expectedContextVersion: version,
+    );
+    if (isAccountContextCurrent(version)) {
       _playbackDiscoveryController?.clearCaches();
     }
   }
@@ -1245,47 +1159,46 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       _settingsDomain.updateHomePreferences(preferences);
 
   Future<void> resetRecommendationPreferences() async {
-    final contextVersion = _accountContextVersion;
+    if (!_currentCatalog) return;
+    final contextVersion = accountContextVersion;
     await _recommendationDomain.clearForCurrentAccount(
       expectedContextVersion: contextVersion,
     );
     if (!isAccountContextCurrent(contextVersion)) return;
-    _resetDailyRotation();
-    _lastServedRecommendationFingerprint = null;
-    _rebuildRecommendedHome(recordServed: true);
+    _replaceDay();
   }
 
   Future<void> markRecommendationNotInterested(AnimeSubject subject) async {
-    if (!_personalizedRecommendationsEnabled) return;
-    final contextVersion = _accountContextVersion;
+    if (!_currentCatalog || !_personalizedRecommendationsEnabled) return;
+    final contextVersion = accountContextVersion;
     await _recordRecommendationEvent(
       RecommendationEventType.notInterested,
       subject,
       id: 'recommendation:not-interested:${canonicalWorkKey(subject)}',
       expectedContextVersion: contextVersion,
     );
-    if (!isAccountContextCurrent(contextVersion)) return;
-    _rebuildRecommendedHome(recordServed: true);
+    if (!isAccountContextCurrent(contextVersion) ||
+        !_personalizedRecommendationsEnabled) {
+      return;
+    }
+    final now = _now();
+    if (!_day.isReadyAt(now)) {
+      await _prepareDay();
+    } else {
+      _acceptDay(
+        _day.dismiss(subject, _effectiveRecommendations(now).profile, now),
+        impression: null,
+      );
+    }
   }
 
   void rotateRecommendations() {
-    final current = state.value;
-    final catalog = _catalogController;
-    final now = DateTime.now();
-    final visibleKeys =
-        current?.homeFeed.visiblePicks.map(canonicalWorkKey) ??
-        const <String>[];
-    final eligibleCount = catalog == null
-        ? 0
-        : catalogCandidatesFromSnapshot(catalog.snapshot).length;
-    _dailyRotation = _dailyRotation.advance(
-      now: now,
-      justShownWorkKeys: visibleKeys,
-      totalEligibleCount: eligibleCount,
-    );
-    _persistDailyRotation(_dailyRotation);
-    _lastServedRecommendationFingerprint = null;
-    _rebuildRecommendedHome(recordServed: true);
+    if (!_currentCatalog) return;
+    if (_day.isReadyAt(_now())) {
+      _choose(_catalogDomain.snapshot, only: 'home');
+    } else {
+      unawaited(openRecommendations());
+    }
   }
 
   Future<void> recordRecommendationFirstFrame(
@@ -1293,7 +1206,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     AnimeEpisode episode, {
     int? expectedAccountContextVersion,
   }) async {
-    final expected = expectedAccountContextVersion ?? _accountContextVersion;
+    final expected = expectedAccountContextVersion ?? accountContextVersion;
     if (!isAccountContextCurrent(expected)) return;
     try {
       await _libraryDomain.addHistory(
@@ -1321,7 +1234,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     subject,
     episode,
     expectedContextVersion:
-        expectedAccountContextVersion ?? _accountContextVersion,
+        expectedAccountContextVersion ?? accountContextVersion,
   );
 
   Future<void> recordRecommendationCompleted(
@@ -1333,7 +1246,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     subject,
     episode,
     expectedContextVersion:
-        expectedAccountContextVersion ?? _accountContextVersion,
+        expectedAccountContextVersion ?? accountContextVersion,
   );
 
   Future<void> updateAppearance(AppearanceSettings settings) =>
@@ -1347,10 +1260,6 @@ class AnimeController extends AsyncNotifier<AnimeState> {
 
   Future<void> updateServices(ExternalServiceSettings settings) =>
       _settingsDomain.updateServices(settings);
-
-  NetworkServiceKind _playbackBackendService(
-    ExternalServiceSettings settings,
-  ) => SettingsController.playbackBackendService(settings);
 
   http.Client _playbackBackendClient(ExternalServiceSettings settings) {
     if (!settings.playbackBackendSelfHosted) {
@@ -1375,8 +1284,13 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     await _catalogDomain.invalidateTmdbCredential();
   }
 
-  Future<void> invalidateMetadataCache(String kind) =>
-      _catalogDomain.invalidateMetadataCache(kind);
+  Future<void> invalidateMetadataCache(String kind) async {
+    final type = SubjectContentType.values
+        .where((t) => t.name == kind)
+        .firstOrNull;
+    if (type != null) _refreshShelves[type] = Object();
+    await _catalogDomain.invalidateMetadataCache(kind);
+  }
 
   Future<void> installRulePlugin(String id) =>
       _sourceDomain.installRulePlugin(id);
@@ -1472,8 +1386,15 @@ class AnimeController extends AsyncNotifier<AnimeState> {
           _activePlayers.containsValue(version)) {
         return;
       }
-      if (_pendingHomeRefresh == version) {
-        _rebuildRecommendedHome(recordServed: false);
+      final pending = _pendingHomeRefresh;
+      if (pending != null && pending.version == version) {
+        _pendingHomeRefresh = null;
+        if (pending.charts case final charts?) {
+          _choose(charts);
+        } else {
+          _publishLibraryHome();
+          unawaited(_prepareDay());
+        }
       }
       await _libraryController?.flushProgress();
     };
@@ -1498,8 +1419,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   );
 
   /// Persists the in-episode playback position onto the matching history
-  /// entry. Near-complete positions (>=98% or within the final 15s) reset to
-  /// zero so "continue watching" never resumes into credits.
+  /// entry. The library applies the watched threshold and credits margin.
   Future<void> updatePlaybackProgress(
     AnimeSubject subject,
     AnimeEpisode episode, {
@@ -1570,9 +1490,24 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   );
 
   Future<void> _applyAccountScope(AccountScopeActivation activation) async {
-    // The account context is already retired; do not let script workers keep
-    // its state alive while the new account's stores are loading.
     ref.read(rulePlaybackResolverProvider).resetExecutionScope();
+    final next = await _loadAccount(activation);
+    if (!ref.mounted ||
+        state.value == null ||
+        !_accounts.isContextCurrent(activation.contextVersion)) {
+      return;
+    }
+    ref.read(m3uSourceAdapterProvider).clearCache();
+    ref.read(torrentSourceAdapterProvider).clearCache();
+    ref.read(danmakuRepositoryProvider).invalidate();
+    ref.read(sourceRuleBridgeProvider).xbpqHydrator?.clearCache();
+    state = AsyncData(next);
+    await _startAccount(activation);
+  }
+
+  // Initial restore and subsequent account switches must publish the same
+  // fields. Reusing the previous account's state would leak future additions.
+  Future<AnimeState> _loadAccount(AccountScopeActivation activation) async {
     final account = activation.account;
     final accountId = account?.id;
     final settingsSnapshot = _settingsDomain.loadForAccount(
@@ -1589,7 +1524,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       );
     }
     final profileJson = _settings.get(
-      _accountSettingsKeyFor(accountId, 'profile'),
+      AccountController.settingsKeyFor(accountId, 'profile'),
     );
     final sourceSnapshot = await _sourceDomain.loadForAccount(
       accountId: accountId,
@@ -1608,8 +1543,9 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       accountId: accountId,
       contextVersion: activation.contextVersion,
     );
-    _dailyRotation = _readDailyRotation(accountId);
-    _lastServedRecommendationFingerprint = null;
+    _openingDay = null;
+    _pendingHomeRefresh = null;
+    _refreshShelves.clear();
     playbackDiscovery.loadForAccount(
       accountId: accountId,
       contextVersion: activation.contextVersion,
@@ -1625,57 +1561,86 @@ class AnimeController extends AsyncNotifier<AnimeState> {
           .read(bangumiMetadataRepositoryProvider)
           .fallbackHomeFeed(),
     );
-    final recommendedHome = _composeRecommendedHomeFeed(
-      catalogLoad.snapshot,
-      librarySnapshot: librarySnapshot,
-      preferences: settingsSnapshot.homePreferences,
+    _lastCatalogFeed = catalogLoad.snapshot.homeFeed;
+    final preferences = settingsSnapshot.homePreferences;
+    final now = _now();
+    _day = RecommendationDailyRotationState.fromStorage(
+      _recommendationDomain.readDailySelection(),
+      now: now,
+      scope: _scopeFor(preferences),
     );
-    final current = state.value;
-    if (current == null ||
-        !_accounts.isContextCurrent(activation.contextVersion)) {
-      return;
+    // An exit between the feedback write and the daily cache write leaves
+    // a valid order with a stale pick. Repair only the dismissed works.
+    if (_day.ready &&
+        preferences.personalizedRecommendations &&
+        _recommendationDomain.snapshot.behaviors.any(
+          (event) =>
+              event.type == RecommendationEventType.notInterested &&
+              sameRecommendationDay(event.occurredAt, now),
+        )) {
+      final profile = _effectiveRecommendations(now).profile;
+      for (final item in _day.pages.values.expand((rows) => rows)) {
+        if (!_day.hidden.contains(item.identityKey) &&
+            profile.isBlocked(canonicalWorkKey(item), now)) {
+          _day = _day.dismiss(item, profile, now);
+        }
+      }
     }
-    ref.read(m3uSourceAdapterProvider).clearCache();
-    ref.read(torrentSourceAdapterProvider).clearCache();
-    ref.read(danmakuRepositoryProvider).invalidate();
-    ref.read(sourceRuleBridgeProvider).xbpqHydrator?.clearCache();
-    state = AsyncData(
-      current.copyWith(
-        homeFeed: recommendedHome,
-        selectedSubjects: catalogLoad.snapshot.selectedSubjects,
-        settings: settingsSnapshot.playback,
-        favorites: librarySnapshot.favorites,
-        history: librarySnapshot.history,
-        following: librarySnapshot.following,
-        offlineTasks: downloadSnapshot.tasks,
-        imageFavorites: librarySnapshot.imageFavorites,
-        feedbacks: librarySnapshot.feedbacks,
-        profile: AccountController.profileFromJson(profileJson, account),
-        accountSession: activation.session,
-        homePreferences: settingsSnapshot.homePreferences,
-        appearance: settingsSnapshot.appearance,
-        danmaku: settingsSnapshot.danmaku,
-        misc: settingsSnapshot.misc,
-        services: settingsSnapshot.services,
-        rulePlugins: sourceSnapshot.rulePlugins,
-        sourceCatalog: sourceSnapshot.sourceCatalog,
-        syncStatus: account == null
-            ? const SyncStatus.localOnly()
-            : const SyncStatus(phase: SyncPhase.checking),
-      ),
+    final recommendedHome = _day.ready
+        ? _day.pin(catalogLoad.snapshot.homeFeed)
+        : composeRecommendedHomeFeed(
+            catalogSnapshot: catalogLoad.snapshot,
+            librarySnapshot: librarySnapshot,
+            storedRecommendationSnapshot: _recommendationDomain.snapshot,
+            preferences: preferences,
+            now: _now(),
+            nonce: 0,
+            sessionShownWorkKeys: const {},
+          );
+    return AnimeState(
+      homeFeed: recommendedHome,
+      selectedSubjects: catalogLoad.snapshot.selectedSubjects,
+      settings: settingsSnapshot.playback,
+      favorites: librarySnapshot.favorites,
+      history: librarySnapshot.history,
+      following: librarySnapshot.following,
+      offlineTasks: downloadSnapshot.tasks,
+      imageFavorites: librarySnapshot.imageFavorites,
+      feedbacks: librarySnapshot.feedbacks,
+      profile: AccountController.profileFromJson(profileJson, account),
+      accountSession: activation.session,
+      homePreferences: settingsSnapshot.homePreferences,
+      appearance: settingsSnapshot.appearance,
+      danmaku: settingsSnapshot.danmaku,
+      misc: settingsSnapshot.misc,
+      services: settingsSnapshot.services,
+      rulePlugins: sourceSnapshot.rulePlugins,
+      sourceCatalog: sourceSnapshot.sourceCatalog,
+      syncStatus:
+          account == null ||
+              ref.read(cloudAccountServiceProvider) is! CloudSyncTransport
+          ? const SyncStatus.localOnly()
+          : const SyncStatus(phase: SyncPhase.checking),
+    );
+  }
+
+  Future<void> _startAccount(AccountScopeActivation activation) async {
+    final version = activation.contextVersion;
+    if (!ref.mounted || !_accounts.isContextCurrent(version)) return;
+    _syncDomain.loadForAccount(
+      accountId: activation.account?.id,
+      contextVersion: version,
+      services: _settingsDomain.snapshot.services,
     );
     _sourceDomain.startSubscriptionRefresh();
     unawaited(_downloadDomain.verifyRestoredDownloads());
-    _syncDomain.loadForAccount(
-      accountId: accountId,
-      contextVersion: activation.contextVersion,
-      services: settingsSnapshot.services,
-    );
-    await _settingsDomain.applyRuntimeEffects().onError((_, _) {});
-    if (!catalogLoad.homeFresh) {
-      unawaited(_catalogDomain.refreshHome().onError((_, _) {}));
+    final effects = _settingsDomain.applyRuntimeEffects().onError((_, _) {});
+    if (_day.isReadyAt(_now()) && !_catalogDomain.homeFresh) {
+      _catalogDomain.refreshHome().ignore();
+    } else {
+      unawaited(_prepareDay());
     }
-    unawaited(_recordCurrentHomeRecommendationsServed().onError((_, _) {}));
+    await effects;
   }
 
   void _selectCredentialAccountContext(
@@ -1712,9 +1677,13 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     // Publish the new playback inventory together with the settings.
     // The page can rebuild before an asynchronous storage write settles.
     if (!identical(current.services, snapshot.services)) {
+      if (SettingsController.playbackBackendSignature(current.services) !=
+          SettingsController.playbackBackendSignature(snapshot.services)) {
+        _sourceController?.retireBootstrap();
+      }
       _playbackDiscoveryController?.applyServices(
         snapshot.services,
-        contextVersion: _accountContextVersion,
+        contextVersion: accountContextVersion,
       );
     }
     final recommendationModeChanged =
@@ -1731,9 +1700,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       ),
     );
     if (recommendationModeChanged) {
-      _resetDailyRotation();
-      _lastServedRecommendationFingerprint = null;
-      _rebuildRecommendedHome(recordServed: true);
+      _replaceDay();
     }
   }
 
@@ -1754,19 +1721,13 @@ class AnimeController extends AsyncNotifier<AnimeState> {
         await _libraryDomain.applyRemoteRecord(record);
       case CloudSyncRecordType.appearanceSettings:
         await _settingsDomain.applyRemoteAppearance(
-          AppearanceSettings.fromJson(record.payload),
+          record.appearanceSettingsOver(_settingsDomain.snapshot.appearance),
         );
       case CloudSyncRecordType.playbackSettings:
-        final next = record.playbackSettingsOver(
-          _settingsDomain.snapshot.playback,
+        await _savePlayback(
+          record.playbackSettingsOver(_settingsDomain.snapshot.playback),
+          remote: true,
         );
-        await _settingsDomain.applyRemotePlayback(next);
-        if (!next.rememberLine) {
-          await _playbackLineMemory.clearForCurrentAccount(
-            expectedContextVersion: _accountContextVersion,
-          );
-          _playbackDiscoveryController?.clearCaches();
-        }
     }
   }
 
@@ -1781,7 +1742,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     if (current == null) return;
     _playbackDiscoveryController?.applyRuleState(
       snapshot.rulePlugins,
-      contextVersion: _accountContextVersion,
+      contextVersion: accountContextVersion,
     );
     state = AsyncData(
       current.copyWith(
@@ -1804,7 +1765,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     if (historyChanged) {
       _playbackDiscoveryController?.updateHistory(
         snapshot.history,
-        contextVersion: _accountContextVersion,
+        contextVersion: accountContextVersion,
       );
     }
     state = AsyncData(
@@ -1819,36 +1780,30 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     if (historyChanged ||
         !identical(current.following, snapshot.following) ||
         !identical(current.favorites, snapshot.favorites)) {
-      _rebuildRecommendedHome(recordServed: false);
+      _publishLibraryHome();
     }
   }
 
   void _publishCatalogSnapshot(CatalogSnapshot snapshot) {
     final current = state.value;
     if (current == null) return;
-    final previous = _lastCatalogPublication;
-    final homeChanged =
-        previous == null ||
-        !identical(previous.homeFeed, snapshot.homeFeed) ||
-        !identical(previous.homeCandidates, snapshot.homeCandidates);
-    _lastCatalogPublication = snapshot;
-    final feed = homeChanged
-        ? _composeRecommendedHomeFeed(
-            snapshot,
-            librarySnapshot: _libraryDomain.snapshot,
-            preferences: current.homePreferences,
-          )
-        : current.homeFeed;
+    final changed = !identical(snapshot.homeFeed, _lastCatalogFeed);
+    _lastCatalogFeed = snapshot.homeFeed;
+    final reset =
+        !_day.ready &&
+        _catalogDomain.usingFallbackHome &&
+        !identical(current.homeFeed, snapshot.homeFeed);
     state = AsyncData(
       current.copyWith(
-        homeFeed: feed,
+        homeFeed: reset
+            ? snapshot.homeFeed
+            : changed && _day.ready
+            ? snapshot.homeFeed.keepPicks(current.homeFeed)
+            : null,
+        recommendationEpoch: reset ? current.recommendationEpoch + 1 : null,
         selectedSubjects: snapshot.selectedSubjects,
       ),
     );
-    if (homeChanged) {
-      _pendingHomeRefresh = null;
-      unawaited(_recordCurrentHomeRecommendationsServed().onError((_, _) {}));
-    }
   }
 
   bool get _personalizedRecommendationsEnabled =>
@@ -1870,15 +1825,18 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       return;
     }
     final workKey = canonicalWorkKey(subject);
+    final key = (episode.seasonNumber ?? 0) > 0
+        ? episode.scopedKey(subjectKey: subject.identityKey)
+        : episode.id.toString();
     await _recordRecommendationEvent(
       type,
       subject,
-      id: 'recommendation:playback:${type.name}:$workKey:${episode.id}',
+      id: 'recommendation:playback:${type.name}:$workKey:$key',
       sessionId: 'episode:${episode.id}',
       expectedContextVersion: expectedContextVersion,
     );
     if (!isAccountContextCurrent(expectedContextVersion)) return;
-    _rebuildRecommendedHome(recordServed: false);
+    _publishLibraryHome();
   }
 
   Future<void> _recordRecommendationEvent(
@@ -1898,74 +1856,158 @@ class AnimeController extends AsyncNotifier<AnimeState> {
           id: id,
           type: type,
           subject: subject,
-          occurredAt: DateTime.now(),
+          occurredAt: _now(),
           sessionId: sessionId,
         ),
         expectedContextVersion: expectedContextVersion,
       );
-    } on StateError {
-      // Account switches deliberately invalidate stale recommendation writes.
+    } catch (_) {
+      if (isAccountContextCurrent(expectedContextVersion) &&
+          type == RecommendationEventType.notInterested) {
+        rethrow;
+      }
     }
   }
 
-  RecommendationDailyRotationState _readDailyRotation(String? accountId) {
-    final key = recommendationScopedStorageKey(
-      accountId,
-      recommendationDailyRotationStorageKey,
-    );
-    return RecommendationDailyRotationState.fromStorage(
-      _library.get(key),
-      now: DateTime.now(),
-    );
-  }
+  String _scopeFor(HomePreferences preferences) =>
+      '${_catalogDomain.recommendationScope}|${preferences.personalizedRecommendations}';
 
-  void _persistDailyRotation(RecommendationDailyRotationState rotation) {
-    final key = recommendationScopedStorageKey(
-      _recommendationController?.accountId,
-      recommendationDailyRotationStorageKey,
-    );
-    unawaited(_library.put(key, rotation.toJson()).onError((_, _) {}));
-  }
-
-  void _resetDailyRotation() {
-    _dailyRotation = RecommendationDailyRotationState.initial(DateTime.now());
-    final key = recommendationScopedStorageKey(
-      _recommendationController?.accountId,
-      recommendationDailyRotationStorageKey,
-    );
-    unawaited(_library.delete(key).onError((_, _) {}));
-  }
-
-  RecommendationDailyRotationState _currentDailyRotation(DateTime now) {
-    if (_dailyRotation.dayKey != recommendationLocalDayKey(now)) {
-      _dailyRotation = RecommendationDailyRotationState.initial(now);
+  /// Cold boot and foreground entry share one daily selection. Browsing and
+  /// library changes never advance the day or the manual batch.
+  Future<void> openRecommendations() async {
+    final version = accountContextVersion;
+    await _prepareDay();
+    if (ref.mounted && isAccountContextCurrent(version)) {
+      noteHomeDisplayed();
     }
-    return _dailyRotation;
   }
 
-  RecommendationSnapshot _effectiveRecommendationSnapshot(
-    LibrarySnapshot librarySnapshot,
-  ) => buildEffectiveRecommendationSnapshot(
-    stored: _recommendationDomain.snapshot,
-    librarySnapshot: librarySnapshot,
-    now: DateTime.now(),
-  );
+  // Account activation changes the live owner before the restored view
+  // is published. Old UI callbacks cannot read or charge the next owner.
+  bool get _currentCatalog =>
+      ref.mounted &&
+      state.value != null &&
+      _recommendationController?.isLoaded == true &&
+      _recommendationDomain.contextVersion == accountContextVersion &&
+      state.value!.accountSession.current?.id == _activeAccount?.id;
 
-  AnimeHomeFeed _composeRecommendedHomeFeed(
-    CatalogSnapshot catalogSnapshot, {
-    required LibrarySnapshot librarySnapshot,
-    required HomePreferences preferences,
-  }) {
-    final now = DateTime.now();
-    final rotation = _currentDailyRotation(now);
-    return composeRecommendedHomeFeed(
-      catalogSnapshot: catalogSnapshot,
-      librarySnapshot: librarySnapshot,
-      storedRecommendationSnapshot: _recommendationDomain.snapshot,
-      preferences: preferences,
+  void noteHomeDisplayed() => _notePage('home');
+
+  Future<void> _prepareDay() {
+    if (!_currentCatalog) return Future.value();
+    final now = _now();
+    if (_day.isReadyAt(now)) return Future.value();
+    if (_activePlayers.containsValue(accountContextVersion)) {
+      _pendingHomeRefresh ??= (version: accountContextVersion, charts: null);
+      return Future.value();
+    }
+    if (_openingDay != null) return _openingDay!;
+    final version = accountContextVersion;
+    late final Future<void> task;
+    task = _catalogDomain
+        .recommendationSnapshot(recommendationPages(now), ensureHome: true)
+        .then((snapshot) {
+          if (ref.mounted &&
+              identical(task, _openingDay) &&
+              isAccountContextCurrent(version)) {
+            if (_activePlayers.containsValue(version)) {
+              _pendingHomeRefresh = (version: version, charts: snapshot);
+            } else {
+              _choose(snapshot);
+            }
+          }
+        })
+        .onError<AccountException>((_, _) {})
+        .whenComplete(() {
+          if (identical(_openingDay, task)) _openingDay = null;
+        });
+    return _openingDay = task;
+  }
+
+  void _replaceDay() {
+    _day = RecommendationDailyRotationState.initial(_now());
+    _refreshShelves.clear();
+    // The in-flight charts are public. Select once using the latest preferences.
+    if (_openingDay == null) _choose(_catalogDomain.snapshot);
+    if (!_day.ready) _acceptDay(_day, impression: null, all: true);
+  }
+
+  RecommendationSnapshot _effectiveRecommendations(DateTime now) =>
+      buildEffectiveRecommendationSnapshot(
+        stored: _recommendationDomain.snapshot,
+        librarySnapshot: _libraryDomain.snapshot,
+        now: now,
+      );
+
+  void _choose(CatalogSnapshot catalog, {String? only}) {
+    if (_catalogDomain.usingFallbackHome) return;
+    final now = _now();
+    if (!_day.isReadyAt(now)) only = null;
+    final profile = _personalizedRecommendationsEnabled
+        ? _effectiveRecommendations(now)
+        : null;
+    // A successful type may coexist with a failed one. Only genuine charts
+    // qualify for a saved daily page, never the bundled example catalogue.
+    final charts = {
+      for (final e in catalog.homeCandidates.entries)
+        if (_catalogDomain.hasChart(e.key)) e.key: e.value,
+    };
+    if (charts.isEmpty) return;
+    final next = _day.select(
+      catalog: catalog.copyWith(homeCandidates: charts),
+      profile: profile,
       now: now,
-      nonce: rotation.nonce,
-      sessionShownWorkKeys: rotation.shownWorkKeySet,
+      only: only,
+    );
+    _acceptDay(next, impression: only, all: only == null);
+  }
+
+  void _acceptDay(
+    RecommendationDailyRotationState next, {
+    required String? impression,
+    bool all = false,
+  }) {
+    final current = state.value!;
+    _day = next;
+    final home = impression == 'home' || impression == null;
+    if (home) {
+      state = AsyncData(
+        current.copyWith(
+          homeFeed: next.ready
+              ? next.pin(_catalogDomain.snapshot.homeFeed)
+              : _catalogDomain.snapshot.homeFeed,
+          recommendationEpoch: all ? current.recommendationEpoch + 1 : null,
+        ),
+      );
+    }
+    if (next.ready && !_catalogDomain.usingFallbackHome) {
+      unawaited(
+        _recommendationDomain
+            .saveDailySelection(
+              next.toJson(scope: _scopeFor(current.homePreferences)),
+            )
+            .onError((_, _) {}),
+      );
+      if (impression != null) _notePage(impression, manual: true);
+    }
+  }
+
+  void _notePage(String name, {bool manual = false}) {
+    if (!_currentCatalog ||
+        !_personalizedRecommendationsEnabled ||
+        _catalogDomain.usingFallbackHome) {
+      return;
+    }
+    final now = _now();
+    if (!_day.isReadyAt(now)) return;
+    unawaited(
+      _recommendationDomain
+          .recordServed(
+            _day.impressions(name, now),
+            oncePerDay: !manual,
+            expectedContextVersion: accountContextVersion,
+          )
+          .onError((_, _) => false),
     );
   }
 
@@ -1974,104 +2016,70 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     required CatalogSortMode sort,
     required bool waitForRefresh,
   }) async {
-    final candidates = await _catalogDomain.candidatesForType(
+    final version = accountContextVersion;
+    if (!_currentCatalog) return const [];
+    final recommended = sort == CatalogSortMode.recommended;
+    if (recommended) {
+      if (_openingDay != null ||
+          _day.dayKey != recommendationLocalDayKey(_now())) {
+        await _prepareDay();
+      }
+      if (!ref.mounted || !isAccountContextCurrent(version)) return const [];
+      final pinned = _day.pages[type.name];
+      if (!_refreshShelves.containsKey(type) &&
+          pinned != null &&
+          pinned.isNotEmpty) {
+        _notePage(type.name);
+        return pinned;
+      }
+    }
+    final request = _refreshShelves[type];
+    final rows = await _catalogDomain.candidatesForType(
       type,
       waitForRefresh: waitForRefresh,
     );
-    final unique = deduplicateRecommendationCandidates(candidates);
-    if (sort == CatalogSortMode.recommended &&
-        _personalizedRecommendationsEnabled) {
-      final now = DateTime.now();
-      final profile = _effectiveRecommendationSnapshot(_libraryDomain.snapshot);
-      final ranked = rankCatalogForType(
-        type: type,
-        candidates: unique,
-        snapshot: profile,
-        now: now,
-        nonce: _currentDailyRotation(now).nonce,
-        excludeKnownWorks: false,
-      );
-      final rankedKeys = ranked.map((item) => item.candidate.workKey).toSet();
-      final blocked =
-          unique
-              .where((item) => !rankedKeys.contains(item.workKey))
-              .toList(growable: false)
-            ..sort(comparePopularCatalogCandidates);
-      return <AnimeSubject>[
-        ...ranked.map((item) => item.candidate.subject),
-        ...blocked.map((item) => item.subject),
-      ];
+    if (!ref.mounted || !isAccountContextCurrent(version)) return const [];
+    if (!recommended) {
+      final sorted = deduplicateRecommendationCandidates(rows)
+        ..sort(switch (sort) {
+          CatalogSortMode.topRated => compareTopRatedCatalogCandidates,
+          CatalogSortMode.latest => compareLatestCatalogCandidates,
+          _ => comparePopularCatalogCandidates,
+        });
+      return sorted.map((item) => item.subject).toList(growable: false);
     }
-    final sorted = unique.toList(growable: false)
-      ..sort(switch (sort) {
-        CatalogSortMode.topRated => compareTopRatedCatalogCandidates,
-        CatalogSortMode.latest => compareLatestCatalogCandidates,
-        CatalogSortMode.recommended ||
-        CatalogSortMode.popular => comparePopularCatalogCandidates,
-      });
-    return sorted.map((item) => item.subject).toList(growable: false);
+    final current = identical(_refreshShelves[type], request);
+    if (current) _refreshShelves.remove(type);
+    if (!_day.ready || !_catalogDomain.hasChart(type)) {
+      final pinned = _day.pages[type.name];
+      if (pinned != null) return pinned;
+      return rows.map((c) => c.subject).toList(growable: false);
+    }
+    if (current && rows.isNotEmpty) {
+      final source = _catalogDomain.snapshot;
+      _choose(
+        source.copyWith(homeCandidates: {...source.homeCandidates, type: rows}),
+        only: type.name,
+      );
+    }
+    return _day.pages[type.name] ?? const [];
   }
 
-  void _rebuildRecommendedHome({required bool recordServed}) {
-    if (!recordServed && _activePlayers.containsValue(accountContextVersion)) {
-      _pendingHomeRefresh = accountContextVersion;
+  void _publishLibraryHome() {
+    if (_activePlayers.containsValue(accountContextVersion)) {
+      _pendingHomeRefresh ??= (version: accountContextVersion, charts: null);
       return;
     }
     _pendingHomeRefresh = null;
     final current = state.value;
-    final catalog = _catalogController;
-    final library = _libraryController;
-    if (current == null || catalog == null || library == null) return;
-    final feed = _composeRecommendedHomeFeed(
-      catalog.snapshot,
-      librarySnapshot: library.snapshot,
-      preferences: current.homePreferences,
-    );
-    state = AsyncData(current.copyWith(homeFeed: feed));
-    if (recordServed) {
-      unawaited(_recordCurrentHomeRecommendationsServed().onError((_, _) {}));
-    }
-  }
-
-  Future<void> _recordCurrentHomeRecommendationsServed() async {
-    if (!_personalizedRecommendationsEnabled) return;
-    final current = state.value;
-    final catalog = _catalogController;
-    final recommendation = _recommendationController;
-    if (current == null || catalog == null || recommendation == null) return;
-    final candidates = <String, CatalogCandidate>{
-      for (final item in catalogCandidatesFromSnapshot(catalog.snapshot))
-        item.workKey: item,
-    };
-    final visible = <CatalogCandidate>[];
-    final seen = <String>{};
-    for (final subject in current.homeFeed.visiblePicks) {
-      final key = canonicalWorkKey(subject);
-      if (!seen.add(key)) continue;
-      visible.add(candidates[key] ?? CatalogCandidate(subject: subject));
-    }
-    if (visible.isEmpty) return;
-    final now = DateTime.now();
-    final rotation = _currentDailyRotation(now);
-    final fingerprint =
-        '${recommendation.accountId ?? 'guest'}|'
-        '${rotation.dayKey}|${rotation.nonce}|'
-        '${visible.map((item) => item.workKey).join(',')}';
-    if (_lastServedRecommendationFingerprint == fingerprint) return;
-    try {
-      final recorded = await recommendation.recordServed(
-        visible.map(
-          (candidate) => RecommendationServedEvent.forCandidate(
-            candidate: candidate,
-            servedAt: now,
-            surface: 'home',
+    if (current != null) {
+      state = AsyncData(
+        current.copyWith(
+          homeFeed: _catalogDomain.snapshot.homeFeed.keepPicks(
+            current.homeFeed,
           ),
         ),
-        expectedContextVersion: _accountContextVersion,
       );
-      if (recorded) _lastServedRecommendationFingerprint = fingerprint;
-    } on StateError {
-      // Ignore a display record invalidated by an account switch.
     }
   }
 
@@ -2083,14 +2091,22 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       contextVersion: change.contextVersion,
     );
     if (!change.metadataChanged && !change.playbackBackendChanged) return;
+    _day = RecommendationDailyRotationState.initial(_now());
+    _openingDay = null;
+    _pendingHomeRefresh = null;
+    _refreshShelves.clear();
     await _catalogDomain.applyServices(
       change.current,
       contextVersion: change.contextVersion,
     );
+    if (ref.mounted && isAccountContextCurrent(change.contextVersion)) {
+      await _prepareDay();
+    }
   }
 
   Future<void> _quiesceDownloadsForAccountChange() async {
     await _settingsController?.settleWrites();
+    _sourceController?.retireBootstrap();
     await _sourceController?.settleWrites();
     await _libraryController?.settleWrites();
     await _syncController?.settle();
@@ -2099,12 +2115,6 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     await _playbackLineMemory.settleWrites();
     await _downloadController?.quiesce();
   }
-
-  String _accountSettingsKey(String key) =>
-      _accountSettingsKeyFor(_activeAccount?.id, key);
-
-  static String _accountSettingsKeyFor(String? accountId, String key) =>
-      AccountController.settingsKeyFor(accountId, key);
 }
 
 final class _HiveRecommendationEventStore implements RecommendationEventStore {
@@ -2120,7 +2130,8 @@ final class _HiveRecommendationEventStore implements RecommendationEventStore {
       _box.put(storageKey, value);
 
   @override
-  Future<void> delete(String storageKey) => _box.delete(storageKey);
+  Future<void> deleteAll(Iterable<String> storageKeys) =>
+      _box.deleteAll(storageKeys);
 }
 
 const _fallbackExternalSeries = [

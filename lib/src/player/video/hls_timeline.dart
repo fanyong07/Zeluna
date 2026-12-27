@@ -1,3 +1,5 @@
+import '../../domain/hls_playlist.dart';
+
 /// Read the presentation timestamp of the first video PES in a small
 /// MPEG-TS prefix. Never infer a timeline from audio or a partial header.
 int? firstVideoPtsMillis(List<int> bytes) {
@@ -97,14 +99,9 @@ Future<String> alignVodTimeline(
       }
       target = index;
     } else if (line.startsWith('#EXTINF:')) {
-      if (duration != 0 || !line.contains(',')) return text;
-      final seconds = double.tryParse(line.substring(8, line.indexOf(',')));
-      if (seconds == null ||
-          !seconds.isFinite ||
-          seconds <= 0 ||
-          seconds > 12) {
-        return text;
-      }
+      if (duration != 0) return text;
+      final seconds = hlsSegmentSeconds(line, requireComma: true);
+      if (seconds == null || seconds > 12) return text;
       duration = (seconds * 1000).round();
       tag = index;
       if (duration == 0 || duration % 40 != 0) return text;

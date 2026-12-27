@@ -1,11 +1,13 @@
 import 'dart:async';
 
-import 'package:hive_ce_flutter/hive_flutter.dart';
-
 import '../accounts/local_account_repository.dart';
 import '../core/identity/account_scope.dart';
 import '../core/identity/stable_identity.dart';
+import '../core/local_store.dart';
+import '../core/serial_queue.dart';
+import '../data/async_single_flight.dart';
 import '../data/chinese_text.dart';
+import '../data/playback_backend_endpoint.dart';
 import '../domain/anime_models.dart';
 import '../domain/subject_content_type.dart';
 import '../recommendations/recommendation_models.dart';
@@ -15,29 +17,6 @@ import 'catalog_query.dart';
 import 'subject_playability.dart';
 export 'catalog_detail.dart';
 export 'catalog_query.dart';
-
-abstract interface class CatalogStorage {
-  Object? get(String key);
-
-  Future<void> put(String key, Object? value);
-
-  Future<void> delete(String key);
-}
-
-final class HiveCatalogStorage implements CatalogStorage {
-  const HiveCatalogStorage(this._box);
-
-  final Box<dynamic> _box;
-
-  @override
-  Object? get(String key) => _box.get(key);
-
-  @override
-  Future<void> put(String key, Object? value) => _box.put(key, value);
-
-  @override
-  Future<void> delete(String key) => _box.delete(key);
-}
 
 typedef CatalogQueryLoader =
     Future<CatalogPageResult> Function(
@@ -190,6 +169,24 @@ final class CatalogSnapshot {
   final Map<CatalogDetailKey, AnimeDetailBundle> selectedSubjects;
   final Map<SubjectContentType, List<CatalogCandidate>> homeCandidates;
 
+  /// Current provider data wins over sampled or previously saved works.
+  /// Never resurrect a category absent from the primary catalogue.
+  CatalogSnapshot supplementedBy(Iterable<CatalogCandidate> extra) {
+    final groups = {
+      for (final e in homeCandidates.entries) e.key: [...e.value],
+    };
+    final seen = <String>{
+      for (final group in groups.values)
+        for (final c in group) ...[c.subject.identityKey, c.workKey],
+    };
+    for (final c in extra) {
+      if (seen.add(c.subject.identityKey) && seen.add(c.workKey)) {
+        groups[c.contentType]?.add(c);
+      }
+    }
+    return copyWith(homeCandidates: groups);
+  }
+
   CatalogSnapshot copyWith({
     AnimeHomeFeed? homeFeed,
     Map<CatalogDetailKey, AnimeDetailBundle>? selectedSubjects,
@@ -212,12 +209,13 @@ final class CatalogLoadResult {
 /// orchestration, and account/settings guards.
 final class CatalogController {
   CatalogController({
-    required CatalogStorage storage,
+    required CacheStore storage,
     required CatalogSnapshotPublisher publishSnapshot,
     required CatalogSearchLoader search,
     required CatalogHomeLoader loadHome,
     CatalogCandidateLoader? loadCandidates,
     CatalogQueryLoader? loadQuery,
+    CatalogQueryLoader? loadRecommendationPage,
     CatalogScheduleLoader? loadSchedule,
     required CatalogDetailLoader loadDetail,
     required CatalogDetailEnricher enrichDetail,
@@ -231,6 +229,7 @@ final class CatalogController {
        _loadHome = loadHome,
        _loadCandidates = loadCandidates,
        _loadQuery = loadQuery,
+       _loadRecommendationPage = loadRecommendationPage,
        _loadSchedule = loadSchedule,
        _loadDetail = loadDetail,
        _enrichDetail = enrichDetail,
@@ -260,12 +259,13 @@ final class CatalogController {
   static const _scheduleCacheVersion = 1;
   static const _scheduleCacheTtl = Duration(hours: 1);
 
-  final CatalogStorage _storage;
+  final CacheStore _storage;
   final CatalogSnapshotPublisher _publishSnapshot;
   final CatalogSearchLoader _search;
   final CatalogHomeLoader _loadHome;
   final CatalogCandidateLoader? _loadCandidates;
   final CatalogQueryLoader? _loadQuery;
+  final CatalogQueryLoader? _loadRecommendationPage;
   final CatalogScheduleLoader? _loadSchedule;
   final CatalogDetailLoader _loadDetail;
   final CatalogDetailEnricher _enrichDetail;
@@ -283,31 +283,36 @@ final class CatalogController {
     stale: () => const AccountException('账号已切换，请在当前账号下重新操作'),
   );
   Future<void>? _homeRefresh;
+  int? _sampledDay;
   DateTime? _homeFetchedAt;
   late AnimeHomeFeed _fallbackHome;
   // Bounded by the three content types. Snapshots are immutable, and the
   // timestamp is checked on each visit, including after device clock changes.
   final _metadata = <SubjectContentType, _SubjectCacheSnapshot>{};
   final _metadataRefreshes =
-      <SubjectContentType, Future<List<CatalogCandidate>>>{};
-  final _detailLoads = <CatalogDetailKey, Future<AnimeDetailBundle>>{};
-  final _searchLoads = <_SearchKey, Future<List<AnimeSubject>>>{};
+      AsyncSingleFlight<SubjectContentType, List<CatalogCandidate>>();
+  final _detailLoads = AsyncSingleFlight<CatalogDetailKey, AnimeDetailBundle>();
+  final _searchLoads = AsyncSingleFlight<_SearchKey, List<AnimeSubject>>();
+  final _pageLoads =
+      AsyncSingleFlight<
+        (SubjectContentType, CatalogSortMode, String, String, int?, String?),
+        CatalogPageResult
+      >();
   _SearchKey? _latestSearch;
   (_SearchKey, DateTime, List<AnimeSubject>)? _recentSearch;
-  final _scheduleLoads = <String, Future<Map<int, List<AnimeSubject>>>>{};
+  final _scheduleLoads =
+      AsyncSingleFlight<String, Map<int, List<AnimeSubject>>>();
   // Insertion order is least-to-most recently accessed. Tokens also revoke an
   // evicted load's optional enrichment, even if a reload reuses its base object.
   final _detailRecency = <CatalogDetailKey, Object>{};
-  var _detailGeneration = 0;
-  Future<void> _writeQueue = Future<void>.value();
+  final _writeQueue = SerialQueue();
 
   CatalogSnapshot get snapshot => _snapshot;
-  bool get homeFresh {
-    final fetchedAt = _homeFetchedAt;
-    if (fetchedAt == null) return false;
-    final age = _now().difference(fetchedAt);
-    return !age.isNegative && age <= _homeFeedCacheTtl;
-  }
+  String get recommendationScope => stableDigest(_servicesSignature(_services));
+  bool get usingFallbackHome => identical(_snapshot.homeFeed, _fallbackHome);
+  bool hasChart(SubjectContentType type) =>
+      _metadata[type]?.candidates.isNotEmpty == true;
+  bool get homeFresh => _fresh(_homeFetchedAt, _now(), _homeFeedCacheTtl);
 
   String? get accountId => _scope.accountId;
   int get contextVersion => _scope.contextVersion;
@@ -321,7 +326,7 @@ final class CatalogController {
     final scope = _scope.begin(accountId, contextVersion);
     _services = services;
     _clearRequests();
-    await _writeQueue;
+    await _writeQueue.settled;
     _scope.ensureConfigured(scope);
     final cached = _readHomeFeedCache(_servicesSignature(services));
     final feed = cached.feed ?? fallbackHomeFeed;
@@ -335,6 +340,77 @@ final class CatalogController {
     _fallbackHome = fallbackHomeFeed;
     _scope.ready(scope);
     return CatalogLoadResult(snapshot: _snapshot, homeFresh: homeFresh);
+  }
+
+  // The caller owns the visible batch. Samples never publish, update the
+  // provider charts or survive this read. Primary rows always take precedence.
+  Future<CatalogSnapshot> recommendationSnapshot(
+    Iterable<(CatalogQuery, String?)> pages, {
+    bool ensureHome = false,
+  }) async {
+    final scope = _scope.capture();
+    final services = _services;
+    final load = _loadRecommendationPage;
+    final day = recommendationTurn(_now(), 0);
+    // Missing primary charts can retry without repeatedly hitting all
+    // three discovery pages in the same catalogue session.
+    final requests = {
+      if (!ensureHome || _sampledDay != day)
+        for (final page in pages) page.$1.contentType: page,
+    };
+    if (ensureHome && requests.isNotEmpty) _sampledDay = day;
+
+    Future<List<CatalogCandidate>> fetch((CatalogQuery, String?) page) async {
+      final (query, cursor) = page;
+      if (load == null ||
+          services.activeBackendUri == null ||
+          !_metadataEnabled(query.contentType) ||
+          !_scope.isCurrent(scope)) {
+        return const [];
+      }
+      try {
+        final result = await load(
+          query,
+          services,
+          cursor,
+        ).timeout(const Duration(seconds: 8));
+        return result.subjects
+            .where(
+              (s) =>
+                  s.id > 0 &&
+                  s.title.trim().isNotEmpty &&
+                  catalogSubjectMatchesQuery(s, query),
+            )
+            .take(20)
+            .map(
+              (subject) => CatalogCandidate(subject: subject, sampledOn: day),
+            )
+            .toList();
+      } catch (_) {
+        return const [];
+      }
+    }
+
+    // Only a daily visit may request a fresh home. Attach to all outstanding
+    // loads together so a change of account can retire either one safely.
+    final home = ensureHome && !homeFresh ? refreshHome() : _homeRefresh;
+    final rows = await Future.wait([
+      ...requests.values.map(fetch),
+      if (home != null &&
+          (ensureHome || requests.length == SubjectContentType.values.length))
+        home.then((_) => const <CatalogCandidate>[]),
+    ]);
+    _scope.ensureCurrent(scope);
+    final samples = _uniqueCandidates(rows.expand((group) => group));
+    final usable = samples.length >= 4;
+    if (!usable && _homeRefresh == null) return _snapshot;
+    final base = _snapshot.copyWith(
+      homeCandidates: {
+        for (final type in SubjectContentType.values)
+          type: _currentCandidates(type),
+      },
+    );
+    return _freeze(usable ? base.supplementedBy(samples) : base);
   }
 
   Future<List<AnimeSubject>> search(
@@ -355,70 +431,71 @@ final class CatalogController {
         return Future.value(recent.$3);
       }
     }
-    return _searchLoads.putIfAbsent(key, () async {
-      try {
-        final result = await Future<List<AnimeSubject>>.sync(
-          () => _search(query, _services, scope),
-        );
-        _scope.ensureCurrent(context);
-        final subjects = List<AnimeSubject>.unmodifiable(result);
-        if (subjects.isNotEmpty && _latestSearch == key) {
-          _recentSearch = (key, _now(), subjects);
-        }
-        return subjects;
-      } finally {
-        if (_scope.isCurrent(context)) _searchLoads.remove(key);
+    return _searchLoads.run(key, () async {
+      final result = await _search(query, _services, scope);
+      _scope.ensureCurrent(context);
+      final subjects = List<AnimeSubject>.unmodifiable(result);
+      if (subjects.isNotEmpty && _latestSearch == key) {
+        _recentSearch = (key, _now(), subjects);
       }
+      return subjects;
     });
   }
 
-  Future<List<AnimeSubject>> _allCatalogSubjects() async {
-    final groups = await Future.wait<List<AnimeSubject>>([
+  Future<List<AnimeSubject>> categorySubjects(String name) =>
+      _subjectsForLabel(name, tags: false);
+
+  Future<List<AnimeSubject>> tagSubjects(String name) =>
+      _subjectsForLabel(name, tags: true);
+
+  Future<List<AnimeSubject>> _subjectsForLabel(
+    String name, {
+    required bool tags,
+  }) async {
+    final target = name.trim();
+    if (target.isEmpty) return const [];
+    final groups = await Future.wait([
       discoverSubjects(waitForRefresh: true),
       seriesSubjects(waitForRefresh: true),
       movieSubjects(waitForRefresh: true),
     ]);
-    return _uniqueSubjects([
+    final subjects = _uniqueSubjects([
       for (final group in groups) ...group,
       ..._homeSubjects,
     ]);
-  }
-
-  Future<List<AnimeSubject>> categorySubjects(String name) async {
-    final target = name.trim();
-    if (target.isEmpty) return const [];
-    final subjects = await _allCatalogSubjects();
+    if (tags && _isInternalTagLabel(target)) return const [];
     return subjects
         .where(
-          (item) => item.categories.any((value) => value.name.trim() == target),
+          (item) =>
+              item.categories.any((value) => value.name.trim() == target) ||
+              (tags && item.tags.any((value) => value.name.trim() == target)),
         )
-        .toList(growable: false);
-  }
-
-  Future<List<AnimeSubject>> tagSubjects(String name) async {
-    final target = name.trim();
-    if (target.isEmpty) return const [];
-    final subjects = await _allCatalogSubjects();
-    return subjects
-        .where((item) => _effectiveSubjectTags(item).contains(target))
         .toList(growable: false);
   }
 
   List<CatalogCandidate> cachedCandidates(SubjectContentType type) =>
       _snapshot.homeCandidates[type] ?? const <CatalogCandidate>[];
 
+  List<CatalogCandidate> _currentCandidates(SubjectContentType type) {
+    final stored = _metadata[type]?.candidates;
+    if (stored == null || stored.isEmpty) return cachedCandidates(type);
+    return stored;
+  }
+
+  bool _metadataEnabled(SubjectContentType type) =>
+      type == SubjectContentType.anime || _services.mediaMetadataEnabled;
+
   Future<List<CatalogCandidate>> candidatesForType(
     SubjectContentType type, {
     bool waitForRefresh = false,
   }) async {
     final scope = _scope.capture();
-    final live = cachedCandidates(type);
-    if (type != SubjectContentType.anime && !_services.mediaMetadataEnabled) {
+    if (!_metadataEnabled(type)) {
       final fallback = type == SubjectContentType.series
           ? _fallbackSeries
           : _fallbackMovies;
       return _uniqueCandidates([
-        ...live.where(
+        ...cachedCandidates(type).where(
           (candidate) =>
               candidate.contentType == type &&
               subjectMatchesContentType(candidate.subject, type),
@@ -430,11 +507,9 @@ final class CatalogController {
     }
     final cached = _metadata[type];
     if (cached != null && cached.freshAt(_now())) return cached.candidates;
-    final stored = cached?.candidates;
-    final initial = stored != null && stored.isNotEmpty
-        ? stored
-        : live.isNotEmpty
-        ? live
+    final current = _currentCandidates(type);
+    final initial = current.isNotEmpty
+        ? current
         : _uniqueCandidates(
             _subjectsOfType(switch (type) {
               SubjectContentType.anime => _homeSubjects,
@@ -477,18 +552,30 @@ final class CatalogController {
     final scope = _scope.capture();
     final loader = _loadQuery;
     if (loader == null) throw StateError('片库查询暂不可用');
-    final page = await loader(
-      catalogQueryForProvider(query),
-      _services,
+    final key = (
+      query.contentType,
+      query.sort,
+      query.genre,
+      query.language,
+      query.year,
       cursor,
     );
-    _scope.ensureCurrent(scope);
-    return CatalogPageResult(
-      subjects: page.subjects
-          .where((subject) => catalogSubjectMatchesQuery(subject, query))
-          .toList(growable: false),
-      nextCursor: page.nextCursor,
-    );
+    return _pageLoads.run(key, () async {
+      final page = await loader(
+        catalogQueryForProvider(query),
+        _services,
+        cursor,
+      );
+      _scope.ensureCurrent(scope);
+      return CatalogPageResult(
+        subjects: List.unmodifiable(
+          page.subjects.where(
+            (subject) => catalogSubjectMatchesQuery(subject, query),
+          ),
+        ),
+        nextCursor: page.nextCursor,
+      );
+    });
   }
 
   // The existing AnimeController facade forwards a zero-argument loader.
@@ -503,7 +590,7 @@ final class CatalogController {
     final signature = _servicesSignature(_services);
     final weekKey = _scheduleWeekKey(_now());
     final operationKey = '${scope.epoch}|$weekKey|$signature';
-    final existing = _scheduleLoads[operationKey];
+    final existing = _scheduleLoads.pending(operationKey);
     if (existing != null) return existing;
     if (Zone.current[_refreshScheduleKey] != true) {
       final cached = _readScheduleCache(signature, weekKey);
@@ -512,7 +599,7 @@ final class CatalogController {
 
     late final Future<Map<int, List<AnimeSubject>>> task;
     void checkCurrent() {
-      if (!identical(_scheduleLoads[operationKey], task) ||
+      if (!identical(_scheduleLoads.pending(operationKey), task) ||
           weekKey != _scheduleWeekKey(_now())) {
         throw StateError('时间表已变化，请刷新');
       }
@@ -540,12 +627,7 @@ final class CatalogController {
       return schedule;
     }
 
-    task = fetch().whenComplete(() {
-      if (identical(_scheduleLoads[operationKey], task)) {
-        _scheduleLoads.remove(operationKey);
-      }
-    });
-    return _scheduleLoads[operationKey] = task;
+    return task = _scheduleLoads.run(operationKey, fetch);
   }
 
   Future<AnimeDetailBundle> detail(AnimeSubject subject) {
@@ -558,69 +640,56 @@ final class CatalogController {
       // Recency is internal bookkeeping, not a new UI snapshot.
       return Future.value(cached);
     }
-    return _detailLoads.putIfAbsent(cacheKey, () {
+    late final Future<AnimeDetailBundle> request;
+    return request = _detailLoads.run(cacheKey, () async {
       final services = _services;
-      final generation = _detailGeneration;
-      final requestSubject = cached is CatalogDetailPending
-          ? cached.subject
-          : subject;
-      return _loadDetail(requestSubject, services)
-          .then((base) {
-            _scope.ensureCurrent(scope);
-            if (generation != _detailGeneration) {
-              throw const AccountException('目录设置已更新，请重新打开详情');
-            }
-            // An interrupted retry must not re-enable guessed episode
-            // numbers after the server explicitly reported an unfilled list.
-            if (cached is CatalogDetailPending &&
-                base is CatalogOfflineDetail) {
-              return cached;
-            }
-            final token = Object();
-            _detailRecency.remove(cacheKey);
-            _detailRecency[cacheKey] = token;
-            final details = {..._snapshot.selectedSubjects, cacheKey: base};
-            while (_detailRecency.length > detailCacheLimit) {
-              final oldest = _detailRecency.keys.first;
-              _detailRecency.remove(oldest);
-              details.remove(oldest);
-            }
-            _publish(scope, _snapshot.copyWith(selectedSubjects: details));
-            if (base is CatalogDetailPending) return base;
-            _prefetchPlayback(base.subject, base.episodes);
-            // Optional cast/staff metadata must not hold up the poster or episodes.
-            unawaited(
-              _enrichDetail(base, services)
-                  .then((enriched) {
-                    if (!_scope.isCurrent(scope) ||
-                        generation != _detailGeneration ||
-                        !identical(_detailRecency[cacheKey], token) ||
-                        !identical(
-                          _snapshot.selectedSubjects[cacheKey],
-                          base,
-                        ) ||
-                        identical(enriched, base)) {
-                      return;
-                    }
-                    _publish(
-                      scope,
-                      _snapshot.copyWith(
-                        selectedSubjects: {
-                          ..._snapshot.selectedSubjects,
-                          cacheKey: enriched,
-                        },
-                      ),
-                    );
-                  })
-                  .onError((_, _) {}),
-            );
-            return base;
-          })
-          .whenComplete(() {
-            if (_scope.isCurrent(scope) && generation == _detailGeneration) {
-              _detailLoads.remove(cacheKey);
-            }
-          });
+      final base = await _loadDetail(
+        cached is CatalogDetailPending ? cached.subject : subject,
+        services,
+      );
+      _scope.ensureCurrent(scope);
+      if (!identical(request, _detailLoads.pending(cacheKey))) {
+        throw const AccountException('目录设置已更新，请重新打开详情');
+      }
+      // A failed retry cannot replace an explicitly empty list with guesses.
+      if (cached is CatalogDetailPending && base is CatalogOfflineDetail) {
+        return cached;
+      }
+      final token = Object();
+      _detailRecency.remove(cacheKey);
+      _detailRecency[cacheKey] = token;
+      final details = {..._snapshot.selectedSubjects, cacheKey: base};
+      while (_detailRecency.length > detailCacheLimit) {
+        final oldest = _detailRecency.keys.first;
+        _detailRecency.remove(oldest);
+        details.remove(oldest);
+      }
+      _publish(scope, _snapshot.copyWith(selectedSubjects: details));
+      if (base is CatalogDetailPending) return base;
+      _prefetchPlayback(base.subject, base.episodes);
+
+      // Clearing or evicting a detail revokes its token, even if the next
+      // successful load returns exactly the same base object.
+      Future<void> enrich() async {
+        final enriched = await _enrichDetail(base, services);
+        if (_scope.isCurrent(scope) &&
+            identical(_detailRecency[cacheKey], token) &&
+            identical(_snapshot.selectedSubjects[cacheKey], base) &&
+            !identical(enriched, base)) {
+          _publish(
+            scope,
+            _snapshot.copyWith(
+              selectedSubjects: {
+                ..._snapshot.selectedSubjects,
+                cacheKey: enriched,
+              },
+            ),
+          );
+        }
+      }
+
+      unawaited(enrich().onError((_, _) {}));
+      return base;
     });
   }
 
@@ -671,30 +740,17 @@ final class CatalogController {
 
   void _clearRequests() {
     _homeRefresh = null;
+    _sampledDay = null;
     _homeFetchedAt = null;
-    _detailGeneration++;
     _detailLoads.clear();
     _detailRecency.clear();
     _scheduleLoads.clear();
     _searchLoads.clear();
+    _pageLoads.clear();
     _latestSearch = null;
     _recentSearch = null;
     _metadata.clear();
     _metadataRefreshes.clear();
-  }
-
-  void _changeCatalog({bool resetFeed = false}) {
-    _scope.invalidate();
-    _clearRequests();
-    _publish(
-      _scope.capture(),
-      resetFeed
-          ? CatalogSnapshot(
-              homeFeed: _fallbackHome,
-              homeCandidates: _candidatesForFeed(_fallbackHome),
-            )
-          : _snapshot.copyWith(selectedSubjects: const {}),
-    );
   }
 
   Future<void> applyServices(
@@ -709,43 +765,49 @@ final class CatalogController {
         SettingsController.playbackBackendSignature(services);
     _services = services;
     if (!changed) return;
-    _changeCatalog(resetFeed: resetFeed);
+    await _invalidateServices(resetFeed: resetFeed, includeAnime: true);
+  }
+
+  Future<void> invalidateTmdbCredential() => _invalidateServices();
+
+  Future<void> _invalidateServices({
+    bool resetFeed = false,
+    bool includeAnime = false,
+  }) async {
+    _scope.invalidate();
+    _clearRequests();
     final scope = _scope.capture();
-    await _writeQueue;
+    // Invalidation owns these keys even if a listener reloads the account.
+    // Queue before publishing so a new load cannot observe the expired cache.
+    final deletion = _deleteCaches({
+      homeFeedCacheKey,
+      _homeFeedStorageKey,
+      if (includeAnime) animeMetadataCacheKey,
+      seriesMetadataCacheKey,
+      movieMetadataCacheKey,
+    });
+    _publish(
+      scope,
+      resetFeed
+          ? CatalogSnapshot(
+              homeFeed: _fallbackHome,
+              homeCandidates: _candidatesForFeed(_fallbackHome),
+            )
+          : _snapshot.copyWith(selectedSubjects: const {}),
+    );
+    await deletion;
     _scope.ensureCurrent(scope);
-    await Future.wait([
-      _deleteHomeFeedCaches(),
-      _storage.delete(animeMetadataCacheKey),
-      _storage.delete(seriesMetadataCacheKey),
-      _storage.delete(movieMetadataCacheKey),
-    ]);
-    _scope.ensureCurrent(scope);
-    unawaited(refreshHome().onError((_, _) {}));
+    if (includeAnime || _services.mediaMetadataEnabled) {
+      unawaited(refreshHome().onError((_, _) {}));
+    }
   }
 
   void clearDetailCache() {
     final scope = _scope.capture();
-    _detailGeneration++;
     _detailLoads.clear();
     _detailRecency.clear();
     if (_snapshot.selectedSubjects.isEmpty) return;
     _publish(scope, _snapshot.copyWith(selectedSubjects: const {}));
-  }
-
-  Future<void> invalidateTmdbCredential() async {
-    _changeCatalog();
-    final scope = _scope.capture();
-    await _writeQueue;
-    _scope.ensureCurrent(scope);
-    await Future.wait([
-      _deleteHomeFeedCaches(),
-      _storage.delete(seriesMetadataCacheKey),
-      _storage.delete(movieMetadataCacheKey),
-    ]);
-    _scope.ensureCurrent(scope);
-    if (_services.mediaMetadataEnabled) {
-      unawaited(refreshHome().onError((_, _) {}));
-    }
   }
 
   Future<void> invalidateMetadataCache(String kind) {
@@ -754,13 +816,15 @@ final class CatalogController {
         SubjectContentType.anime;
     _metadata.remove(type);
     _metadataRefreshes.remove(type);
-    return _queueStorage(
-      _scope.capture(),
-      () => _storage.delete(_metadataCacheKey(type)),
-    );
+    _scope.capture();
+    return _deleteCaches({_metadataCacheKey(type)});
   }
 
-  Future<void> settleWrites() => _writeQueue;
+  Future<void> _deleteCaches(Set<String> keys) => _writeQueue.run(() async {
+    await Future.wait(keys.map(_storage.delete));
+  });
+
+  Future<void> settleWrites() => _writeQueue.settled;
 
   void dispose() {
     if (_scope.disposed) return;
@@ -772,11 +836,10 @@ final class CatalogController {
     _CatalogScope scope,
     SubjectContentType type,
   ) {
-    final pending = _metadataRefreshes[type];
-    if (pending != null) return pending;
     late final Future<List<CatalogCandidate>> task;
     bool current() =>
-        _scope.isCurrent(scope) && identical(_metadataRefreshes[type], task);
+        _scope.isCurrent(scope) &&
+        identical(_metadataRefreshes.pending(type), task);
 
     Future<List<CatalogCandidate>> fetch() async {
       final List<CatalogCandidate> candidates;
@@ -816,10 +879,7 @@ final class CatalogController {
       return candidates;
     }
 
-    task = fetch().whenComplete(() {
-      if (current()) _metadataRefreshes.remove(type);
-    });
-    return _metadataRefreshes[type] = task;
+    return task = _metadataRefreshes.run(type, fetch);
   }
 
   ({AnimeHomeFeed? feed, DateTime? fetchedAt}) _readHomeFeedCache(
@@ -939,12 +999,21 @@ final class CatalogController {
   }
 
   _SubjectCacheSnapshot _readSubjectCache(SubjectContentType type) {
-    final value = _storage.get(_metadataCacheKey(type));
+    const missing = _SubjectCacheSnapshot();
+    final Object? value;
+    try {
+      value = _storage.get(_metadataCacheKey(type));
+    } catch (_) {
+      return missing;
+    }
     if (value is! Map ||
         value['subjects'] is! List ||
         value['signature'] != _metadataSignature(type.name)) {
-      return const _SubjectCacheSnapshot();
+      return missing;
     }
+    final fetchedAt = value['version'] == _metadataCacheVersion
+        ? DateTime.tryParse(value['fetchedAt']?.toString() ?? '')
+        : null;
     final candidates = <CatalogCandidate>[];
     final rankings = value['rankings'] is List
         ? value['rankings'] as List
@@ -952,7 +1021,7 @@ final class CatalogController {
     final rows = value['subjects'] as List;
     for (var index = 0; index < rows.length; index++) {
       final raw = rows[index];
-      if (raw is! Map) continue;
+      if (raw is! Map || raw['adult'] == true || raw['nsfw'] == true) continue;
       try {
         final subject = AnimeSubject.fromJson(raw.cast<String, dynamic>());
         if (subject.title.trim().isEmpty) continue;
@@ -978,12 +1047,11 @@ final class CatalogController {
         // Preserve malformed cache data; skip only the unreadable row.
       }
     }
-    final fetchedAt = DateTime.tryParse(value['fetchedAt']?.toString() ?? '');
     return _SubjectCacheSnapshot(
       candidates: _uniqueCandidates(
         candidates.where((c) => c.contentType == type),
       ),
-      fetchedAt: value['version'] == _metadataCacheVersion ? fetchedAt : null,
+      fetchedAt: fetchedAt,
     );
   }
 
@@ -1016,17 +1084,7 @@ final class CatalogController {
 
   List<CatalogCandidate> _uniqueCandidates(
     Iterable<CatalogCandidate> candidates,
-  ) {
-    final byKey = <String, CatalogCandidate>{};
-    for (final candidate in candidates) {
-      if (candidate.subject.title.trim().isEmpty) continue;
-      final current = byKey[candidate.workKey];
-      byKey[candidate.workKey] = current == null
-          ? candidate
-          : current.merge(candidate);
-    }
-    return List<CatalogCandidate>.unmodifiable(byKey.values);
-  }
+  ) => List.unmodifiable(mergedCatalogCandidates(candidates));
 
   Map<String, Object?> _candidateCachePayload({
     required String signature,
@@ -1162,8 +1220,12 @@ final class CatalogController {
             (!_services.preferBangumiChinese || ranked.every(_simpleLabels))
         ? ranked
         : _uniqueSubjects([...ranked, ...anime, ...series, ...movies]);
-    final categories = _aggregateCategories(allRankedSubjects);
-    final tags = _aggregateTags(allRankedSubjects);
+    final categories = _aggregate(
+      allRankedSubjects,
+      AnimeCategory.new,
+      tags: false,
+    );
+    final tags = _aggregate(allRankedSubjects, AnimeTag.new, tags: true);
     return AnimeHomeFeed(
       hero: hero,
       recent: recent.isEmpty ? fallback.recent : recent,
@@ -1176,106 +1238,61 @@ final class CatalogController {
     );
   }
 
-  List<AnimeCategory> _aggregateCategories(List<AnimeSubject> subjects) {
-    final counts = <String, int>{};
-    final covers = <String, List<String>>{};
-    for (final subject in subjects) {
-      final cover = _subjectCoverUrl(subject);
-      final seenForSubject = <String>{};
-      for (final category in subject.categories) {
-        final name = category.name.trim();
-        if (name.isEmpty ||
-            _isInternalTagLabel(name) ||
-            !seenForSubject.add(name)) {
-          continue;
-        }
-        counts[name] = (counts[name] ?? 0) + 1;
-        final existingImage = (category.imageUrl ?? '').trim();
-        final candidateCover = existingImage.isNotEmpty ? existingImage : cover;
-        if (candidateCover != null) {
-          covers.putIfAbsent(name, () => <String>[]).add(candidateCover);
-        }
+  // Categories keep the first occurrence. A tag uses its last explicit image,
+  // falling back to the subject cover even when the name came from a category.
+  Map<String, String?> _labels(AnimeSubject subject, {required bool tags}) {
+    final labels = <String, String?>{};
+    if (tags) {
+      for (final tag in subject.tags) {
+        final name = tag.name.trim();
+        final image = tag.imageUrl?.trim() ?? '';
+        labels[name] = image.isNotEmpty ? image : labels[name];
       }
     }
-    if (counts.isEmpty) return const [];
-    final multiEntries = counts.entries
-        .where((entry) => entry.value >= 2)
-        .toList(growable: false);
-    final entries =
-        (multiEntries.length >= 6 ? multiEntries : counts.entries.toList())
-          ..sort((a, b) {
-            final byCount = b.value.compareTo(a.value);
-            return byCount != 0 ? byCount : a.key.compareTo(b.key);
-          });
-    final usedCovers = <String>{};
-    return [
-      for (final entry in entries.take(36))
-        AnimeCategory(
-          name: entry.key,
-          count: entry.value,
-          imageUrl: _pickDistinctCover(covers[entry.key], usedCovers),
-        ),
-    ];
-  }
-
-  List<AnimeTag> _aggregateTags(List<AnimeSubject> subjects) {
-    final counts = <String, int>{};
-    final covers = <String, List<String>>{};
-    for (final subject in subjects) {
-      final cover = _subjectCoverUrl(subject);
-      final explicitCoverByTag = <String, String>{
-        for (final tag in subject.tags)
-          if (tag.name.trim().isNotEmpty &&
-              (tag.imageUrl ?? '').trim().isNotEmpty)
-            tag.name.trim(): tag.imageUrl!.trim(),
-      };
-      for (final name in _effectiveSubjectTags(subject)) {
-        if (name.isEmpty || _isInternalTagLabel(name)) continue;
-        counts[name] = (counts[name] ?? 0) + 1;
-        final candidateCover = explicitCoverByTag[name] ?? cover;
-        if (candidateCover != null) {
-          covers.putIfAbsent(name, () => <String>[]).add(candidateCover);
-        }
-      }
-    }
-    if (counts.isEmpty) return const [];
-    final multiEntries = counts.entries
-        .where((entry) => entry.value >= 2)
-        .toList(growable: false);
-    final entries =
-        (multiEntries.length >= 12 ? multiEntries : counts.entries.toList())
-          ..sort((a, b) {
-            final byCount = b.value.compareTo(a.value);
-            return byCount != 0 ? byCount : a.key.compareTo(b.key);
-          });
-    final usedCovers = <String>{};
-    return [
-      for (final entry in entries.take(60))
-        AnimeTag(
-          name: entry.key,
-          count: entry.value,
-          imageUrl: _pickDistinctCover(covers[entry.key], usedCovers),
-        ),
-    ];
-  }
-
-  Set<String> _effectiveSubjectTags(AnimeSubject subject) {
-    final result = <String>{};
-    for (final tag in subject.tags) {
-      final name = tag.name.trim();
-      if (name.isNotEmpty && !_isInternalTagLabel(name)) {
-        result.add(name);
-      }
-    }
-    // Include subject categories as discoverable tags as well so legacy cached
-    // or TMDB-backed subjects always populate a rich, clickable tag cloud.
     for (final category in subject.categories) {
       final name = category.name.trim();
-      if (name.isNotEmpty && !_isInternalTagLabel(name)) {
-        result.add(name);
-      }
+      if (labels.containsKey(name)) continue;
+      final image = tags ? '' : category.imageUrl?.trim() ?? '';
+      labels[name] = image.isEmpty ? null : image;
     }
-    return result;
+    return labels
+      ..removeWhere((key, _) => key.isEmpty || _isInternalTagLabel(key));
+  }
+
+  List<T> _aggregate<T>(
+    List<AnimeSubject> subjects,
+    T Function({required String name, required int count, String? imageUrl})
+    create, {
+    required bool tags,
+  }) {
+    final counts = <String, int>{};
+    final covers = <String, List<String>>{};
+    for (final subject in subjects) {
+      final cover = _subjectCoverUrl(subject);
+      _labels(subject, tags: tags).forEach((name, image) {
+        counts[name] = (counts[name] ?? 0) + 1;
+        final url = image ?? cover;
+        if (url != null) covers.putIfAbsent(name, () => []).add(url);
+      });
+    }
+    final frequent = counts.entries.where((entry) => entry.value >= 2).toList();
+    final entries =
+        (frequent.length >= (tags ? 12 : 6)
+              ? frequent
+              : counts.entries.toList())
+          ..sort((a, b) {
+            final byCount = b.value.compareTo(a.value);
+            return byCount != 0 ? byCount : a.key.compareTo(b.key);
+          });
+    final usedCovers = <String>{};
+    return [
+      for (final entry in entries.take(tags ? 60 : 36))
+        create(
+          name: entry.key,
+          count: entry.value,
+          imageUrl: _pickDistinctCover(covers[entry.key], usedCovers),
+        ),
+    ];
   }
 
   String? _subjectCoverUrl(AnimeSubject subject) {
@@ -1373,11 +1390,6 @@ final class CatalogController {
         : 'account.$account.$homeFeedCacheKey';
   }
 
-  Future<void> _deleteHomeFeedCaches() async {
-    final keys = <String>{homeFeedCacheKey, _homeFeedStorageKey};
-    await Future.wait(keys.map(_storage.delete));
-  }
-
   String _metadataCacheKey(SubjectContentType type) => switch (type) {
     SubjectContentType.anime => animeMetadataCacheKey,
     SubjectContentType.series => seriesMetadataCacheKey,
@@ -1398,21 +1410,14 @@ final class CatalogController {
       '${SettingsController.servicesSignature(services)}|'
       '${SettingsController.playbackBackendSignature(services)}';
 
-  Future<void> _queueStorage(
-    _CatalogScope scope,
-    Future<void> Function() write,
-  ) {
-    final operation = _writeQueue.then((_) async {
-      if (_scope.isCurrent(scope)) await write();
-    });
-    _writeQueue = operation.onError((_, _) {});
-    return operation;
-  }
-
   Future<void> _enqueueWrite(_CatalogScope scope, String key, Object value) {
     // Cached data is disposable. A full disk cannot hide a valid response.
-    unawaited(_queueStorage(scope, () => _storage.put(key, value)));
-    return _writeQueue;
+    unawaited(
+      _writeQueue.run(() async {
+        if (_scope.isCurrent(scope)) await _storage.put(key, value);
+      }),
+    );
+    return _writeQueue.settled;
   }
 
   void _publish(_CatalogScope scope, CatalogSnapshot snapshot) {
@@ -1451,16 +1456,21 @@ final class _SubjectCacheSnapshot {
   final List<CatalogCandidate> candidates;
   final DateTime? fetchedAt;
 
-  bool freshAt(DateTime now) {
-    final fetched = fetchedAt;
-    if (candidates.isEmpty || fetched == null) return false;
-    final ttl = candidates.length < 120
-        ? CatalogController._sparseMetadataCacheTtl
-        : CatalogController._metadataCacheTtl;
-    final age = now.difference(fetched);
-    return !age.isNegative && age <= ttl;
-  }
+  bool freshAt(DateTime now) =>
+      candidates.isNotEmpty &&
+      _fresh(
+        fetchedAt,
+        now,
+        candidates.length < 120
+            ? CatalogController._sparseMetadataCacheTtl
+            : CatalogController._metadataCacheTtl,
+      );
 }
+
+bool _fresh(DateTime? fetchedAt, DateTime now, Duration ttl) =>
+    fetchedAt != null &&
+    !fetchedAt.isAfter(now) &&
+    now.difference(fetchedAt) <= ttl;
 
 extension _FirstOrNull<T> on Iterable<T> {
   T? get firstOrNull {

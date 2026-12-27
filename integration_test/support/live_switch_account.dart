@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:anime/src/catalog/catalog_detail.dart';
 import 'package:anime/src/core/identity/stable_identity.dart';
+import 'package:anime/src/core/local_store.dart';
 import 'package:anime/src/core/network/network_http_client.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/playback_source_repository.dart';
@@ -297,7 +298,7 @@ class LiveSwitchAccount extends AnimeController {
       );
       final storage = await Hive.openBox<dynamic>('live_public_sources');
       final sources = SourceController(
-        storage: HiveSourceStorage(storage),
+        storage: HiveStore(storage),
         catalogRepository: ref.read(sourceCatalogRepositoryProvider),
         sourceRuleBridge: ref.read(sourceRuleBridgeProvider),
         publishSnapshot: (_) {},
@@ -443,9 +444,7 @@ class LiveSwitchAccount extends AnimeController {
     // the actual restart and progress code without any cloud synchronizer.
     loadStage = 'session';
     library = LibraryController(
-      storage: HiveLibraryStorage(
-        await Hive.openBox<dynamic>('live_public_history'),
-      ),
+      storage: HiveStore(await Hive.openBox<dynamic>('live_public_history')),
       publishSnapshot: (snapshot) {
         final current = state.value;
         if (current == null) return;

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:anime/src/accounts/local_account_repository.dart';
 import 'package:anime/src/catalog/catalog_controller.dart';
+import 'package:anime/src/core/local_store.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/domain/subject_content_type.dart';
 import 'package:anime/src/recommendations/recommendations.dart';
@@ -35,6 +36,105 @@ void main() {
     }
 
     setUp(() => storage = _MemoryCatalogStorage());
+
+    test(
+      'equal pages share only pending work, including synchronous failures',
+      () async {
+        final calls = <Completer<CatalogPageResult>>[];
+        var reject = false;
+        final catalog = await load(
+          query: (query, settings, cursor) {
+            if (reject) throw StateError('offline');
+            final pending = Completer<CatalogPageResult>();
+            calls.add(pending);
+            return pending.future;
+          },
+        );
+        Future<CatalogPageResult> page({
+          SubjectContentType type = SubjectContentType.anime,
+          String genre = '全部',
+          String language = '全部',
+          CatalogSortMode sort = CatalogSortMode.recommended,
+          int? year,
+          String? cursor,
+        }) => catalog.queryCatalog(
+          CatalogQuery(
+            contentType: type,
+            genre: genre,
+            language: language,
+            sort: sort,
+            year: year,
+          ),
+          cursor: cursor,
+        );
+        final results = [
+          for (var i = 0; i < 100; i++) page(),
+          page(type: SubjectContentType.series),
+          page(genre: '动作'),
+          page(language: '日语'),
+          page(sort: CatalogSortMode.latest),
+          page(year: 2025),
+          page(cursor: 'other'),
+        ];
+        expect(calls, hasLength(7));
+        for (var i = 0; i < calls.length; i++) {
+          calls[i].complete(
+            CatalogPageResult(subjects: [_subject], nextCursor: '$i'),
+          );
+        }
+        final pages = await Future.wait(results);
+        expect(pages.take(100).map((p) => p.nextCursor).toSet(), {'0'});
+        expect(pages.skip(100).map((p) => p.nextCursor), [
+          '1',
+          '2',
+          '3',
+          '4',
+          '5',
+          '6',
+        ]);
+        expect(
+          () => pages.first.subjects[0] = _otherSubject,
+          throwsUnsupportedError,
+        );
+        reject = true;
+        await expectLater(page(), throwsStateError);
+        reject = false;
+        final next = page();
+        expect(calls, hasLength(8));
+        calls.last.complete(const CatalogPageResult(subjects: []));
+        expect((await next).subjects, isEmpty);
+      },
+    );
+
+    test(
+      'late page completion cannot unbind a new account’s matching page',
+      () async {
+        final calls = <Completer<CatalogPageResult>>[];
+        final catalog = await load(
+          query: (_, _, _) {
+            final pending = Completer<CatalogPageResult>();
+            calls.add(pending);
+            return pending.future;
+          },
+        );
+        const query = CatalogQuery(contentType: SubjectContentType.anime);
+        final previous = catalog.queryCatalog(query);
+        await catalog.loadForAccount(
+          accountId: 'two',
+          contextVersion: 2,
+          services: const ExternalServiceSettings(),
+          fallbackHomeFeed: _feed,
+        );
+        final current = catalog.queryCatalog(query);
+        calls.first.complete(const CatalogPageResult(subjects: [_subject]));
+        await expectLater(previous, throwsA(isA<AccountException>()));
+        final shared = catalog.queryCatalog(query);
+        expect(calls, hasLength(2));
+        calls.last.complete(const CatalogPageResult(subjects: [_otherSubject]));
+        expect((await shared).subjects.single, same(_otherSubject));
+        expect((await current).subjects.single, same(_otherSubject));
+      },
+    );
 
     test(
       'repeated visits reuse decoded candidates until expiry or explicit invalidation',
@@ -1047,6 +1147,133 @@ void main() {
     },
   );
 
+  test('a reload waits for deletion of the invalidated home cache', () async {
+    final db = _MemoryCatalogStorage();
+    final c = _controller(db, loadHome: (_, _) async => [_otherSubject]);
+    addTearDown(c.dispose);
+    Future<CatalogLoadResult> load() => c.loadForAccount(
+      accountId: 'a',
+      contextVersion: 1,
+      services: const ExternalServiceSettings(),
+      fallbackHomeFeed: _feed,
+    );
+    await load();
+    await c.refreshHome();
+    expect(c.snapshot.homeFeed.hero.id, _otherSubject.id);
+    final gate = db.deleteGate = Completer<void>();
+    final expired = expectLater(
+      c.invalidateTmdbCredential(),
+      throwsA(isA<AccountException>()),
+    );
+    await _waitUntil(() => db.deletedKeys.isNotEmpty);
+    var settled = false;
+    final barrier = c.settleWrites().then((_) => settled = true);
+    final reloaded = load();
+    await _flushAsync();
+    final early = settled;
+    gate.complete();
+    await expired;
+    await barrier;
+    expect((await reloaded).snapshot.homeFeed.hero.id, _feed.hero.id);
+    expect(early, isFalse);
+  });
+
+  test(
+    'a reload from the invalidation listener sees the deletion barrier',
+    () async {
+      final db = _MemoryCatalogStorage();
+      Future<CatalogLoadResult>? reloaded;
+      late final CatalogController c;
+      var reload = false;
+      Future<CatalogLoadResult> load() => c.loadForAccount(
+        accountId: 'a',
+        contextVersion: 1,
+        services: const ExternalServiceSettings(),
+        fallbackHomeFeed: _feed,
+      );
+      c = _controller(
+        db,
+        loadHome: (_, _) async => [_otherSubject],
+        publish: (_) {
+          if (reload) reloaded = load();
+        },
+      );
+      addTearDown(c.dispose);
+      await load();
+      await c.refreshHome();
+      reload = true;
+      await expectLater(
+        c.invalidateTmdbCredential(),
+        throwsA(isA<AccountException>()),
+      );
+      expect((await reloaded!).snapshot.homeFeed.hero.id, _feed.hero.id);
+    },
+  );
+
+  test(
+    'invalidation captures the original account even behind an earlier write',
+    () async {
+      final db = _MemoryCatalogStorage();
+      final c = _controller(db, loadHome: (_, _) async => [_otherSubject]);
+      addTearDown(c.dispose);
+      Future<CatalogLoadResult> load(String id) => c.loadForAccount(
+        accountId: id,
+        contextVersion: 1,
+        services: const ExternalServiceSettings(),
+        fallbackHomeFeed: _feed,
+      );
+      await load('a');
+      const a = 'account.a.${CatalogController.homeFeedCacheKey}';
+      const b = 'account.b.${CatalogController.homeFeedCacheKey}';
+      db.values[a] = {'old': 'a'};
+      db.values[b] = {'old': 'b'};
+      db.values[CatalogController.animeMetadataCacheKey] = {'old': 'anime'};
+      db.blockNextWrite();
+      final refresh = c.refreshHome();
+      await _waitUntil(() => db.blockedKey != null);
+      final expired = expectLater(
+        c.invalidateTmdbCredential(),
+        throwsA(isA<AccountException>()),
+      );
+      final invalidate = c.invalidateMetadataCache('anime');
+      final switched = load('b');
+      db.releaseWrite();
+      await refresh;
+      await expired;
+      await invalidate;
+      await switched;
+      expect(db.values, isNot(contains(a)));
+      expect(db.values[b], {'old': 'b'});
+      expect(
+        db.values,
+        isNot(contains(CatalogController.animeMetadataCacheKey)),
+      );
+    },
+  );
+
+  test(
+    'failed cache deletion is observable and does not poison retries',
+    () async {
+      final db = _MemoryCatalogStorage();
+      final c = _controller(db);
+      addTearDown(c.dispose);
+      await c.loadForAccount(
+        accountId: 'a',
+        contextVersion: 1,
+        services: const ExternalServiceSettings(),
+        fallbackHomeFeed: _feed,
+      );
+      const key = CatalogController.movieMetadataCacheKey;
+      db.values[key] = 'cached';
+      db.failDeletes = true;
+      await expectLater(c.invalidateTmdbCredential(), throwsStateError);
+      expect(db.values[key], 'cached');
+      db.failDeletes = false;
+      await c.invalidateTmdbCredential();
+      expect(db.values, isNot(contains(key)));
+    },
+  );
+
   test(
     'backend endpoint changes invalidate catalog caches and loaders',
     () async {
@@ -1678,7 +1905,7 @@ CatalogController _controller(
   now: now ?? () => DateTime.utc(2026, 8, 2, 12),
 );
 
-final class _MemoryCatalogStorage implements CatalogStorage {
+final class _MemoryCatalogStorage implements CacheStore {
   final Map<String, Object?> values = {};
   final List<String> writeKeys = [];
   final List<String> deletedKeys = [];
@@ -1688,6 +1915,8 @@ final class _MemoryCatalogStorage implements CatalogStorage {
 
   int reads = 0;
   bool failWrites = false;
+  bool failDeletes = false;
+  Completer<void>? deleteGate;
   @override
   Object? get(String key) {
     reads++;
@@ -1713,6 +1942,8 @@ final class _MemoryCatalogStorage implements CatalogStorage {
   @override
   Future<void> delete(String key) async {
     deletedKeys.add(key);
+    if (failDeletes) throw StateError('delete failed');
+    if (deleteGate case final gate?) await gate.future;
     values.remove(key);
   }
 

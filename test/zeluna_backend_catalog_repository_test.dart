@@ -46,6 +46,33 @@ void main() {
     const main = {'number': 1, 'source_episode_id': 777};
     const bonus = {'number': 2, 'source_episode_id': 888};
     final invalid = throwsA(isA<CatalogDetailFormatException>());
+    test(
+      'a complete response is not proof that episode 3 starts a season',
+      () async {
+        for (final (season, total, display) in [
+          (1, 4, [3, 4]),
+          (1, 2, [3, 4]),
+          (2, 0, [3, 4]),
+          (2, 4, [3, 4]),
+          (2, 2, [1, 2]),
+        ]) {
+          final detail = (await read(
+            [
+              for (final n in [3, 4]) {'number': n, 'season_number': season},
+            ],
+            id: 'tmdb:tv:42',
+            series: true,
+            extra: {'total_episodes': total},
+          ))!;
+          expect(
+            detail.episodes.map((e) => e.displayNumber),
+            display,
+            reason: 'season $season, declared total $total',
+          );
+          expect(detail.episodes.map((e) => e.number), [3, 4]);
+        }
+      },
+    );
     test('a contradictory owner never inherits the requested title', () async {
       for (final (id, field, series) in [
         ('bangumi:702', 'subject_id', false),

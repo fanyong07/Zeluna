@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
+import '../../core/serial_queue.dart';
 import 'subtitle_document.dart';
 
 /// Separate from synced settings. Documents and local paths never enter sync.
@@ -15,7 +16,7 @@ class SubtitleStore {
        _persist = persist;
 
   static final _accountEpochs = <String, int>{};
-  static final _accountWrites = <String, Future<void>>{};
+  static final _accountWrites = <String, SerialQueue>{};
   static const boxName = 'anime.subtitles.v1';
 
   static String _accountKey(String? accountId) => sha256
@@ -26,14 +27,12 @@ class SubtitleStore {
     String key,
     Future<void> Function() action,
   ) {
-    final result = (_accountWrites[key] ?? Future<void>.value()).then(
-      (_) => action(),
-    );
-    final settled = result.catchError((Object _) {});
-    _accountWrites[key] = settled;
+    final queue = _accountWrites.putIfAbsent(key, SerialQueue.new);
+    final result = queue.run(action);
+    final barrier = queue.settled;
     unawaited(
-      settled.then((_) {
-        if (identical(_accountWrites[key], settled)) _accountWrites.remove(key);
+      barrier.then((_) {
+        if (identical(queue.settled, barrier)) _accountWrites.remove(key);
       }),
     );
     return result;
@@ -72,7 +71,7 @@ class SubtitleStore {
 
   final Map<String, dynamic> _data;
   final Future<void> Function(Map<String, dynamic>)? _persist;
-  Future<void> _writes = Future.value();
+  final _writes = SerialQueue();
   Map<String, dynamic> _section(String name) =>
       (_data.putIfAbsent(name, () => <String, dynamic>{}) as Map)
           .cast<String, dynamic>();
@@ -188,10 +187,8 @@ class SubtitleStore {
     }
     final snapshot = (jsonDecode(jsonEncode(_data)) as Map)
         .cast<String, dynamic>();
-    final result = _writes.then((_) async {
+    return _writes.run(() async {
       await _persist?.call(snapshot);
     });
-    _writes = result.catchError((Object _) {});
-    return result;
   }
 }

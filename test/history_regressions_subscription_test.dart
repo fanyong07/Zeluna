@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:anime/src/core/local_store.dart';
 import 'package:anime/src/rules/rule_importer.dart';
 import 'package:anime/src/sources/source_catalog_models.dart';
 import 'package:anime/src/sources/source_catalog_repository.dart';
@@ -151,12 +152,13 @@ http.Response _json(Object payload) => http.Response(
   headers: {'content-type': 'application/json; charset=utf-8'},
 );
 
-final class _Storage implements SourceStorage {
+final class _Storage implements BatchStore {
   final values = <String, Object?>{};
   @override
   Object? get(String key) => values[key];
   @override
-  Future<void> put(String key, Object? value) async => values[key] = value;
+  Future<void> putAll(Map<String, Object?> entries) async =>
+      values.addAll(entries);
 }
 
 final class _EmptyCatalog extends SourceCatalogRepository {

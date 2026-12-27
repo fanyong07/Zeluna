@@ -889,6 +889,36 @@ void main() {
     );
   }
 
+  testWidgets('playback editor and discovery agree on incomplete addresses', (
+    tester,
+  ) async {
+    final owner = await _mount(
+      tester,
+      const ServiceSettingsPage(kind: 'playback'),
+    );
+    final original = owner.snapshot.services.playbackBackendEndpoint;
+    await tester.ensureVisible(find.text('服务地址'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('服务地址'));
+    await tester.pumpAndSettle();
+    final field = find.byKey(const ValueKey('playback_backend_endpoint_field'));
+    final save = find.byKey(const ValueKey('save_playback_backend_endpoint'));
+    await tester.enterText(field, 'https:///catalog');
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(owner.snapshot.services.playbackBackendEndpoint, original);
+    expect(field, findsOneWidget);
+    await tester.enterText(field, ' https://example.com/catalog/// ');
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(
+      owner.snapshot.services.playbackBackendEndpoint,
+      'https://example.com/catalog',
+    );
+    expect(owner.snapshot.services.playbackBackendSelfHosted, isTrue);
+    expect(field, findsNothing);
+  });
+
   testWidgets('a new account cannot inherit an old transport confirmation', (
     tester,
   ) async {

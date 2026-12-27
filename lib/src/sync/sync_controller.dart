@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:math';
 
-import 'package:hive_ce_flutter/hive_flutter.dart';
-
 import '../core/identity/account_scope.dart';
+import '../core/local_store.dart';
+import '../core/serial_queue.dart';
 import '../domain/anime_models.dart';
 import 'cloud_sync_transport.dart';
 
@@ -17,24 +17,6 @@ typedef SyncContextGuard = bool Function(int contextVersion);
 typedef SyncLocalSnapshotReader = SyncLocalSnapshot Function();
 typedef SyncRecordApplier = Future<void> Function(CloudSyncRecord record);
 typedef SyncStatusPublisher = void Function(SyncStatus status);
-
-abstract interface class SyncStorage {
-  Object? get(String key);
-
-  Future<void> put(String key, Object? value);
-}
-
-final class HiveSyncStorage implements SyncStorage {
-  const HiveSyncStorage(this._box);
-
-  final Box<dynamic> _box;
-
-  @override
-  Object? get(String key) => _box.get(key);
-
-  @override
-  Future<void> put(String key, Object? value) => _box.put(key, value);
-}
 
 enum SyncPhase { localOnly, checking, pending, synced, offline, expired, error }
 
@@ -85,7 +67,7 @@ final class SyncController {
     required SyncHistoryUploader uploadHistory,
     required SyncContextGuard isContextCurrent,
     CloudSyncTransport? cloudTransport,
-    SyncStorage? storage,
+    ValueStore? storage,
     SyncLocalSnapshotReader? readLocalSnapshot,
     SyncRecordApplier? applyRecord,
     Future<void> Function(Iterable<CloudSyncRecord>)? applyLibraryRecords,
@@ -120,7 +102,7 @@ final class SyncController {
   final SyncHistoryUploader _uploadHistory;
   final AccountScopeGate<SyncController> _scope;
   final CloudSyncTransport? _cloudTransport;
-  final SyncStorage? _storage;
+  final ValueStore? _storage;
   final SyncLocalSnapshotReader? _readLocalSnapshot;
   final SyncRecordApplier? _applyRecord;
   final Future<void> Function(Iterable<CloudSyncRecord>)? _applyLibraryRecords;
@@ -134,11 +116,13 @@ final class SyncController {
   var _cloudReady = false;
   var _authExpired = false;
   ExternalServiceSettings _services = const ExternalServiceSettings();
-  _PersistentSyncState _persistentState = const _PersistentSyncState();
+  _Checkpoint _checkpoint = _Checkpoint();
+  late String _deviceId;
+  var _counter = 0;
   SyncStatus _status = const SyncStatus.localOnly();
-  Future<void> _compatibilityQueue = Future<void>.value();
-  Future<void> _writeQueue = Future<void>.value();
-  Future<void> _networkQueue = Future<void>.value();
+  final _compatibilityQueue = SerialQueue();
+  final _writeQueue = SerialQueue();
+  final _networkQueue = SerialQueue();
   int? _queuedEpoch;
   Timer? _retryTimer;
 
@@ -159,47 +143,27 @@ final class SyncController {
     _scope.ready(scope);
     _cloudReady = false;
     _authExpired = false;
-    _persistentState = const _PersistentSyncState();
+    _checkpoint = _Checkpoint();
     if (accountId == null || !_hasCloudDependencies) {
       _setStatus(scope, const SyncStatus.localOnly());
       return;
     }
     _setStatus(scope, const SyncStatus(phase: SyncPhase.checking));
     unawaited(
-      _write<void>(() async {
+      _writeQueue.run(() async {
         if (!_scope.isCurrent(scope)) return;
         try {
-          _persistentState = _readPersistentState(accountId);
-          await _ensureDeviceId();
+          final (state, counter) = _readPersistentState(accountId);
+          final device = await _ensureDeviceId();
           if (!_scope.isCurrent(scope)) return;
+          _deviceId = device;
+          _checkpoint = state;
+          _counter = counter;
           _cloudReady = true;
-          _setStatus(
-            scope,
-            SyncStatus(
-              phase: _persistentState.queue.isEmpty
-                  ? SyncPhase.checking
-                  : SyncPhase.pending,
-              pendingMutations: _persistentState.queue.length,
-              lastSyncedAt: _persistentState.lastSyncedAt,
-            ),
-          );
+          _report(scope, SyncPhase.checking);
           _scheduleCloudSync(scope);
-        } on FormatException {
-          _setStatus(
-            scope,
-            SyncStatus(
-              phase: SyncPhase.error,
-              lastSyncedAt: _persistentState.lastSyncedAt,
-            ),
-          );
-        } on Object {
-          _setStatus(
-            scope,
-            SyncStatus(
-              phase: SyncPhase.error,
-              lastSyncedAt: _persistentState.lastSyncedAt,
-            ),
-          );
+        } catch (_) {
+          _report(scope, SyncPhase.error);
         }
       }),
     );
@@ -245,66 +209,44 @@ final class SyncController {
     required String? accountId,
     required int contextVersion,
     required List<LibraryEntry> entries,
-  }) async {
-    final scope = _scope.capture();
-    if (accountId == null ||
-        scope.accountId != accountId ||
-        scope.contextVersion != contextVersion ||
-        !_scope.isCurrent(scope)) {
-      return false;
-    }
-    final stored = await _write<bool>(() async {
-      if (!_scope.isCurrent(scope) || !_cloudReady) return false;
-      final clearedAt = _now().toUtc();
-      final existing = _persistentState.queue;
-      final deletions = {
-        for (final mutation in existing)
-          if (mutation.type == CloudSyncRecordType.history)
-            mutation.recordId: LibraryEntry.fromJson(mutation.payload),
-        for (final entry in entries) entry.subject.identityKey: entry,
-      };
-      final queue = [
-        for (final item in existing)
-          if (item.type != CloudSyncRecordType.history &&
-              item.type != CloudSyncRecordType.playbackPosition)
-            item,
-        for (final entry in deletions.values)
-          CloudSyncMutation.library(
+  }) => _enqueue(accountId, contextVersion, (state) {
+    final clearedAt = _now().toUtc();
+    final deletions = {
+      for (final mutation in state.queue)
+        if (mutation.type == CloudSyncRecordType.history)
+          mutation.recordId: LibraryEntry.fromJson(mutation.payload),
+      for (final entry in entries) entry.subject.identityKey: entry,
+    };
+    state.historyClearedAt = clearedAt;
+    state.queue
+      ..removeWhere(
+        (item) =>
+            item.type == CloudSyncRecordType.history ||
+            item.type == CloudSyncRecordType.playbackPosition,
+      )
+      ..addAll(
+        deletions.values.map(
+          (entry) => CloudSyncMutation.library(
             mutationId: _nextMutationIdSync(),
             type: CloudSyncRecordType.history,
             entry: entry.copyWith(updatedAt: clearedAt),
             deleted: true,
           ),
-      ];
-      _persistentState = _persistentState.copyWith(
-        queue: queue,
-        historyClearedAt: clearedAt,
-      );
-      await _persistState(scope);
-      if (!_scope.isCurrent(scope)) return false;
-      _setStatus(
-        scope,
-        SyncStatus(
-          phase: _authExpired ? SyncPhase.expired : SyncPhase.pending,
-          pendingMutations: queue.length,
-          lastSyncedAt: _persistentState.lastSyncedAt,
         ),
       );
-      return true;
-    });
-    if (stored && !_authExpired) _scheduleCloudSync(scope);
-    return stored;
-  }
+  });
 
   Future<bool> enqueuePlaybackPosition({
     required String? accountId,
     required int contextVersion,
     required LibraryEntry entry,
+    bool locallySaved = false,
   }) {
     if (!_canSyncPosition(entry)) return Future.value(false);
     return _enqueueCloudMutation(
       accountId: accountId,
       contextVersion: contextVersion,
+      locallySaved: locallySaved,
       create: (mutationId) => CloudSyncMutation.playbackPosition(
         mutationId: mutationId,
         entry: entry,
@@ -342,7 +284,7 @@ final class SyncController {
     final scope = _scope.capture();
     if (scope.accountId == null || !_cloudReady || _authExpired) return;
     _scheduleCloudSync(scope);
-    await _networkQueue;
+    await _networkQueue.settled;
   }
 
   Future<bool> syncHistory({
@@ -361,12 +303,8 @@ final class SyncController {
     final services = _services;
     final epoch = _compatibilityEpoch;
     bool isCurrent() => _scope.isCurrent(scope) && epoch == _compatibilityEpoch;
-    final completer = Completer<bool>();
-    final operation = _compatibilityQueue.then((_) async {
-      if (!isCurrent()) {
-        completer.complete(false);
-        return;
-      }
+    return _compatibilityQueue.run(() async {
+      if (!isCurrent()) return false;
       var acknowledged = false;
       try {
         acknowledged = await _uploadHistory(
@@ -378,17 +316,15 @@ final class SyncController {
         // This optional compatibility side effect is isolated from the durable
         // Zeluna sync protocol and from the already-persisted local mutation.
       }
-      completer.complete(isCurrent() && acknowledged);
+      return isCurrent() && acknowledged;
     });
-    _compatibilityQueue = operation.then<void>((_) {}, onError: (_, _) {});
-    return completer.future;
   }
 
   Future<void> settle() async {
-    await _compatibilityQueue;
-    await _writeQueue;
-    await _networkQueue;
-    await _writeQueue;
+    await _compatibilityQueue.settled;
+    await _writeQueue.settled;
+    await _networkQueue.settled;
+    await _writeQueue.settled;
   }
 
   void dispose() {
@@ -408,37 +344,32 @@ final class SyncController {
     required String? accountId,
     required int contextVersion,
     required CloudSyncMutation Function(String mutationId) create,
+    bool locallySaved = false,
+  }) => _enqueue(accountId, contextVersion, (state) {
+    final mutation = create(_nextMutationIdSync());
+    state.queue
+      ..removeWhere(mutation.supersedes)
+      ..add(mutation);
+  }, locallySaved: locallySaved);
+
+  // A clear and an ordinary edit have exactly the same durable commit point.
+  Future<bool> _enqueue(
+    String? accountId,
+    int version,
+    void Function(_Checkpoint) edit, {
+    bool locallySaved = false,
   }) async {
     final scope = _scope.capture();
-    if (scope.accountId == null ||
+    if (accountId == null ||
         scope.accountId != accountId ||
-        scope.contextVersion != contextVersion ||
+        scope.contextVersion != version ||
         !_scope.isCurrent(scope)) {
       return false;
     }
-    final stored = await _write<bool>(() async {
-      if (!_scope.isCurrent(scope) || !_cloudReady) return false;
-      final mutation = create(_nextMutationIdSync());
-      final compacted =
-          _persistentState.queue
-              .where((item) => !mutation.supersedes(item))
-              .toList(growable: true)
-            ..add(mutation);
-      _persistentState = _persistentState.copyWith(queue: compacted);
-      await _persistState(scope);
-      if (!_scope.isCurrent(scope)) return false;
-      _setStatus(
-        scope,
-        SyncStatus(
-          phase: _authExpired ? SyncPhase.expired : SyncPhase.pending,
-          pendingMutations: compacted.length,
-          lastSyncedAt: _persistentState.lastSyncedAt,
-        ),
-      );
-      return true;
-    });
-    if (stored && !_authExpired) _scheduleCloudSync(scope);
-    return stored;
+    if (!await _commit(scope, edit, locallySaved: locallySaved)) return false;
+    _report(scope, _authExpired ? SyncPhase.expired : SyncPhase.pending);
+    _scheduleCloudSync(scope);
+    return true;
   }
 
   void _scheduleCloudSync(_SyncScope scope) {
@@ -447,11 +378,12 @@ final class SyncController {
     // pass. Later edits compact into the durable outbox before the next push.
     if (_queuedEpoch == scope.epoch) return;
     _queuedEpoch = scope.epoch;
-    final operation = _networkQueue.then((_) {
-      if (_queuedEpoch == scope.epoch) _queuedEpoch = null;
-      return _runCloudSync(scope);
-    });
-    _networkQueue = operation.then<void>((_) {}, onError: (_, _) {});
+    unawaited(
+      _networkQueue.run(() {
+        if (_queuedEpoch == scope.epoch) _queuedEpoch = null;
+        return _runCloudSync(scope);
+      }),
+    );
   }
 
   Future<void> _runCloudSync(_SyncScope scope) async {
@@ -461,98 +393,52 @@ final class SyncController {
     try {
       await _pushPending(scope);
       if (!_scope.isCurrent(scope)) return;
-      if (!_persistentState.migrated) {
+      if (!_checkpoint.migrated) {
         // Capture only local candidates before applying the first remote row.
         // Retrying a partially applied page cannot turn a remote key into a
         // baseline mutation. The candidate set shrinks with each durable page.
-        if (_persistentState.migrationCandidates == null) {
-          await _write<void>(() async {
-            if (!_scope.isCurrent(scope)) return;
-            _persistentState = _persistentState.copyWith(
-              cursor: 0,
-              migrationCandidates: _migrationPlan().keys.toSet(),
-            );
-            await _persistState(scope);
+        if (_checkpoint.migrationCandidates == null) {
+          await _commit(scope, (state) {
+            state.cursor = 0;
+            state.migrationCandidates = _migrationPlan().keys.toSet();
           });
         }
         await _pullPages(scope);
         if (!_scope.isCurrent(scope)) return;
-        await _write<void>(() async {
-          if (!_scope.isCurrent(scope)) return;
-          final eligible = {..._persistentState.migrationCandidates!};
-          for (final item in _persistentState.queue) {
+        await _commit(scope, (state) {
+          final eligible = state.migrationCandidates!;
+          for (final item in state.queue) {
             eligible.remove(_recordIdentity(item.type, item.recordId));
           }
-          final queue = [
-            ..._persistentState.queue,
-            for (final item in _migrationPlan().entries)
-              if (eligible.contains(item.key)) item.value(),
-          ];
-          _persistentState = _persistentState.copyWith(
-            migrated: true,
-            queue: queue,
-          );
-          await _persistState(scope);
+          for (final item in _migrationPlan().entries) {
+            if (eligible.contains(item.key)) state.queue.add(item.value());
+          }
+          state.migrated = true;
+          state.migrationCandidates = null;
         });
         await _pushPending(scope);
       }
       if (!_scope.isCurrent(scope)) return;
       await _pullPages(scope);
       if (!_scope.isCurrent(scope)) return;
-      final syncedAt = _now().toUtc();
-      await _write<void>(() async {
-        if (!_scope.isCurrent(scope)) return;
-        _persistentState = _persistentState.copyWith(lastSyncedAt: syncedAt);
-        await _persistState(scope);
-      });
-      _setStatus(
-        scope,
-        SyncStatus(
-          phase: _persistentState.queue.isEmpty
-              ? SyncPhase.synced
-              : SyncPhase.pending,
-          pendingMutations: _persistentState.queue.length,
-          lastSyncedAt: syncedAt,
-        ),
-      );
+      await _commit(scope, (state) => state.lastSyncedAt = _now().toUtc());
+      _report(scope, SyncPhase.synced);
     } on CloudSyncAuthenticationException {
       if (!_scope.isCurrent(scope)) return;
       _authExpired = true;
-      _setStatus(
-        scope,
-        SyncStatus(
-          phase: SyncPhase.expired,
-          pendingMutations: _persistentState.queue.length,
-          lastSyncedAt: _persistentState.lastSyncedAt,
-        ),
-      );
+      _report(scope, SyncPhase.expired);
     } on TimeoutException {
       _markOffline(scope);
     } on CloudSyncUnavailableException {
       _markOffline(scope);
     } on Object {
-      if (!_scope.isCurrent(scope)) return;
-      _setStatus(
-        scope,
-        SyncStatus(
-          phase: SyncPhase.error,
-          pendingMutations: _persistentState.queue.length,
-          lastSyncedAt: _persistentState.lastSyncedAt,
-        ),
-      );
+      _report(scope, SyncPhase.error);
     }
   }
 
   void _markOffline(_SyncScope scope) {
     if (!_scope.isCurrent(scope)) return;
-    _setStatus(
-      scope,
-      SyncStatus(
-        phase: SyncPhase.offline,
-        pendingMutations: _persistentState.queue.length,
-        lastSyncedAt: _persistentState.lastSyncedAt,
-      ),
-    );
+    _report(scope, SyncPhase.offline);
     _retryTimer = Timer(retryDelay, () {
       if (_scope.isCurrent(scope) && !_authExpired) _scheduleCloudSync(scope);
     });
@@ -564,11 +450,9 @@ final class SyncController {
       if (batch > 0 && batch % _yieldEveryBatches == 0) {
         await Future<void>.delayed(Duration.zero);
       }
-      await _writeQueue;
+      await _writeQueue.settled;
       if (!_scope.isCurrent(scope)) return;
-      final pending = _persistentState.queue
-          .take(limit)
-          .toList(growable: false);
+      final pending = _checkpoint.queue.take(limit).toList(growable: false);
       if (pending.isEmpty) return;
       final CloudSyncPushResult result;
       try {
@@ -601,28 +485,17 @@ final class SyncController {
       final acknowledgedIds = acknowledged
           .map((item) => item.clientMutationId)
           .toSet();
-      await _write<void>(() async {
-        if (!_scope.isCurrent(scope)) return;
-        final receipts = [
-          ..._persistentState.receipts,
-          ...acknowledged.map(
-            (item) => _SyncReceipt(
-              mutationId: item.clientMutationId,
-              serverRevision: item.serverRevision,
-            ),
-          ),
-        ];
+      await _commit(scope, (state) {
+        state.receipts = _recentReceipts([
+          ...state.receipts,
+          for (final item in acknowledged)
+            _receipt(item.clientMutationId, item.serverRevision),
+        ]);
         // Push receipts cover only submitted mutations, not intervening remote
         // records. Only an applied pull page may advance the pull cursor.
-        _persistentState = _persistentState.copyWith(
-          queue: _persistentState.queue
-              .where((item) => !acknowledgedIds.contains(item.mutationId))
-              .toList(growable: false),
-          receipts: receipts.length <= _maxReceipts
-              ? receipts
-              : receipts.sublist(receipts.length - _maxReceipts),
+        state.queue.removeWhere(
+          (item) => acknowledgedIds.contains(item.mutationId),
         );
-        await _persistState(scope);
       });
     }
   }
@@ -630,7 +503,7 @@ final class SyncController {
   Future<void> _pullPages(_SyncScope scope) async {
     var limit = 200;
     for (var page = 1; _scope.isCurrent(scope); page++) {
-      final cursor = _persistentState.cursor;
+      final cursor = _checkpoint.cursor;
       final CloudSyncPullResult result;
       try {
         result = await _cloudTransport!
@@ -656,17 +529,13 @@ final class SyncController {
       if (result.records.isEmpty) return;
       await _applyRecords(scope, result.records);
       if (!_scope.isCurrent(scope)) return;
-      await _write<void>(() async {
-        if (!_scope.isCurrent(scope)) return;
-        final remaining = _persistentState.migrationCandidates?.toSet();
+      await _commit(scope, (state) {
+        state.cursor = lastRevision;
         for (final record in result.records) {
-          remaining?.remove(_recordIdentity(record.type, record.recordId));
+          state.migrationCandidates?.remove(
+            _recordIdentity(record.type, record.recordId),
+          );
         }
-        _persistentState = _persistentState.copyWith(
-          cursor: lastRevision,
-          migrationCandidates: remaining,
-        );
-        await _persistState(scope);
       });
       if (!(result.hasMore ?? result.records.length >= limit)) return;
       if (page % _yieldEveryBatches == 0) {
@@ -681,32 +550,9 @@ final class SyncController {
   ) async {
     final batch = _applyLibraryRecords;
     final pending = <CloudSyncRecord>[];
-    List<CloudSyncMutation>? indexed;
-    var newest = <String, String>{};
-
-    bool accepts(CloudSyncRecord record) {
-      if (!_scope.isCurrent(scope)) return false;
-      final cleared = _persistentState.historyClearedAt;
-      if (cleared != null &&
-          !record.deleted &&
-          (record.type == CloudSyncRecordType.history ||
-              record.type == CloudSyncRecordType.playbackPosition)) {
-        final updated = DateTime.tryParse(
-          record.payload['updatedAt']?.toString() ?? '',
-        );
-        if (updated == null || !updated.isAfter(cleared)) return false;
-      }
-      final queue = _persistentState.queue;
-      if (!identical(queue, indexed)) {
-        newest = {
-          for (final item in queue)
-            _recordIdentity(item.type, item.recordId): item.mutationId,
-        };
-        indexed = queue;
-      }
-      final mutation = newest[_recordIdentity(record.type, record.recordId)];
-      return mutation == null || mutation == record.clientMutationId;
-    }
+    Future<void>? observedWrites;
+    bool accepts(CloudSyncRecord record) =>
+        _scope.isCurrent(scope) && _checkpoint.accepts(record);
 
     Future<void> flush() async {
       if (pending.isEmpty || !_scope.isCurrent(scope)) return;
@@ -724,6 +570,14 @@ final class SyncController {
         pending.add(record);
       } else {
         if (pending.isNotEmpty) await flush();
+        // Settings can publish another edit while a previous write is still
+        // blocked. Observe the latest queue tail before applying the remote
+        // value, without holding a journal slot during the callback.
+        while (!identical(observedWrites, _writeQueue.settled)) {
+          observedWrites = _writeQueue.settled;
+          await observedWrites;
+          if (!_scope.isCurrent(scope)) return;
+        }
         if (accepts(record)) await _applyRecord!(record);
       }
     }
@@ -783,26 +637,21 @@ final class SyncController {
       (entry.positionSeconds <= 0 || entry.durationSeconds > 0);
 
   String _nextMutationIdSync() {
-    final deviceId = _persistentState.deviceId;
-    if (deviceId == null || deviceId.isEmpty) {
-      throw const FormatException('Cloud sync device identity is unavailable.');
-    }
-    final counter = _persistentState.counter + 1;
-    _persistentState = _persistentState.copyWith(counter: counter);
-    return 'sync:v1:$deviceId:${counter.toRadixString(16).padLeft(12, '0')}';
+    final counter = ++_counter;
+    return 'sync:v1:$_deviceId:${counter.toRadixString(16).padLeft(12, '0')}';
   }
 
-  Future<void> _ensureDeviceId() async {
+  Future<String> _ensureDeviceId() async {
     final storage = _storage!;
     final existing = storage.get(_deviceKey)?.toString().trim() ?? '';
     final deviceId = _validDeviceId(existing) ? existing : _newDeviceId();
     if (existing != deviceId) await storage.put(_deviceKey, deviceId);
-    _persistentState = _persistentState.copyWith(deviceId: deviceId);
+    return deviceId;
   }
 
-  _PersistentSyncState _readPersistentState(String accountId) {
+  (_Checkpoint, int) _readPersistentState(String accountId) {
     final value = _storage!.get(_stateKey(accountId));
-    if (value == null) return const _PersistentSyncState();
+    if (value == null) return (_Checkpoint(), 0);
     if (value is! Map) throw const FormatException('Invalid sync state.');
     final json = value.map((key, value) => MapEntry(key.toString(), value));
     if (json['schemaVersion'] != _schemaVersion) {
@@ -824,9 +673,12 @@ final class SyncController {
         if (!_hasLocalCopyOfLegacyPosition(row)) rethrow;
       }
     }
-    final receipts = rawReceipts
-        .map((item) => _SyncReceipt.fromJson(_stringMap(item)))
-        .toList(growable: false);
+    final receipts = <Map<String, Object>>[];
+    for (final item in rawReceipts) {
+      final row = _stringMap(item);
+      final id = row['mutationId']?.toString() ?? '';
+      receipts.add(_receipt(id, _nonNegativeInt(row['serverRevision'])));
+    }
     final syncedRaw = json['lastSyncedAt']?.toString() ?? '';
     final syncedAt = syncedRaw.isEmpty ? null : DateTime.tryParse(syncedRaw);
     if (syncedRaw.isNotEmpty && syncedAt == null) {
@@ -842,19 +694,19 @@ final class SyncController {
         (candidates is! List || candidates.any((item) => item is! String))) {
       throw const FormatException('Invalid sync migration checkpoint.');
     }
-    return _PersistentSyncState(
-      historyClearedAt: clearedAt,
-      migrationCandidates: candidates == null
-          ? null
-          : (candidates as List).cast<String>().toSet(),
-      migrated: json['migrated'] as bool? ?? false,
-      cursor: cursor,
-      counter: counter,
-      queue: queue,
-      receipts: receipts.length <= _maxReceipts
-          ? receipts
-          : receipts.sublist(receipts.length - _maxReceipts),
-      lastSyncedAt: syncedAt?.toUtc(),
+    return (
+      _Checkpoint(
+        historyClearedAt: clearedAt,
+        migrationCandidates: candidates == null
+            ? null
+            : (candidates as List).cast<String>().toSet(),
+        migrated: json['migrated'] as bool? ?? false,
+        cursor: cursor,
+        queue: queue,
+        receipts: _recentReceipts(receipts),
+        lastSyncedAt: syncedAt?.toUtc(),
+      ),
+      counter,
     );
   }
 
@@ -889,32 +741,60 @@ final class SyncController {
     );
   }
 
-  Future<void> _persistState(_SyncScope scope) async {
-    if (!_scope.isCurrent(scope) || scope.accountId == null) return;
-    await _storage!.put(_stateKey(scope.accountId!), _persistentState.toJson());
-    if (!_scope.isCurrent(scope)) return;
+  // Only confirmed writes are visible to pull filtering. Failed edits leave
+  // the previous cursor and outbox intact; allocated sequence IDs stay spent.
+  Future<bool> _commit(
+    _SyncScope scope,
+    void Function(_Checkpoint) edit, {
+    bool locallySaved = false,
+  }) => _writeQueue.run(() async {
+    if (!_scope.isCurrent(scope) || !_cloudReady) return false;
+    final next = _checkpoint.fork();
+    edit(next);
+    final key = _stateKey(scope.accountId!);
+    final data = next.toJson(_counter);
+    final value = locallySaved ? Map<String, dynamic>.unmodifiable(data) : data;
+    try {
+      await _storage!.put(key, value);
+    } catch (_) {
+      if (!locallySaved || !_scope.isCurrent(scope)) rethrow;
+      // Only playback already committed to the library can reach here.
+      // Repeat the same write once, never allocate another mutation ID.
+      try {
+        await _storage!.put(key, value);
+      } catch (_) {
+        _report(scope, SyncPhase.error);
+        rethrow;
+      }
+    }
+    if (!_scope.isCurrent(scope)) return false;
+    _checkpoint = next;
+    return true;
+  });
+
+  static Map<String, Object> _receipt(String id, int revision) {
+    validateSyncMutationId(id);
+    return Map.unmodifiable({'mutationId': id, 'serverRevision': revision});
   }
 
-  Future<T> _write<T>(Future<T> Function() action) {
-    final completer = Completer<T>();
-    final operation = _writeQueue.then((_) async {
-      final before = _persistentState;
-      final epoch = _scope.epoch;
-      try {
-        completer.complete(await action());
-      } catch (error, stackTrace) {
-        // A failed storage write must not advance the live cursor, retire
-        // an outbox record, or complete migration. Never recycle a used ID.
-        if (epoch == _scope.epoch) {
-          _persistentState = before.copyWith(
-            counter: max(before.counter, _persistentState.counter),
-          );
-        }
-        completer.completeError(error, stackTrace);
-      }
-    });
-    _writeQueue = operation.then<void>((_) {}, onError: (_, _) {});
-    return completer.future;
+  static List<Map<String, Object>> _recentReceipts(
+    List<Map<String, Object>> rows,
+  ) => List.unmodifiable(rows.skip(max(0, rows.length - _maxReceipts)));
+
+  void _report(_SyncScope scope, SyncPhase phase) {
+    final pending = _checkpoint.queue.length;
+    if (pending > 0 &&
+        (phase == SyncPhase.synced || phase == SyncPhase.checking)) {
+      phase = SyncPhase.pending;
+    }
+    _setStatus(
+      scope,
+      SyncStatus(
+        phase: phase,
+        pendingMutations: pending,
+        lastSyncedAt: _checkpoint.lastSyncedAt,
+      ),
+    );
   }
 
   void _setStatus(_SyncScope scope, SyncStatus status) {
@@ -938,54 +818,55 @@ final class SyncController {
       '${type.wireName}|$recordId';
 }
 
-final class _PersistentSyncState {
-  const _PersistentSyncState({
-    this.deviceId,
+final class _Checkpoint {
+  _Checkpoint({
     this.migrated = false,
     this.migrationCandidates,
     this.historyClearedAt,
     this.cursor = 0,
-    this.counter = 0,
     this.queue = const [],
     this.receipts = const [],
     this.lastSyncedAt,
   });
 
-  final String? deviceId;
-  final bool migrated;
-  final Set<String>? migrationCandidates;
-  final DateTime? historyClearedAt;
-  final int cursor;
-  final int counter;
+  bool migrated;
+  Set<String>? migrationCandidates;
+  DateTime? historyClearedAt;
+  int cursor;
   final List<CloudSyncMutation> queue;
-  final List<_SyncReceipt> receipts;
-  final DateTime? lastSyncedAt;
+  List<Map<String, Object>> receipts;
+  DateTime? lastSyncedAt;
 
-  _PersistentSyncState copyWith({
-    String? deviceId,
-    bool? migrated,
-    Set<String>? migrationCandidates,
-    DateTime? historyClearedAt,
-    int? cursor,
-    int? counter,
-    List<CloudSyncMutation>? queue,
-    List<_SyncReceipt>? receipts,
-    DateTime? lastSyncedAt,
-  }) => _PersistentSyncState(
-    deviceId: deviceId ?? this.deviceId,
-    migrated: migrated ?? this.migrated,
-    historyClearedAt: historyClearedAt ?? this.historyClearedAt,
-    migrationCandidates: (migrated ?? this.migrated)
-        ? null
-        : migrationCandidates ?? this.migrationCandidates,
-    cursor: cursor ?? this.cursor,
-    counter: counter ?? this.counter,
-    queue: queue ?? this.queue,
-    receipts: receipts ?? this.receipts,
-    lastSyncedAt: lastSyncedAt ?? this.lastSyncedAt,
+  _Checkpoint fork() => _Checkpoint(
+    migrated: migrated,
+    historyClearedAt: historyClearedAt,
+    migrationCandidates: migrationCandidates?.toSet(),
+    cursor: cursor,
+    queue: queue.toList(),
+    receipts: receipts,
+    lastSyncedAt: lastSyncedAt,
   );
 
-  Map<String, dynamic> toJson() => {
+  late final _newest = {
+    for (final item in queue) (item.type, item.recordId): item.mutationId,
+  };
+
+  bool accepts(CloudSyncRecord record) {
+    final cleared = historyClearedAt;
+    if (cleared != null &&
+        !record.deleted &&
+        (record.type == CloudSyncRecordType.history ||
+            record.type == CloudSyncRecordType.playbackPosition)) {
+      final updated = DateTime.tryParse(
+        record.payload['updatedAt']?.toString() ?? '',
+      );
+      if (updated == null || !updated.isAfter(cleared)) return false;
+    }
+    final mutation = _newest[(record.type, record.recordId)];
+    return mutation == null || mutation == record.clientMutationId;
+  }
+
+  Map<String, dynamic> toJson(int counter) => {
     'schemaVersion': SyncController._schemaVersion,
     'migrated': migrated,
     if (historyClearedAt != null)
@@ -994,35 +875,10 @@ final class _PersistentSyncState {
       'migrationCandidates': migrationCandidates!.toList(growable: false),
     'cursor': cursor,
     'counter': counter,
-    'queue': queue.map((item) => item.toJson()).toList(growable: false),
-    'receipts': receipts.map((item) => item.toJson()).toList(growable: false),
+    'queue': queue.map((item) => item.journalRow).toList(growable: false),
+    'receipts': receipts,
     if (lastSyncedAt != null)
       'lastSyncedAt': lastSyncedAt!.toUtc().toIso8601String(),
-  };
-}
-
-final class _SyncReceipt {
-  const _SyncReceipt({required this.mutationId, required this.serverRevision});
-
-  factory _SyncReceipt.fromJson(Map<String, dynamic> json) {
-    final mutationId = json['mutationId']?.toString() ?? '';
-    if (mutationId.length < 16 ||
-        mutationId.length > 100 ||
-        !RegExp(r'^[A-Za-z0-9:_-]+$').hasMatch(mutationId)) {
-      throw const FormatException('Invalid persisted sync receipt.');
-    }
-    return _SyncReceipt(
-      mutationId: mutationId,
-      serverRevision: _nonNegativeInt(json['serverRevision']),
-    );
-  }
-
-  final String mutationId;
-  final int serverRevision;
-
-  Map<String, dynamic> toJson() => {
-    'mutationId': mutationId,
-    'serverRevision': serverRevision,
   };
 }
 

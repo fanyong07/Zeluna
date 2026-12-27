@@ -26,12 +26,16 @@ class AccountSettingsPage extends ConsumerStatefulWidget {
 class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
   final _email = TextEditingController();
   final _nickname = TextEditingController();
-  final _password = TextEditingController();
-  final _confirmPassword = TextEditingController();
   final _verificationCode = TextEditingController();
   final _currentPassword = TextEditingController();
   final _newPassword = TextEditingController();
   final _confirmNewPassword = TextEditingController();
+  late final _secretFields = [
+    _verificationCode,
+    _currentPassword,
+    _newPassword,
+    _confirmNewPassword,
+  ];
   final _scrollController = ScrollController();
 
   _AccountPageMode _mode = _AccountPageMode.login;
@@ -44,12 +48,9 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
   void dispose() {
     _email.dispose();
     _nickname.dispose();
-    _password.dispose();
-    _confirmPassword.dispose();
-    _verificationCode.dispose();
-    _currentPassword.dispose();
-    _newPassword.dispose();
-    _confirmNewPassword.dispose();
+    for (final controller in _secretFields) {
+      controller.dispose();
+    }
     _scrollController.dispose();
     super.dispose();
   }
@@ -104,18 +105,19 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
                         ),
                         const SizedBox(height: 14),
                       ],
-                      if (state.accountSession.isSignedIn &&
-                          _mode == _AccountPageMode.manage)
-                        _buildManage(state)
-                      else if (_mode == _AccountPageMode.register)
-                        _buildRegister(state)
-                      else if (_mode == _AccountPageMode.resetPassword)
-                        _buildResetPassword(state)
-                      else if (_mode == _AccountPageMode.password &&
-                          state.accountSession.isSignedIn)
-                        _buildChangePassword()
-                      else
-                        _buildLogin(state),
+                      switch (_mode) {
+                        _AccountPageMode.manage
+                            when state.accountSession.isSignedIn =>
+                          _buildManage(state),
+                        _AccountPageMode.password
+                            when state.accountSession.isSignedIn =>
+                          _buildChangePassword(),
+                        _AccountPageMode.register ||
+                        _AccountPageMode.resetPassword => _verificationForm(
+                          state.accountSession,
+                        ),
+                        _ => _buildLogin(state.accountSession),
+                      },
                     ],
                   ),
                 ),
@@ -142,15 +144,7 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
                 icon: Icons.badge_outlined,
               ),
               const SizedBox(height: 18),
-              _AccountTextField(
-                controller: _nickname,
-                label: '昵称',
-                hint: '2 到 24 个字符',
-                enabled: !_busy,
-                autofillHints: const [AutofillHints.name],
-                textInputAction: TextInputAction.done,
-                onSubmitted: (_) => _saveNickname(state),
-              ),
+              _nicknameField(submit: () => _saveNickname(state)),
               const SizedBox(height: 14),
               Align(
                 alignment: Alignment.centerLeft,
@@ -186,11 +180,7 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
                 state.accountSession.available.length > 1
                     ? '本机还有 ${state.accountSession.available.length - 1} 个其他账号'
                     : '使用另一个已注册邮箱登录',
-                () {
-                  _email.clear();
-                  _password.clear();
-                  _selectMode(_AccountPageMode.login);
-                },
+                () => _prepareLogin(null),
               ),
               _manageAction(
                 Icons.person_add_alt_1_outlined,
@@ -255,6 +245,7 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: 3,
                 children: [
                   Text(
                     title,
@@ -263,7 +254,6 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
                       fontWeight: FontWeight.w900,
                     ),
                   ),
-                  const SizedBox(height: 3),
                   Text(
                     subtitle,
                     style: Theme.of(
@@ -326,40 +316,72 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
     );
   }
 
-  Widget _emailField({bool registering = false}) {
-    return _AccountTextField(
-      controller: _email,
-      label: '邮箱',
-      hint: 'name@example.com',
+  TextField _field(
+    TextEditingController controller,
+    String label, {
+    required List<String> autofillHints,
+    String? hint,
+    TextInputType? keyboardType,
+    bool obscureText = false,
+    Widget? suffixIcon,
+    VoidCallback? submit,
+  }) {
+    return TextField(
+      controller: controller,
       enabled: !_busy,
-      keyboardType: TextInputType.emailAddress,
-      autofillHints: registering
-          ? const [AutofillHints.newUsername, AutofillHints.email]
-          : const [AutofillHints.username, AutofillHints.email],
-      textInputAction: TextInputAction.next,
+      keyboardType: keyboardType,
+      textInputAction: submit == null
+          ? TextInputAction.next
+          : TextInputAction.done,
+      obscureText: obscureText,
+      autocorrect: false,
+      enableSuggestions: !obscureText,
+      autofillHints: autofillHints,
+      onSubmitted: submit == null ? null : (_) => submit(),
+      decoration: InputDecoration(
+        labelText: label,
+        hintText: hint,
+        suffixIcon: suffixIcon,
+      ),
     );
   }
 
-  Widget _codeField(VoidCallback requestCode) {
+  Widget _nicknameField({VoidCallback? submit}) => _field(
+    _nickname,
+    '昵称',
+    hint: '2 到 24 个字符',
+    autofillHints: const [AutofillHints.name],
+    submit: submit,
+  );
+
+  Widget _emailField({bool registering = false}) => _field(
+    _email,
+    '邮箱',
+    hint: 'name@example.com',
+    keyboardType: TextInputType.emailAddress,
+    autofillHints: registering
+        ? const [AutofillHints.newUsername, AutofillHints.email]
+        : const [AutofillHints.username, AutofillHints.email],
+  );
+
+  Widget _codeField() {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.end,
+      spacing: 10,
       children: [
         Expanded(
-          child: _AccountTextField(
-            controller: _verificationCode,
-            label: '邮箱验证码',
+          child: _field(
+            _verificationCode,
+            '邮箱验证码',
             hint: '6 位数字',
-            enabled: !_busy,
             keyboardType: TextInputType.number,
             autofillHints: const [AutofillHints.oneTimeCode],
-            textInputAction: TextInputAction.next,
           ),
         ),
-        const SizedBox(width: 10),
         Padding(
           padding: const EdgeInsets.only(bottom: 1),
           child: OutlinedButton(
-            onPressed: _busy ? null : requestCode,
+            onPressed: _busy ? null : _requestCode,
             child: const Text('发送验证码'),
           ),
         ),
@@ -375,20 +397,16 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
     bool toggle = true,
     VoidCallback? submit,
   }) {
-    return _AccountTextField(
-      controller: controller,
-      label: label,
+    return _field(
+      controller,
+      label,
       hint: hint,
-      enabled: !_busy,
       obscureText: !_showPassword,
       autofillHints: newPassword
           ? const [AutofillHints.newPassword]
           : const [AutofillHints.password],
-      textInputAction: submit == null
-          ? TextInputAction.next
-          : TextInputAction.done,
+      submit: submit,
       suffixIcon: toggle ? _passwordVisibilityButton() : null,
-      onSubmitted: submit == null ? null : (_) => submit(),
     );
   }
 
@@ -400,14 +418,14 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
     final label = registering ? '密码' : '新密码';
     return [
       _passwordField(
-        registering ? _password : _newPassword,
+        _newPassword,
         label,
         newPassword: true,
         hint: '至少 8 个字符',
         toggle: showToggle,
       ),
       _passwordField(
-        registering ? _confirmPassword : _confirmNewPassword,
+        _confirmNewPassword,
         '确认$label',
         newPassword: true,
         toggle: false,
@@ -434,59 +452,32 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
     );
   }
 
-  Widget _cancelButton(AnimeState state, String loginLabel) {
-    return TextButton(
-      onPressed: _busy
-          ? null
-          : () => state.accountSession.isSignedIn
-                ? _returnToManage(state.accountSession.current!)
-                : _selectMode(_AccountPageMode.login),
-      child: Text(state.accountSession.isSignedIn ? '取消' : loginLabel),
-    );
-  }
+  Widget _textButton(String label, VoidCallback action) =>
+      TextButton(onPressed: _busy ? null : action, child: Text(label));
 
-  Widget _buildLogin(AnimeState state) {
+  Widget _buildLogin(LocalAccountSession session) {
     return _accountForm(
       heading: SectionTitle(
-        title: state.accountSession.isSignedIn ? '切换账号' : '登录',
+        title: session.isSignedIn ? '切换账号' : '登录',
         subtitle: '使用邮箱和密码登录云端账号',
         icon: Icons.login_rounded,
       ),
       fields: [
         _emailField(),
-        _passwordField(_password, '密码', submit: _login),
+        _passwordField(_currentPassword, '密码', submit: _login),
       ],
       actionAlignment: WrapCrossAlignment.center,
       actions: [
         _submitButton(Icons.login_rounded, '登录', '正在验证', _login),
-        TextButton(
-          onPressed: _busy ? null : _startRegistration,
-          child: const Text('创建新账号'),
-        ),
-        TextButton(
-          onPressed: _busy
-              ? null
-              : () {
-                  _verificationCode.clear();
-                  _newPassword.clear();
-                  _confirmNewPassword.clear();
-                  _selectMode(_AccountPageMode.resetPassword);
-                },
-          child: const Text('忘记密码'),
-        ),
-        if (state.accountSession.isSignedIn)
-          TextButton(
-            onPressed: _busy
-                ? null
-                : () => _returnToManage(state.accountSession.current!),
-            child: const Text('返回当前账号'),
-          ),
+        _textButton('创建新账号', _startRegistration),
+        _textButton('忘记密码', () => _selectMode(_AccountPageMode.resetPassword)),
+        if (session.isSignedIn) _textButton('返回当前账号', _returnToManage),
       ],
       below: [
-        if (state.accountSession.available.isNotEmpty)
+        if (session.available.isNotEmpty)
           _KnownAccountsCard(
-            accounts: state.accountSession.available,
-            currentId: state.accountSession.current?.id,
+            accounts: session.available,
+            currentId: session.current?.id,
             onSelected: _prepareLogin,
           ),
         const _CloudAccountNotice(),
@@ -494,58 +485,44 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
     );
   }
 
-  Widget _buildRegister(AnimeState state) {
-    final firstAccount = state.accountSession.available.isEmpty;
+  Widget _verificationForm(LocalAccountSession session) {
+    final registering = _mode == _AccountPageMode.register;
+    final submit = registering ? _register : _resetPassword;
+    final icon = registering
+        ? Icons.person_add_alt_1_rounded
+        : Icons.lock_reset_rounded;
+    final registrationNotice = session.available.isEmpty
+        ? '创建账号后，你现在的收藏、追番、历史和下载会转入新账号，游客空间会被清空。'
+        : '新账号会从空白资料开始，不会看到其他账号的收藏、历史和个人偏好。';
     return _accountForm(
-      heading: const SectionTitle(
-        title: '创建账号',
-        subtitle: '通过邮箱验证码创建云端账号',
-        icon: Icons.person_add_alt_1_rounded,
+      heading: SectionTitle(
+        title: registering ? '创建账号' : '重置密码',
+        subtitle: registering ? '通过邮箱验证码创建云端账号' : '通过注册邮箱验证身份并设置新密码',
+        icon: icon,
       ),
       fields: [
-        _AccountTextField(
-          controller: _nickname,
-          label: '昵称',
-          hint: '2 到 24 个字符',
-          enabled: !_busy,
-          autofillHints: const [AutofillHints.name],
-          textInputAction: TextInputAction.next,
-        ),
-        _emailField(registering: true),
-        _codeField(() => _requestCode(_AccountPageMode.register)),
-        ..._passwordPair(_register, registering: true),
+        if (registering) _nicknameField(),
+        _emailField(registering: registering),
+        _codeField(),
+        ..._passwordPair(submit, registering: registering),
       ],
-      notice: firstAccount
-          ? '创建账号后，你现在的收藏、追番、历史和下载会转入新账号，游客空间会被清空。'
-          : '新账号会从空白资料开始，不会看到其他账号的收藏、历史和个人偏好。',
+      notice: registering
+          ? registrationNotice
+          : '重置成功后，该账号在其他设备上的登录状态会全部失效，需要使用新密码重新登录。',
       actions: [
         _submitButton(
-          Icons.person_add_alt_1_rounded,
-          '创建并登录',
-          '正在创建',
-          _register,
+          icon,
+          registering ? '创建并登录' : '确认重置',
+          registering ? '正在创建' : '正在重置',
+          submit,
         ),
-        _cancelButton(state, '已有账号，去登录'),
-      ],
-    );
-  }
-
-  Widget _buildResetPassword(AnimeState state) {
-    return _accountForm(
-      heading: const SectionTitle(
-        title: '重置密码',
-        subtitle: '通过注册邮箱验证身份并设置新密码',
-        icon: Icons.lock_reset_rounded,
-      ),
-      fields: [
-        _emailField(),
-        _codeField(() => _requestCode(_AccountPageMode.resetPassword)),
-        ..._passwordPair(_resetPassword),
-      ],
-      notice: '重置成功后，该账号在其他设备上的登录状态会全部失效，需要使用新密码重新登录。',
-      actions: [
-        _submitButton(Icons.lock_reset_rounded, '确认重置', '正在重置', _resetPassword),
-        _cancelButton(state, '返回登录'),
+        if (session.isSignedIn)
+          _textButton('取消', _returnToManage)
+        else
+          _textButton(
+            registering ? '已有账号，去登录' : '返回登录',
+            () => _selectMode(_AccountPageMode.login),
+          ),
       ],
     );
   }
@@ -567,19 +544,7 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
           icon: const Icon(Icons.check_rounded),
           label: Text(_busy ? '正在修改' : '确认修改'),
         ),
-        TextButton(
-          onPressed: _busy
-              ? null
-              : () {
-                  final account = ref
-                      .read(animeControllerProvider)
-                      .value
-                      ?.accountSession
-                      .current;
-                  if (account != null) _returnToManage(account);
-                },
-          child: const Text('取消'),
-        ),
+        _textButton('取消', _returnToManage),
       ],
       below: const [],
     );
@@ -597,83 +562,73 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
     );
   }
 
+  LocalAccount? get _currentAccount =>
+      ref.read(animeControllerProvider).value?.accountSession.current;
+
   void _bindAccount(LocalAccount? account) {
-    final nextId = account?.id;
-    if (_boundAccountId == nextId) return;
-    _boundAccountId = nextId;
-    _clearPasswords();
-    _showPassword = false;
-    if (account != null) {
-      _nickname.text = account.nickname;
-      _email.text = account.email;
-      _mode = _AccountPageMode.manage;
-    } else {
-      _nickname.clear();
-      _email.clear();
-      _mode = _AccountPageMode.login;
+    if (_boundAccountId != account?.id) _loadAccount(account);
+  }
+
+  void _loadAccount(LocalAccount? account) {
+    _boundAccountId = account?.id;
+    _nickname.text = account?.nickname ?? '';
+    _email.text = account?.email ?? '';
+    _openForm(
+      account == null ? _AccountPageMode.login : _AccountPageMode.manage,
+    );
+  }
+
+  void _openForm(_AccountPageMode mode) {
+    for (final controller in _secretFields) {
+      controller.clear();
     }
+    _showPassword = false;
+    _mode = mode;
   }
 
   void _selectMode(_AccountPageMode mode) {
     setState(() {
-      _mode = mode;
       _notice = null;
+      _openForm(mode);
     });
   }
 
-  void _prepareLogin(LocalAccount account) {
+  void _prepareLogin(LocalAccount? account) {
     if (_busy) return;
-    setState(() {
-      _email.text = account.email;
-      _password.clear();
-      _mode = _AccountPageMode.login;
-      _notice = null;
-    });
+    _email.text = account?.email ?? '';
+    _selectMode(_AccountPageMode.login);
   }
 
-  void _returnToManage(LocalAccount account) {
-    _clearPasswords();
+  void _returnToManage() {
+    final account = _currentAccount;
+    if (account == null) return;
     setState(() {
-      _nickname.text = account.nickname;
-      _email.text = account.email;
-      _mode = _AccountPageMode.manage;
       _notice = null;
+      _loadAccount(account);
     });
   }
 
   Future<void> _login() {
     final email = _email.text;
-    final password = _password.text;
+    final password = _currentPassword.text;
     return _runAccountAction(
       (controller) async {
         await controller.loginAccount(email: email, password: password);
         return '登录成功，已切换到该账号';
       },
       successMode: _AccountPageMode.manage,
-      clearPasswords: true,
       onPending: (error) async {
-        final shouldCancel = await showDialog<bool>(
-          context: context,
-          builder: (dialogContext) => AlertDialog(
-            title: const Text('账号正在删除冷静期'),
-            content: Text(
+        final shouldCancel = await confirmAction(
+          context,
+          title: '账号正在删除冷静期',
+          message:
               '账号计划于 ${_formatDeletionDeadline(error.dueAt)} 永久删除。'
               '截止前可以撤销，撤销后会立即恢复登录。',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(dialogContext).pop(false),
-                child: const Text('暂不撤销'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.of(dialogContext).pop(true),
-                child: const Text('撤销删除并登录'),
-              ),
-            ],
-          ),
+          confirm: '撤销删除并登录',
+          cancel: '暂不撤销',
         );
         if (!mounted) return;
-        if (shouldCancel != true) {
+        if (!shouldCancel) {
           setState(() => _notice = (text: '账号仍处于删除冷静期', failed: false));
           _revealMessage();
           return;
@@ -687,7 +642,6 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
             return '账号删除已撤销，登录已恢复';
           },
           successMode: _AccountPageMode.manage,
-          clearPasswords: true,
           failure: '撤销没有完成，请稍后重试',
         );
       },
@@ -695,9 +649,7 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
   }
 
   bool _passwordsMatch({bool registering = false}) {
-    final password = registering ? _password : _newPassword;
-    final repeat = registering ? _confirmPassword : _confirmNewPassword;
-    if (password.text == repeat.text) return true;
+    if (_newPassword.text == _confirmNewPassword.text) return true;
     setState(
       () => _notice = (
         text: registering ? '两次输入的密码不一致' : '两次输入的新密码不一致',
@@ -709,45 +661,36 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
 
   Future<void> _register() async {
     if (!_passwordsMatch(registering: true)) return;
-    await _runAccountAction(
-      (controller) async {
-        await controller.registerAccount(
-          email: _email.text,
-          nickname: _nickname.text,
-          password: _password.text,
-          verificationCode: _verificationCode.text,
-        );
-        return '账号已创建并登录';
-      },
-      successMode: _AccountPageMode.manage,
-      clearPasswords: true,
-    );
+    await _runAccountAction((controller) async {
+      await controller.registerAccount(
+        email: _email.text,
+        nickname: _nickname.text,
+        password: _newPassword.text,
+        verificationCode: _verificationCode.text,
+      );
+      return '账号已创建并登录';
+    }, successMode: _AccountPageMode.manage);
   }
 
-  Future<void> _requestCode(_AccountPageMode mode) =>
-      _runAccountAction((controller) async {
-        if (mode == _AccountPageMode.register) {
-          await controller.requestRegistrationCode(_email.text);
-        } else {
-          await controller.requestPasswordResetCode(_email.text);
-        }
-        return '验证码已发送，请检查邮箱（10 分钟内有效）';
-      }, successMode: mode);
+  Future<void> _requestCode() => _runAccountAction((controller) async {
+    if (_mode == _AccountPageMode.register) {
+      await controller.requestRegistrationCode(_email.text);
+    } else {
+      await controller.requestPasswordResetCode(_email.text);
+    }
+    return '验证码已发送，请检查邮箱（10 分钟内有效）';
+  });
 
   Future<void> _resetPassword() async {
     if (!_passwordsMatch()) return;
-    await _runAccountAction(
-      (controller) async {
-        await controller.resetAccountPassword(
-          email: _email.text,
-          verificationCode: _verificationCode.text,
-          newPassword: _newPassword.text,
-        );
-        return '密码已重置，请使用新密码登录';
-      },
-      successMode: _AccountPageMode.login,
-      clearPasswords: true,
-    );
+    await _runAccountAction((controller) async {
+      await controller.resetAccountPassword(
+        email: _email.text,
+        verificationCode: _verificationCode.text,
+        newPassword: _newPassword.text,
+      );
+      return '密码已重置，请使用新密码登录';
+    }, successMode: _AccountPageMode.login);
   }
 
   Future<void> _saveNickname(AnimeState state) =>
@@ -760,42 +703,28 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
 
   Future<void> _changePassword() async {
     if (!_passwordsMatch()) return;
-    await _runAccountAction(
-      (controller) async {
-        await controller.changeAccountPassword(
-          currentPassword: _currentPassword.text,
-          newPassword: _newPassword.text,
-        );
-        return '密码已修改';
-      },
-      successMode: _AccountPageMode.manage,
-      clearPasswords: true,
-    );
+    await _runAccountAction((controller) async {
+      await controller.changeAccountPassword(
+        currentPassword: _currentPassword.text,
+        newPassword: _newPassword.text,
+      );
+      return '密码已修改';
+    }, successMode: _AccountPageMode.manage);
   }
 
-  Future<void> _signOut() => _runAccountAction(
-    (controller) async {
-      await controller.signOutAccount();
-      return '已退出登录，当前进入游客空间';
-    },
-    successMode: _AccountPageMode.login,
-    clearPasswords: true,
-  );
+  Future<void> _signOut() => _runAccountAction((controller) async {
+    await controller.signOutAccount();
+    return '已退出登录，当前进入游客空间';
+  }, successMode: _AccountPageMode.login);
 
   Future<void> _retryPendingCleanup() {
-    final signedIn = ref
-        .read(animeControllerProvider)
-        .value
-        ?.accountSession
-        .isSignedIn;
+    final signedIn = _currentAccount != null;
     return _runAccountAction(
       (controller) async {
         await controller.retryPendingAccountCleanup();
         return '上次删除的账号数据已清理完成';
       },
-      successMode: signedIn == true
-          ? _AccountPageMode.manage
-          : _AccountPageMode.login,
+      successMode: signedIn ? _AccountPageMode.manage : _AccountPageMode.login,
     );
   }
 
@@ -884,7 +813,6 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
         return '删除申请已提交，计划于 ${_formatDeletionDeadline(schedule.dueAt)} 完成；截止前可登录撤销';
       },
       successMode: _AccountPageMode.login,
-      clearPasswords: true,
       failure: cloud ? '删除申请没有完成，请稍后重试' : '操作没有完成，请稍后重试',
     );
   }
@@ -905,7 +833,6 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
   Future<void> _runAccountAction(
     Future<String> Function(AnimeController) action, {
     _AccountPageMode? successMode,
-    bool clearPasswords = false,
     String failure = '操作没有完成，请稍后重试',
     Future<void> Function(AccountDeletionPendingException)? onPending,
   }) async {
@@ -917,10 +844,9 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
     try {
       final message = await action(ref.read(animeControllerProvider.notifier));
       if (!mounted) return;
-      if (clearPasswords) _clearPasswords();
       setState(() {
         _busy = false;
-        if (successMode != null) _mode = successMode;
+        if (successMode != null) _openForm(successMode);
         _notice = (text: message, failed: false);
       });
     } catch (error) {
@@ -954,19 +880,9 @@ class _AccountSettingsPageState extends ConsumerState<AccountSettingsPage> {
     });
   }
 
-  void _clearPasswords() {
-    _password.clear();
-    _confirmPassword.clear();
-    _verificationCode.clear();
-    _currentPassword.clear();
-    _newPassword.clear();
-    _confirmNewPassword.clear();
-  }
-
   void _startRegistration() {
     _email.clear();
     _nickname.clear();
-    _clearPasswords();
     _selectMode(_AccountPageMode.register);
   }
 }
@@ -1165,9 +1081,9 @@ class _CloudAccountNotice extends StatelessWidget {
     return AppPanel(
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: 12,
         children: [
           const Icon(Icons.cloud_done_outlined, color: AppColors.primary),
-          const SizedBox(width: 12),
           Expanded(
             child: Text(
               '同一个邮箱可以在安卓和 Windows 上登录。登录信息保存在系统的加密存储里。收藏、追番、历史和播放进度会同步到账号；下载的视频和你自己填写的来源账号信息只留在本机，不会上传。',
@@ -1195,9 +1111,9 @@ class _PendingCleanupNotice extends StatelessWidget {
       borderColor: context.ink.withValues(alpha: 0.7),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: 12,
         children: [
           Icon(Icons.cleaning_services_outlined, color: context.ink),
-          const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1231,52 +1147,6 @@ class _PendingCleanupNotice extends StatelessWidget {
   }
 }
 
-class _AccountTextField extends StatelessWidget {
-  const _AccountTextField({
-    required this.controller,
-    required this.label,
-    required this.enabled,
-    this.hint,
-    this.keyboardType,
-    this.textInputAction,
-    this.obscureText = false,
-    this.onSubmitted,
-    this.suffixIcon,
-    this.autofillHints,
-  });
-
-  final TextEditingController controller;
-  final String label;
-  final String? hint;
-  final bool enabled;
-  final TextInputType? keyboardType;
-  final TextInputAction? textInputAction;
-  final bool obscureText;
-  final ValueChanged<String>? onSubmitted;
-  final Widget? suffixIcon;
-  final Iterable<String>? autofillHints;
-
-  @override
-  Widget build(BuildContext context) {
-    return TextField(
-      controller: controller,
-      enabled: enabled,
-      keyboardType: keyboardType,
-      textInputAction: textInputAction,
-      obscureText: obscureText,
-      autocorrect: false,
-      enableSuggestions: !obscureText,
-      autofillHints: autofillHints,
-      onSubmitted: onSubmitted,
-      decoration: InputDecoration(
-        labelText: label,
-        hintText: hint,
-        suffixIcon: suffixIcon,
-      ),
-    );
-  }
-}
-
 class _MessageBanner extends StatelessWidget {
   const _MessageBanner({
     required this.message,
@@ -1303,9 +1173,9 @@ class _MessageBanner extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 10,
             children: [
               Icon(icon, color: color, size: 20),
-              const SizedBox(width: 10),
               Expanded(
                 child: Text(
                   message,

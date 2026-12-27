@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:anime/src/catalog/catalog_controller.dart';
 import 'package:anime/src/catalog/catalog_page.dart';
+import 'package:anime/src/core/local_store.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:flutter/material.dart';
@@ -18,7 +19,7 @@ final _feed = AnimeHomeFeed(
   tags: [],
 );
 
-class _MemoryCatalogStorage implements CatalogStorage {
+class _MemoryCatalogStorage implements CacheStore {
   final values = <String, Object?>{};
   bool fail = false;
   @override
@@ -36,7 +37,7 @@ class _MemoryCatalogStorage implements CatalogStorage {
 }
 
 CatalogController _controller(
-  CatalogStorage storage, {
+  CacheStore storage, {
   required CatalogScheduleLoader loadSchedule,
   DateTime Function()? now,
 }) => CatalogController(

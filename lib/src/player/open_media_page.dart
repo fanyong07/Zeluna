@@ -136,19 +136,11 @@ class _OpenMediaPageState extends State<OpenMediaPage> {
     try {
       final result = await FilePicker.pickFiles(
         type: FileType.custom,
-        allowedExtensions: const [
-          'mp4',
-          'mkv',
-          'webm',
-          'mov',
-          'avi',
-          'm3u8',
-          'mpd',
-        ],
+        allowedExtensions: videoFileExtensions,
       );
       final file = result?.files.singleOrNull;
       final path = file?.xFile.path.trim() ?? '';
-      if (path.isEmpty) return;
+      if (!mounted || path.isEmpty) return;
       if (_title.text.trim().isEmpty) _title.text = file?.name ?? '本地媒体';
       await _open(localMediaPlaybackUrl(path), provider: '本地文件');
     } finally {
@@ -169,7 +161,7 @@ class _OpenMediaPageState extends State<OpenMediaPage> {
       normalizedNumber: 1,
     );
     final episodeId = stableInt63(episodeKey);
-    final headers = _parseHeaders(_headers.text);
+    final headers = parseMediaHeaders(_headers.text);
     final subject = AnimeSubject(
       id: subjectId,
       title: title,
@@ -205,7 +197,7 @@ class _OpenMediaPageState extends State<OpenMediaPage> {
       providerName: provider,
       title: title,
       quality: '原始',
-      format: _formatOf(value),
+      format: directMediaFormat(value, detailed: false),
       url: normalizedValue,
       headers: headers,
       available: true,
@@ -220,27 +212,6 @@ class _OpenMediaPageState extends State<OpenMediaPage> {
         initialLine: line,
       ),
     );
-  }
-
-  Map<String, String> _parseHeaders(String text) {
-    final result = <String, String>{};
-    for (final line in text.split(RegExp(r'[\r\n]+'))) {
-      final index = line.indexOf(':');
-      if (index <= 0) continue;
-      final key = line.substring(0, index).trim();
-      final value = line.substring(index + 1).trim();
-      if (key.isNotEmpty && value.isNotEmpty) result[key] = value;
-    }
-    return result;
-  }
-
-  String _formatOf(String value) {
-    final path = value.toLowerCase().split('?').first;
-    if (path.endsWith('.m3u8')) return 'HLS';
-    if (path.endsWith('.mpd')) return 'DASH';
-    if (path.endsWith('.mkv')) return 'MKV';
-    if (path.endsWith('.webm')) return 'WebM';
-    return 'MP4/媒体';
   }
 
   void _toast(String message) {

@@ -6,7 +6,7 @@ import 'package:http/http.dart' as http;
 
 import '../../core/network/network_http_client.dart';
 import '../../core/network/network_security.dart';
-import '../../data/zeluna_backend_playback_repository.dart';
+import '../../data/playback_backend_endpoint.dart';
 import '../../domain/anime_models.dart';
 import '../../domain/subject_content_type.dart';
 import 'subtitle_document.dart';
@@ -52,27 +52,19 @@ class SubtitleSearchResult {
 }
 
 class SubtitleRepository {
-  SubtitleRepository(ExternalServiceSettings settings, {http.Client? client}) {
-    final service = settings.playbackBackendSelfHosted
-        ? NetworkServiceKind.selfHostedPlaybackBackend
-        : NetworkServiceKind.officialPlaybackBackend;
-    _baseUri = settings.playbackBackendEnabled
-        ? ZelunaBackendPlaybackRepository.normalizeBaseUrl(
-            settings.playbackBackendEndpoint,
-            service: service,
-            allowInsecureSelfHosted: settings.allowInsecurePlaybackBackend,
-          )
-        : null;
-    final policy = NetworkRequestPolicy.forService(
-      service,
-      allowInsecureSelfHosted: settings.allowInsecurePlaybackBackend,
-    );
-    _client = client == null
-        ? createNetworkHttpClient(policy)
-        : PolicyHttpClient(inner: client, ownsInner: false, policy: policy);
-  }
-  late final Uri? _baseUri;
-  late final http.Client _client;
+  SubtitleRepository(ExternalServiceSettings settings, {http.Client? client})
+    : _baseUri = settings.activeBackendUri,
+      _client = createNetworkHttpClient(
+        NetworkRequestPolicy.forService(
+          settings.backendService,
+          allowInsecureSelfHosted: settings.allowInsecurePlaybackBackend,
+        ),
+        borrowed: client,
+      );
+
+  final Uri? _baseUri;
+  final http.Client _client;
+
   Uri _endpoint(String suffix) => _baseUri!.replace(
     pathSegments: [
       ..._baseUri.pathSegments.where((value) => value.isNotEmpty),

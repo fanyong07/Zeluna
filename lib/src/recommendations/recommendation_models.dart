@@ -6,6 +6,8 @@ import '../domain/anime_models.dart';
 import '../domain/subject_content_type.dart';
 import 'canonical_work_key.dart';
 
+const recommendationDailyRotationStorageKey =
+    'recommendation.daily_rotation.v1';
 const recommendationBehaviorStorageKey = 'recommendation.behavior.v1';
 const recommendationServedStorageKey = 'recommendation.served.v1';
 
@@ -146,27 +148,16 @@ class CatalogRankingEvidence {
       // retaining disjoint providers. This prevents an old Bangumi batch from
       // pinning its historical score and also avoids a newer TMDB batch
       // deleting Bangumi list provenance for the same canonical work.
-      final mergedLists = <String, CatalogRankingListEntry>{};
-      for (final item in <CatalogRankingListEntry>[
-        ...newer.lists,
-        ...older.lists.where(
-          (item) => !newerProviders.contains(item.provider.toLowerCase()),
-        ),
-      ]) {
-        if (!item.isValid) continue;
-        final key = '${item.provider.toLowerCase()}|${item.kind.toLowerCase()}';
-        final current = mergedLists[key];
-        if (current == null || item.rank < current.rank) {
-          mergedLists[key] = item;
-        }
-      }
+      final otherLists = older.lists.where(
+        (item) => !newerProviders.contains(item.provider.toLowerCase()),
+      );
       final replacesBangumi = newerProviders.contains('bangumi');
       final replacesTmdb = newerProviders.contains('tmdb');
       return CatalogRankingEvidence(
         batchId: newer.batchId ?? older.batchId,
         rankedAt: newer.rankedAt ?? older.rankedAt,
         globalScore: newer.globalScore ?? older.globalScore,
-        lists: List<CatalogRankingListEntry>.unmodifiable(mergedLists.values),
+        lists: _bestRanks(newer.lists.followedBy(otherLists)),
         bangumiRank: replacesBangumi ? newer.bangumiRank : older.bangumiRank,
         bangumiScore: replacesBangumi ? newer.bangumiScore : older.bangumiScore,
         bangumiVotes: replacesBangumi ? newer.bangumiVotes : older.bangumiVotes,
@@ -179,15 +170,6 @@ class CatalogRankingEvidence {
         freshness: newer.freshness,
       );
     }
-    final mergedLists = <String, CatalogRankingListEntry>{};
-    for (final item in <CatalogRankingListEntry>[...lists, ...other.lists]) {
-      if (!item.isValid) continue;
-      final key = '${item.provider.toLowerCase()}|${item.kind.toLowerCase()}';
-      final current = mergedLists[key];
-      if (current == null || item.rank < current.rank) {
-        mergedLists[key] = item;
-      }
-    }
     final otherIsNewer =
         rankedAt == null ||
         (other.rankedAt != null && other.rankedAt!.isAfter(rankedAt!));
@@ -197,16 +179,31 @@ class CatalogRankingEvidence {
           : batchId ?? other.batchId,
       rankedAt: _latestDate(rankedAt, other.rankedAt),
       globalScore: _maxFinite(globalScore, other.globalScore),
-      lists: List<CatalogRankingListEntry>.unmodifiable(mergedLists.values),
+      lists: _bestRanks(lists.followedBy(other.lists)),
       bangumiRank: _minPositive(bangumiRank, other.bangumiRank),
       bangumiScore: _maxNullable(bangumiScore, other.bangumiScore),
-      bangumiVotes: _maxNullableInt(bangumiVotes, other.bangumiVotes),
+      bangumiVotes: _maxNullable(bangumiVotes, other.bangumiVotes),
       tmdbRank: _minPositive(tmdbRank, other.tmdbRank),
       tmdbScore: _maxNullable(tmdbScore, other.tmdbScore),
-      tmdbVotes: _maxNullableInt(tmdbVotes, other.tmdbVotes),
+      tmdbVotes: _maxNullable(tmdbVotes, other.tmdbVotes),
       tmdbPopularity: _maxNullable(tmdbPopularity, other.tmdbPopularity),
       freshness: max(freshness, other.freshness),
     );
+  }
+
+  static List<CatalogRankingListEntry> _bestRanks(
+    Iterable<CatalogRankingListEntry> entries,
+  ) {
+    final mergedLists = <String, CatalogRankingListEntry>{};
+    for (final item in entries) {
+      if (!item.isValid) continue;
+      final key = '${item.provider.toLowerCase()}|${item.kind.toLowerCase()}';
+      final current = mergedLists[key];
+      if (current == null || item.rank < current.rank) {
+        mergedLists[key] = item;
+      }
+    }
+    return List.unmodifiable(mergedLists.values);
   }
 
   Set<String> get _providers {
@@ -243,15 +240,25 @@ class CatalogRankingEvidence {
   };
 }
 
+int recommendationTurn(DateTime now, int nonce) =>
+    DateTime.utc(
+      now.year,
+      now.month,
+      now.day,
+    ).difference(DateTime.utc(2000)).inDays +
+    nonce;
+
 class CatalogCandidate {
   CatalogCandidate({
     required this.subject,
     this.evidence = const CatalogRankingEvidence(),
+    this.sampledOn,
     SubjectContentType? contentType,
     String? workKey,
     Set<String>? features,
     Map<String, String> externalIds = const <String, String>{},
   }) : contentType = contentType ?? subjectContentTypeOf(subject),
+       _local = externalIds.isEmpty && (workKey?.trim().isEmpty ?? true),
        workKey = workKey?.trim().isNotEmpty == true
            ? workKey!.trim()
            : canonicalWorkKey(subject, externalIds: externalIds),
@@ -262,17 +269,34 @@ class CatalogCandidate {
 
   final AnimeSubject subject;
   final CatalogRankingEvidence evidence;
+  final int? sampledOn;
   final SubjectContentType contentType;
   final String workKey;
   final Set<String> features;
   final Map<String, String> externalIds;
 
-  // The UI and library only carry an AnimeSubject, not the catalog's external IDs.
-  late final String subjectWorkKey = canonicalWorkKey(subject);
+  bool get hasEstablishedRating =>
+      (subject.ratingScore ?? 0) >= 7 && (subject.ratingTotal ?? 0) >= 100;
 
-  bool matchesWorkKey(bool Function(String) matches) =>
-      matches(workKey) ||
-      (subjectWorkKey != workKey && matches(subjectWorkKey));
+  // Only single-episode cards of uncertain format use mutable tags to
+  // distinguish films and series. Never treat an external key as a local one.
+  final bool _local;
+  late final bool _stableFormat =
+      subject.totalEpisodes > 1 ||
+      subjectContentTypeOf(subject) == SubjectContentType.movie;
+  late final String _subjectKey = _local ? workKey : canonicalWorkKey(subject);
+  late final String? _franchise = canonicalFranchiseKey(subject);
+
+  String get subjectWorkKey =>
+      _stableFormat ? _subjectKey : canonicalWorkKey(subject);
+  String? get franchiseKey =>
+      _stableFormat ? _franchise : canonicalFranchiseKey(subject);
+
+  bool matchesWorkKey(bool Function(String) matches) {
+    if (matches(workKey)) return true;
+    final local = subjectWorkKey;
+    return local != workKey && matches(local);
+  }
 
   CatalogCandidate merge(CatalogCandidate other) {
     if (workKey != other.workKey) {
@@ -297,6 +321,7 @@ class CatalogCandidate {
     return CatalogCandidate(
       subject: representative.subject,
       evidence: evidence.merge(other.evidence),
+      sampledOn: representative.sampledOn,
       contentType: representative.contentType,
       workKey: workKey,
       features: <String>{...features, ...other.features},
@@ -305,8 +330,31 @@ class CatalogCandidate {
   }
 }
 
+/// Keep the insertion order of the first card and merge later evidence
+/// before scoring. Standalone ranking accepts untitled but keyed candidates.
+Iterable<CatalogCandidate> mergedCatalogCandidates(
+  Iterable<CatalogCandidate> candidates, {
+  bool includeUntitled = false,
+}) {
+  final byKey = <String, CatalogCandidate>{};
+  for (final candidate in candidates) {
+    if (includeUntitled
+        ? candidate.workKey.trim().isEmpty
+        : candidate.subject.title.trim().isEmpty) {
+      continue;
+    }
+    final key = candidate.workKey;
+    byKey[key] = byKey[key]?.merge(candidate) ?? candidate;
+  }
+  return byKey.values;
+}
+
+final class _SubjectFeatures extends UnmodifiableSetView<String> {
+  _SubjectFeatures(super.source);
+}
+
 Set<String> recommendationFeaturesForSubject(AnimeSubject subject) =>
-    Set<String>.unmodifiable(
+    _SubjectFeatures(
       <String>{
         for (final category in subject.categories)
           _prefixedFeature('category', category.name),
@@ -328,11 +376,13 @@ String normalizeRecommendationFeature(String value) =>
     value.trim().toLowerCase().replaceAll(_featureWhitespace, ' ');
 
 Set<String> _normalizedFeatures(Set<String> features) =>
-    Set<String>.unmodifiable(
-      features
-          .map(normalizeRecommendationFeature)
-          .where((item) => item.isNotEmpty),
-    );
+    features is _SubjectFeatures
+    ? features
+    : Set<String>.unmodifiable(
+        features
+            .map(normalizeRecommendationFeature)
+            .where((item) => item.isNotEmpty),
+      );
 
 enum RecommendationEventType {
   following,
@@ -345,7 +395,14 @@ enum RecommendationEventType {
   notInterested,
 }
 
-class RecommendationEvent {
+abstract class RecommendationLogEntry {
+  String get id;
+  DateTime get recordedAt;
+  Map<String, Object?> toJson();
+  String? get legacyPlaybackId => null;
+}
+
+class RecommendationEvent extends RecommendationLogEntry {
   RecommendationEvent({
     String? id,
     required this.type,
@@ -393,6 +450,21 @@ class RecommendationEvent {
     );
   }
 
+  @override
+  DateTime get recordedAt => occurredAt;
+
+  // The v1 session ID carries the original numeric episode ID. When a
+  // qualified row is present, a downgrade can write its old alias again.
+  @override
+  String? get legacyPlaybackId {
+    final session = sessionId;
+    if (session == null || !session.startsWith('episode:')) return null;
+    final prefix = 'recommendation:playback:${type.name}:$workKey:';
+    if (!id.startsWith('${prefix}season:')) return null;
+    return '$prefix${session.substring('episode:'.length)}';
+  }
+
+  @override
   final String id;
   final RecommendationEventType type;
   final String workKey;
@@ -401,6 +473,7 @@ class RecommendationEvent {
   final Set<String> features;
   final String? sessionId;
 
+  @override
   Map<String, Object?> toJson() => <String, Object?>{
     'id': id,
     'type': type.name,
@@ -412,7 +485,7 @@ class RecommendationEvent {
   };
 }
 
-class RecommendationServedEvent {
+class RecommendationServedEvent extends RecommendationLogEntry {
   RecommendationServedEvent({
     String? id,
     required String workKey,
@@ -450,12 +523,17 @@ class RecommendationServedEvent {
     );
   }
 
+  @override
+  DateTime get recordedAt => servedAt;
+
+  @override
   final String id;
   final String workKey;
   final DateTime servedAt;
   final SubjectContentType contentType;
   final String surface;
 
+  @override
   Map<String, Object?> toJson() => <String, Object?>{
     'id': id,
     'workKey': workKey,
@@ -470,7 +548,7 @@ abstract interface class RecommendationEventStore {
 
   Future<void> write(String storageKey, Object value);
 
-  Future<void> delete(String storageKey);
+  Future<void> deleteAll(Iterable<String> storageKeys);
 }
 
 double? _providerScore({
@@ -508,13 +586,7 @@ int? _minPositive(int? first, int? second) {
   return values.isEmpty ? null : values.reduce(min);
 }
 
-double? _maxNullable(double? first, double? second) {
-  if (first == null) return second;
-  if (second == null) return first;
-  return max(first, second);
-}
-
-int? _maxNullableInt(int? first, int? second) {
+T? _maxNullable<T extends num>(T? first, T? second) {
   if (first == null) return second;
   if (second == null) return first;
   return max(first, second);

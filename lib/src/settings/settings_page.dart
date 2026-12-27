@@ -6,6 +6,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../app/anime_app.dart';
 import '../data/anime_controller.dart';
+import '../data/playback_backend_endpoint.dart';
 import '../domain/anime_models.dart';
 import '../player/skip/skip_segment.dart';
 import '../player/anime4k_shader_manager.dart';
@@ -33,8 +34,8 @@ final class SettingsLinks {
     String route, [
     Color? color,
   ]) {
-    final create = _profile ? SettingsShortcut.profile : SettingsShortcut.hub;
-    return create(
+    return SettingsShortcut(
+      hub: !_profile,
       icon: icon,
       title: title,
       value: value,
@@ -168,41 +169,16 @@ class SettingsHubPage extends ConsumerWidget {
                 ),
                 const SizedBox(height: 16),
               ],
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  if (compact) {
-                    return AppPanel(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 8,
-                      ),
-                      child: Column(
-                        children: [
-                          for (var i = 0; i < tiles.length; i++) ...[
-                            tiles[i],
-                            if (i != tiles.length - 1)
-                              const SizedBox(height: 8),
-                          ],
-                        ],
-                      ),
-                    );
-                  }
-                  final columns = constraints.maxWidth >= 1080
-                      ? 4
-                      : constraints.maxWidth >= 760
-                      ? 3
-                      : 2;
-                  return GridView.count(
-                    crossAxisCount: columns,
-                    shrinkWrap: true,
-                    physics: const NeverScrollableScrollPhysics(),
-                    mainAxisSpacing: 12,
-                    crossAxisSpacing: 12,
-                    childAspectRatio: 2.5,
-                    children: tiles,
-                  );
-                },
-              ),
+              if (compact)
+                AppPanel(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  child: Column(spacing: 8, children: tiles),
+                )
+              else
+                settingsGrid(tiles),
             ],
           ),
         );
@@ -611,9 +587,9 @@ class _PlaybackSettingsViewState extends State<PlaybackSettingsView> {
           if (timer.isActive) ...[
             const SizedBox(height: 10),
             Row(
+              spacing: 6,
               children: [
                 Icon(Icons.bedtime_rounded, size: 14, color: primary),
-                const SizedBox(width: 6),
                 Text(
                   timer.mode == SleepTimerMode.endOfEpisode
                       ? '本集播完后自动暂停播放'
@@ -765,6 +741,7 @@ class _SkipTimingControlsState extends State<_SkipTimingControls> {
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
+                    spacing: 1,
                     children: [
                       Text(
                         label,
@@ -772,7 +749,6 @@ class _SkipTimingControlsState extends State<_SkipTimingControls> {
                           fontWeight: FontWeight.w700,
                         ),
                       ),
-                      const SizedBox(height: 1),
                       Text(
                         skipTimeLabel(Duration(seconds: seconds)),
                         style: Theme.of(context).textTheme.bodySmall?.copyWith(
@@ -857,6 +833,7 @@ class _SkipTimingControlsState extends State<_SkipTimingControls> {
                 ),
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 8,
                   children: [
                     Icon(
                       view.detectedSkipSegments.isEmpty
@@ -867,7 +844,6 @@ class _SkipTimingControlsState extends State<_SkipTimingControls> {
                           ? Theme.of(context).colorScheme.onSurfaceVariant
                           : Theme.of(context).colorScheme.primary,
                     ),
-                    const SizedBox(width: 8),
                     Expanded(
                       child: Text(
                         view.detectedSkipSegments.isEmpty
@@ -1098,12 +1074,13 @@ class _ShortcutHelpContent extends StatelessWidget {
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
             child: Row(
+              spacing: 8,
               children: [
                 keyCaps(keys),
-                const SizedBox(width: 8),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
+                    spacing: 2,
                     children: [
                       Text(
                         title,
@@ -1112,7 +1089,6 @@ class _ShortcutHelpContent extends StatelessWidget {
                           fontWeight: FontWeight.w700,
                         ),
                       ),
-                      const SizedBox(height: 2),
                       Text(
                         subtitle,
                         style: Theme.of(context).textTheme.bodySmall?.copyWith(
@@ -1122,7 +1098,6 @@ class _ShortcutHelpContent extends StatelessWidget {
                     ],
                   ),
                 ),
-                const SizedBox(width: 8),
                 Switch(
                   key: ValueKey('shortcut_switch_$title'),
                   value: checked,
@@ -1198,9 +1173,9 @@ class _ShortcutHelpContent extends StatelessWidget {
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
               child: Row(
+                spacing: 8,
                 children: [
                   keyCaps(const ['Esc'], runSpacing: 0),
-                  const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       '关闭面板或退出全屏',
@@ -1409,8 +1384,8 @@ class ServiceSettingsPage extends ConsumerWidget {
     return AsyncAnimeGate(
       select: (state) => (state.accountSession, state.services),
       builder: (context, state) {
-        final settings = state.services;
-        final controller = ref.read(animeControllerProvider.notifier);
+        final form = _ServiceForm(context, PageAccount(ref), state.services);
+        void back() => safeNavigateBack(context, fallbackRoute: '/settings');
         return Scaffold(
           body: SafeArea(
             child: Stack(
@@ -1419,30 +1394,18 @@ class ServiceSettingsPage extends ConsumerWidget {
                   padding: const EdgeInsets.fromLTRB(8, 0, 12, 120),
                   children: [
                     _SettingsTitle(
-                      onBack: () =>
-                          safeNavigateBack(context, fallbackRoute: '/settings'),
+                      onBack: back,
                       compact: false,
                       title: '外部服务',
                       subtitle: '管理资料来源与第三方接口',
                     ),
                     const SizedBox(height: 12),
                     ...switch (kind) {
-                      'sync' => _syncSourceCards(settings, controller),
-                      'danmaku' => _danmakuSourceCards(
-                        settings,
-                        controller,
-                        context,
-                      ),
-                      'playback' => _playbackSourceCards(
-                        settings,
-                        controller,
-                        context,
-                      ),
-                      _ => [
-                        const _InfoCard(
-                          title: '未知设置',
-                          lines: ['这个页面暂时没有可调整的设置。'],
-                        ),
+                      'sync' => form.sync(),
+                      'danmaku' => form.danmaku(),
+                      'playback' => form.playback(),
+                      _ => const [
+                        _InfoCard(title: '未知设置', lines: ['这个页面暂时没有可调整的设置。']),
                       ],
                     },
                   ],
@@ -1451,12 +1414,7 @@ class ServiceSettingsPage extends ConsumerWidget {
                   left: 0,
                   right: 0,
                   bottom: 24,
-                  child: Center(
-                    child: BackPill(
-                      onBack: () =>
-                          safeNavigateBack(context, fallbackRoute: '/settings'),
-                    ),
-                  ),
+                  child: Center(child: BackPill(onBack: back)),
                 ),
               ],
             ),
@@ -1465,46 +1423,57 @@ class ServiceSettingsPage extends ConsumerWidget {
       },
     );
   }
+}
 
-  List<Widget> _syncSourceCards(
-    ExternalServiceSettings settings,
-    AnimeController controller,
-  ) {
-    return [
-      const _InfoCard(
-        title: '观看记录 / 片单 / 评分',
-        lines: ['免登录只能读取公开数据；写入云端历史一定需要账号授权。', '当前支持公开片单读取和本机播放记录，不需要授权配置。'],
-      ),
-      const SizedBox(height: 12),
-      SettingsCard(
-        children: [
-          for (final title in const ['启用公开收藏同步', '自动记录播放历史'])
-            SettingsSwitchRow(
-              title: title,
-              value: settings.publicCollectionSyncEnabled,
-              onChanged: (value) => controller.updateServices(
-                settings.copyWith(publicCollectionSyncEnabled: value),
-              ),
-            ),
-        ],
-      ),
-    ];
-  }
+class _ServiceForm {
+  _ServiceForm(this.context, this.owner, this.settings);
 
-  List<Widget> _playbackSourceCards(
-    ExternalServiceSettings settings,
-    AnimeController controller,
-    BuildContext context,
-  ) {
+  final BuildContext context;
+  final PageAccount owner;
+  final ExternalServiceSettings settings;
+
+  SettingsSwitchRow _switch(
+    String title,
+    bool value,
+    ExternalServiceSettings? Function(ExternalServiceSettings, bool) change, {
+    String? subtitle,
+  }) => SettingsSwitchRow(
+    title: title,
+    value: value,
+    subtitle: subtitle,
+    onChanged: (enabled) {
+      final current = owner.current?.services;
+      if (current == null) return;
+      final next = change(current, enabled);
+      if (next != null) owner.controller.updateServices(next);
+    },
+  );
+
+  List<Widget> _cards(_InfoCard info, List<Widget> rows) => [
+    info,
+    const SizedBox(height: 12),
+    SettingsCard(children: rows),
+  ];
+
+  List<Widget> sync() => _cards(
+    const _InfoCard(
+      title: '观看记录 / 片单 / 评分',
+      lines: ['免登录只能读取公开数据；写入云端历史一定需要账号授权。', '当前支持公开片单读取和本机播放记录，不需要授权配置。'],
+    ),
+    [
+      for (final title in const ['启用公开收藏同步', '自动记录播放历史'])
+        _switch(
+          title,
+          settings.publicCollectionSyncEnabled,
+          (s, v) => s.copyWith(publicCollectionSyncEnabled: v),
+        ),
+    ],
+  );
+
+  List<Widget> playback() {
     final endpoint = settings.playbackBackendEndpoint.trim();
     final selfHosted = settings.playbackBackendSelfHosted;
-    final endpointUri = Uri.tryParse(endpoint);
-    final cleartext = endpointUri?.scheme.toLowerCase() == 'http';
-    final backendAllowed =
-        endpointUri != null &&
-        endpointUri.hasAuthority &&
-        (endpointUri.scheme.toLowerCase() == 'https' ||
-            (selfHosted && cleartext && settings.allowInsecurePlaybackBackend));
+    final cleartext = Uri.tryParse(endpoint)?.scheme == 'http';
     final endpointLabel = endpoint.isEmpty
         ? '未配置'
         : selfHosted
@@ -1512,7 +1481,7 @@ class ServiceSettingsPage extends ConsumerWidget {
               ? '自托管 HTTP（不安全） · $endpoint'
               : '自托管 HTTPS · $endpoint'
         : '官方 HTTPS · $endpoint';
-    return [
+    return _cards(
       const _InfoCard(
         title: '在线内容服务',
         lines: [
@@ -1520,176 +1489,131 @@ class ServiceSettingsPage extends ConsumerWidget {
           '官方服务只接受 HTTPS；自托管 HTTP 仅在高级模式主动授权后可用，且不会携带云账号凭据。',
         ],
       ),
-      const SizedBox(height: 12),
-      SettingsCard(
-        children: [
+      [
+        _switch(
+          '使用在线服务',
+          settings.playbackBackendEnabled,
+          (current, enabled) {
+            if (enabled && current.configuredBackendUri == null) {
+              final empty = current.playbackBackendEndpoint.trim().isEmpty;
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text(empty ? '请先填写服务地址' : '当前服务地址未通过安全检查')),
+              );
+              return null;
+            }
+            return current.copyWith(playbackBackendEnabled: enabled);
+          },
+          subtitle: endpoint.isEmpty ? '请先填写服务地址' : endpointLabel,
+        ),
+        _switch(
+          '使用自托管服务（高级）',
+          selfHosted,
+          (current, enabled) => current.copyWith(
+            playbackBackendSelfHosted: enabled,
+            playbackBackendEndpoint: enabled
+                ? ''
+                : defaultPlaybackBackendEndpoint,
+            playbackBackendEnabled: !enabled && current.playbackBackendEnabled,
+            allowInsecurePlaybackBackend: false,
+          ),
+          subtitle: selfHosted
+              ? '地址由你维护；HTTPS 仍是推荐方式'
+              : '关闭时使用 Zeluna 官方 HTTPS 服务',
+        ),
+        if (selfHosted)
           SettingsSwitchRow(
-            title: '使用在线服务',
-            subtitle: endpoint.isEmpty ? '请先填写服务地址' : endpointLabel,
-            value: settings.playbackBackendEnabled,
-            onChanged: (value) {
-              if (value && !backendAllowed) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text(
-                      endpoint.isEmpty ? '请先填写服务地址' : '当前服务地址未通过安全检查',
-                    ),
-                  ),
-                );
+            title: '允许不安全 HTTP',
+            subtitle: settings.allowInsecurePlaybackBackend
+                ? '已允许；流量可能被读取或篡改，且不会发送账号凭据'
+                : '默认关闭，仅为无法配置 HTTPS 的自托管服务保留',
+            value: settings.allowInsecurePlaybackBackend,
+            onChanged: (value) async {
+              if (value && !await _confirmInsecurePlaybackBackend(context)) {
                 return;
               }
-              controller.updateServices(
-                settings.copyWith(playbackBackendEnabled: value),
-              );
-            },
-          ),
-          SettingsSwitchRow(
-            title: '使用自托管服务（高级）',
-            subtitle: selfHosted
-                ? '地址由你维护；HTTPS 仍是推荐方式'
-                : '关闭时使用 Zeluna 官方 HTTPS 服务',
-            value: selfHosted,
-            onChanged: (value) {
-              controller.updateServices(
-                settings.copyWith(
-                  playbackBackendSelfHosted: value,
-                  playbackBackendEndpoint: value
-                      ? ''
-                      : defaultPlaybackBackendEndpoint,
-                  playbackBackendEnabled: value
-                      ? false
-                      : settings.playbackBackendEnabled,
-                  allowInsecurePlaybackBackend: false,
+              final current = owner.current?.services;
+              if (current == null ||
+                  !current.playbackBackendSelfHosted ||
+                  current.playbackBackendEndpoint !=
+                      settings.playbackBackendEndpoint) {
+                return;
+              }
+              owner.controller.updateServices(
+                current.copyWith(
+                  allowInsecurePlaybackBackend: value,
+                  playbackBackendEnabled:
+                      (value || !cleartext) && current.playbackBackendEnabled,
                 ),
               );
             },
           ),
-          if (selfHosted)
-            SettingsSwitchRow(
-              title: '允许不安全 HTTP',
-              subtitle: settings.allowInsecurePlaybackBackend
-                  ? '已允许；流量可能被读取或篡改，且不会发送账号凭据'
-                  : '默认关闭，仅为无法配置 HTTPS 的自托管服务保留',
-              value: settings.allowInsecurePlaybackBackend,
-              onChanged: (value) async {
-                final latest = _serviceReader(context, controller);
-                if (value && !await _confirmInsecurePlaybackBackend(context)) {
-                  return;
-                }
-                final current = latest();
-                if (current == null ||
-                    !current.playbackBackendSelfHosted ||
-                    current.playbackBackendEndpoint !=
-                        settings.playbackBackendEndpoint) {
-                  return;
-                }
-                controller.updateServices(
-                  current.copyWith(
-                    allowInsecurePlaybackBackend: value,
-                    playbackBackendEnabled:
-                        (value || !cleartext) && current.playbackBackendEnabled,
-                  ),
-                );
-              },
-            ),
-          SettingsActionRow(
-            title: '服务地址',
-            subtitle: endpointLabel,
-            onTap: () => _showEndpointEditor(context, settings, controller),
-          ),
-        ],
-      ),
-    ];
+        SettingsActionRow(
+          title: '服务地址',
+          subtitle: endpointLabel,
+          onTap: () => _showEndpointEditor(playback: true),
+        ),
+      ],
+    );
   }
 
   Future<bool> _confirmInsecurePlaybackBackend(BuildContext context) async {
-    return await showDialog<bool>(
-          context: context,
-          builder: (dialogContext) => AlertDialog(
-            title: const Text('允许不安全 HTTP？'),
-            content: const Text(
-              'HTTP 流量可能被同一网络中的其他人读取或篡改。此模式只用于你主动配置的自托管服务，Zeluna 不会向它发送你的云账号登录凭据。',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(dialogContext).pop(false),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                key: const ValueKey('confirm_insecure_playback_backend'),
-                onPressed: () => Navigator.of(dialogContext).pop(true),
-                child: const Text('仍然允许'),
-              ),
-            ],
-          ),
-        ) ??
-        false;
+    return confirmAction(
+      context,
+      title: '允许不安全 HTTP？',
+      message:
+          'HTTP 流量可能被同一网络中的其他人读取或篡改。此模式只用于你主动配置的自托管服务，Zeluna 不会向它发送你的云账号登录凭据。',
+      confirm: '仍然允许',
+      confirmKey: const ValueKey('confirm_insecure_playback_backend'),
+    );
   }
 
-  List<Widget> _danmakuSourceCards(
-    ExternalServiceSettings settings,
-    AnimeController controller,
-    BuildContext context,
-  ) {
-    return [
-      const _InfoCard(
-        title: '弹幕源：Zeluna / 弹弹play开放弹幕网络 / Bilibili / 自建弹幕库',
-        lines: [
-          'Zeluna 用户弹幕默认接入：游客可读取，登录后可发送，也可删除自己发送的弹幕。',
-          '弹弹play开放弹幕网络由 Zeluna 服务端安全接入，客户端无需填写或保存开放平台密钥。',
-          '通过 B 站公开番剧搜索匹配到对应分集，再读取该集的公开弹幕。',
-          '你也可以填自己的弹幕接口，作为补充来源。',
-        ],
+  List<Widget> danmaku() => _cards(
+    const _InfoCard(
+      title: '弹幕源：Zeluna / 弹弹play开放弹幕网络 / Bilibili / 自建弹幕库',
+      lines: [
+        'Zeluna 用户弹幕默认接入：游客可读取，登录后可发送，也可删除自己发送的弹幕。',
+        '弹弹play开放弹幕网络由 Zeluna 服务端安全接入，客户端无需填写或保存开放平台密钥。',
+        '通过 B 站公开番剧搜索匹配到对应分集，再读取该集的公开弹幕。',
+        '你也可以填自己的弹幕接口，作为补充来源。',
+      ],
+    ),
+    [
+      _switch(
+        '启用弹弹play开放弹幕网络',
+        settings.dandanplayDanmakuEnabled,
+        (s, v) => s.copyWith(dandanplayDanmakuEnabled: v),
+        subtitle: '由 Zeluna 服务端安全接入，无需填写密钥',
       ),
-      const SizedBox(height: 12),
-      SettingsCard(
-        children: [
-          SettingsSwitchRow(
-            title: '启用弹弹play开放弹幕网络',
-            subtitle: '由 Zeluna 服务端安全接入，无需填写密钥',
-            value: settings.dandanplayDanmakuEnabled,
-            onChanged: (value) => controller.updateServices(
-              settings.copyWith(dandanplayDanmakuEnabled: value),
-            ),
-          ),
-          SettingsActionRow(
-            title: '弹弹play开放弹幕网络',
-            subtitle: '官方网站：www.dandanplay.com',
-            icon: Icons.open_in_new,
-            onTap: () => _openDandanplayWebsite(context),
-          ),
-          SettingsSwitchRow(
-            title: '启用 Bilibili 弹幕',
-            value: settings.bilibiliDanmakuEnabled,
-            onChanged: (value) => controller.updateServices(
-              settings.copyWith(bilibiliDanmakuEnabled: value),
-            ),
-          ),
-          SettingsSwitchRow(
-            title: '启用自建弹幕库',
-            value: settings.customDanmakuEnabled,
-            onChanged: (value) => controller.updateServices(
-              settings.copyWith(customDanmakuEnabled: value),
-            ),
-          ),
-          SettingsActionRow(
-            title: '自建接口地址',
-            subtitle: settings.customDanmakuEndpoint.isEmpty
-                ? '未填写'
-                : settings.customDanmakuEndpoint,
-            onTap: () => _showEndpointEditor(context, settings, controller),
-          ),
-          SettingsSwitchRow(
-            title: '弹幕时间轴同步',
-            value: settings.danmakuTimelineSync,
-            onChanged: (value) => controller.updateServices(
-              settings.copyWith(danmakuTimelineSync: value),
-            ),
-          ),
-        ],
+      SettingsActionRow(
+        title: '弹弹play开放弹幕网络',
+        subtitle: '官方网站：www.dandanplay.com',
+        icon: Icons.open_in_new,
+        onTap: () => _openDandanplayWebsite(context),
       ),
-    ];
-  }
+      _switch(
+        '启用 Bilibili 弹幕',
+        settings.bilibiliDanmakuEnabled,
+        (s, v) => s.copyWith(bilibiliDanmakuEnabled: v),
+      ),
+      _switch(
+        '启用自建弹幕库',
+        settings.customDanmakuEnabled,
+        (s, v) => s.copyWith(customDanmakuEnabled: v),
+      ),
+      SettingsActionRow(
+        title: '自建接口地址',
+        subtitle: settings.customDanmakuEndpoint.isEmpty
+            ? '未填写'
+            : settings.customDanmakuEndpoint,
+        onTap: () => _showEndpointEditor(playback: false),
+      ),
+      _switch(
+        '弹幕时间轴同步',
+        settings.danmakuTimelineSync,
+        (s, v) => s.copyWith(danmakuTimelineSync: v),
+      ),
+    ],
+  );
 
   Future<void> _openDandanplayWebsite(BuildContext context) async {
     var launched = false;
@@ -1705,75 +1629,38 @@ class ServiceSettingsPage extends ConsumerWidget {
     ).showSnackBar(const SnackBar(content: Text('没有找到可以打开官网的应用')));
   }
 
-  ExternalServiceSettings? Function() _serviceReader(
-    BuildContext context,
-    AnimeController controller,
-  ) {
-    final container = ProviderScope.containerOf(context, listen: false);
-    final version = controller.accountContextVersion;
-    final account = container
-        .read(animeControllerProvider)
-        .value
-        ?.accountSession
-        .current
-        ?.id;
-    return () {
-      if (!context.mounted ||
-          !controller.isAccountContextCurrent(version) ||
-          !identical(
-            container.read(animeControllerProvider.notifier),
-            controller,
-          )) {
-        return null;
-      }
-      final state = container.read(animeControllerProvider).value;
-      return state?.accountSession.current?.id == account
-          ? state?.services
-          : null;
-    };
-  }
-
-  void _showEndpointEditor(
-    BuildContext context,
-    ExternalServiceSettings initial,
-    AnimeController controller,
-  ) {
-    final playback = kind == 'playback';
-    final latest = _serviceReader(context, controller);
+  void _showEndpointEditor({required bool playback}) {
     final original = playback
-        ? initial.playbackBackendEndpoint
-        : initial.customDanmakuEndpoint;
+        ? settings.playbackBackendEndpoint
+        : settings.customDanmakuEndpoint;
     var input = original;
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: playback,
       builder: (sheetContext) {
         void save() {
-          final settings = latest();
+          final settings = owner.current?.services;
           if (settings == null) {
             Navigator.of(sheetContext).pop();
             return;
           }
           if (!playback) {
-            controller.updateServices(
+            owner.controller.updateServices(
               settings.copyWith(customDanmakuEndpoint: input.trim()),
             );
           } else {
             final value = input.trim().replaceFirst(RegExp(r'/+$'), '');
-            final uri = Uri.tryParse(value);
-            final isCleartext = uri?.scheme.toLowerCase() == 'http';
-            final valid =
-                value.isEmpty ||
-                (uri != null &&
-                    uri.hasAuthority &&
-                    (uri.scheme == 'http' || uri.scheme == 'https') &&
-                    uri.userInfo.isEmpty &&
-                    uri.query.isEmpty &&
-                    uri.fragment.isEmpty &&
-                    (!isCleartext ||
-                        (settings.playbackBackendSelfHosted &&
-                            settings.allowInsecurePlaybackBackend)));
-            if (!valid) {
+            final next = settings.copyWith(
+              playbackBackendEndpoint: value,
+              allowInsecurePlaybackBackend: settings.insecureBackendAllowed,
+              playbackBackendSelfHosted:
+                  settings.playbackBackendSelfHosted ||
+                  value != defaultPlaybackBackendEndpoint,
+              playbackBackendEnabled:
+                  value.isNotEmpty && settings.playbackBackendEnabled,
+            );
+            if (value.isNotEmpty && next.configuredBackendUri == null) {
+              final isCleartext = Uri.tryParse(value)?.scheme == 'http';
               ScaffoldMessenger.of(context).showSnackBar(
                 SnackBar(
                   content: Text(
@@ -1785,17 +1672,7 @@ class ServiceSettingsPage extends ConsumerWidget {
               );
               return;
             }
-            controller.updateServices(
-              settings.copyWith(
-                playbackBackendEndpoint: value,
-                playbackBackendSelfHosted:
-                    settings.playbackBackendSelfHosted ||
-                    value != defaultPlaybackBackendEndpoint,
-                playbackBackendEnabled: value.isEmpty
-                    ? false
-                    : settings.playbackBackendEnabled,
-              ),
-            );
+            owner.controller.updateServices(next);
           }
           Navigator.of(sheetContext).pop();
         }
@@ -1810,6 +1687,7 @@ class ServiceSettingsPage extends ConsumerWidget {
             ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
+              spacing: 14,
               children: [
                 TextFormField(
                   key: playback
@@ -1826,7 +1704,6 @@ class ServiceSettingsPage extends ConsumerWidget {
                         )
                       : const InputDecoration(labelText: '自建弹幕接口地址'),
                 ),
-                const SizedBox(height: 14),
                 FilledButton(
                   key: playback
                       ? const ValueKey('save_playback_backend_endpoint')
@@ -1927,6 +1804,7 @@ class _Anime4KShaderPickerState extends State<_Anime4KShaderPicker> {
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: 3,
                       children: [
                         Text(
                           '高级着色器',
@@ -1936,7 +1814,6 @@ class _Anime4KShaderPickerState extends State<_Anime4KShaderPicker> {
                                 fontWeight: FontWeight.w600,
                               ),
                         ),
-                        const SizedBox(height: 3),
                         Text(
                           validCount == 0 ? '尚未选择' : '已选择 $validCount 个',
                           style: Theme.of(context).textTheme.bodySmall

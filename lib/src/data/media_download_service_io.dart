@@ -49,7 +49,7 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
         message: '该线路不支持离线下载',
       );
     }
-    Future<MediaDownloadResult> asHls([HlsDownloadOpening? opening]) =>
+    Future<MediaDownloadResult> asHls([DownloadReply? opening]) =>
         downloadHlsMedia(
           opening: opening,
           request: request,
@@ -75,41 +75,43 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
 
     final directory = await _directoryProvider();
     await directory.create(recursive: true);
-    final safeId = safeDownloadFileName(request.taskId, maxLength: 60);
+    late final replacement = File(
+      '${freshDownloadStem(directory, request.taskId)}.part',
+    );
     final suppliedTemporary = await managedDownloadFile(
       directory,
       request.temporaryPath,
     );
-    final temporary =
-        suppliedTemporary ??
-        File('${directory.path}${Platform.pathSeparator}$safeId.part');
-    var existingBytes = await temporary.exists() ? await temporary.length() : 0;
-    if (conflict && !resumeFile && existingBytes > 0) return asHls();
+    var temporary = suppliedTemporary ?? replacement;
+    final hadPartial = suppliedTemporary != null && await temporary.exists();
+    var existingBytes = hadPartial ? await temporary.length() : 0;
+    String getPath() =>
+        request.unboundCheckpoint && identical(temporary, suppliedTemporary)
+        ? request.temporaryPath!
+        : temporary.path;
     final client = _clientFactory();
-    IOSink? sink;
-    StreamIterator<List<int>>? iterator;
+    DownloadReply? reply;
     var target = await managedDownloadFile(directory, request.targetPath);
     var totalBytes = 0;
-    String? etag = request.etag;
-    String? lastModified = request.lastModified;
+    var version = DownloadVersion(request.etag, request.lastModified);
 
-    MediaDownloadResult stoppedResult() {
-      final outcome = control.reason == MediaDownloadStopReason.cancel
-          ? MediaDownloadOutcome.cancelled
-          : MediaDownloadOutcome.paused;
-      return MediaDownloadResult(
-        outcome: outcome,
-        message: outcome == MediaDownloadOutcome.cancelled ? '下载已取消' : '下载已暂停',
-        path: target?.path,
-        temporaryPath: conflict && target == null && existingBytes == 0
-            ? null
-            : temporary.path,
-        bytes: existingBytes,
-        totalBytes: totalBytes,
-        etag: etag,
-        lastModified: lastModified,
-      );
-    }
+    MediaDownloadResult resultFor(
+      String message, {
+      MediaDownloadOutcome outcome = MediaDownloadOutcome.failed,
+      String? path,
+      bool keep = true,
+      int? bytes,
+      int? total,
+    }) => MediaDownloadResult(
+      outcome: outcome,
+      message: message,
+      path: path,
+      temporaryPath: keep ? getPath() : null,
+      bytes: bytes ?? existingBytes,
+      totalBytes: total ?? totalBytes,
+      etag: version.etag,
+      lastModified: version.lastModified,
+    );
 
     void emitProgress({bool force = false}) {
       if (!force) {
@@ -127,10 +129,10 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
         MediaDownloadProgress(
           downloadedBytes: existingBytes,
           totalBytes: totalBytes,
-          temporaryPath: temporary.path,
+          temporaryPath: getPath(),
           targetPath: target?.path ?? '',
-          etag: etag,
-          lastModified: lastModified,
+          etag: version.etag,
+          lastModified: version.lastModified,
         ),
       );
     }
@@ -150,31 +152,26 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
         await finalizedFile.rename(temporary.path);
       }
       emitProgress(force: true);
-      return stoppedResult();
+      final cancelled = control.reason == MediaDownloadStopReason.cancel;
+      return resultFor(
+        cancelled ? '下载已取消' : '下载已暂停',
+        outcome: cancelled
+            ? MediaDownloadOutcome.cancelled
+            : MediaDownloadOutcome.paused,
+        path: target?.path,
+        keep: !(conflict && target == null && existingBytes == 0),
+      );
     }
 
-    MediaDownloadResult failed(String message) => MediaDownloadResult(
-      outcome: MediaDownloadOutcome.failed,
-      message: message,
-      path: target?.path,
-      temporaryPath: temporary.path,
-      bytes: existingBytes,
-      totalBytes: totalBytes,
-      etag: etag,
-      lastModified: lastModified,
-    );
-
-    MediaDownloadResult wrongMedia() => MediaDownloadResult(
+    MediaDownloadResult failed(String message) =>
+        resultFor(message, path: target?.path);
+    MediaDownloadResult wrongMedia() => resultFor(
+      conflict ? '该线路返回的媒体格式与下载任务不符' : '该线路返回的是播放清单，无法作为单个视频保存',
       outcome: MediaDownloadOutcome.unsupported,
-      message: conflict ? '该线路返回的媒体格式与下载任务不符' : '该线路返回的是播放清单，无法作为单个视频保存',
       path: conflict ? target?.path : null,
-      temporaryPath: temporary.path,
-      bytes: existingBytes,
-      etag: etag,
-      lastModified: lastModified,
+      total: 0,
     );
 
-    final prefix = DownloadPrefix();
     Future<MediaDownloadResult> commit(
       File file, {
       bool recovered = false,
@@ -185,14 +182,12 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
       if (recovered) emitProgress(force: true);
       final after = await stoppedIfRequested(finalizedFile: file);
       if (after != null) return after;
-      return MediaDownloadResult(
+      return resultFor(
+        '下载完成',
         outcome: MediaDownloadOutcome.completed,
-        message: '下载完成',
         path: file.path,
-        bytes: existingBytes,
-        totalBytes: existingBytes,
-        etag: etag,
-        lastModified: lastModified,
+        keep: false,
+        total: existingBytes,
       );
     }
 
@@ -200,99 +195,58 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
       final initiallyStopped = await stoppedIfRequested();
       if (initiallyStopped != null) return initiallyStopped;
 
-      final headers = downloadRequestHeaders(request.headers);
-      if (existingBytes > 0) {
-        headers['Range'] = 'bytes=$existingBytes-';
-        final validator = downloadIfRange(request.etag, request.lastModified);
-        if (validator != null) headers['If-Range'] = validator;
-      }
-      final httpRequest = http.Request('GET', uri)..headers.addAll(headers);
-      final sendFuture = client
-          .send(httpRequest)
-          .timeout(const Duration(seconds: 30));
-      final responseOrStop = await control.untilStopped(sendFuture);
-      if (responseOrStop is MediaDownloadStopReason) {
-        client.close();
-        if (responseOrStop == MediaDownloadStopReason.cancel &&
-            await temporary.exists()) {
-          await temporary.delete();
-          existingBytes = 0;
-        }
-        return stoppedResult();
-      }
-      final response = responseOrStop as http.StreamedResponse;
-      List<int>? first;
+      final offset = request.unboundCheckpoint ? 0 : existingBytes;
+      reply = await control.sendDownload(
+        client,
+        uri,
+        request.headers,
+        offset: offset,
+        previous: version,
+      );
+      final response = reply.response;
       // A 200 after Range starts a new representation. Validate it before
       // opening the old partial for replacement, even for a known file task.
-      if (conflict && (existingBytes == 0 || response.statusCode == 200)) {
+      if (conflict && (offset == 0 || response.statusCode == 200)) {
         // A query can mention HLS on a verified MP4, or a real playlist can
         // hide behind an MP4 path and MIME. Read the root once in either case.
-        iterator = StreamIterator(
-          response.stream.timeout(const Duration(seconds: 30)),
-        );
+        List<int>? sample;
         final type = response.headers['content-type']
             ?.split(';')
             .first
             .trim()
             .toLowerCase();
-        final reported = switch (response) {
-          http.BaseResponseWithUrl(:final url) => url,
-          _ => response.request?.url ?? uri,
-        };
-        if (reported == uri &&
+        if (reply.reportedUri == uri &&
             (type == 'video/mp4' ||
                 (resumeFile &&
                     existingBytes > 0 &&
                     type == 'application/octet-stream')) &&
             (response.statusCode == 200 || response.statusCode == 206)) {
-          first = await prefix.sample(iterator, control, mp4: true);
+          sample = await reply.sample(mp4: true);
           if (control.isStopped) return (await stoppedIfRequested())!;
         }
-        final sample = first ?? const <int>[];
-        if (!hasMp4FileHeader(sample, sample.length)) {
+        if (sample == null || !hasMp4FileHeader(sample, sample.length)) {
           if (resumeFile) return wrongMedia();
-          return await asHls((
-            client: client,
-            response: response,
-            reader: iterator,
-            prefix: sample,
-          ));
+          return await asHls(reply);
         }
       }
-      final responseEtag = response.headers['etag'];
-      final responseLastModified = response.headers['last-modified'];
-      final validatorChanged =
-          existingBytes > 0 &&
-          response.statusCode == HttpStatus.partialContent &&
-          _resumeValidatorChanged(
-            requestEtag: request.etag,
-            requestLastModified: request.lastModified,
-            responseEtag: responseEtag,
-            responseLastModified: responseLastModified,
-          );
-      final sameRevision = downloadRevisionMatches(request.etag, responseEtag);
-      if (validatorChanged) {
+      final revision = reply.version.compare(version, hls: false);
+      if (offset > 0 && reply.partial && revision == DownloadRevision.changed) {
         if (await temporary.exists()) await temporary.delete();
         existingBytes = 0;
-        return MediaDownloadResult(
-          outcome: MediaDownloadOutcome.failed,
-          message: '远端文件已经更新，将从头重新下载',
-          path: target?.path,
-          temporaryPath: temporary.path,
-          bytes: 0,
-          totalBytes: 0,
-          etag: responseEtag,
-          lastModified: responseLastModified,
-        );
+        version = reply.version;
+        return failed('远端文件已经更新，将从头重新下载');
       }
 
-      if (existingBytes > 0 &&
-          !sameRevision &&
-          (response.statusCode == HttpStatus.partialContent ||
-              response.statusCode == HttpStatus.requestedRangeNotSatisfiable)) {
+      if (offset > 0 &&
+          ((reply.partial || reply.unsatisfied) &&
+                  revision != DownloadRevision.same ||
+              reply.unsatisfied &&
+                  (reply.version.total ?? existingBytes) < existingBytes)) {
         await temporary.delete();
         existingBytes = 0;
         emitProgress(force: true);
+        control.checkActive();
+        await reply.close();
         client.close();
         return download(
           request: request,
@@ -301,100 +255,46 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
         );
       }
 
-      final remoteLength =
-          response.statusCode == HttpStatus.requestedRangeNotSatisfiable
-          ? downloadUnsatisfiedLength(response.headers['content-range'])
-          : null;
       // A 206 continues this file. A matching 416 can commit it as-is.
-      if (existingBytes > 0 &&
-          (response.statusCode == HttpStatus.partialContent ||
-              remoteLength == existingBytes)) {
-        await prefix.load(temporary, existingBytes);
-        if (prefix.isPlaylist ||
-            conflict && !hasMp4FileHeader(prefix.bytes, existingBytes)) {
+      if (offset > 0 && (reply.partial || reply.confirms(existingBytes))) {
+        await reply.load(temporary, existingBytes);
+        if (reply.isPlaylist ||
+            conflict && !hasMp4FileHeader(reply.bytes, existingBytes)) {
           return wrongMedia();
         }
-      }
-      if (remoteLength != null && existingBytes > 0) {
-        if (remoteLength == existingBytes) {
+        if (reply.confirms(existingBytes)) {
           target ??= _targetFile(directory, request, uri, response.headers);
           await recoverInterruptedFileCommit(target);
           if (await temporary.length() != existingBytes) {
-            return MediaDownloadResult(
-              outcome: MediaDownloadOutcome.failed,
-              message: '临时文件大小不一致，请重新下载',
+            return resultFor(
+              '临时文件大小不一致，请重新下载',
               path: target.path,
-              temporaryPath: temporary.path,
-              bytes: existingBytes,
-              totalBytes: existingBytes,
-              etag: etag,
-              lastModified: lastModified,
+              total: existingBytes,
             );
           }
           return await commit(target, recovered: true);
         }
-        if (remoteLength < existingBytes) {
-          if (await temporary.exists()) await temporary.delete();
-          existingBytes = 0;
-          emitProgress(force: true);
-          final stoppedBeforeRestart = await stoppedIfRequested();
-          if (stoppedBeforeRestart != null) return stoppedBeforeRestart;
-          client.close();
-          return await download(
-            request: request,
-            control: control,
-            onProgress: onProgress,
-          );
-        }
       }
 
-      if (response.statusCode != HttpStatus.ok &&
-          response.statusCode != HttpStatus.partialContent) {
+      if (response.statusCode != HttpStatus.ok && !reply.partial) {
         return failed('下载失败：HTTP ${response.statusCode}');
       }
-
       final contentType = response.headers['content-type']?.toLowerCase() ?? '';
       if (_isSegmentedContentType(contentType)) {
-        return MediaDownloadResult(
+        return resultFor(
+          '该线路不支持离线下载',
           outcome: MediaDownloadOutcome.unsupported,
-          message: '该线路不支持离线下载',
-          temporaryPath: temporary.path,
-          bytes: existingBytes,
-          etag: etag,
-          lastModified: lastModified,
         );
       }
       if (_isUnexpectedDocument(contentType)) {
-        return MediaDownloadResult(
-          outcome: MediaDownloadOutcome.failed,
-          message: '该线路返回的不是视频文件',
-          temporaryPath: temporary.path,
-          bytes: existingBytes,
-          etag: etag,
-          lastModified: lastModified,
-        );
+        return resultFor('该线路返回的不是视频文件');
       }
 
-      final partialResponse = response.statusCode == HttpStatus.partialContent;
-      var bodyBytes = response.contentLength;
-      if (partialResponse) {
-        bodyBytes = downloadRangeBytes(
-          response.headers['content-range'],
-          offset: existingBytes,
-          contentLength: bodyBytes,
-        );
-        if (bodyBytes == null) {
-          return MediaDownloadResult(
-            outcome: MediaDownloadOutcome.failed,
-            message: '服务器返回的续传范围不正确，请重新下载',
-            temporaryPath: temporary.path,
-            bytes: existingBytes,
-            etag: etag,
-            lastModified: lastModified,
-          );
-        }
+      if (reply.invalidRange) {
+        return resultFor('服务器返回的续传范围不正确，请重新下载');
       }
-      final append = existingBytes > 0 && partialResponse;
+      final bodyBytes = reply.bodyBytes;
+      final append = offset > 0 && reply.partial;
       totalBytes = (append ? existingBytes : 0) + (bodyBytes ?? 0);
       target ??= _targetFile(directory, request, uri, response.headers);
       await recoverInterruptedFileCommit(target);
@@ -403,61 +303,30 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
         requiredBytes: bodyBytes ?? 0,
         availableBytesProvider: _availableBytesProvider,
       );
-      iterator ??= StreamIterator<List<int>>(
-        response.stream.timeout(const Duration(seconds: 30)),
-      );
-      first ??= await prefix.sample(iterator, control, length: bodyBytes);
+      await reply.sample();
       if (control.isStopped) return (await stoppedIfRequested())!;
-      if (prefix.isPlaylist) return wrongMedia();
-      if (!append && first == null) {
+      if (reply.isPlaylist) return wrongMedia();
+      if (!append && !reply.buffered) {
         return failed('下载中断：文件大小不完整，可稍后继续');
       }
-      if (!append) existingBytes = 0;
-      final outputSink = temporary.openWrite(
-        mode: append ? FileMode.append : FileMode.write,
-      );
-      sink = outputSink;
-      etag = responseEtag;
-      lastModified = responseLastModified;
-      emitProgress(force: true);
-      while (true) {
-        final nextOrStop = first == null
-            ? await control.untilStopped(iterator.moveNext())
-            : control.reason ?? true;
-        if (nextOrStop is MediaDownloadStopReason) {
-          await iterator.cancel();
-          await outputSink.flush();
-          await outputSink.close();
-          sink = null;
-          if (nextOrStop == MediaDownloadStopReason.cancel &&
-              await temporary.exists()) {
-            await temporary.delete();
-            existingBytes = 0;
-          }
-          emitProgress(force: true);
-          return stoppedResult();
-        }
-        if (nextOrStop == false) break;
-        final chunk = first ?? iterator.current;
-        first = null;
-        outputSink.add(chunk);
-        existingBytes += chunk.length;
-        emitProgress();
+      if (!append) {
+        await replacement.create(exclusive: true);
+        if (hadPartial) await temporary.delete();
+        temporary = replacement;
+        existingBytes = 0;
       }
-      await outputSink.flush();
-      await outputSink.close();
-      sink = null;
+      version = reply.version;
+      emitProgress(force: true);
+      await reply.writeTo(temporary, existingBytes, (bytes) {
+        existingBytes = bytes;
+        emitProgress();
+      });
       final storedLength = await temporary.length();
       if (storedLength != existingBytes) {
-        return MediaDownloadResult(
-          outcome: MediaDownloadOutcome.failed,
-          message: '下载结果大小不一致，可稍后继续下载',
+        return resultFor(
+          '下载结果大小不一致，可稍后继续下载',
           path: target.path,
-          temporaryPath: temporary.path,
           bytes: storedLength,
-          totalBytes: totalBytes,
-          etag: etag,
-          lastModified: lastModified,
         );
       }
       emitProgress(force: true);
@@ -469,6 +338,8 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
         return failed('下载中断：文件大小不完整，可稍后继续');
       }
       return await commit(target);
+    } on DownloadStopped {
+      return (await stoppedIfRequested())!;
     } on InsufficientDownloadSpace catch (error) {
       return failed(
         '磁盘空间不足，至少需要 ${downloadSizeLabel(error.requiredBytes)} 可用空间',
@@ -476,21 +347,13 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
     } on TimeoutException {
       return failed('下载连接超时，可稍后继续');
     } catch (_) {
-      if (control.reason == MediaDownloadStopReason.cancel) {
-        if (await temporary.exists()) await temporary.delete();
-        existingBytes = 0;
-        return stoppedResult();
-      }
-      if (control.reason == MediaDownloadStopReason.pause) {
-        return stoppedResult();
-      }
+      if (control.isStopped) return (await stoppedIfRequested())!;
       return failed('下载连接失败，可稍后继续');
     } finally {
       if (publishedBytes != null && publishedBytes != existingBytes) {
         emitProgress(force: true);
       }
-      await iterator?.cancel();
-      await sink?.close();
+      await reply?.close();
       client.close();
     }
   }
@@ -547,34 +410,8 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
   }
 
   @override
-  Future<List<MediaDownloadStorageEntry>> listStorageEntries() async {
-    final directory = await _directoryProvider();
-    if (!await directory.exists()) return const [];
-    final entries = <MediaDownloadStorageEntry>[];
-    await for (final entity in directory.list(
-      recursive: false,
-      followLinks: false,
-    )) {
-      final type = await FileSystemEntity.type(entity.path, followLinks: false);
-      if (type != FileSystemEntityType.file &&
-          type != FileSystemEntityType.directory) {
-        continue;
-      }
-      final bytes = type == FileSystemEntityType.directory
-          ? await downloadDirectoryBytes(entity.path)
-          : await File(entity.path).length();
-      final modifiedAt = (await FileStat.stat(entity.path)).modified;
-      entries.add(
-        MediaDownloadStorageEntry(
-          path: entity.path,
-          bytes: bytes,
-          modifiedAt: modifiedAt,
-        ),
-      );
-    }
-    entries.sort((left, right) => left.path.compareTo(right.path));
-    return entries;
-  }
+  Future<List<MediaDownloadStorageEntry>> listStorageEntries() async =>
+      downloadStorageEntries(await _directoryProvider());
 
   @override
   Future<void> deleteFile(String path) async {
@@ -639,29 +476,9 @@ String _extensionOf(String path, String? contentType, String format) {
 }
 
 bool _isSegmentedContentType(String value) =>
-    value.contains('mpegurl') ||
-    value.contains('application/dash+xml') ||
-    value.contains('application/vnd.apple.mpegurl');
+    value.contains('mpegurl') || value.contains('application/dash+xml');
 
 bool _isUnexpectedDocument(String value) =>
     value.contains('text/html') ||
     value.contains('application/json') ||
     value.contains('text/plain');
-
-bool _resumeValidatorChanged({
-  required String? requestEtag,
-  required String? requestLastModified,
-  required String? responseEtag,
-  required String? responseLastModified,
-}) {
-  final previousEtag = requestEtag?.trim();
-  final currentEtag = responseEtag?.trim();
-  if (previousEtag?.isNotEmpty == true && currentEtag?.isNotEmpty == true) {
-    return previousEtag != currentEtag;
-  }
-  final previousModified = requestLastModified?.trim();
-  final currentModified = responseLastModified?.trim();
-  return previousModified?.isNotEmpty == true &&
-      currentModified?.isNotEmpty == true &&
-      previousModified != currentModified;
-}

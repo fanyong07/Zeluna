@@ -61,6 +61,7 @@ class MediaDownloadRequest {
     this.targetPath,
     this.etag,
     this.lastModified,
+    this.unboundCheckpoint = false,
   });
 
   final String taskId;
@@ -72,6 +73,10 @@ class MediaDownloadRequest {
   final String? targetPath;
   final String? etag;
   final String? lastModified;
+
+  /// A legacy checkpoint may identify a file but not the request that wrote
+  /// it. Keep it until a fresh response takes ownership of a different path.
+  final bool unboundCheckpoint;
 }
 
 abstract interface class MediaDownloadBackend {

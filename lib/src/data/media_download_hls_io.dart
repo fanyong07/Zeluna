@@ -1,29 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 
 import '../core/network/network_security.dart';
+import '../domain/hls_playlist.dart';
 import '../playback/hls_byte_range.dart';
 import 'media_download_backend.dart';
 import 'media_download_kind.dart';
 import 'media_download_result.dart';
 import 'media_download_storage_io.dart';
 
-/// Root response already opened under the same request policy. The caller
-/// owns the client and supplies the unconsumed reader plus the sampled bytes.
-typedef HlsDownloadOpening = ({
-  http.Client client,
-  http.StreamedResponse response,
-  StreamIterator<List<int>> reader,
-  List<int> prefix,
-});
-
 Future<MediaDownloadResult> downloadHlsMedia({
-  HlsDownloadOpening? opening,
+  DownloadReply? opening,
   required MediaDownloadRequest request,
   required MediaDownloadControl control,
   required void Function(MediaDownloadProgress progress) onProgress,
@@ -44,9 +35,15 @@ Future<MediaDownloadResult> downloadHlsMedia({
   await root.create(recursive: true);
   final safeId = safeDownloadFileName(request.taskId, maxLength: 60);
   final safeTitle = safeDownloadFileName(request.title, maxLength: 80);
-  var temporary =
-      await managedDownloadDirectory(root, request.temporaryPath) ??
-      Directory('${root.path}${Platform.pathSeparator}$safeId.hls.part');
+  late final replacement = Directory(
+    '${freshDownloadStem(root, request.taskId)}.hls.part',
+  );
+  final prior = await managedDownloadDirectory(root, request.temporaryPath);
+  var temporary = prior ?? replacement;
+  String currentPath() =>
+      request.unboundCheckpoint && identical(prior, temporary)
+      ? request.temporaryPath!
+      : temporary.path;
   final suppliedTarget = await managedDownloadFile(root, request.targetPath);
   final finalDirectory = suppliedTarget?.parent.path.endsWith('.hls') == true
       ? suppliedTarget!.parent
@@ -60,10 +57,10 @@ Future<MediaDownloadResult> downloadHlsMedia({
   var totalBytes = 0;
   var completedUnits = 0;
   var totalUnits = 0;
-  String? sourceEtag = request.etag;
-  String? sourceLastModified = request.lastModified;
+  var source = DownloadVersion(request.etag, request.lastModified);
   final progressClock = Stopwatch()..start();
   var finalized = false;
+  _HlsCheckpoint? completedCheckpoint;
 
   void emitProgress({bool force = false}) {
     if (!force && progressClock.elapsedMilliseconds < 180) return;
@@ -72,17 +69,17 @@ Future<MediaDownloadResult> downloadHlsMedia({
       MediaDownloadProgress(
         downloadedBytes: downloadedBytes,
         totalBytes: totalBytes,
-        temporaryPath: temporary.path,
+        temporaryPath: currentPath(),
         targetPath: targetManifest.path,
-        etag: sourceEtag,
-        lastModified: sourceLastModified,
+        etag: source.etag,
+        lastModified: source.lastModified,
         completedUnits: completedUnits,
         totalUnits: totalUnits,
       ),
     );
   }
 
-  MediaDownloadResult incomplete(
+  MediaDownloadResult resultFor(
     String message, {
     MediaDownloadOutcome outcome = MediaDownloadOutcome.failed,
     bool keep = true,
@@ -90,273 +87,185 @@ Future<MediaDownloadResult> downloadHlsMedia({
     outcome: outcome,
     message: message,
     path: targetManifest.path,
-    temporaryPath: keep ? temporary.path : null,
+    temporaryPath: keep && outcome != MediaDownloadOutcome.completed
+        ? currentPath()
+        : null,
     bytes: keep ? downloadedBytes : 0,
     totalBytes: keep ? totalBytes : 0,
-    etag: sourceEtag,
-    lastModified: sourceLastModified,
+    etag: source.etag,
+    lastModified: source.lastModified,
     completedUnits: keep ? completedUnits : 0,
     totalUnits: keep ? totalUnits : 0,
   );
-
-  void throwIfStopped() {
-    if (control.isStopped) throw _HlsStopped(control.reason!);
-  }
 
   // A single task owns its pool. Every playlist/segment still goes through
   // the usual per-request policy and origin-specific header filtering.
   http.Client? client;
   try {
-    throwIfStopped();
+    control.checkActive();
     client = opening?.client ?? clientFactory();
-    final selection = await _resolveHlsSelection(
-      sourceUri,
-      opening: opening,
-      credentialOrigin: sourceUri,
-      headers: request.headers,
-      control: control,
-      client: client,
-    );
-    final requestSourceValidator = _validatorOrNull(
-      request.etag,
-      request.lastModified,
-    );
-    final currentSourceValidator = _validatorOrNull(
-      selection.sourceEtag,
-      selection.sourceLastModified,
-    );
-    final requestSourceChanged = _validatorChanged(
-      requestSourceValidator,
-      currentSourceValidator,
-    );
-    sourceEtag = selection.sourceEtag ?? sourceEtag;
-    sourceLastModified = selection.sourceLastModified ?? sourceLastModified;
-    final video = _parseMediaPlaylist(
-      selection.video.text,
-      selection.video.uri,
-      trackName: 'video',
-    );
-    _HlsTrack? audio;
-    final playlistValidators = <String, _HlsValidator>{
-      ...selection.playlistValidators,
-    };
-    if (selection.audio != null) {
-      final fetchedAudio = await _fetchPlaylist(
-        selection.audio!.uri!,
+    final playlistValidators = <String, DownloadVersion>{};
+    Future<_FetchedPlaylist> load(
+      Uri uri,
+      String key, [
+      DownloadReply? first,
+    ]) async {
+      final playlist = await _fetchPlaylist(
+        uri,
+        opening: first,
         credentialOrigin: sourceUri,
         headers: request.headers,
         control: control,
-        client: client,
+        client: client!,
       );
-      final audioValidator = _validatorOrNull(
-        fetchedAudio.etag,
-        fetchedAudio.lastModified,
-      );
-      if (audioValidator != null) {
-        playlistValidators['audio:0'] = audioValidator;
+      final version = playlist.version;
+      if (version.etag != null || version.lastModified != null) {
+        playlistValidators[key] = version;
       }
-      if (_parseMaster(fetchedAudio.text, fetchedAudio.uri) != null) {
+      return playlist;
+    }
+
+    final root = await load(sourceUri, 'video:0', opening);
+    final requestSourceChanged =
+        root.version.compare(source) == DownloadRevision.changed;
+    var media = root;
+    Map<String, String>? variant;
+    _AudioTrack? audio;
+    for (var depth = 1; ; depth++) {
+      final master = _masterSelection(media);
+      if (master == null) break;
+      if (depth >= 4) throw const _HlsUnsupported('HLS master 清单嵌套层级过深');
+      variant = master.attributes;
+      audio = master.audio ?? audio;
+      media = await load(master.uri, 'video:$depth');
+    }
+    final workspace = request.unboundCheckpoint ? replacement : temporary;
+    final tracks = [_parseMediaPlaylist(media, 'video', workspace)];
+    if (audio != null) {
+      final fetched = await load(audio.uri, 'audio:0');
+      if (_masterSelection(fetched) != null) {
         throw const _HlsUnsupported('暂不支持使用 master 清单的独立 HLS 音轨');
       }
-      audio = _parseMediaPlaylist(
-        fetchedAudio.text,
-        fetchedAudio.uri,
-        trackName: 'audio',
-      );
+      tracks.add(_parseMediaPlaylist(fetched, 'audio', workspace));
     }
-    final tracks = [video, ?audio];
+    final items = tracks.expand((track) => track.items).toList(growable: false);
     final fingerprint = sha256
         .convert(
-          utf8.encode(
-            tracks
-                .expand((track) => track.items)
-                .map((item) => item.fingerprintPart)
-                .join('\n'),
-          ),
+          utf8.encode(items.map((item) => item.fingerprintPart).join('\n')),
         )
         .toString();
-    final metadataFile = File(
-      '${temporary.path}${Platform.pathSeparator}download.json',
+    source = request.unboundCheckpoint
+        ? root.version
+        : root.version.withFallback(source);
+    temporary = workspace;
+    final checkpoint = _HlsCheckpoint(
+      File('${temporary.path}${Platform.pathSeparator}download.json'),
+      fingerprint,
+      playlistValidators,
+      items,
     );
-    var metadata = await _readMetadata(metadataFile);
-    final playlistValidatorChanged =
-        metadata != null &&
-        _playlistValidatorsChanged(
-          metadata.playlistValidators,
-          playlistValidators,
-        );
     final fresh =
-        metadata == null ||
-        metadata.fingerprint != fingerprint ||
+        prior == null ||
+        request.unboundCheckpoint ||
         requestSourceChanged ||
-        playlistValidatorChanged;
-    if (fresh) {
-      if (await temporary.exists()) await temporary.delete(recursive: true);
-      temporary = Directory(temporary.path);
-      await temporary.create(recursive: true);
-      metadata = _HlsMetadata(
-        fingerprint: fingerprint,
-        playlistValidators: playlistValidators,
-      );
-    } else {
-      metadata = metadata.withPlaylistValidators(playlistValidators);
+        !await checkpoint.restore();
+    if (fresh && prior != null && await prior.exists()) {
+      await prior.delete(recursive: true);
     }
-    // Final segments are already atomically renamed. Only the interrupted
-    // segment needs a revision for a future range request. Clear the previous
-    // checkpoint before writing new bytes. A hard crash then restarts that
-    // segment without splicing new bytes onto an unverified prefix.
-    final previousValidators = metadata.validators;
-    final checkpoint = _HlsMetadata(
-      fingerprint: fingerprint,
-      playlistValidators: metadata.playlistValidators,
-    );
 
-    final itemFiles = <_HlsItem, ({File finalFile, File partialFile})>{};
     for (final track in tracks) {
-      final trackDirectory = Directory(
-        '${temporary.path}${Platform.pathSeparator}${track.name}',
-      );
-      final segmentDirectory = Directory(
-        '${trackDirectory.path}${Platform.pathSeparator}segments',
-      );
-      await segmentDirectory.create(recursive: true);
-      for (final item in track.items) {
-        final finalFile = File(
-          '${trackDirectory.path}${Platform.pathSeparator}${item.localPath.replaceAll('/', Platform.pathSeparator)}',
-        );
-        itemFiles[item] = (
-          finalFile: finalFile,
-          partialFile: File('${finalFile.path}.part'),
-        );
-      }
+      await track.items.first.finalFile.parent.create(recursive: true);
     }
-
-    totalUnits = itemFiles.length;
-    final knownLengths = itemFiles.keys
-        .map((item) => item.rangeLength)
-        .toList();
-    totalBytes = knownLengths.every((length) => length != null)
-        ? knownLengths.whereType<int>().fold(0, (sum, length) => sum + length)
-        : 0;
-    final completed = <_HlsItem, int>{};
-    final partials = <_HlsItem, int>{};
+    totalUnits = items.length;
+    if (items.every((item) => item.rangeLength != null)) {
+      totalBytes = items.fold(0, (sum, item) => sum + item.rangeLength!);
+    }
     if (!fresh) {
-      for (final entry in itemFiles.entries) {
-        throwIfStopped();
-        final item = entry.key;
-        final files = entry.value;
-        if (await files.finalFile.exists()) {
-          final bytes = await files.finalFile.length();
-          if (bytes > 0 &&
-              (item.rangeLength == null || item.rangeLength == bytes)) {
-            completed[item] = bytes;
-            completedUnits++;
-            downloadedBytes += bytes;
-            continue;
-          }
-          await files.finalFile.delete();
-        }
-        if (await files.partialFile.exists()) {
-          final bytes = await files.partialFile.length();
-          partials[item] = bytes;
-          downloadedBytes += bytes;
-        }
+      final stored = await downloadPackageFiles(temporary);
+      for (final item in items) {
+        control.checkActive();
+        await item.restore(stored, checkpoint.canReuse(item));
+        if (item.complete) completedUnits++;
+        downloadedBytes += item.bytes;
       }
     }
     emitProgress(force: true);
-    throwIfStopped();
-    await writeDownloadCheckpoint(metadataFile, checkpoint.toJson());
-
-    for (final entry in itemFiles.entries) {
-      final item = entry.key;
-      final files = entry.value;
-      if (completed.containsKey(item)) continue;
-      var recordedForItem = partials[item] ?? 0;
-      final validator = previousValidators[item.key];
-      final result = await _downloadHlsItem(
-        item: item,
-        finalFile: files.finalFile,
-        partialFile: files.partialFile,
-        existing: recordedForItem,
-        headers: headersForNetworkRedirect(
-          sourceUri,
-          item.uri,
-          request.headers,
-        ),
-        control: control,
-        client: client,
-        availableBytesProvider: availableBytesProvider,
-        validator: validator,
-        onInterrupted: (next) => writeDownloadCheckpoint(
-          metadataFile,
-          checkpoint.withValidator(item.key, next).toJson(),
-        ),
-        onBytes: (bytes) {
-          downloadedBytes += bytes - recordedForItem;
-          recordedForItem = bytes;
-          emitProgress();
-        },
-      );
-      downloadedBytes += result.bytes - recordedForItem;
-      completed[item] = result.bytes;
-      completedUnits++;
-      emitProgress();
-      throwIfStopped();
+    control.checkActive();
+    await checkpoint.write();
+    try {
+      for (final item in items) {
+        if (item.complete) continue;
+        await _downloadHlsItem(
+          item: item,
+          headers: headersForNetworkRedirect(
+            sourceUri,
+            item.uri,
+            request.headers,
+          ),
+          control: control,
+          client: client,
+          availableBytesProvider: availableBytesProvider,
+          checkpoint: checkpoint,
+          onProgress: (delta) {
+            downloadedBytes += delta;
+            emitProgress();
+          },
+        );
+        completedUnits++;
+        emitProgress();
+        control.checkActive();
+      }
+    } catch (_) {
+      if (control.reason != MediaDownloadStopReason.cancel) {
+        await checkpoint.write(interrupted: true);
+      }
+      rethrow;
     }
 
+    // A pause can also arrive while writing the local manifests or while
+    // notifying the caller after the final rename.
+    completedCheckpoint = checkpoint;
     for (final track in tracks) {
-      throwIfStopped();
-      final playlist = File(
-        '${temporary.path}${Platform.pathSeparator}${track.name}${Platform.pathSeparator}index.m3u8',
-      );
-      await playlist.writeAsString(
+      control.checkActive();
+      await track.manifest.writeAsString(
         '${track.rewrittenLines.join('\n')}\n',
         encoding: utf8,
         flush: true,
       );
-      throwIfStopped();
+      control.checkActive();
     }
     final rootManifest = File(
       '${temporary.path}${Platform.pathSeparator}index.m3u8',
     );
     await rootManifest.writeAsString(
-      _localMasterPlaylist(selection, hasAudio: audio != null),
+      _localMasterPlaylist(variant, audio?.attributes),
       encoding: utf8,
       flush: true,
     );
-    throwIfStopped();
+    control.checkActive();
     final packageBytesBeforeCommit = await _verifyHlsPackage(temporary, {
-      for (final entry in itemFiles.entries)
-        entry.value.finalFile.path: completed[entry.key]!,
+      for (final item in items) item.finalFile.path: item.bytes,
+      for (final track in tracks) track.manifest.path: null,
+      rootManifest.path: null,
+      checkpoint.file.path: null,
     });
     await recoverInterruptedDirectoryCommit(finalDirectory);
-    throwIfStopped();
+    control.checkActive();
     await atomicReplaceDirectory(temporary, finalDirectory);
     finalized = true;
-    throwIfStopped();
+    control.checkActive();
     downloadedBytes = await downloadDirectoryBytes(finalDirectory.path);
     if (downloadedBytes != packageBytesBeforeCommit ||
         !await targetManifest.exists()) {
       throw const _HlsFailure('HLS 离线包完整性校验失败');
     }
-    throwIfStopped();
+    control.checkActive();
     totalBytes = downloadedBytes;
     completedUnits = totalUnits;
     emitProgress(force: true);
-    throwIfStopped();
-    return MediaDownloadResult(
-      outcome: MediaDownloadOutcome.completed,
-      message: 'HLS 离线缓存完成',
-      path: targetManifest.path,
-      temporaryPath: null,
-      bytes: downloadedBytes,
-      totalBytes: totalBytes,
-      etag: sourceEtag,
-      lastModified: sourceLastModified,
-      completedUnits: completedUnits,
-      totalUnits: totalUnits,
-    );
-  } on _HlsStopped catch (stopped) {
+    control.checkActive();
+    return resultFor('HLS 离线缓存完成', outcome: MediaDownloadOutcome.completed);
+  } on DownloadStopped catch (stopped) {
     final cancelled = stopped.reason == MediaDownloadStopReason.cancel;
     if (finalized && await finalDirectory.exists()) {
       if (cancelled) {
@@ -369,10 +278,12 @@ Future<MediaDownloadResult> downloadHlsMedia({
       }
       finalized = false;
     }
-    if (cancelled && await temporary.exists()) {
-      await temporary.delete(recursive: true);
+    if (cancelled) {
+      if (await temporary.exists()) await temporary.delete(recursive: true);
+    } else {
+      await completedCheckpoint?.write(interrupted: true);
     }
-    return incomplete(
+    return resultFor(
       cancelled ? 'HLS 下载已取消' : 'HLS 下载已暂停',
       outcome: cancelled
           ? MediaDownloadOutcome.cancelled
@@ -381,163 +292,63 @@ Future<MediaDownloadResult> downloadHlsMedia({
     );
   } on _HlsUnsupported catch (error) {
     final exists = await temporary.exists();
-    final keep = error.preservePartial && exists;
+    final keep =
+        exists &&
+        (error.preservePartial ||
+            request.unboundCheckpoint && identical(prior, temporary));
     if (exists && !keep) await temporary.delete(recursive: true);
-    return incomplete(
+    return resultFor(
       error.message,
       outcome: MediaDownloadOutcome.unsupported,
       keep: keep,
     );
   } on InsufficientDownloadSpace catch (error) {
-    return incomplete(
+    return resultFor(
       '磁盘空间不足，至少需要 ${downloadSizeLabel(error.requiredBytes)} 可用空间',
     );
-  } on _HlsFailure catch (error) {
+  } catch (error) {
     if (finalized && await finalDirectory.exists()) {
       await finalDirectory.delete(recursive: true);
-      finalized = false;
     }
-    return incomplete(error.message);
-  } catch (_) {
-    if (finalized && await finalDirectory.exists()) {
-      await finalDirectory.delete(recursive: true);
-      finalized = false;
-    }
-    return incomplete('HLS 下载失败，可稍后重试');
+    return resultFor(error is _HlsFailure ? error.message : 'HLS 下载失败，可稍后重试');
   } finally {
     if (opening == null) client?.close();
   }
 }
 
-Future<_HlsSelection> _resolveHlsSelection(
-  Uri source, {
-  HlsDownloadOpening? opening,
-  required Uri credentialOrigin,
-  required Map<String, String> headers,
-  required MediaDownloadControl control,
-  required http.Client client,
-}) async {
-  var fetched = await _fetchPlaylist(
-    source,
-    opening: opening,
-    credentialOrigin: credentialOrigin,
-    headers: headers,
-    control: control,
-    client: client,
-  );
-  final sourceEtag = fetched.etag;
-  final sourceLastModified = fetched.lastModified;
-  final playlistValidators = <String, _HlsValidator>{};
-  var playlistIndex = 0;
-
-  void recordPlaylistValidator(_FetchedPlaylist playlist) {
-    final validator = _validatorOrNull(playlist.etag, playlist.lastModified);
-    if (validator != null) {
-      playlistValidators['video:$playlistIndex'] = validator;
-    }
-    playlistIndex++;
-  }
-
-  recordPlaylistValidator(fetched);
-  Map<String, String>? variantAttributes;
-  _HlsRendition? audio;
-  for (var depth = 0; depth < 4; depth++) {
-    final master = _parseMaster(fetched.text, fetched.uri);
-    if (master == null) {
-      return _HlsSelection(
-        video: fetched,
-        variantAttributes: variantAttributes,
-        audio: audio,
-        sourceEtag: sourceEtag,
-        sourceLastModified: sourceLastModified,
-        playlistValidators: playlistValidators,
-      );
-    }
-    final variant = master.variants.reduce(
-      (left, right) => left.score >= right.score ? left : right,
-    );
-    variantAttributes = variant.attributes;
-    final audioGroup = variant.attributes['AUDIO'];
-    if (audioGroup != null) {
-      final matching = master.renditions
-          .where(
-            (item) =>
-                item.type == 'AUDIO' &&
-                item.groupId == audioGroup &&
-                item.uri != null,
-          )
-          .toList();
-      if (matching.isNotEmpty) {
-        audio = matching.firstWhere(
-          (item) => item.attributes['DEFAULT'] == 'YES',
-          orElse: () => matching.first,
-        );
-      }
-    }
-    fetched = await _fetchPlaylist(
-      variant.uri,
-      credentialOrigin: credentialOrigin,
-      headers: headers,
-      control: control,
-      client: client,
-    );
-    recordPlaylistValidator(fetched);
-  }
-  throw const _HlsUnsupported('HLS master 清单嵌套层级过深');
-}
-
 Future<_FetchedPlaylist> _fetchPlaylist(
   Uri uri, {
-  HlsDownloadOpening? opening,
+  DownloadReply? opening,
   required Uri credentialOrigin,
   required Map<String, String> headers,
   required MediaDownloadControl control,
   required http.Client client,
 }) async {
-  StreamIterator<List<int>>? iterator;
-  try {
-    if (control.isStopped) throw _HlsStopped(control.reason!);
-    final request = http.Request('GET', uri)
-      ..headers.addAll(
-        downloadRequestHeaders(
-          headersForNetworkRedirect(credentialOrigin, uri, headers),
-        ),
+  final reply =
+      opening ??
+      await control.sendDownload(
+        client,
+        uri,
+        headersForNetworkRedirect(credentialOrigin, uri, headers),
       );
-    final responseOrStop =
-        opening?.response ??
-        await control.untilStopped(
-          client.send(request).timeout(const Duration(seconds: 30)),
-        );
-    if (responseOrStop is MediaDownloadStopReason) {
-      throw _HlsStopped(responseOrStop);
-    }
-    final response = responseOrStop as http.StreamedResponse;
+  try {
+    final response = reply.response;
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw const _HlsFailure('无法连接该线路，可稍后重试');
     }
     final bytes = <int>[];
-    iterator =
-        opening?.reader ??
-        StreamIterator<List<int>>(
-          response.stream.timeout(const Duration(seconds: 30)),
-        );
-    List<int>? first = opening?.prefix;
     while (true) {
-      final nextOrStop = first == null
-          ? await control.untilStopped(iterator.moveNext())
-          : true;
-      if (nextOrStop is MediaDownloadStopReason) {
-        throw _HlsStopped(nextOrStop);
-      }
-      if (nextOrStop == false) break;
-      bytes.addAll(first ?? iterator.current);
-      first = null;
-      if (bytes.length > 2 * 1024 * 1024) {
+      final chunk = await reply.take();
+      if (chunk == null) break;
+      final length = bytes.length + chunk.length;
+      if (length > 2 * 1024 * 1024) {
+        if (bytes.length < 8) bytes.addAll(chunk.take(8 - bytes.length));
         throw _HlsUnsupported(
           '该线路数据异常，已停止下载',
-          preservePartial: hasMp4FileHeader(bytes, bytes.length),
+          preservePartial: hasMp4FileHeader(bytes, length),
         );
       }
+      bytes.addAll(chunk);
     }
     final text = utf8
         .decode(bytes, allowMalformed: true)
@@ -545,73 +356,86 @@ Future<_FetchedPlaylist> _fetchPlaylist(
     if (!text.trimLeft().startsWith('#EXTM3U')) {
       throw const _HlsFailure('该线路无法离线下载');
     }
-    final reportedUri = switch (response) {
-      http.BaseResponseWithUrl(:final url) => url,
-      _ => response.request?.url ?? uri,
-    };
+    final reportedUri = reply.reportedUri;
     final effectiveUri = reportedUri.hasScheme
         ? reportedUri
         : (response.request?.url ?? uri).resolveUri(reportedUri);
-    return _FetchedPlaylist(
-      text: text,
+    return (
+      lines: hlsLines(text),
+      master: text.contains('#EXT-X-STREAM-INF:'),
+      sessionKey: text.contains('#EXT-X-SESSION-KEY:'),
       uri: effectiveUri,
-      etag: response.headers['etag'],
-      lastModified: response.headers['last-modified'],
+      version: DownloadVersion.response(response),
     );
   } finally {
-    await iterator?.cancel();
+    await reply.close();
   }
 }
 
-_HlsMaster? _parseMaster(String text, Uri baseUri) {
-  final lines = const LineSplitter().convert(text);
-  final variants = <_HlsVariant>[];
-  final renditions = <_HlsRendition>[];
-  for (var i = 0; i < lines.length; i++) {
-    final line = lines[i].trim();
-    if (line.startsWith('#EXT-X-SESSION-KEY:')) {
-      _validateKey(line.substring(line.indexOf(':') + 1));
+typedef _AudioTrack = ({Uri uri, Map<String, String> attributes});
+
+({Uri uri, Map<String, String> attributes, _AudioTrack? audio})?
+_masterSelection(_FetchedPlaylist playlist) {
+  final lines = playlist.lines;
+  if (playlist.sessionKey) {
+    for (final line in lines) {
+      if (line.startsWith('#EXT-X-SESSION-KEY:')) _validateKey(line);
     }
-    if (line.startsWith('#EXT-X-MEDIA:')) {
-      final attributes = _parseAttributes(
-        line.substring(line.indexOf(':') + 1),
-      );
-      final uriText = attributes['URI'];
-      renditions.add(
-        _HlsRendition(
-          type: attributes['TYPE'] ?? '',
-          groupId: attributes['GROUP-ID'] ?? '',
-          uri: uriText == null ? null : baseUri.resolve(uriText),
-          attributes: attributes,
-        ),
-      );
-    }
-    if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
-    final attributes = _parseAttributes(line.substring(line.indexOf(':') + 1));
-    String? uriText;
-    for (var j = i + 1; j < lines.length; j++) {
-      final candidate = lines[j].trim();
-      if (candidate.isEmpty) continue;
-      if (candidate.startsWith('#')) break;
-      uriText = candidate;
-      i = j;
-      break;
-    }
-    if (uriText == null) continue;
-    variants.add(
-      _HlsVariant(uri: baseUri.resolve(uriText), attributes: attributes),
-    );
   }
-  if (variants.isEmpty) return null;
-  return _HlsMaster(variants: variants, renditions: renditions);
+  if (!playlist.master) return null;
+  // Preserve the download preference and the manifest order on equal scores.
+  int? best;
+  Uri? selected;
+  late Map<String, String> chosen;
+  for (final (tag, index) in hlsVariants(lines, skipOrphans: true)) {
+    final attributes = hlsAttributes(lines[tag]);
+    final resolution = attributes['RESOLUTION']?.split('x');
+    final width = resolution == null ? 0 : int.tryParse(resolution.first) ?? 0;
+    final height = resolution == null || resolution.length < 2
+        ? 0
+        : int.tryParse(resolution[1]) ?? 0;
+    final bandwidth =
+        int.tryParse(attributes['AVERAGE-BANDWIDTH'] ?? '') ??
+        int.tryParse(attributes['BANDWIDTH'] ?? '') ??
+        0;
+
+    final score = width * height * 1000000 + bandwidth;
+    if (best == null || score > best) {
+      best = score;
+      selected = playlist.uri.resolve(lines[index]);
+      chosen = attributes;
+    }
+  }
+  if (selected == null) return null;
+  _AudioTrack? audio;
+  final group = chosen['AUDIO'];
+  if (group != null) {
+    for (final line in lines) {
+      if (!line.startsWith('#EXT-X-MEDIA:')) continue;
+      final attrs = hlsAttributes(line);
+      final raw = attrs['URI'];
+      if (attrs['TYPE'] != 'AUDIO' ||
+          (attrs['GROUP-ID'] ?? '') != group ||
+          raw == null) {
+        continue;
+      }
+      final track = (uri: playlist.uri.resolve(raw), attributes: attrs);
+      if (attrs['DEFAULT'] == 'YES') {
+        audio = track;
+        break;
+      }
+      audio ??= track;
+    }
+  }
+  return (uri: selected, attributes: chosen, audio: audio);
 }
 
 _HlsTrack _parseMediaPlaylist(
-  String text,
-  Uri baseUri, {
-  required String trackName,
-}) {
-  final lines = const LineSplitter().convert(text);
+  _FetchedPlaylist playlist,
+  String trackName,
+  Directory workspace,
+) {
+  final segments = workspace.uri.resolve('$trackName/segments/');
   final output = <String>[];
   final items = <_HlsItem>[];
   final ranges = HlsByteRanges(_HlsFailure.new);
@@ -619,23 +443,28 @@ _HlsTrack _parseMediaPlaylist(
   var hasEndList = false;
   var segmentIndex = 0;
   var mapIndex = 0;
-  for (final rawLine in lines) {
-    final line = rawLine.trim();
-    if (line.isEmpty) {
-      output.add('');
-      continue;
-    }
+  String addItem(String raw, String? rangeText, {required bool init}) {
+    final uri = playlist.uri.resolve(raw);
+    final range = ranges.read(rangeText, uri);
+    final stem = init
+        ? 'init_${(mapIndex++).toString().padLeft(5, '0')}'
+        : 'segment_${(segmentIndex++).toString().padLeft(6, '0')}';
+    final extension = _extension(uri, fallback: init ? '.mp4' : '.ts');
+    final path = 'segments/$stem$extension';
+    items.add(
+      _HlsItem(
+        key: '$trackName:$path',
+        uri: uri,
+        finalFile: File.fromUri(segments.resolve('$stem$extension')),
+        range: range,
+      ),
+    );
+    return path;
+  }
+
+  for (final line in playlist.lines) {
     if (line == '#EXT-X-ENDLIST') hasEndList = true;
-    if (line.startsWith('#EXT-X-KEY:')) {
-      _validateKey(line.substring(line.indexOf(':') + 1));
-      output.add(line);
-      continue;
-    }
-    if (line.startsWith('#EXT-X-SESSION-KEY:')) {
-      _validateKey(line.substring(line.indexOf(':') + 1));
-      output.add(line);
-      continue;
-    }
+    if (line.startsWith('#EXT-X-KEY:')) _validateKey(line);
     if (line.startsWith('#EXT-X-PART:') ||
         line.startsWith('#EXT-X-PRELOAD-HINT:')) {
       throw const _HlsUnsupported('暂不支持 Low-Latency HLS 离线缓存');
@@ -645,110 +474,85 @@ _HlsTrack _parseMediaPlaylist(
       continue;
     }
     if (line.startsWith('#EXT-X-MAP:')) {
-      final attributes = _parseAttributes(
-        line.substring(line.indexOf(':') + 1),
-      );
-      final uriText = attributes['URI'];
-      if (uriText == null || uriText.trim().isEmpty) {
+      final attributes = hlsAttributes(line);
+      final raw = attributes['URI'];
+      if (raw == null || raw.trim().isEmpty) {
         throw const _HlsFailure('EXT-X-MAP 缺少 URI');
       }
-      final uri = baseUri.resolve(uriText);
-      final range = ranges.read(attributes['BYTERANGE'], uri);
-      final localPath =
-          'segments/init_${mapIndex.toString().padLeft(5, '0')}${_extension(uri, fallback: '.mp4')}';
-      mapIndex++;
-      items.add(
-        _HlsItem(
-          key: '$trackName:$localPath',
-          uri: uri,
-          localPath: localPath,
-          rangeStart: range?.start,
-          rangeLength: range?.length,
-        ),
+      attributes['URI'] = addItem(
+        raw,
+        attributes.remove('BYTERANGE'),
+        init: true,
       );
-      attributes['URI'] = localPath;
-      attributes.remove('BYTERANGE');
       output.add('#EXT-X-MAP:${_serializeAttributes(attributes)}');
-      continue;
-    }
-    if (!line.startsWith('#')) {
-      final uri = baseUri.resolve(line);
-      final range = ranges.read(pendingByteRange, uri);
+    } else if (line.isNotEmpty && !line.startsWith('#')) {
+      output.add(addItem(line, pendingByteRange, init: false));
       pendingByteRange = null;
-      final localPath =
-          'segments/segment_${segmentIndex.toString().padLeft(6, '0')}${_extension(uri, fallback: '.ts')}';
-      segmentIndex++;
-      items.add(
-        _HlsItem(
-          key: '$trackName:$localPath',
-          uri: uri,
-          localPath: localPath,
-          rangeStart: range?.start,
-          rangeLength: range?.length,
-        ),
-      );
-      output.add(localPath);
-      continue;
+    } else {
+      output.add(line);
     }
-    output.add(line);
   }
   if (!hasEndList) {
     throw const _HlsUnsupported('直播内容无法离线下载');
   }
   if (items.isEmpty) throw const _HlsFailure('该线路无法离线下载');
-  return _HlsTrack(name: trackName, rewrittenLines: output, items: items);
+  return (
+    manifest: File.fromUri(workspace.uri.resolve('$trackName/index.m3u8')),
+    rewrittenLines: output,
+    items: items,
+  );
 }
 
-void _validateKey(String rawAttributes) {
-  final attributes = _parseAttributes(rawAttributes);
+void _validateKey(String line) {
+  final attributes = hlsAttributes(line);
   final method = (attributes['METHOD'] ?? '').toUpperCase();
   if (method.isEmpty || method == 'NONE') return;
-  if (method == 'AES-128') {
-    throw const _HlsUnsupported('该线路已加密，暂不支持离线下载');
-  }
   if (method.startsWith('SAMPLE-AES')) {
     throw const _HlsUnsupported('该线路受版权保护，无法离线下载');
   }
   throw const _HlsUnsupported('该线路已加密，暂不支持离线下载');
 }
 
-Future<_HlsItemResult> _downloadHlsItem({
+Future<void> _downloadHlsItem({
   required _HlsItem item,
-  required File finalFile,
-  required File partialFile,
-  required int existing,
   required Map<String, String> headers,
   required MediaDownloadControl control,
   required http.Client client,
   required DownloadAvailableBytesProvider availableBytesProvider,
-  required _HlsValidator? validator,
-  required Future<void> Function(_HlsValidator validator) onInterrupted,
-  required void Function(int bytes) onBytes,
-  int attempt = 0,
+  required _HlsCheckpoint checkpoint,
+  required void Function(int delta) onProgress,
 }) async {
+  void onBytes(int bytes) {
+    final delta = bytes - item.bytes;
+    item.bytes = bytes;
+    onProgress(delta);
+  }
+
+  final finalFile = item.finalFile;
+  final partialFile = item.partialFile;
+  var existing = item.bytes;
   if (item.rangeLength != null && existing >= item.rangeLength!) {
     await partialFile.delete();
     existing = 0;
     onBytes(0);
   }
-  final requestHeaders = downloadRequestHeaders(headers);
-  final absoluteStart = (item.rangeStart ?? 0) + existing;
-  final needsRange = item.rangeLength != null || existing > 0;
-  if (needsRange) {
-    final end = item.rangeLength == null
-        ? ''
-        : '${item.rangeStart! + item.rangeLength! - 1}';
-    requestHeaders['Range'] = 'bytes=$absoluteStart-$end';
-    final ifRange = downloadIfRange(validator?.etag, validator?.lastModified);
-    if (ifRange != null) requestHeaders['If-Range'] = ifRange;
-  }
+  var validator = existing > 0 ? checkpoint.partials[item.key] : null;
+  final end = item.rangeLength == null
+      ? null
+      : item.range!.start + item.rangeLength! - 1;
+  Future<DownloadReply> fetch() => control.sendDownload(
+    client,
+    item.uri,
+    headers,
+    offset: (item.range?.start ?? 0) + existing,
+    end: end,
+    previous: validator,
+  );
 
-  StreamIterator<List<int>>? iterator;
-  IOSink? sink;
-  var writing = existing > 0 ? validator : null;
-  final prefix = DownloadPrefix();
+  DownloadReply? reply;
+  var writing = validator;
 
-  void requireMedia() {
+  void requireMedia(DownloadReply prefix) {
     if (prefix.isPlaylist) {
       throw const _HlsUnsupported(
         '该线路返回的是播放清单，无法作为视频分片保存',
@@ -758,202 +562,120 @@ Future<_HlsItemResult> _downloadHlsItem({
   }
 
   try {
-    if (control.isStopped) throw _HlsStopped(control.reason!);
-    final request = http.Request('GET', item.uri)
-      ..headers.addAll(requestHeaders);
-    final responseOrStop = await control.untilStopped(
-      client.send(request).timeout(const Duration(seconds: 30)),
-    );
-    if (responseOrStop is MediaDownloadStopReason) {
-      throw _HlsStopped(responseOrStop);
-    }
-    final response = responseOrStop as http.StreamedResponse;
-    final responseValidator = _HlsValidator(
-      etag: response.headers['etag'],
-      lastModified: response.headers['last-modified'],
-    );
+    reply = await fetch();
     final sameRevision =
-        downloadRevisionMatches(validator?.etag, responseValidator.etag) &&
-        !_validatorChanged(validator, responseValidator);
+        reply.version.compare(validator) == DownloadRevision.same;
     if (existing > 0 &&
-        (response.statusCode == HttpStatus.requestedRangeNotSatisfiable ||
-            (response.statusCode == HttpStatus.partialContent &&
-                !sameRevision))) {
-      await response.stream.listen(null).cancel();
-      if (response.statusCode == HttpStatus.requestedRangeNotSatisfiable &&
-          item.rangeLength == null &&
+        (reply.unsatisfied || (reply.partial && !sameRevision))) {
+      await reply.close();
+      if (item.rangeLength == null &&
           sameRevision &&
-          downloadUnsatisfiedLength(response.headers['content-range']) ==
-              existing) {
-        await prefix.load(partialFile, existing);
-        requireMedia();
+          reply.confirms(existing)) {
+        await reply.load(partialFile, existing);
+        requireMedia(reply);
         onBytes(existing);
-        if (control.isStopped) throw _HlsStopped(control.reason!);
+        control.checkActive();
         await atomicReplaceFile(partialFile, finalFile);
-        return _HlsItemResult(bytes: existing);
+        return;
       }
-      if (attempt >= 1) throw const _HlsFailure('该线路无法完成下载');
+      // A single retry from the start cannot append to an older file.
       await partialFile.delete();
       writing = null;
-      onBytes(0);
-      if (control.isStopped) throw _HlsStopped(control.reason!);
-      return _downloadHlsItem(
-        item: item,
-        finalFile: finalFile,
-        partialFile: partialFile,
-        existing: 0,
-        headers: headers,
-        control: control,
-        client: client,
-        availableBytesProvider: availableBytesProvider,
-        validator: null,
-        onInterrupted: onInterrupted,
-        onBytes: onBytes,
-        attempt: attempt + 1,
-      );
-    }
-    var bodyBytes = response.contentLength;
-    if (response.statusCode == HttpStatus.partialContent) {
-      bodyBytes = downloadRangeBytes(
-        response.headers['content-range'],
-        offset: absoluteStart,
-        contentLength: bodyBytes,
-        requestedEnd: item.rangeLength == null
-            ? null
-            : item.rangeStart! + item.rangeLength! - 1,
-      );
-      if (bodyBytes == null) {
-        throw const _HlsFailure('该线路无法完成下载');
-      }
-    } else if (needsRange && response.statusCode == HttpStatus.ok) {
-      if (item.rangeLength != null) {
-        throw const _HlsUnsupported('该线路不支持断点续传');
-      }
       existing = 0;
-    } else if (response.statusCode != HttpStatus.ok &&
-        response.statusCode != HttpStatus.partialContent) {
-      throw const _HlsFailure('下载中断，可稍后继续');
+      validator = null;
+      onBytes(0);
+      reply = await fetch();
     }
+    final wasPartial = existing > 0;
+    final response = reply.response;
+    if (!reply.partial) {
+      if (response.statusCode != HttpStatus.ok) {
+        throw const _HlsFailure('下载中断，可稍后继续');
+      }
+      if (end != null) throw const _HlsUnsupported('该线路不支持断点续传');
+      existing = 0;
+    }
+    if (reply.invalidRange) throw const _HlsFailure('该线路无法完成下载');
+    final bodyBytes = reply.bodyBytes;
     if (_isUnexpectedHlsItemContentType(response.headers['content-type'])) {
       throw const _HlsFailure('该线路无法完成下载');
     }
-    final append =
-        existing > 0 && response.statusCode == HttpStatus.partialContent;
+    final append = existing > 0;
     final expected = bodyBytes == null ? null : existing + bodyBytes;
     await ensureDownloadCapacity(
       directory: finalFile.parent,
       requiredBytes: bodyBytes ?? 0,
       availableBytesProvider: availableBytesProvider,
     );
-    if (append) await prefix.load(partialFile, existing);
-    iterator = StreamIterator<List<int>>(
-      response.stream.timeout(const Duration(seconds: 30)),
-    );
-    var first = await prefix.sample(iterator, control, length: bodyBytes);
-    if (control.isStopped) throw _HlsStopped(control.reason!);
-    requireMedia();
-    if (!append && first == null) throw const _HlsFailure('下载中断，可稍后继续');
-    if (!append) writing = null;
-    final output = partialFile.openWrite(
-      mode: append ? FileMode.append : FileMode.write,
-    );
-    sink = output;
-    var downloaded = existing;
-    onBytes(downloaded);
-    while (true) {
-      final nextOrStop = first == null
-          ? await control.untilStopped(iterator.moveNext())
-          : control.reason ?? true;
-      if (nextOrStop is MediaDownloadStopReason) {
-        await iterator.cancel();
-        await output.flush();
-        await output.close();
-        sink = null;
-        if (nextOrStop == MediaDownloadStopReason.cancel &&
-            await partialFile.exists()) {
-          await partialFile.delete();
-        }
-        throw _HlsStopped(nextOrStop);
-      }
-      if (nextOrStop == false) break;
-      final chunk = first ?? iterator.current;
-      first = null;
-      output.add(chunk);
-      writing = responseValidator;
-      downloaded += chunk.length;
-      onBytes(downloaded);
+    if (append) await reply.load(partialFile, existing);
+    await reply.sample();
+    control.checkActive();
+    requireMedia(reply);
+    if (!append && !reply.buffered) throw const _HlsFailure('下载中断，可稍后继续');
+    final responseValidator = append
+        ? reply.version.withFallback(validator)
+        : reply.version;
+    checkpoint.observe(item, responseValidator);
+    if (!append) {
+      if (wasPartial) await partialFile.delete();
+      writing = null;
     }
-    await output.flush();
-    await output.close();
-    sink = null;
-    if (control.isStopped) throw _HlsStopped(control.reason!);
-    if (downloaded == 0 || (expected != null && downloaded != expected)) {
+    onBytes(existing);
+    await reply.writeTo(partialFile, existing, (bytes) {
+      writing = responseValidator;
+      onBytes(bytes);
+    });
+    control.checkActive();
+    if (item.bytes == 0 || (expected != null && item.bytes != expected)) {
       throw const _HlsFailure('下载中断，可稍后继续');
     }
-    if (control.isStopped) throw _HlsStopped(control.reason!);
     await atomicReplaceFile(partialFile, finalFile);
-    return _HlsItemResult(bytes: downloaded);
   } catch (_) {
-    if (writing != null && control.reason != MediaDownloadStopReason.cancel) {
-      await onInterrupted(writing);
-    }
+    if (writing case final version?) checkpoint.pending[item.key] = version;
     rethrow;
   } finally {
-    await iterator?.cancel();
-    await sink?.close();
+    await reply?.close();
   }
 }
 
+/// Verify the entire staged directory before it replaces a working package.
+/// Null sizes mark generated manifests and metadata which must be nonempty.
 Future<int> _verifyHlsPackage(
-  Directory temporary,
-  Map<String, int> segmentLengths,
-) => Isolate.run(() {
+  Directory folder,
+  Map<String, int?> expected,
+) async {
+  final files = await downloadPackageFiles(folder);
+  if (files.length != expected.length) {
+    throw const _HlsFailure('HLS 离线包完整性校验失败');
+  }
   var total = 0;
-  for (final entry in segmentLengths.entries) {
-    final file = File(entry.key);
-    if (!file.existsSync() || File('${entry.key}.part').existsSync()) {
-      throw const _HlsFailure('下载中断，可稍后继续');
-    }
-    final length = file.lengthSync();
-    if (length <= 0 || length != entry.value) {
-      throw const _HlsFailure('该线路无法完成下载');
+  for (final entry in expected.entries) {
+    final length = files[entry.key] ?? 0;
+    if (length <= 0 || entry.value != null && length != entry.value) {
+      throw const _HlsFailure('HLS 离线包完整性校验失败');
     }
     total += length;
   }
-  for (final track in const ['video', 'audio']) {
-    final manifest = File(
-      '${temporary.path}${Platform.pathSeparator}$track${Platform.pathSeparator}index.m3u8',
-    );
-    if (manifest.existsSync()) total += manifest.lengthSync();
-  }
-  final rootManifest = File(
-    '${temporary.path}${Platform.pathSeparator}index.m3u8',
-  );
-  if (!rootManifest.existsSync()) {
-    throw const _HlsFailure('HLS 离线包缺少主清单');
-  }
-  total += rootManifest.lengthSync();
-  final metadata = File(
-    '${temporary.path}${Platform.pathSeparator}download.json',
-  );
-  if (metadata.existsSync()) total += metadata.lengthSync();
   return total;
-});
+}
 
-String _localMasterPlaylist(_HlsSelection selection, {required bool hasAudio}) {
+String _localMasterPlaylist(
+  Map<String, String>? variant,
+  Map<String, String>? audio,
+) {
   final attributes = <String, String>{
-    ...?selection.variantAttributes,
-    if (selection.variantAttributes?['BANDWIDTH'] == null) 'BANDWIDTH': '1',
+    ...?variant,
+    if (variant?['BANDWIDTH'] == null) 'BANDWIDTH': '1',
   };
   attributes.remove('SUBTITLES');
   if (attributes['CLOSED-CAPTIONS'] != 'NONE') {
     attributes.remove('CLOSED-CAPTIONS');
   }
-  if (!hasAudio) attributes.remove('AUDIO');
+  if (audio == null) attributes.remove('AUDIO');
   final lines = <String>['#EXTM3U', '#EXT-X-VERSION:3'];
-  if (hasAudio && selection.audio != null) {
+  if (audio != null) {
     final audioAttributes = <String, String>{
-      ...selection.audio!.attributes,
+      ...audio,
       'URI': 'audio/index.m3u8',
     };
     lines.add('#EXT-X-MEDIA:${_serializeAttributes(audioAttributes)}');
@@ -970,33 +692,6 @@ bool _isUnexpectedHlsItemContentType(String? rawContentType) {
       contentType.contains('json') ||
       contentType.contains('xml') ||
       contentType.contains('mpegurl');
-}
-
-Map<String, String> _parseAttributes(String value) {
-  final result = <String, String>{};
-  final parts = <String>[];
-  var quoted = false;
-  var start = 0;
-  for (var index = 0; index < value.length; index++) {
-    final char = value[index];
-    if (char == '"') quoted = !quoted;
-    if (char == ',' && !quoted) {
-      parts.add(value.substring(start, index));
-      start = index + 1;
-    }
-  }
-  parts.add(value.substring(start));
-  for (final part in parts) {
-    final equals = part.indexOf('=');
-    if (equals <= 0) continue;
-    final key = part.substring(0, equals).trim().toUpperCase();
-    var item = part.substring(equals + 1).trim();
-    if (item.length >= 2 && item.startsWith('"') && item.endsWith('"')) {
-      item = item.substring(1, item.length - 1);
-    }
-    result[key] = item;
-  }
-  return result;
 }
 
 String _serializeAttributes(Map<String, String> attributes) {
@@ -1031,258 +726,155 @@ String _extension(Uri uri, {required String fallback}) {
   return match?.group(0)?.toLowerCase() ?? fallback;
 }
 
-bool _validatorChanged(_HlsValidator? previous, _HlsValidator? current) {
-  if (previous == null || current == null) return false;
-  final previousEtag = _nonBlank(previous.etag);
-  final currentEtag = _nonBlank(current.etag);
-  final previousModified = _nonBlank(previous.lastModified);
-  final currentModified = _nonBlank(current.lastModified);
-  return (previousEtag != null &&
-          currentEtag != null &&
-          previousEtag != currentEtag) ||
-      (previousModified != null &&
-          currentModified != null &&
-          previousModified != currentModified);
-}
+typedef _FetchedPlaylist = ({
+  List<String> lines,
+  Uri uri,
+  bool master,
+  bool sessionKey,
+  DownloadVersion version,
+});
 
-bool _playlistValidatorsChanged(
-  Map<String, _HlsValidator> previous,
-  Map<String, _HlsValidator> current,
-) {
-  for (final entry in current.entries) {
-    if (_validatorChanged(previous[entry.key], entry.value)) return true;
-  }
-  return false;
-}
-
-_HlsValidator? _validatorOrNull(String? etag, String? lastModified) {
-  final normalizedEtag = _nonBlank(etag);
-  final normalizedModified = _nonBlank(lastModified);
-  if (normalizedEtag == null && normalizedModified == null) return null;
-  return _HlsValidator(etag: normalizedEtag, lastModified: normalizedModified);
-}
-
-String? _nonBlank(String? value) {
-  final normalized = value?.trim();
-  return normalized == null || normalized.isEmpty ? null : normalized;
-}
-
-Future<_HlsMetadata?> _readMetadata(File file) async {
-  await recoverInterruptedFileCommit(file);
-  if (!await file.exists()) return null;
-  try {
-    final decoded = jsonDecode(await file.readAsString());
-    return decoded is Map
-        ? _HlsMetadata.fromJson(decoded.cast<String, dynamic>())
-        : null;
-  } on FormatException {
-    return null;
-  }
-}
-
-class _FetchedPlaylist {
-  const _FetchedPlaylist({
-    required this.text,
-    required this.uri,
-    this.etag,
-    this.lastModified,
-  });
-
-  final String text;
-  final Uri uri;
-  final String? etag;
-  final String? lastModified;
-}
-
-class _HlsSelection {
-  const _HlsSelection({
-    required this.video,
-    required this.variantAttributes,
-    required this.audio,
-    required this.sourceEtag,
-    required this.sourceLastModified,
-    required this.playlistValidators,
-  });
-
-  final _FetchedPlaylist video;
-  final Map<String, String>? variantAttributes;
-  final _HlsRendition? audio;
-  final String? sourceEtag;
-  final String? sourceLastModified;
-  final Map<String, _HlsValidator> playlistValidators;
-}
-
-class _HlsMaster {
-  const _HlsMaster({required this.variants, required this.renditions});
-
-  final List<_HlsVariant> variants;
-  final List<_HlsRendition> renditions;
-}
-
-class _HlsVariant {
-  const _HlsVariant({required this.uri, required this.attributes});
-
-  final Uri uri;
-  final Map<String, String> attributes;
-
-  int get score {
-    final resolution = attributes['RESOLUTION']?.split('x');
-    final width = resolution == null ? 0 : int.tryParse(resolution.first) ?? 0;
-    final height = resolution == null || resolution.length < 2
-        ? 0
-        : int.tryParse(resolution[1]) ?? 0;
-    final bandwidth =
-        int.tryParse(attributes['AVERAGE-BANDWIDTH'] ?? '') ??
-        int.tryParse(attributes['BANDWIDTH'] ?? '') ??
-        0;
-    return width * height * 1000000 + bandwidth;
-  }
-}
-
-class _HlsRendition {
-  const _HlsRendition({
-    required this.type,
-    required this.groupId,
-    required this.uri,
-    required this.attributes,
-  });
-
-  final String type;
-  final String groupId;
-  final Uri? uri;
-  final Map<String, String> attributes;
-}
-
-class _HlsTrack {
-  const _HlsTrack({
-    required this.name,
-    required this.rewrittenLines,
-    required this.items,
-  });
-
-  final String name;
-  final List<String> rewrittenLines;
-  final List<_HlsItem> items;
-}
+typedef _HlsTrack = ({
+  File manifest,
+  List<String> rewrittenLines,
+  List<_HlsItem> items,
+});
 
 class _HlsItem {
-  const _HlsItem({
+  _HlsItem({
     required this.key,
     required this.uri,
-    required this.localPath,
-    required this.rangeStart,
-    required this.rangeLength,
+    required this.finalFile,
+    required this.range,
   });
-
   final String key;
   final Uri uri;
-  final String localPath;
-  final int? rangeStart;
-  final int? rangeLength;
+  final HlsByteRange? range;
+  final File finalFile;
+  late final partialFile = File('${finalFile.path}.part');
+  int bytes = 0;
+  bool complete = false;
 
+  Future<void> restore(Map<String, int> files, bool reusable) async {
+    if (files[finalFile.path] case final length?) {
+      if (reusable &&
+          length > 0 &&
+          (rangeLength == null || rangeLength == length)) {
+        complete = true;
+        bytes = length;
+        return;
+      }
+      await finalFile.delete();
+    }
+    if (files[partialFile.path] case final length?) {
+      if (reusable) {
+        bytes = length;
+      } else {
+        await partialFile.delete();
+      }
+    }
+  }
+
+  int? get rangeLength => range?.length;
   String get fingerprintPart =>
-      '$key|$uri|${rangeStart ?? ''}|${rangeLength ?? ''}';
+      '$key|$uri|${range?.start ?? ''}|${rangeLength ?? ''}';
 }
 
-class _HlsItemResult {
-  const _HlsItemResult({required this.bytes});
+/// Within one package, equal source URIs use the same filtered request
+/// headers. Use a local item key in metadata so signed URLs stay private.
+final class _HlsCheckpoint {
+  _HlsCheckpoint(
+    this.file,
+    this.fingerprint,
+    this.playlists,
+    Iterable<_HlsItem> items,
+  ) {
+    final ranged = <Uri, String>{};
+    for (final item in items) {
+      if (item.range != null) ranged[item.uri] = item.key;
+    }
+    if (ranged.isNotEmpty) {
+      for (final item in items) {
+        if (ranged[item.uri] case final key? when key != item.key) {
+          _shared[item.uri] = key;
+        }
+      }
+    }
+  }
 
-  final int bytes;
-}
-
-class _HlsValidator {
-  const _HlsValidator({this.etag, this.lastModified});
-
-  final String? etag;
-  final String? lastModified;
-
-  _HlsValidator mergedWith(_HlsValidator other) => _HlsValidator(
-    etag: _nonBlank(other.etag) ?? etag,
-    lastModified: _nonBlank(other.lastModified) ?? lastModified,
-  );
-
-  Map<String, dynamic> toJson() => {'etag': etag, 'lastModified': lastModified};
-
-  factory _HlsValidator.fromJson(Map<String, dynamic> json) => _HlsValidator(
-    etag: json['etag']?.toString(),
-    lastModified: json['lastModified']?.toString(),
-  );
-}
-
-class _HlsMetadata {
-  const _HlsMetadata({
-    required this.fingerprint,
-    this.playlistValidators = const {},
-    this.validators = const {},
-  });
-
+  final File file;
   final String fingerprint;
-  final Map<String, _HlsValidator> playlistValidators;
-  final Map<String, _HlsValidator> validators;
+  final Map<String, DownloadVersion> playlists;
+  final _shared = <Uri, String>{};
+  final _resources = <String, DownloadVersion>{};
+  final partials = <String, DownloadVersion>{};
+  final pending = <String, DownloadVersion>{};
 
-  _HlsMetadata withPlaylistValidators(Map<String, _HlsValidator> current) =>
-      _HlsMetadata(
-        fingerprint: fingerprint,
-        playlistValidators: {
-          ...playlistValidators,
-          for (final entry in current.entries)
-            entry.key:
-                playlistValidators[entry.key]?.mergedWith(entry.value) ??
-                entry.value,
-        },
-        validators: validators,
-      );
+  bool canReuse(_HlsItem item) {
+    final key = _shared[item.uri];
+    return key == null || _resources.containsKey(key);
+  }
 
-  _HlsMetadata withValidator(String key, _HlsValidator validator) =>
-      _HlsMetadata(
-        fingerprint: fingerprint,
-        playlistValidators: playlistValidators,
-        validators: {...validators, key: validator},
-      );
+  void observe(_HlsItem item, DownloadVersion current) {
+    final key = _shared[item.uri];
+    if (key == null) return;
+    final prior = _resources[key];
+    if (current.compare(prior) == DownloadRevision.changed) {
+      _resources.remove(key);
+      throw const _HlsFailure('分片所属文件已更新，请重新下载');
+    }
+    _resources[key] = current.withFallback(prior);
+  }
 
-  Map<String, dynamic> toJson() => {
-    'version': 2,
-    'fingerprint': fingerprint,
-    'playlistValidators': {
-      for (final entry in playlistValidators.entries)
-        entry.key: entry.value.toJson(),
-    },
-    'validators': {
-      for (final entry in validators.entries) entry.key: entry.value.toJson(),
-    },
+  static Map<String, DownloadVersion> _versions(Object? json) => {
+    if (json is Map)
+      for (final entry in json.entries)
+        if (entry.value case final Map value)
+          entry.key.toString(): DownloadVersion(
+            value['etag']?.toString(),
+            value['lastModified']?.toString(),
+            int.tryParse(value['total']?.toString() ?? ''),
+          ),
   };
 
-  factory _HlsMetadata.fromJson(Map<String, dynamic> json) {
-    final rawPlaylistValidators = json['playlistValidators'];
-    final rawValidators = json['validators'];
-    return _HlsMetadata(
-      fingerprint: json['fingerprint']?.toString() ?? '',
-      playlistValidators: rawPlaylistValidators is Map
-          ? {
-              for (final entry in rawPlaylistValidators.entries)
-                if (entry.value is Map)
-                  entry.key.toString(): _HlsValidator.fromJson(
-                    (entry.value as Map).cast<String, dynamic>(),
-                  ),
-            }
-          : const {},
-      validators: rawValidators is Map
-          ? {
-              for (final entry in rawValidators.entries)
-                if (entry.value is Map)
-                  entry.key.toString(): _HlsValidator.fromJson(
-                    (entry.value as Map).cast<String, dynamic>(),
-                  ),
-            }
-          : const {},
-    );
+  Future<bool> restore() async {
+    await recoverInterruptedFileCommit(file);
+    if (!await file.exists()) return false;
+    try {
+      final saved = jsonDecode(await file.readAsString());
+      if (saved is! Map || saved['fingerprint'] != fingerprint) return false;
+      final previous = _versions(saved['playlistValidators']);
+      for (final entry in playlists.entries) {
+        if (entry.value.compare(previous[entry.key]) ==
+            DownloadRevision.changed) {
+          return false;
+        }
+      }
+      for (final entry in previous.entries) {
+        playlists[entry.key] =
+            playlists[entry.key]?.withFallback(entry.value) ?? entry.value;
+      }
+      partials.addAll(_versions(saved['validators']));
+      _resources.addAll(_versions(saved['rangeValidators']));
+      return true;
+    } on FormatException {
+      return false;
+    }
   }
-}
 
-class _HlsStopped implements Exception {
-  const _HlsStopped(this.reason);
-
-  final MediaDownloadStopReason reason;
+  // Clear resume claims before mutating files. On interruption retain
+  // one partial and the versions shared by adjacent byte ranges. No disk
+  // write per segment. An abrupt exit restarts only unproven ranges.
+  Future<void> write({bool interrupted = false}) async {
+    if (interrupted && pending.isEmpty && _resources.isEmpty) return;
+    await writeDownloadCheckpoint(file, {
+      'version': 2,
+      'fingerprint': fingerprint,
+      'playlistValidators': playlists,
+      'validators': interrupted ? pending : const <String, DownloadVersion>{},
+      if (interrupted && _resources.isNotEmpty) 'rangeValidators': _resources,
+    });
+  }
 }
 
 class _HlsUnsupported implements Exception {

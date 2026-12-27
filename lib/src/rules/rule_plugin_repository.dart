@@ -40,28 +40,11 @@ class RulePluginRepository {
 
   final List<RulePlugin> extraRules;
 
-  static final _RuleCollection _builtInCollection = _collectRules(
-    _verifiedBuiltInRules,
-    const [],
-  );
+  // The index lives as long as the immutable list in RulePluginState.
+  static final _indexes = Expando<_RuleCollection>();
 
-  static final List<({List<RulePlugin> extraRules, _RuleCollection collection})>
-  _recentCollections = [];
-
-  _RuleCollection get _collection {
-    if (extraRules.isEmpty) return _builtInCollection;
-    for (final entry in _recentCollections) {
-      if (identical(entry.extraRules, extraRules)) {
-        return entry.collection;
-      }
-    }
-    final built = _collectRules(_verifiedBuiltInRules, extraRules);
-    _recentCollections.insert(0, (extraRules: extraRules, collection: built));
-    if (_recentCollections.length > 4) {
-      _recentCollections.removeLast();
-    }
-    return built;
-  }
+  _RuleCollection get _collection =>
+      _indexes[extraRules] ??= _RuleCollection(extraRules);
 
   List<RulePlugin> get allRules => _collection.rules;
 
@@ -72,9 +55,9 @@ class RulePluginRepository {
   }
 
   List<RulePlugin> installedRules(RulePluginState state) {
-    final collection = _collection;
-    return collection.rules
-        .where((rule) => collection.anyAliasIn(rule.id, state.installedIds))
+    final installed = _collection.canonicalizeIds(state.installedIds);
+    return allRules
+        .where((rule) => installed.contains(rule.id))
         .toList(growable: false);
   }
 
@@ -83,12 +66,14 @@ class RulePluginRepository {
     RuleContentType type,
   ) {
     final collection = _collection;
+    final installed = collection.canonicalizeIds(state.installedIds);
+    final enabled = collection.canonicalizeIds(state.enabledIds);
     return collection.rules
         .where(
           (rule) =>
               rule.supportsContentType(type) &&
-              collection.anyAliasIn(rule.id, state.installedIds) &&
-              collection.anyAliasIn(rule.id, state.enabledIds) &&
+              installed.contains(rule.id) &&
+              enabled.contains(rule.id) &&
               canEnableRule(rule, state),
         )
         .toList(growable: false);
@@ -123,13 +108,9 @@ class RulePluginRepository {
   }
 
   RulePluginState defaultState() {
-    final collection = _collection;
     final installed = {
-      for (final rule in collection.rules)
-        if (collection
-            .aliasRules(rule.id)
-            .any((candidate) => candidate.installedByDefault))
-          rule.id,
+      for (final rule in allRules)
+        if (rule.installedByDefault) rule.id,
     };
     final enabled = {
       for (final rule in allRules)
@@ -142,9 +123,7 @@ class RulePluginRepository {
     return RulePluginState(
       installedIds: installed,
       enabledIds: enabled,
-      customRules: collection.rules
-          .where((rule) => extraRules.any((extra) => extra.id == rule.id))
-          .toList(growable: false),
+      customRules: allRules.toList(growable: false),
     );
   }
 
@@ -157,12 +136,10 @@ class RulePluginRepository {
   }
 
   bool canEnableRule(RulePlugin rule, RulePluginState state) {
-    final manifest = rule.effectiveManifest;
-    if (!isRuleCoreVersionCompatible(manifest.minimumCoreVersion)) {
-      return false;
-    }
-    return !manifest.requiresApproval ||
-        state.approvedPermissionDigests[rule.id] == manifest.permissionDigest;
+    return isRuleCoreVersionCompatible(
+          rule.effectiveManifest.minimumCoreVersion,
+        ) &&
+        state.hasApprovedPermissions(rule);
   }
 
   RulePluginState normalizeState(RulePluginState state) {
@@ -170,41 +147,34 @@ class RulePluginRepository {
     final installed = collection.canonicalizeIds(state.installedIds);
     final approvedPermissionDigests = <String, String>{};
     for (final entry in state.approvedPermissionDigests.entries) {
-      final canonicalId = collection.canonicalIdByAlias[entry.key];
-      final rule = canonicalId == null
-          ? null
-          : collection.byCanonicalId[canonicalId];
+      final rule = collection.byId(entry.key);
       if (rule != null &&
           entry.value == rule.effectiveManifest.permissionDigest) {
-        approvedPermissionDigests[canonicalId!] = entry.value;
+        approvedPermissionDigests[rule.id] = entry.value;
       }
     }
     final approvedState = state.copyWith(
       approvedPermissionDigests: approvedPermissionDigests,
     );
-    final enabled = collection
-        .canonicalizeIds(state.enabledIds)
-        .where(
-          (id) =>
-              installed.contains(id) &&
-              (collection.byCanonicalId[id]?.canResolveNatively ?? false) &&
-              canEnableRule(collection.byCanonicalId[id]!, approvedState) &&
-              _canExecuteOnCurrentPlatform(collection.byCanonicalId[id]!),
-        )
-        .toSet();
-    final customIds = extraRules.map((rule) => rule.id).toSet();
-    final customRules = collection.rules
-        .where((rule) => customIds.contains(rule.id))
-        .toList(growable: false);
+    final enabled = <String>{};
+    for (final id in state.enabledIds) {
+      final rule = collection.byId(id);
+      if (rule != null &&
+          installed.contains(rule.id) &&
+          rule.canResolveNatively &&
+          canEnableRule(rule, approvedState) &&
+          _canExecuteOnCurrentPlatform(rule)) {
+        enabled.add(rule.id);
+      }
+    }
     return state.copyWith(
       installedIds: installed,
       enabledIds: enabled,
       uninstalledIds: {
-        for (final id in state.uninstalledIds)
-          collection.canonicalIdByAlias[id] ?? id,
+        for (final id in state.uninstalledIds) collection.byId(id)?.id ?? id,
       }.difference(installed),
       approvedPermissionDigests: approvedPermissionDigests,
-      customRules: customRules,
+      customRules: collection.rules.toList(growable: false),
       repositories: _deduplicateRepositories(state.repositories),
     );
   }
@@ -218,92 +188,45 @@ bool _canExecuteOnCurrentPlatform(RulePlugin rule) {
 }
 
 class _RuleCollection {
-  const _RuleCollection({
-    required this.rules,
-    required this.byCanonicalId,
-    required this.canonicalIdByAlias,
-    required this.aliasesByCanonicalId,
-    required this.rulesByCanonicalId,
-  });
-
-  final List<RulePlugin> rules;
-  final Map<String, RulePlugin> byCanonicalId;
-  final Map<String, String> canonicalIdByAlias;
-  final Map<String, Set<String>> aliasesByCanonicalId;
-  final Map<String, List<RulePlugin>> rulesByCanonicalId;
-
-  RulePlugin? byId(String id) => byCanonicalId[canonicalIdByAlias[id] ?? id];
-
-  bool anyAliasIn(String canonicalId, Set<String> ids) {
-    final aliases = aliasesByCanonicalId[canonicalId] ?? {canonicalId};
-    return aliases.any(ids.contains);
-  }
-
-  Iterable<RulePlugin> aliasRules(String canonicalId) =>
-      rulesByCanonicalId[canonicalId] ?? const <RulePlugin>[];
-
-  Set<String> canonicalizeIds(Set<String> ids) {
-    final canonicalIds = <String>{};
-    for (final id in ids) {
-      final canonicalId = canonicalIdByAlias[id];
-      if (canonicalId != null) canonicalIds.add(canonicalId);
+  _RuleCollection(List<RulePlugin> source) {
+    final exact = <String, RulePlugin>{};
+    for (final rule in source) {
+      final existing = exact[rule.id];
+      exact[rule.id] = existing == null ? rule : _preferRule(existing, rule);
     }
-    return canonicalIds;
-  }
-}
-
-_RuleCollection _collectRules(
-  List<RulePlugin> curated,
-  List<RulePlugin> extra,
-) {
-  final exactById = <String, RulePlugin>{};
-  for (final rule in [...curated, ...extra]) {
-    final existing = exactById[rule.id];
-    exactById[rule.id] = existing == null ? rule : _preferRule(existing, rule);
-  }
-
-  final groups = <String, List<RulePlugin>>{};
-  for (final rule in exactById.values) {
-    groups.putIfAbsent(_semanticRuleKey(rule), () => []).add(rule);
-  }
-
-  final rules = <RulePlugin>[];
-  final byCanonicalId = <String, RulePlugin>{};
-  final canonicalIdByAlias = <String, String>{};
-  final aliasesByCanonicalId = <String, Set<String>>{};
-  final rulesByCanonicalId = <String, List<RulePlugin>>{};
-  for (final candidates in groups.values) {
-    var preferred = candidates.first;
-    for (final candidate in candidates.skip(1)) {
-      preferred = _preferRule(preferred, candidate);
+    final groups = <Record, List<RulePlugin>>{};
+    for (final rule in exact.values) {
+      (groups[_semanticRuleKey(rule)] ??= []).add(rule);
     }
-    final merged = _mergeRuleMetadata(preferred, candidates);
-    rules.add(merged);
-    byCanonicalId[merged.id] = merged;
-    aliasesByCanonicalId[merged.id] = {
-      for (final candidate in candidates) candidate.id,
-      for (final candidate in candidates)
-        for (final legacyId in candidate.legacyIds) legacyId,
-      merged.id,
-    };
-    rulesByCanonicalId[merged.id] = List.unmodifiable(candidates);
-    for (final candidate in candidates) {
-      canonicalIdByAlias[candidate.id] = merged.id;
-      for (final legacyId in candidate.legacyIds) {
-        canonicalIdByAlias[legacyId] = merged.id;
+
+    final merged = <RulePlugin>[];
+    for (final group in groups.values) {
+      final rule = _mergeRuleMetadata(group.reduce(_preferRule), group);
+      merged.add(rule);
+      for (final candidate in group) {
+        _byId[candidate.id] = rule;
+      }
+      // An exact source id always wins. A shared alias has no safe owner.
+      for (final alias in rule.legacyIds) {
+        if (!exact.containsKey(alias)) {
+          _byId.update(alias, (_) => null, ifAbsent: () => rule);
+        }
       }
     }
+    rules = List.unmodifiable(merged);
   }
-  return _RuleCollection(
-    rules: List.unmodifiable(rules),
-    byCanonicalId: Map.unmodifiable(byCanonicalId),
-    canonicalIdByAlias: Map.unmodifiable(canonicalIdByAlias),
-    aliasesByCanonicalId: Map.unmodifiable(aliasesByCanonicalId),
-    rulesByCanonicalId: Map.unmodifiable(rulesByCanonicalId),
-  );
+
+  late final List<RulePlugin> rules;
+  final _byId = <String, RulePlugin?>{};
+
+  RulePlugin? byId(String id) => _byId[id];
+
+  Set<String> canonicalizeIds(Set<String> ids) => {
+    for (final id in ids) ?_byId[id]?.id,
+  };
 }
 
-String _semanticRuleKey(RulePlugin rule) {
+Record _semanticRuleKey(RulePlugin rule) {
   final base = _canonicalRuleEndpoint(rule.baseUrl);
   final search = _canonicalRuleEndpoint(rule.searchUrl);
   final name = _canonicalRuleName(rule.name, fallback: rule.id);
@@ -313,7 +236,7 @@ String _semanticRuleKey(RulePlugin rule) {
     'android-csp' => _androidCspRuleIdentity(rule),
     _ => '',
   };
-  return '${rule.contentType.name}|$engine|$name|$base|$search|$parser';
+  return (rule.contentType, engine, name, base, search, parser);
 }
 
 String _drpyRuleIdentity(RulePlugin rule) {
@@ -331,13 +254,13 @@ String _drpyRuleIdentity(RulePlugin rule) {
   return 'missing:${rule.id}';
 }
 
-String _androidCspRuleIdentity(RulePlugin rule) {
+Record _androidCspRuleIdentity(RulePlugin rule) {
   final md5 = androidCspSpiderMd5(rule.rawConfig);
   final api = androidCspApi(rule.rawConfig);
-  if (md5 == null || api.isEmpty) return 'missing:${rule.id}';
+  if (md5 == null || api.isEmpty) return (rule.id,);
   final siteKey = androidCspSiteKey(rule.rawConfig, rule.id);
   final ext = androidCspEncodedExt(rule.rawConfig);
-  return '$md5|$api|$siteKey|$ext';
+  return (md5, api, siteKey, ext);
 }
 
 String _canonicalRuleEndpoint(String value) {
@@ -446,4 +369,3 @@ List<RuleRepositoryRecord> _deduplicateRepositories(
 
 /// Built-in site catalogs are provisioned silently from the configured online
 /// service at runtime rather than embedded in the open-source client.
-const _verifiedBuiltInRules = <RulePlugin>[];

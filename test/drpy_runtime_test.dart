@@ -30,6 +30,31 @@ void main() {
     200,
   );
 
+  for (final (label, limits) in const [
+    ('script', DrpyRuntimeLimits(maxScriptBytes: 8)),
+    ('response', DrpyRuntimeLimits(maxResponseBytes: 8)),
+    ('entry count', DrpyRuntimeLimits(maxStorageEntries: 0)),
+    ('entry size', DrpyRuntimeLimits(maxStorageValueBytes: 0)),
+  ]) {
+    test('worker respects the configured $label limit', () async {
+      var calls = 0;
+      final runtime = _testRuntime(limits: limits);
+      final result = await runtime.resolve(
+        scopeRequest,
+        client: MockClient((_) async {
+          calls++;
+          return searchResult();
+        }),
+      );
+      expect(calls, label == 'script' ? 0 : 1);
+      expect(runtime.storage.snapshot(scopeRequest.ruleId), isEmpty);
+      if (label == 'script' || label == 'response') {
+        expect(result.succeeded, isFalse);
+        expect(result.candidates, isEmpty);
+      }
+    });
+  }
+
   test(
     'CORE-003 reset during broker bind never snapshots or starts old worker',
     () async {

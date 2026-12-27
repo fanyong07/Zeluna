@@ -5,11 +5,23 @@ import 'package:flutter_test/flutter_test.dart';
 final class _MemoryStore implements RecommendationEventStore {
   final values = <String, Object>{};
 
-  @override
-  Future<void> delete(String storageKey) async => values.remove(storageKey);
+  final deletions = <List<String>>[];
+  final unreadable = <String>{};
+  bool failDelete = false, failAfterDelete = false;
 
   @override
-  Object? read(String storageKey) => values[storageKey];
+  Future<void> deleteAll(Iterable<String> storageKeys) async {
+    deletions.add(storageKeys.toList());
+    if (failDelete) throw StateError('interrupted reset');
+    storageKeys.forEach(values.remove);
+    if (failAfterDelete) throw StateError('error after deletion');
+  }
+
+  @override
+  Object? read(String storageKey) {
+    if (unreadable.contains(storageKey)) throw StateError('read failed');
+    return values[storageKey];
+  }
 
   @override
   Future<void> write(String storageKey, Object value) async {
@@ -35,6 +47,172 @@ RecommendationServedEvent _served(int index, DateTime at) =>
     );
 
 void main() {
+  test('reset retires pending old pages but accepts a new event', () async {
+    final store = _MemoryStore();
+    final now = DateTime.utc(2026, 8, 9);
+    final c = RecommendationController(store: store, clock: () => now);
+    addTearDown(c.dispose);
+    await c.loadForAccount(accountId: 'a', contextVersion: 1);
+    await c.record(_behavior(1, now));
+    await c.recordServed([_served(1, now)]);
+    await c.saveDailySelection({'old': true});
+    final reset = c.clearForCurrentAccount(expectedContextVersion: 1);
+    final old = c.recordServed([_served(2, now)], oncePerDay: true);
+    final page = c.saveDailySelection({'late': true});
+    final fresh = c.record(_behavior(2, now));
+    await reset;
+    expect(await old, isFalse);
+    await page;
+    expect(await fresh, isTrue);
+    expect(
+      store.deletions.single,
+      unorderedEquals([
+        'account.a.$recommendationBehaviorStorageKey',
+        'account.a.$recommendationServedStorageKey',
+        'account.a.$recommendationDailyRotationStorageKey',
+      ]),
+    );
+    expect(c.snapshot.behaviors.single.id, 'behavior-2');
+    expect(c.snapshot.served, isEmpty);
+    expect(c.readDailySelection(), isNull);
+    await c.recordServed([_served(3, now)], oncePerDay: true);
+    expect(c.snapshot.served.single.id, 'served-3');
+  });
+
+  test(
+    'failed batch reset leaves the current page and other accounts valid',
+    () async {
+      final store = _MemoryStore();
+      final now = DateTime.utc(2026, 8, 9);
+      final c = RecommendationController(store: store, clock: () => now);
+      addTearDown(c.dispose);
+      await c.loadForAccount(accountId: null, contextVersion: 1);
+      await c.record(_behavior(1, now));
+      await c.recordServed([_served(1, now)]);
+      await c.saveDailySelection({'old': true});
+      final before = c.snapshot;
+      store.failDelete = true;
+      await expectLater(c.clearForCurrentAccount(), throwsStateError);
+      expect(c.snapshot.behaviors.single.id, before.behaviors.single.id);
+      expect(c.snapshot.served.single.id, before.served.single.id);
+      expect(store.values, hasLength(3));
+      store.failDelete = false;
+      final clearOther = c.clearForAccount('another');
+      final current = c.recordServed([_served(2, now)]);
+      await clearOther;
+      expect(await current, isTrue);
+      expect(c.snapshot.served, hasLength(2));
+      store.failAfterDelete = true;
+      await expectLater(c.clearForCurrentAccount(), throwsStateError);
+      expect(store.values, isEmpty);
+      expect(c.snapshot.behaviors, isEmpty);
+      expect(c.snapshot.served, isEmpty);
+      await c.record(_behavior(2, now));
+      expect(c.snapshot.behaviors.single.id, 'behavior-2');
+    },
+  );
+
+  test(
+    'a failed read is recoverable without replacing a live timeline',
+    () async {
+      final store = _MemoryStore();
+      final now = DateTime.utc(2026, 8, 9);
+      final c = RecommendationController(store: store, clock: () => now);
+      addTearDown(c.dispose);
+      await c.loadForAccount(accountId: null, contextVersion: 1);
+      await c.record(_behavior(1, now));
+      await c.recordServed([_served(1, now)]);
+      await c.saveDailySelection({'old': true});
+      final original = Map.of(store.values);
+      store.unreadable.addAll(original.keys);
+      await c.loadForAccount(accountId: null, contextVersion: 2);
+      expect(c.snapshot.behaviors, isEmpty);
+      expect(c.snapshot.served, isEmpty);
+      expect(c.readDailySelection(), isNull);
+      await expectLater(c.record(_behavior(2, now)), throwsStateError);
+      await expectLater(c.recordServed([_served(2, now)]), throwsStateError);
+      await expectLater(c.migrateGuestToAccount('b'), throwsStateError);
+      expect(store.values, original);
+      store.unreadable.clear();
+      await c.record(_behavior(2, now));
+      await c.recordServed([_served(2, now)]);
+      await c.loadForAccount(accountId: null, contextVersion: 3);
+      expect(
+        c.snapshot.behaviors.map((e) => e.id),
+        unorderedEquals(['behavior-1', 'behavior-2']),
+      );
+      expect(
+        c.snapshot.served.map((e) => e.id),
+        unorderedEquals(['served-1', 'served-2']),
+      );
+      expect(c.readDailySelection(), {'old': true});
+    },
+  );
+
+  test(
+    'legacy aliases deduplicate after mixed writers and respect retention',
+    () async {
+      final store = _MemoryStore();
+      final now = DateTime.utc(2026, 8, 9);
+      final controller = RecommendationController(
+        store: store,
+        clock: () => now,
+      );
+      addTearDown(controller.dispose);
+      const prefix = 'recommendation:playback:completed:work-1:';
+      RecommendationEvent event(String key, int days, {int id = 101}) =>
+          RecommendationEvent(
+            id: '$prefix$key',
+            type: RecommendationEventType.completed,
+            workKey: 'work-1',
+            sessionId: 'episode:$id',
+            occurredAt: now.subtract(Duration(days: days)),
+            contentType: SubjectContentType.anime,
+          );
+      final old = event('101', 0);
+      final first = event('season:1|1|ep', 1);
+      final second = event('season:2|1|ep', 2);
+      final expired = event('season:3|1|ep', 181, id: 102);
+      final fresh = event('102', 0, id: 102);
+      for (final rows in [
+        [old, first, second],
+        [second, first, old],
+      ]) {
+        store.values[recommendationBehaviorStorageKey] = {
+          'version': 1,
+          'events': [
+            for (final row in [...rows, expired, fresh]) row.toJson(),
+          ],
+        };
+        final snapshot = await controller.loadForAccount(
+          accountId: null,
+          contextVersion: 1,
+        );
+        expect(snapshot.behaviors.map((e) => e.id).toSet(), {
+          first.id,
+          second.id,
+          fresh.id,
+        });
+        await controller.record(old);
+        await controller.record(first);
+        await controller.migrateGuestToAccount('a');
+        final migrated = await controller.loadForAccount(
+          accountId: 'a',
+          contextVersion: 2,
+        );
+        expect(migrated.behaviors.map((e) => e.id).toSet(), {
+          first.id,
+          second.id,
+          fresh.id,
+        });
+        expect(
+          migrated.behaviors.where((e) => e.sessionId == 'episode:101'),
+          hasLength(2),
+        );
+      }
+    },
+  );
+
   test('uses the two agreed account-scoped storage keys', () async {
     final store = _MemoryStore();
     final now = DateTime.utc(2026, 8, 9);

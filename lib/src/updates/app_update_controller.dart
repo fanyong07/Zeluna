@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../core/serial_queue.dart';
 import 'app_update_download.dart';
 import 'app_update_models.dart';
 import 'app_update_platform.dart';
@@ -82,7 +83,7 @@ class AppUpdateController extends ChangeNotifier {
   bool _initialized = false;
   UpdateCancellation? _cancellation;
   int _generation = 0;
-  Future<void> _writes = Future<void>.value();
+  final _writes = SerialQueue();
   DateTime? _lastProgress;
 
   bool get busy =>
@@ -537,9 +538,7 @@ class AppUpdateController extends ChangeNotifier {
       if (hasInstaller)
         'pending': {'path': _path, 'release': release!.toJson()},
     };
-    final write = _writes.then((_) => _store.write(snapshot));
-    _writes = write.catchError((Object _) {});
-    return write;
+    return _writes.run(() => _store.write(snapshot));
   }
 
   void _notify() {

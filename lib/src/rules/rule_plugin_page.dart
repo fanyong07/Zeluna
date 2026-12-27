@@ -81,6 +81,13 @@ class _RuleLists {
   List<RulePlugin> forType(RuleContentType type) =>
       _byType.putIfAbsent(type, () => _visible(_repository.rulesFor(type)));
 
+  _AutomaticRules? _packages;
+  _AutomaticRules packagesFor(SourceCatalogState catalog) {
+    final prior = _packages;
+    if (prior != null && identical(prior.catalog, catalog)) return prior;
+    return _packages = _AutomaticRules(catalog);
+  }
+
   late final counts = _counts();
   Map<RuleContentType, ({int installed, int total})> _counts() {
     final counts = {
@@ -210,23 +217,7 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
         final installed = lists.installed;
         final playbackCount =
             lists.playbackCount + state.sourceCatalog.activePlaybackRuleCount;
-        final catalogPlaybackSources = state.sourceCatalog.sources
-            .where(
-              (source) =>
-                  state.sourceCatalog.playbackRuleCountFor(source.id) > 0,
-            )
-            .toList(growable: false);
-        final catalogPlaybackGroups = _groupAutomaticRulePackages(
-          state.sourceCatalog,
-          catalogPlaybackSources,
-        );
-        final allCatalogEnabled = catalogPlaybackSources.every(
-          (source) => source.enabled,
-        );
-        final noCatalogEnabled = catalogPlaybackSources.every(
-          (source) => !source.enabled,
-        );
-
+        final packages = lists.packagesFor(state.sourceCatalog);
         final updatingAll = identical(_updatingAll, state.accountSession);
         Future<void> setAllEnabled(bool enabled) async {
           final controller = ref.read(animeControllerProvider.notifier);
@@ -245,10 +236,7 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
             );
             // Starting a second mutation after a switch would target the new account.
             if (!context.mounted || !sameSession()) return;
-            final ids = [
-              for (final source in catalogPlaybackSources)
-                if (source.enabled != enabled) source.id,
-            ];
+            final ids = enabled ? packages.disabledIds : packages.enabledIds;
             if (ids.isNotEmpty) {
               await controller.setVideoSourcesEnabled(ids, enabled);
             }
@@ -313,12 +301,14 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
                             context.push('/profile/rules/repository'),
                         onEnableAll:
                             updatingAll ||
-                                (lists.allEnabled && allCatalogEnabled)
+                                (lists.allEnabled &&
+                                    packages.disabledIds.isEmpty)
                             ? null
                             : () => setAllEnabled(true),
                         onDisableAll:
                             updatingAll ||
-                                (lists.enabledCount == 0 && noCatalogEnabled)
+                                (lists.enabledCount == 0 &&
+                                    packages.enabledIds.isEmpty)
                             ? null
                             : () => setAllEnabled(false),
                         onReset: () => ref
@@ -326,26 +316,8 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
                             .resetRulePlugins(),
                       ),
                       const SizedBox(height: 16),
-                      if (catalogPlaybackSources.isNotEmpty) ...[
-                        _AutomaticRulePackages(
-                          groups: catalogPlaybackGroups,
-                          onToggle: (group, enabled) async {
-                            final controller = ref.read(
-                              animeControllerProvider.notifier,
-                            );
-                            if (group.sources.length == 1) {
-                              await controller.toggleVideoSource(
-                                group.sources.single.id,
-                                enabled,
-                              );
-                            } else {
-                              await controller.setVideoSourcesEnabled(
-                                group.sources.map((source) => source.id),
-                                enabled,
-                              );
-                            }
-                          },
-                        ),
+                      if (packages.groups.isNotEmpty) ...[
+                        _AutomaticRulePackages(packages.groups),
                         const SizedBox(height: 16),
                       ],
                       if (installed.isEmpty)
@@ -491,7 +463,18 @@ class _RuleRepositoryPageState extends ConsumerState<RuleRepositoryPage> {
                         onSelected: (value) => setState(() => _type = value),
                         onImport: () => _showRepositoryUrlDialog(context, ref),
                         onReviewSubscription: (url) =>
-                            _handleRepositoryAddress(context, ref, url),
+                            _handleRepositoryAddress(
+                              context,
+                              ref,
+                              url,
+                            ).onError<Object>((error, _) {
+                              if (context.mounted) {
+                                _showSnack(
+                                  context,
+                                  _friendlyImportError(error),
+                                );
+                              }
+                            }),
                       ),
                     ],
                   ),
@@ -651,45 +634,32 @@ class _RuleHero extends StatelessWidget {
   }
 }
 
-class _AutomaticRulePackages extends StatelessWidget {
-  const _AutomaticRulePackages({required this.groups, required this.onToggle});
-
+class _AutomaticRulePackages extends ConsumerWidget {
+  const _AutomaticRulePackages(this.groups);
   final List<_AutomaticRulePackageGroup> groups;
-  final void Function(_AutomaticRulePackageGroup group, bool enabled) onToggle;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     return AppPanel(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const SectionTitle(title: '自动来源', subtitle: '跟着在线服务自动更新，不用单独管理'),
           const SizedBox(height: 10),
-          for (var index = 0; index < groups.length; index++) ...[
-            _AutomaticRulePackageRow(
-              group: groups[index],
-              onChanged: (enabled) => onToggle(groups[index], enabled),
-            ),
-            if (index != groups.length - 1)
-              Divider(height: 1, color: _surfaceBorder(context)),
+          for (final (index, group) in groups.indexed) ...[
+            if (index > 0) Divider(height: 1, color: _surfaceBorder(context)),
+            _row(context, ref, group),
           ],
         ],
       ),
     );
   }
-}
 
-class _AutomaticRulePackageRow extends StatelessWidget {
-  const _AutomaticRulePackageRow({
-    required this.group,
-    required this.onChanged,
-  });
-
-  final _AutomaticRulePackageGroup group;
-  final ValueChanged<bool> onChanged;
-
-  @override
-  Widget build(BuildContext context) {
+  Widget _row(
+    BuildContext context,
+    WidgetRef ref,
+    _AutomaticRulePackageGroup group,
+  ) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 10),
       child: Row(
@@ -711,9 +681,9 @@ class _AutomaticRulePackageRow extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  group.sources.length == 1
+                  group.ids.length == 1
                       ? '可以提供 ${group.candidateRuleCount} 条播放线路'
-                      : '合并了 ${group.sources.length} 个同名来源，共 '
+                      : '合并了 ${group.ids.length} 个同名来源，共 '
                             '${group.candidateRuleCount} 条线路，找线路时会自动去掉重复的',
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: _surfaceMuted(context),
@@ -726,7 +696,15 @@ class _AutomaticRulePackageRow extends StatelessWidget {
           Switch(
             key: ValueKey('automaticRulePackage:${group.key}'),
             value: group.enabled,
-            onChanged: onChanged,
+            onChanged: (enabled) async {
+              final controller = ref.read(animeControllerProvider.notifier);
+              final ids = group.ids;
+              if (ids.length == 1) {
+                await controller.toggleVideoSource(ids.single, enabled);
+              } else {
+                await controller.setVideoSourcesEnabled(ids, enabled);
+              }
+            },
           ),
         ],
       ),
@@ -734,43 +712,38 @@ class _AutomaticRulePackageRow extends StatelessWidget {
   }
 }
 
-class _AutomaticRulePackageGroup {
-  const _AutomaticRulePackageGroup({
-    required this.key,
-    required this.displayName,
-    required this.sources,
-    required this.candidateRuleCount,
-  });
+class _AutomaticRules {
+  _AutomaticRules(this.catalog) {
+    final grouped = <String, _AutomaticRulePackageGroup>{};
+    for (final source in catalog.sources) {
+      final count = catalog.playbackRuleCountFor(source.id);
+      if (count <= 0) continue;
+      (source.enabled ? enabledIds : disabledIds).add(source.id);
+      final name = source.displayName;
+      final group = grouped.putIfAbsent(
+        name.trim().toLowerCase(),
+        () => _AutomaticRulePackageGroup(name),
+      );
+      group.ids.add(source.id);
+      group.enabled &= source.enabled;
+      group.candidateRuleCount += count;
+    }
+    groups = grouped.values.toList(growable: false);
+  }
 
-  final String key;
-  final String displayName;
-  final List<VideoSource> sources;
-  final int candidateRuleCount;
-
-  bool get enabled => sources.every((source) => source.enabled);
+  final SourceCatalogState catalog;
+  final enabledIds = <String>[];
+  final disabledIds = <String>[];
+  late final List<_AutomaticRulePackageGroup> groups;
 }
 
-List<_AutomaticRulePackageGroup> _groupAutomaticRulePackages(
-  SourceCatalogState catalog,
-  List<VideoSource> sources,
-) {
-  final grouped = <String, List<VideoSource>>{};
-  for (final source in sources) {
-    final key = source.displayName.trim().toLowerCase();
-    grouped.putIfAbsent(key, () => <VideoSource>[]).add(source);
-  }
-  return [
-    for (final entry in grouped.entries)
-      _AutomaticRulePackageGroup(
-        key: entry.value.map((source) => source.id).join('|'),
-        displayName: entry.value.first.displayName,
-        sources: List.unmodifiable(entry.value),
-        candidateRuleCount: entry.value.fold(
-          0,
-          (total, source) => total + catalog.playbackRuleCountFor(source.id),
-        ),
-      ),
-  ];
+class _AutomaticRulePackageGroup {
+  _AutomaticRulePackageGroup(this.displayName);
+  final String displayName;
+  final ids = <String>[];
+  late final key = ids.join('|');
+  bool enabled = true;
+  int candidateRuleCount = 0;
 }
 
 class _InstalledRuleGroupHeader extends StatelessWidget {
@@ -1814,173 +1787,202 @@ class _ImportAction extends StatelessWidget {
   }
 }
 
-Future<void> _importFromClipboard(BuildContext context, WidgetRef ref) async {
-  final data = await Clipboard.getData(Clipboard.kTextPlain);
-  final text = data?.text?.trim() ?? '';
-  if (!context.mounted) return;
-  if (text.isEmpty) {
-    _showSnack(context, '剪贴板里没有可导入内容');
-    return;
+// One route owns one submission. Child previews return to their caller, so
+// a late response cannot dismiss the next dialog or start a second write.
+class _ImportDialog<T> extends StatefulWidget {
+  const _ImportDialog(this.builder);
+
+  final Widget Function(BuildContext context, _ImportStep<T> step) builder;
+
+  @override
+  State<_ImportDialog<T>> createState() => _ImportStep<T>();
+}
+
+class _ImportStep<T> extends State<_ImportDialog<T>> {
+  bool busy = false;
+
+  void change(VoidCallback update) => setState(update);
+
+  VoidCallback? submit(Future<T> Function()? action) {
+    if (busy || action == null) return null;
+    return () async {
+      if (busy || !mounted) return;
+      final route = ModalRoute.of(context);
+      if (route == null || !route.isCurrent) return;
+      setState(() => busy = true);
+      try {
+        final result = await action();
+        if (mounted && route.isCurrent) Navigator.of(context).pop(result);
+      } catch (error) {
+        if (!mounted || !route.isCurrent) return;
+        setState(() => busy = false);
+        _showSnack(context, _friendlyImportError(error));
+      }
+    };
   }
+
+  Widget get cancel => TextButton(
+    onPressed: busy ? null : () => Navigator.of(context).pop(),
+    child: const Text('取消'),
+  );
+
+  Widget confirm(
+    String label,
+    IconData icon,
+    Future<T> Function()? action, {
+    String pending = '读取中',
+  }) => FilledButton.icon(
+    onPressed: submit(action),
+    icon: busy
+        ? TickerMode(
+            enabled: ModalRoute.isCurrentOf(context) == true,
+            child: const SizedBox.square(
+              dimension: 16,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+          )
+        : Icon(icon),
+    label: Text(busy ? pending : label),
+  );
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, this);
+}
+
+Widget _importChoices(
+  BuildContext context, {
+  required String description,
+  required double height,
+  required int count,
+  required IndexedWidgetBuilder item,
+  String? warning,
+  String? empty,
+}) => SizedBox(
+  width: 680,
+  height: height,
+  child: Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Text(
+        description,
+        style: Theme.of(
+          context,
+        ).textTheme.bodySmall?.copyWith(color: _surfaceMuted(context)),
+      ),
+      if (warning != null) ...[
+        const SizedBox(height: 6),
+        Text(
+          warning,
+          style: TextStyle(color: Theme.of(context).colorScheme.tertiary),
+        ),
+      ],
+      const SizedBox(height: 12),
+      Expanded(
+        child: count == 0 && empty != null
+            ? Center(child: Text(empty))
+            : ListView.separated(
+                itemCount: count,
+                separatorBuilder: (_, _) => const Divider(height: 1),
+                itemBuilder: item,
+              ),
+      ),
+    ],
+  ),
+);
+
+Future<void> _importFromClipboard(BuildContext context, WidgetRef ref) async {
+  final controller = ref.read(animeControllerProvider.notifier);
+  final version = controller.accountContextVersion;
   try {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    if (!context.mounted) return;
+    _checkImportAccount(controller, version);
+    final text = data?.text?.trim() ?? '';
+    if (text.isEmpty) throw const FormatException('剪贴板里没有可导入内容');
     final bundle = const RuleImporter().importFromText(text);
-    if (context.mounted) await _showRuleSelectionDialog(context, ref, bundle);
+    await _showRuleSelectionDialog(context, ref, bundle);
   } catch (error) {
     if (context.mounted) _showSnack(context, _friendlyImportError(error));
   }
 }
 
-Future<bool> _handleRepositoryAddress(
+Future<void> _handleRepositoryAddress(
   BuildContext context,
   WidgetRef ref,
   String url,
 ) async {
   final trimmed = url.trim();
-  if (trimmed.isEmpty) {
-    _showSnack(context, '请输入 GitHub 仓库或规则文件地址');
-    return false;
+  if (trimmed.isEmpty) throw const FormatException('请输入 GitHub 仓库或规则文件地址');
+  final controller = ref.read(animeControllerProvider.notifier);
+  final version = controller.accountContextVersion;
+  final RuleImportBundle? bundle;
+  if (GitHubRuleRepositoryScanner.isRepositoryUrl(trimmed)) {
+    final scan = await const GitHubRuleRepositoryScanner().scan(trimmed);
+    if (!context.mounted) return;
+    _checkImportAccount(controller, version);
+    bundle = await _showGitHubCandidateDialog(context, scan);
+  } else {
+    bundle = await const RuleImporter().importFromUrl(trimmed);
   }
-  try {
-    if (GitHubRuleRepositoryScanner.isRepositoryUrl(trimmed)) {
-      final scan = await const GitHubRuleRepositoryScanner().scan(trimmed);
-      if (!context.mounted) return false;
-      await _showGitHubCandidateDialog(context, ref, scan);
-      return true;
-    }
-    final bundle = await const RuleImporter().importFromUrl(trimmed);
-    if (!context.mounted) return false;
-    await _showRuleSelectionDialog(context, ref, bundle);
-    return true;
-  } catch (error) {
-    if (context.mounted) _showSnack(context, _friendlyImportError(error));
-    return false;
-  }
+  if (bundle == null || !context.mounted) return;
+  _checkImportAccount(controller, version);
+  await _showRuleSelectionDialog(context, ref, bundle);
 }
 
-Future<void> _showGitHubCandidateDialog(
+Future<RuleImportBundle?> _showGitHubCandidateDialog(
   BuildContext context,
-  WidgetRef ref,
   GitHubRepositoryScan scan,
-) async {
+) {
   String? selectedUrl;
-  var loading = false;
-  await showDialog<void>(
+  return showDialog<RuleImportBundle>(
     context: context,
-    builder: (dialogContext) {
-      return StatefulBuilder(
-        builder: (context, setDialogState) {
-          final colors = Theme.of(context).colorScheme;
-          return AlertDialog(
-            title: Text('扫描结果 · ${scan.name}'),
-            content: SizedBox(
-              width: 680,
-              height: 480,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '这个仓库用的是 ${scan.defaultBranch} 分支。挑一个文件看看内容，不会一次性全导进来。',
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: colors.onSurfaceVariant,
-                    ),
-                  ),
-                  if (scan.truncated) ...[
-                    const SizedBox(height: 6),
-                    Text(
-                      '仓库文件太多，这里只列出了一部分。',
-                      style: TextStyle(color: colors.tertiary),
-                    ),
-                  ],
-                  const SizedBox(height: 12),
-                  Expanded(
-                    child: scan.candidates.isEmpty
-                        ? const Center(child: Text('这个仓库里没有能导入的规则文件'))
-                        : ListView.separated(
-                            itemCount: scan.candidates.length,
-                            separatorBuilder: (_, _) =>
-                                const Divider(height: 1),
-                            itemBuilder: (context, index) {
-                              final candidate = scan.candidates[index];
-                              return CheckboxListTile(
-                                value: selectedUrl == candidate.rawUrl,
-                                onChanged: candidate.canImport
-                                    ? (selected) {
-                                        setDialogState(() {
-                                          selectedUrl = selected == true
-                                              ? candidate.rawUrl
-                                              : null;
-                                        });
-                                      }
-                                    : null,
-                                title: Text(candidate.path),
-                                subtitle: Text(
-                                  candidate.blockedReason ??
-                                      '${candidate.sizeLabel} · 先看内容，再决定装哪些',
-                                ),
-                                secondary: Icon(
-                                  candidate.canImport
-                                      ? Icons.description_outlined
-                                      : Icons.error_outline_rounded,
-                                  color: candidate.canImport
-                                      ? colors.primary
-                                      : colors.error,
-                                ),
-                                controlAffinity:
-                                    ListTileControlAffinity.trailing,
-                              );
-                            },
-                          ),
-                  ),
-                ],
+    builder: (_) => _ImportDialog<RuleImportBundle>((context, step) {
+      final colors = Theme.of(context).colorScheme;
+      return AlertDialog(
+        title: Text('扫描结果 · ${scan.name}'),
+        content: _importChoices(
+          context,
+          height: 480,
+          description: '这个仓库用的是 ${scan.defaultBranch} 分支。挑一个文件看看内容，不会一次性全导进来。',
+          warning: scan.truncated ? '仓库文件太多，这里只列出了一部分。' : null,
+          empty: '这个仓库里没有能导入的规则文件',
+          count: scan.candidates.length,
+          item: (context, index) {
+            final candidate = scan.candidates[index];
+            return CheckboxListTile(
+              value: selectedUrl == candidate.rawUrl,
+              onChanged: candidate.canImport
+                  ? (selected) => step.change(() {
+                      selectedUrl = selected == true ? candidate.rawUrl : null;
+                    })
+                  : null,
+              title: Text(candidate.path),
+              subtitle: Text(
+                candidate.blockedReason ??
+                    '${candidate.sizeLabel} · 先看内容，再决定装哪些',
               ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: loading
-                    ? null
-                    : () => Navigator.of(dialogContext).pop(),
-                child: const Text('取消'),
+              secondary: Icon(
+                candidate.canImport
+                    ? Icons.description_outlined
+                    : Icons.error_outline_rounded,
+                color: candidate.canImport ? colors.primary : colors.error,
               ),
-              FilledButton.icon(
-                onPressed: loading || selectedUrl == null
-                    ? null
-                    : () async {
-                        setDialogState(() => loading = true);
-                        try {
-                          final bundle = await const RuleImporter()
-                              .importFromUrl(selectedUrl!);
-                          if (!dialogContext.mounted) return;
-                          Navigator.of(dialogContext).pop();
-                          if (context.mounted) {
-                            await _showRuleSelectionDialog(
-                              context,
-                              ref,
-                              bundle,
-                            );
-                          }
-                        } catch (error) {
-                          if (context.mounted) {
-                            _showSnack(context, _friendlyImportError(error));
-                          }
-                          if (dialogContext.mounted) {
-                            setDialogState(() => loading = false);
-                          }
-                        }
-                      },
-                icon: loading
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.preview_outlined),
-                label: Text(loading ? '读取中' : '预览规则'),
-              ),
-            ],
-          );
-        },
+              controlAffinity: ListTileControlAffinity.trailing,
+            );
+          },
+        ),
+        actions: [
+          step.cancel,
+          step.confirm(
+            '预览规则',
+            Icons.preview_outlined,
+            selectedUrl == null
+                ? null
+                : () => const RuleImporter().importFromUrl(selectedUrl!),
+          ),
+        ],
       );
-    },
+    }),
   );
 }
 
@@ -1993,343 +1995,262 @@ Future<void> _showRuleSelectionDialog(
   final accountVersion = controller.accountContextVersion;
   final isRemote = bundle.sourceUrl.trim().isNotEmpty;
   final selectedIds = <String>{};
-  var importing = false;
-  await showDialog<void>(
+
+  Future<String> install({required bool enable}) async {
+    _checkImportAccount(controller, accountVersion);
+    final result = await controller.importSelectedRulePlugins(
+      repositoryName: bundle.name,
+      isComplete: bundle.isComplete,
+      rules: enable
+          ? bundle.rules
+          : bundle.rules
+                .where((rule) => selectedIds.contains(rule.id))
+                .toList(),
+      sourceUrl: bundle.sourceUrl,
+      enable: enable,
+    );
+    return enable
+        ? '${isRemote ? '已订阅' : '已安装'} ${result.installedCount} 条规则，已启用 ${result.enabledCount} 条'
+        : '已安装 ${result.installedCount} 条规则，未额外启用';
+  }
+
+  final message = await showDialog<String>(
     context: context,
     barrierDismissible: false,
-    builder: (dialogContext) {
-      return StatefulBuilder(
-        builder: (context, setDialogState) {
-          final colors = Theme.of(context).colorScheme;
-          Future<void> install({required bool enable}) async {
-            setDialogState(() => importing = true);
-            try {
-              if (!controller.isAccountContextCurrent(accountVersion)) {
-                throw const FormatException('账号已切换，请重新打开规则预览。');
-              }
-              final result = await controller.importSelectedRulePlugins(
-                repositoryName: bundle.name,
-                isComplete: bundle.isComplete,
-                rules: enable
-                    ? bundle.rules
-                    : bundle.rules
-                          .where((rule) => selectedIds.contains(rule.id))
-                          .toList(),
-                sourceUrl: bundle.sourceUrl,
-                enable: enable,
-              );
-              if (!dialogContext.mounted) return;
-              _showSnack(
-                context,
-                enable
-                    ? '${isRemote ? '已订阅' : '已安装'} ${result.installedCount} 条规则，已启用 ${result.enabledCount} 条'
-                    : '已安装 ${result.installedCount} 条规则，未额外启用',
-              );
-              Navigator.of(dialogContext).pop();
-            } catch (error) {
-              if (dialogContext.mounted) {
-                _showSnack(context, _friendlyImportError(error));
-                setDialogState(() => importing = false);
-              }
-            }
-          }
-
-          return AlertDialog(
-            title: Text('预览规则 · ${bundle.name}'),
-            content: SizedBox(
-              width: 680,
-              height: 460,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '这些规则来自外部来源。整组启用即批准下列可用规则的当前版本及所列权限；新增或变更后需重新确认。只想安装部分规则，可勾选后选「仅安装所选」。',
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: colors.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Expanded(
-                    child: ListView.separated(
-                      itemCount: bundle.rules.length,
-                      separatorBuilder: (_, _) => const Divider(height: 1),
-                      itemBuilder: (context, index) {
-                        final rule = bundle.rules[index];
-                        final manifest = rule.effectiveManifest;
-                        final capabilities = <String>[
-                          if (manifest.javascript) 'JavaScript',
-                          if (manifest.webViewSniffing) 'WebView',
-                          if (manifest.cookiePolicy != RuleCookiePolicy.none)
-                            'Cookie（${manifest.cookiePolicy.label}）',
-                          if (manifest.cleartextHttp) 'HTTP',
-                          if (manifest.customReferer) 'Referer',
-                          if (manifest.customOrigin) 'Origin',
-                          if (manifest.customUserAgent) 'User-Agent',
-                        ];
-                        return CheckboxListTile(
-                          value: selectedIds.contains(rule.id),
-                          onChanged: importing
-                              ? null
-                              : (selected) {
-                                  setDialogState(() {
-                                    if (selected == true) {
-                                      selectedIds.add(rule.id);
-                                    } else {
-                                      selectedIds.remove(rule.id);
-                                    }
-                                  });
-                                },
-                          title: Text(rule.name),
-                          subtitle: Text(
-                            '${rule.contentLabel} · ${_ruleEngineLabel(rule.engine)} · '
-                            '${rule.executionStatus.label} · ${manifest.version}\n'
-                            '页面域名：${_permissionList(manifest.pageDomains)}\n'
-                            '附加权限：${_permissionList(capabilities)}',
-                          ),
-                          secondary: Icon(
-                            Icons.rule_folder_outlined,
-                            color: colors.primary,
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                ],
+    builder: (_) => _ImportDialog<String>(
+      (context, step) => AlertDialog(
+        title: Text('预览规则 · ${bundle.name}'),
+        content: _importChoices(
+          context,
+          height: 460,
+          description:
+              '这些规则来自外部来源。整组启用即批准下列可用规则的当前版本及所列权限；新增或变更后需重新确认。只想安装部分规则，可勾选后选「仅安装所选」。',
+          count: bundle.rules.length,
+          item: (context, index) {
+            final rule = bundle.rules[index];
+            final manifest = rule.effectiveManifest;
+            final capabilities = <String>[
+              if (manifest.javascript) 'JavaScript',
+              if (manifest.webViewSniffing) 'WebView',
+              if (manifest.cookiePolicy != RuleCookiePolicy.none)
+                'Cookie（${manifest.cookiePolicy.label}）',
+              if (manifest.cleartextHttp) 'HTTP',
+              if (manifest.customReferer) 'Referer',
+              if (manifest.customOrigin) 'Origin',
+              if (manifest.customUserAgent) 'User-Agent',
+            ];
+            return CheckboxListTile(
+              value: selectedIds.contains(rule.id),
+              onChanged: step.busy
+                  ? null
+                  : (selected) => step.change(() {
+                      if (selected == true) {
+                        selectedIds.add(rule.id);
+                      } else {
+                        selectedIds.remove(rule.id);
+                      }
+                    }),
+              title: Text(rule.name),
+              subtitle: Text(
+                '${rule.contentLabel} · ${_ruleEngineLabel(rule.engine)} · '
+                '${rule.executionStatus.label} · ${manifest.version}\n'
+                '页面域名：${_permissionList(manifest.pageDomains)}\n'
+                '附加权限：${_permissionList(capabilities)}',
               ),
+              secondary: Icon(
+                Icons.rule_folder_outlined,
+                color: _accent(context),
+              ),
+            );
+          },
+        ),
+        actions: [
+          step.cancel,
+          OutlinedButton(
+            onPressed: step.submit(
+              selectedIds.isEmpty ? null : () => install(enable: false),
             ),
-            actions: [
-              TextButton(
-                onPressed: importing
-                    ? null
-                    : () => Navigator.of(dialogContext).pop(),
-                child: const Text('取消'),
-              ),
-              OutlinedButton(
-                onPressed: importing || selectedIds.isEmpty
-                    ? null
-                    : () => install(enable: false),
-                child: const Text('仅安装所选'),
-              ),
-              FilledButton.icon(
-                onPressed: importing ? null : () => install(enable: true),
-                icon: importing
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.download_done_rounded),
-                label: Text(
-                  importing ? '正在导入' : (isRemote ? '订阅并启用' : '全部安装并启用'),
-                ),
-              ),
-            ],
-          );
-        },
-      );
-    },
+            child: const Text('仅安装所选'),
+          ),
+          step.confirm(
+            isRemote ? '订阅并启用' : '全部安装并启用',
+            Icons.download_done_rounded,
+            () => install(enable: true),
+            pending: '正在导入',
+          ),
+        ],
+      ),
+    ),
   );
+  if (message != null &&
+      context.mounted &&
+      controller.isAccountContextCurrent(accountVersion)) {
+    _showSnack(context, message);
+  }
+}
+
+void _checkImportAccount(AnimeController controller, int version) {
+  if (!controller.isAccountContextCurrent(version)) {
+    throw const FormatException('账号已切换，请重新打开规则预览。');
+  }
 }
 
 void _showRepositoryUrlDialog(BuildContext context, WidgetRef ref) {
-  final controller = TextEditingController();
-  var importing = false;
+  var url = '';
   showDialog<void>(
     context: context,
-    builder: (dialogContext) {
-      return StatefulBuilder(
-        builder: (context, setDialogState) {
-          return AlertDialog(
-            backgroundColor: Theme.of(context).colorScheme.surfaceContainer,
-            title: const Text('添加自定义仓库'),
-            content: SizedBox(
-              width: 520,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '粘贴仓库地址会先列出里面的文件；直接粘贴规则文件地址就会跳到规则预览。',
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: _surfaceMuted(context),
-                        height: 1.5,
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    TextField(
-                      controller: controller,
-                      autofocus: true,
-                      keyboardType: TextInputType.url,
-                      decoration: const InputDecoration(
-                        labelText: 'GitHub 仓库或规则文件地址',
-                        hintText: 'https://github.com/owner/repo',
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Text(
-                      '订阅并启用后会在应用运行时定期刷新；也可只安装所选规则。',
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: _surfaceMuted(context),
-                      ),
-                    ),
-                  ],
+    builder: (_) => _ImportDialog<void>(
+      (context, step) => AlertDialog(
+        backgroundColor: Theme.of(context).colorScheme.surfaceContainer,
+        title: const Text('添加自定义仓库'),
+        content: SizedBox(
+          width: 520,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '粘贴仓库地址会先列出里面的文件；直接粘贴规则文件地址就会跳到规则预览。',
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: _surfaceMuted(context),
+                    height: 1.5,
+                  ),
                 ),
-              ),
+                const SizedBox(height: 14),
+                TextField(
+                  onChanged: (value) => url = value,
+                  autofocus: true,
+                  keyboardType: TextInputType.url,
+                  decoration: const InputDecoration(
+                    labelText: 'GitHub 仓库或规则文件地址',
+                    hintText: 'https://github.com/owner/repo',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  '订阅并启用后会在应用运行时定期刷新；也可只安装所选规则。',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: _surfaceMuted(context),
+                  ),
+                ),
+              ],
             ),
-            actions: [
-              TextButton(
-                onPressed: importing
-                    ? null
-                    : () => Navigator.of(dialogContext).pop(),
-                child: const Text('取消'),
-              ),
-              FilledButton.icon(
-                onPressed: importing
-                    ? null
-                    : () async {
-                        final url = controller.text.trim();
-                        setDialogState(() => importing = true);
-                        final imported = await _handleRepositoryAddress(
-                          context,
-                          ref,
-                          url,
-                        );
-                        if (imported && dialogContext.mounted) {
-                          Navigator.of(dialogContext).pop();
-                        } else if (dialogContext.mounted) {
-                          setDialogState(() => importing = false);
-                        }
-                      },
-                icon: importing
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.manage_search_rounded),
-                label: Text(importing ? '读取中' : '扫描 / 预览'),
-              ),
-            ],
-          );
-        },
-      );
-    },
+          ),
+        ),
+        actions: [
+          step.cancel,
+          step.confirm(
+            '扫描 / 预览',
+            Icons.manage_search_rounded,
+            () => _handleRepositoryAddress(context, ref, url),
+          ),
+        ],
+      ),
+    ),
   );
 }
 
-void _showManualRuleDialog(BuildContext context, WidgetRef ref) {
-  final nameController = TextEditingController();
-  final baseController = TextEditingController();
-  final searchController = TextEditingController();
+Future<void> _showManualRuleDialog(BuildContext context, WidgetRef ref) async {
+  final controller = ref.read(animeControllerProvider.notifier);
+  final version = controller.accountContextVersion;
+  var name = '';
+  var baseUrl = '';
+  var searchUrl = '';
   var type = RuleContentType.anime;
-  showDialog<void>(
-    context: context,
-    builder: (dialogContext) {
-      return StatefulBuilder(
-        builder: (context, setDialogState) {
-          return AlertDialog(
-            backgroundColor: Theme.of(context).colorScheme.surfaceContainer,
-            title: const Text('新建规则'),
-            content: SizedBox(
-              width: 540,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  TextField(
-                    controller: nameController,
-                    decoration: const InputDecoration(labelText: '规则名称'),
-                  ),
-                  const SizedBox(height: 12),
-                  DropdownButtonFormField<RuleContentType>(
-                    initialValue: type,
-                    decoration: const InputDecoration(labelText: '内容类型'),
-                    items: [
-                      for (final value in RuleContentType.values)
-                        DropdownMenuItem(
-                          value: value,
-                          child: Text(value.label),
-                        ),
-                    ],
-                    onChanged: (value) {
-                      if (value != null) setDialogState(() => type = value);
-                    },
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: baseController,
-                    decoration: const InputDecoration(
-                      labelText: '站点主页',
-                      hintText: 'https://example.com',
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: searchController,
-                    decoration: const InputDecoration(
-                      labelText: '搜索地址',
-                      hintText: 'https://example.com/search?wd=@keyword',
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(dialogContext).pop(),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                onPressed: () async {
-                  final name = nameController.text.trim();
-                  final baseUrl = baseController.text.trim();
-                  final searchUrl = searchController.text.trim();
-                  if (name.isEmpty || baseUrl.isEmpty || searchUrl.isEmpty) {
-                    _showSnack(context, '请填写名称、主页和搜索地址');
-                    return;
-                  }
-                  final id = stableRuleKey(
-                    ruleId: 'manual:${name.trim().toLowerCase()}',
-                    engine: 'native',
-                    sourceRepository: baseUrl,
-                    contentHash: stableDigest('${type.name}|$searchUrl'),
-                  );
-                  final json =
-                      '''
-{
-  "name": "手动规则",
-  "rules": [
-    {
-      "id": "$id",
-      "name": ${_jsonString(name)},
-      "source": "custom",
-      "contentType": "${type.name}",
-      "engine": "native",
-      "baseUrl": ${_jsonString(baseUrl)},
-      "searchUrl": ${_jsonString(searchUrl)},
-      "searchable": true,
-      "quickSearch": true,
-      "filterable": false,
-      "unsupportedReason": "手动新建规则还缺少播放页 XPath 字段，请继续补全后再启用播放。",
-      "note": "用户手动新建规则。"
+
+  Future<String> save() async {
+    _checkImportAccount(controller, version);
+    if (name.isEmpty || baseUrl.isEmpty || searchUrl.isEmpty) {
+      throw const FormatException('请填写名称、主页和搜索地址');
     }
-  ]
-}
-''';
-                  await ref
-                      .read(animeControllerProvider.notifier)
-                      .importRuleRepositoryText(json);
-                  if (dialogContext.mounted) Navigator.of(dialogContext).pop();
-                  if (context.mounted) _showSnack(context, '已新建规则：$name');
+    final rule = {
+      'id': stableRuleKey(
+        ruleId: 'manual:${name.toLowerCase()}',
+        engine: 'native',
+        sourceRepository: baseUrl,
+        contentHash: stableDigest('${type.name}|$searchUrl'),
+      ),
+      'name': name,
+      'source': 'custom',
+      'contentType': type.name,
+      'engine': 'native',
+      'baseUrl': baseUrl,
+      'searchUrl': searchUrl,
+      'searchable': true,
+      'quickSearch': true,
+      'filterable': false,
+      'unsupportedReason': '手动新建规则还缺少播放页 XPath 字段，请继续补全后再启用播放。',
+      'note': '用户手动新建规则。',
+    };
+    final message = '已新建规则：$name';
+    await controller.importRuleRepositoryText(
+      jsonEncode({
+        'name': '手动规则',
+        'rules': [rule],
+      }),
+    );
+    return message;
+  }
+
+  final message = await showDialog<String>(
+    context: context,
+    builder: (_) => _ImportDialog<String>(
+      (context, step) => AlertDialog(
+        backgroundColor: Theme.of(context).colorScheme.surfaceContainer,
+        title: const Text('新建规则'),
+        content: SizedBox(
+          width: 540,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                onChanged: (value) => name = value.trim(),
+                decoration: const InputDecoration(labelText: '规则名称'),
+              ),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<RuleContentType>(
+                initialValue: type,
+                decoration: const InputDecoration(labelText: '内容类型'),
+                items: [
+                  for (final value in RuleContentType.values)
+                    DropdownMenuItem(value: value, child: Text(value.label)),
+                ],
+                onChanged: (value) {
+                  if (value != null) type = value;
                 },
-                child: const Text('保存'),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                onChanged: (value) => baseUrl = value.trim(),
+                decoration: const InputDecoration(
+                  labelText: '站点主页',
+                  hintText: 'https://example.com',
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                onChanged: (value) => searchUrl = value.trim(),
+                decoration: const InputDecoration(
+                  labelText: '搜索地址',
+                  hintText: 'https://example.com/search?wd=@keyword',
+                ),
               ),
             ],
-          );
-        },
-      );
-    },
+          ),
+        ),
+        actions: [
+          step.cancel,
+          FilledButton(onPressed: step.submit(save), child: const Text('保存')),
+        ],
+      ),
+    ),
   );
+  if (message != null &&
+      context.mounted &&
+      controller.isAccountContextCurrent(version)) {
+    _showSnack(context, message);
+  }
 }
 
 String _friendlyImportError(Object error) {
@@ -2338,8 +2259,6 @@ String _friendlyImportError(Object error) {
   if (text.contains('TimeoutException')) return '仓库请求超时';
   return text;
 }
-
-String _jsonString(String value) => jsonEncode(value);
 
 Future<void> _refreshRules(
   BuildContext context,

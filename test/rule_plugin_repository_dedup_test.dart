@@ -3,6 +3,87 @@ import 'package:anime/src/rules/rule_plugin_repository.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('an exact source id takes precedence over a historical alias', () {
+    final exact = _rule(
+      id: 'public',
+      version: '1',
+      updatedAt: DateTime(2026, 1, 1),
+    );
+    final renamed = exact.copyWith(
+      id: 'renamed',
+      name: 'Other',
+      legacyIds: ['public', 'historic'],
+    );
+    for (final rules in [
+      [exact, renamed],
+      [renamed, exact],
+    ]) {
+      final repository = RulePluginRepository(extraRules: rules);
+      final stored = RulePluginState(
+        installedIds: {exact.id},
+        enabledIds: {exact.id},
+        approvedPermissionDigests: {
+          exact.id: exact.effectiveManifest.permissionDigest,
+        },
+      );
+      expect(repository.byId(exact.id)?.id, exact.id);
+      expect(repository.byId('historic')?.id, renamed.id);
+      expect(repository.installedRules(stored).map((r) => r.id), [exact.id]);
+      final normalized = repository.normalizeState(stored);
+      expect(normalized.installedIds, {exact.id});
+      expect(normalized.enabledIds, {exact.id});
+      expect(
+        normalized.approvedPermissionDigests,
+        stored.approvedPermissionDigests,
+      );
+    }
+  });
+
+  test('delimiter characters never join unrelated source fields', () {
+    final first = _rule(
+      id: 'a',
+      version: '1',
+      updatedAt: DateTime(2026, 1, 1),
+      baseUrl: 'catalog|sub',
+      searchUrl: 'detail',
+    );
+    final second = first.copyWith(
+      id: 'b',
+      baseUrl: 'catalog',
+      searchUrl: 'sub|detail',
+    );
+    final repository = RulePluginRepository(extraRules: [first, second]);
+    expect(repository.byId(first.id)?.id, first.id);
+    expect(repository.byId(second.id)?.id, second.id);
+  });
+
+  test('shared legacy ids cannot choose between unrelated sources', () {
+    final first = _rule(
+      id: 'one',
+      version: '1',
+      updatedAt: DateTime(2026, 1, 1),
+    ).copyWith(legacyIds: ['old', 'unique']);
+    final other = first.copyWith(
+      id: 'another',
+      name: 'Another',
+      legacyIds: ['old'],
+    );
+    for (final rules in [
+      [first, other],
+      [other, first],
+    ]) {
+      final repository = RulePluginRepository(extraRules: rules);
+      expect(repository.byId('old'), isNull);
+      expect(repository.byId('unique')?.id, first.id);
+      const stored = RulePluginState(
+        installedIds: {'old'},
+        enabledIds: {'old'},
+      );
+      expect(repository.installedRules(stored), isEmpty);
+      expect(repository.normalizeState(stored).installedIds, isEmpty);
+    }
+  });
+
   test('semantic duplicate rules keep only the newer complete rule', () {
     final older = _rule(
       id: 'user:old',

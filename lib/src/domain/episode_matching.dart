@@ -3,30 +3,34 @@ import 'subject_content_type.dart';
 
 // Only an episode label (not a URL, resolution or arbitrary substring) can
 // identify an entry in an unordered list. Explicit numbers outrank position.
+const _digits = ['一壹', '二两兩贰貳', '三叁參', '四肆', '五伍', '六陆陸', '七柒', '八捌', '九玖'];
+final _chapterDigits = '0-9零〇${_digits.join()}十百千万萬拾佰仟廿卅卌点點';
+const _special =
+    r'(?:番外|特典|特[别別]篇|(?:^|[^a-z])(?:sp|ova|oad|special)(?![a-z]))';
+const _markedEpisode =
+    '(?:(?:^|[^a-z])(?:episode|ep|e)|$_special(?:\\s*第)?)'
+    r'\s*(?:[-:：]\s*)?';
 final _episodeLabel = RegExp(
-  r'(?:第\s*([0-9零〇一二两兩三四五六七八九十百千]+)\s*[集话話回期]|(?:^|[^a-z])(?:episode|ep|e)\s*(\d+)(?![\d.])|^(?:备用\s*)?(\d+)(?:\s*[集话話回期])?$)',
+  '第([$_chapterDigits\\s]+)[集话話回期]|$_markedEpisode'
+  r'(\d+)(?![\da-z])|^(?:备用\s*|第\s*)?(\d+)(?:\s*[集话話回期])?$'
+  r'|^[\[【〔［（(]\s*(\d{1,3})\s*[\]】〕］）)]|^(?<heading>\d{1,3})(?=\s+\S)',
   caseSensitive: false,
 );
 final _invalidChapter = RegExp(
-  r'(?:^|第\s*|(?:^|[^a-z])(?:episode|ep|e)\s*)[0-9零〇一二两兩三四五六七八九十百千]+'
-  r'\s*[.．点點~～至到-]\s*(?:第|ep?|s\d+e)?[0-9零〇一二两兩三四五六七八九十百千]',
+  r'^\d+\s*[.．、,，~～至到-]\s*\d+(?:$|\s*[集话話回期])|'
+  '(?:第\\s*|$_markedEpisode)[$_chapterDigits]+'
+  r'\s*[.．点點、,，~～至到-]\s*(?:第|ep?|s\d+e)?'
+  '[$_chapterDigits]',
   caseSensitive: false,
 );
 final _promoLabel = RegExp(
   r'预告|預告|花絮|(?:^|[^a-z])(?:pv|trailer)(?![a-z])',
   caseSensitive: false,
 );
-final _specialLabel = RegExp(
-  r'番外|特典|特别篇|特別篇|(?:^|[^a-z])(?:sp|ova|oad|special)(?![a-z])',
-  caseSensitive: false,
-);
-final _specialNumberLabel = RegExp(
-  r'(?:番外|特典|特别篇|特別篇|(?:^|[^a-z])(?:sp|ova|oad|special))\s*(?:第\s*)?0*(\d+)',
-  caseSensitive: false,
-);
+final _specialLabel = RegExp(_special, caseSensitive: false);
 final _collectionLabel = RegExp('全集|合集|合辑|合輯');
 final _seasonAsciiLabel = RegExp(
-  r'(?:^|[^a-z])(?:season\s*0*(\d+)|s0*(\d+)(?=\s*e\s*\d|\b))',
+  r'(?:^|[^a-z])(?:season\s*0*(\d+)|s0*(\d+)(?=\s*e\s*(?:[-:：]\s*)?\d|\b))',
   caseSensitive: false,
 );
 const _seasonOrdinal = r'([0-9一二三四五六七八九十两兩]+)';
@@ -48,7 +52,7 @@ final _animePart = RegExp(
   final title = normalizeOrdinalDigits(text.trim());
   final m = _animePart.firstMatch(title);
   if (m == null) return null;
-  final n = _parseSeasonOrdinal(m[1] ?? m[3]!);
+  final n = _ordinal(m[1] ?? m[3]!);
   if (n == null) return null;
   final start = m[2] == null ? m.start : m.end - m[2]!.length;
   if (start == 0) return null;
@@ -213,150 +217,125 @@ List<T> matchingEpisodes<T>(
   BroadcastNumbering? broadcast,
   bool ordered = true,
   bool movie = false,
+  bool localNumbering = false,
 }) {
   if (items.isEmpty ||
       episode.number < 1 ||
       _promoLabel.hasMatch(episode.title)) {
     return [];
   }
-  final titles = items
-      .map((item) => normalizeOrdinalDigits(label(item).trim()))
-      .toList();
-  final targetIsSpecial = _specialLabel.hasMatch(episode.title);
-  final numbers = [
-    for (final title in titles)
-      episodeLabelNumber(title) ??
-          (targetIsSpecial ? _specialNumberInLabel(title) : null) ??
-          ruleNumber?.call(title),
-  ];
-  final seasons = [for (final title in titles) _seasonNumber(title)];
-  final explicitSeason = (episode.seasonNumber ?? 0) > 0;
-  final targetSeason = explicitSeason
+  final special = _specialLabel.hasMatch(episode.title);
+  final local = episode.displayNumber;
+  final absolute = localNumbering ? local : episode.number;
+  final hasSeason = (episode.seasonNumber ?? 0) > 0;
+  final targetSeason = hasSeason
       ? episode.seasonNumber
       : seasonNumberInLabel(episode.title);
-  // A label for another chapter cannot resolve a choice between seasons.
-  // A bare absolute slot remains usable, as does an explicit catalog season.
-  final namedSlot = !explicitSeason && targetSeason != null
+  // A label for a different episode cannot supply a missing season.
+  final titleNumber = !hasSeason && targetSeason != null
       ? episodeLabelNumber(normalizeOrdinalDigits(episode.title))
       : null;
-  final disputed = namedSlot != null && namedSlot != episode.displayNumber;
-  if (targetSeason == null && seasons.whereType<int>().toSet().length > 1) {
-    return [];
-  }
-
-  bool seasonConflict(int index) =>
-      targetSeason != null &&
-      seasons[index] != null &&
-      (disputed || seasons[index] != targetSeason);
-
-  bool excludedKind(String title) {
-    if (_promoLabel.hasMatch(title) || _collectionLabel.hasMatch(title)) {
-      return true;
+  final disputed = titleNumber != null && titleNumber != local;
+  final split = broadcast != null && !special && absolute > local;
+  final slots = split ? <int>{} : null;
+  final exact = <T>[], global = <T>[], relative = <T>[];
+  var positional = ordered && items.length > 1;
+  int? named;
+  for (final item in items) {
+    final title = normalizeOrdinalDigits(label(item).trim());
+    final season = _seasonNumber(title);
+    if (season != null) {
+      if (targetSeason == null && named != null && named != season) return [];
+      named = season;
     }
-    return _specialLabel.hasMatch(title) != targetIsSpecial;
-  }
-
-  bool anyExtraOrConflict(int index) =>
-      excludedKind(titles[index]) || seasonConflict(index);
-
-  // S02E39 is season-local. An unqualified 39 can instead be the
-  // series-wide ordinal of S02E01. Never mix those numbering systems.
-  final split =
-      broadcast != null &&
-      !targetIsSpecial &&
-      episode.number > episode.displayNumber;
-  final exact = <T>[], absolute = <T>[], relative = <T>[];
-  for (var i = 0; i < items.length; i++) {
-    if (anyExtraOrConflict(i)) continue;
-    if (!split && seasons[i] != null && targetSeason != null) {
-      if (numbers[i] == episode.displayNumber) exact.add(items[i]);
-    } else if (numbers[i] == episode.number) {
-      // An unknown season does not turn S02E27 into episode two. A split
-      // broadcast can, however, restart its numbering within one season.
-      if (seasons[i] == null ||
-          split ||
-          episode.number == episode.displayNumber) {
-        absolute.add(items[i]);
-      }
-    } else if (numbers[i] == episode.displayNumber) {
-      relative.add(items[i]);
+    if (season != null &&
+            targetSeason != null &&
+            (disputed || season != targetSeason) ||
+        _promoLabel.hasMatch(title) ||
+        _specialLabel.hasMatch(title) != special) {
+      positional = false;
+      continue;
     }
+    final slot =
+        episodeLabelNumber(title, movie: movie) ?? ruleNumber?.call(title);
+    if (movie && items.length == 1 && absolute == 1 && slot == null) {
+      return [item];
+    }
+    if (_collectionLabel.hasMatch(title)) {
+      positional = false;
+      continue;
+    }
+    if (slot == null) continue;
+    positional = false;
+    if (slot < 1) continue;
+    slots?.add(slot);
+    // S02E39 can never be a global alias for S02E01. A named part
+    // may restart its numbering within one season.
+    if (!split && season != null && targetSeason != null) {
+      if (slot == local) exact.add(item);
+    } else if (slot == absolute) {
+      if (season == null || split || absolute == local) global.add(item);
+    } else if (slot == local) {
+      relative.add(item);
+    }
+  }
+  if (slots != null) {
+    final slot = _broadcastSlot(broadcast!, episode, slots);
+    if (slot == null) return [];
+    return slot == absolute ? global : relative;
   }
   if (exact.isNotEmpty) return exact;
-  if (split) {
-    final slot = _broadcastSlot(broadcast, episode, {
-      for (final (i, n) in numbers.indexed)
-        if (n != null && n > 0 && !anyExtraOrConflict(i)) n,
-    });
-    if (slot == null) return [];
-    return slot == episode.number ? absolute : relative;
-  }
-  if (absolute.isNotEmpty) return absolute;
-  if (relative.isNotEmpty) return relative;
-  if (movie &&
-      items.length == 1 &&
-      episode.number == 1 &&
-      numbers.single == null &&
-      !_promoLabel.hasMatch(titles.single) &&
-      _specialLabel.hasMatch(titles.single) == targetIsSpecial &&
-      !seasonConflict(0)) {
-    return [items.single];
-  }
-  // Do not assign positions in a list containing specials, conflicting seasons
-  // or labels, or a lone unnumbered entry. Page-wide anchor scans are never
-  // ordered lists.
-  if (!ordered || items.length < 2) return [];
-  for (var i = 0; i < items.length; i++) {
-    if (anyExtraOrConflict(i)) return [];
-    if (numbers[i] != null) return [];
-  }
-  final hasSeasonLabels = targetSeason != null && seasons.any((s) => s != null);
-  final target = !hasSeasonLabels && episode.number <= items.length
-      ? episode.number
-      : episode.displayNumber;
+  if (!positional) return global.isNotEmpty ? global : relative;
+
+  // Position is evidence only in a fully unnumbered, ordinary ordered list.
+  final target =
+      (targetSeason == null || named == null) && absolute <= items.length
+      ? absolute
+      : local;
   return target <= items.length ? [items[target - 1]] : [];
 }
 
 // Zero is explicit evidence against positional fallback. Unknown text
 // returns null, and only a completely unnumbered list can use position.
-int? episodeLabelNumber(String title) {
-  if (_invalidChapter.hasMatch(title)) return 0;
+int? episodeLabelNumber(String title, {bool movie = false}) {
   int? slot;
   for (final match in _episodeLabel.allMatches(title)) {
-    final value = match[1] ?? match[2] ?? match[3]!;
-    final n = _chapterOrdinal(value);
+    if (movie && match.namedGroup('heading') != null) continue; // 12 Angry Men
+    final value = match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5]!;
+    final n = _ordinal(value);
     if (n == null || slot != null && slot != n) return 0;
+    if (match.start == 0 && match.end == title.length) return n;
     slot = n;
   }
-  return slot;
+  return _invalidChapter.hasMatch(title) ? 0 : slot;
 }
 
-int? _chapterOrdinal(String value) {
-  if (!value.contains('百') && !value.contains('千')) {
-    return _parseSeasonOrdinal(value);
-  }
-  var total = 0;
-  for (final (unit, multiplier) in const [('千', 1000), ('百', 100)]) {
-    final i = value.indexOf(unit);
-    if (i < 0) continue;
-    if (i != 1) return null;
-    final digit = _parseSeasonOrdinal(value[0]);
-    if (digit == null || digit > 9) return null;
-    total += digit * multiplier;
-    value = value.substring(2);
-  }
-  if (value.isEmpty) return total;
-  final zero = value.startsWith('零') || value.startsWith('〇');
-  final tail = _parseSeasonOrdinal(zero ? value.substring(1) : value);
-  if (tail == null || tail >= 100 || zero != (total % 1000 == 0 || tail < 10)) {
-    return null;
-  }
-  return total + tail;
-}
+final _ideograph = '[${_digits.join()}]';
+final _ordinalWord = RegExp(
+  '^(?:($_ideograph)[千仟])?(?:($_ideograph)[百佰])?([零〇])?'
+  '(?:($_ideograph?)[十拾])?($_ideograph)?\$',
+);
+final _space = RegExp(r'\s+');
 
-int? _specialNumberInLabel(String title) {
-  final match = _specialNumberLabel.firstMatch(title);
-  return match == null ? null : int.tryParse(match[1] ?? '');
+int? _ordinal(String text) {
+  final number = int.tryParse(text);
+  if (number != null) return number > 0 ? number : null;
+  final word = _ordinalWord.firstMatch(text.replaceAll(_space, ''));
+  if (word == null) return null;
+  int digit(int group) {
+    final value = word[group];
+    if (value == null) return 0;
+    if (value.isEmpty) return 1; // 十 starts with an implicit 一.
+    return _digits.indexWhere((forms) => forms.contains(value)) + 1;
+  }
+
+  final high = digit(1) * 1000 + digit(2) * 100;
+  final low = digit(4) * 10 + digit(5);
+  final zero = word[3] != null;
+  if (low == 0) return high > 0 && !zero ? high : null;
+  // 一百零二 is exact. 一百二 could mean 102 or 120.
+  if (high > 0 && zero != (high % 1000 == 0 || low < 10)) return null;
+  return high + low;
 }
 
 /// A split broadcast, a bare name and contradictory translations cannot
@@ -410,38 +389,11 @@ int? _seasonNumber(String title, {bool animeTitle = false}) {
   }
   final chinese = _seasonChineseLabel.firstMatch(title);
   if (chinese != null) {
-    return _parseSeasonOrdinal(chinese[1] ?? '');
+    return _ordinal(chinese[1] ?? '');
   }
   if (animeTitle) {
     final term = _animeTermSuffix.firstMatch(title);
-    if (term != null) return _parseSeasonOrdinal(term[1] ?? term[2]!);
+    if (term != null) return _ordinal(term[1] ?? term[2]!);
   }
   return null;
-}
-
-int? _parseSeasonOrdinal(String raw) {
-  final trimmed = raw.trim();
-  if (trimmed.isEmpty) return null;
-  final digits = int.tryParse(trimmed);
-  if (digits != null && digits > 0) return digits;
-  const map = <String, int>{
-    '一': 1,
-    '二': 2,
-    '两': 2,
-    '兩': 2,
-    '三': 3,
-    '四': 4,
-    '五': 5,
-    '六': 6,
-    '七': 7,
-    '八': 8,
-    '九': 9,
-  };
-  if (trimmed.length > 3) return null;
-  final parts = trimmed.split('十');
-  if (parts.length == 1) return map[trimmed];
-  if (parts.length != 2) return null;
-  final tens = parts.first.isEmpty ? 1 : map[parts.first];
-  final ones = parts.last.isEmpty ? 0 : map[parts.last];
-  return tens == null || ones == null ? null : tens * 10 + ones;
 }

@@ -16,11 +16,531 @@ import 'package:anime/src/player/playback_line_display.dart'
 import 'package:anime/src/rules/rule_models.dart';
 import 'package:anime/src/rules/rule_playback_resolver.dart';
 import 'package:anime/src/rules/rule_plugin_repository.dart';
+import 'package:anime/src/sources/media_library_adapter.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  group('private discovery lifetime', () {
+    Future<
+      (PlaybackDiscoveryController, Completer<void>, Completer<http.Response>)
+    >
+    start() async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final blocked = Completer<http.Response>();
+      final started = Completer<void>();
+      final library = MediaLibraryAdapter(
+        createClient: () => MockClient((request) {
+          if (!started.isCompleted) started.complete();
+          return blocked.future;
+        }),
+      );
+      expect(
+        await library.saveLibrary(
+          kind: MediaLibraryKind.webdav,
+          name: 'Fixture',
+          secret: '',
+          endpoint: 'https://nas.invalid/',
+        ),
+        isTrue,
+      );
+      final controller = _controller(
+        activeVersion: () => 1,
+        backend: _FakePlaybackRepository.empty(),
+        mediaLibrary: library,
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'before', contextVersion: 1);
+      return (controller, started, blocked);
+    }
+
+    test('cancelling the inventory stream does not await the server', () async {
+      final (controller, started, blocked) = await start();
+      final subscription = controller
+          .lineUpdatesForEpisode(_subject, _episode)
+          .listen((_) {});
+      await started.future;
+      var settled = false;
+      final pending = subscription.cancel().whenComplete(() => settled = true);
+      await Future<void>.delayed(Duration.zero);
+      final releasedBeforeResponse = settled;
+      blocked.complete(http.Response('', 503));
+      await pending;
+      expect(releasedBeforeResponse, isTrue);
+    });
+
+    for (final mode in ['full', 'warmup', 'interactive']) {
+      for (final retire in ['caller', 'account']) {
+        test(
+          '$mode detaches a blocked library on $retire retirement',
+          () async {
+            final (controller, started, blocked) = await start();
+            final token = RulePlaybackCancellationToken();
+            var settled = false;
+            final pending = controller
+                .linesForEpisodeMode(
+                  _subject,
+                  _episode,
+                  expandAll: mode == 'full',
+                  lookupIntent: mode == 'warmup'
+                      ? PlaybackLookupIntent.warmup
+                      : PlaybackLookupIntent.interactive,
+                  cancellationToken: token,
+                )
+                .whenComplete(() => settled = true);
+            await started.future;
+            if (retire == 'caller') {
+              token.cancel();
+            } else {
+              _load(controller, accountId: 'after', contextVersion: 1);
+            }
+            await Future<void>.delayed(Duration.zero);
+            final releasedBeforeResponse = settled;
+            blocked.complete(http.Response('', 503));
+            expect(await pending, isEmpty);
+            expect(releasedBeforeResponse, isTrue);
+          },
+        );
+      }
+    }
+  });
+  group('subscription ownership', () {
+    test('a live scan publishes the producer error before release', () async {
+      final events = <String>[];
+      final upstream = StreamController<PlaybackLineLookupUpdate>(
+        onCancel: () => events.add('release'),
+      );
+      final controller = _controller(
+        activeVersion: () => 1,
+        backend: _FakePlaybackRepository.empty(),
+        rule: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async =>
+              const [],
+          updates: (_, _, {cancellationToken}) => upstream.stream,
+        ),
+      );
+      addTearDown(controller.dispose);
+      _load(
+        controller,
+        accountId: 'fixture',
+        contextVersion: 1,
+        ruleState: _ruleState,
+      );
+      final done = Completer<void>();
+      final failure = StateError('producer failed');
+      controller
+          .lineUpdatesForEpisode(_subject, _episode)
+          .listen(
+            (_) {},
+            onError: (Object error) {
+              expect(error, same(failure));
+              events.add('error');
+            },
+            onDone: done.complete,
+          );
+      upstream.addError(failure);
+      await upstream.close();
+      await done.future;
+      expect(events, ['error', 'release']);
+    });
+
+    for (final duringListen in [false, true]) {
+      test(
+        'subscription teardown waits for its owner (reentrant=$duringListen)',
+        () async {
+          final caller = RulePlaybackCancellationToken();
+          final release = Completer<void>();
+          var stops = 0;
+          final upstream = StreamController<PlaybackLineLookupUpdate>(
+            sync: true,
+            onListen: duringListen ? caller.cancel : null,
+            onCancel: () {
+              stops++;
+              return release.future;
+            },
+          );
+          final controller = _controller(
+            activeVersion: () => 1,
+            backend: _FakePlaybackRepository.empty(),
+            rule: _FakePlaybackRepository(
+              load: (_, _, {required expandAll, cancellationToken}) async =>
+                  const [],
+              updates: (_, _, {cancellationToken}) => upstream.stream,
+            ),
+          );
+          addTearDown(controller.dispose);
+          _load(
+            controller,
+            accountId: 'fixture',
+            contextVersion: 1,
+            ruleState: _ruleState,
+          );
+          final subscription = controller
+              .lineUpdatesForEpisode(
+                _subject,
+                _episode,
+                cancellationToken: caller,
+              )
+              .listen((_) {});
+          if (!duringListen) {
+            subscription.pause();
+            expect(upstream.isPaused, isTrue);
+            subscription.resume();
+            expect(upstream.isPaused, isFalse);
+            subscription.pause();
+            caller.cancel();
+          }
+          var settled = false;
+          final done = subscription.cancel().whenComplete(() => settled = true);
+          await Future<void>.delayed(Duration.zero);
+          final returnedEarly = settled;
+          release.complete();
+          await done;
+          await upstream.close();
+          expect(stops, 1);
+          expect(returnedEarly, isFalse);
+        },
+      );
+    }
+
+    for (final retirement in [
+      'caller',
+      'account',
+      'rules',
+      'services',
+      'cache',
+      'dispose',
+    ]) {
+      test('paused discovery releases both sources on $retirement', () async {
+        final raw = StreamController<PlaybackLineLookupUpdate>(sync: true);
+        final caller = RulePlaybackCancellationToken();
+        final waiting = Completer<List<PlaybackLine>>();
+        final active = <RulePlaybackCancellationToken>[];
+        final controller = _controller(
+          activeVersion: () => 1,
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) {
+              active.add(cancellationToken!);
+              return waiting.future;
+            },
+          ),
+          rule: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async =>
+                const [],
+            updates: (_, _, {cancellationToken}) => raw.stream,
+          ),
+        );
+        addTearDown(controller.dispose);
+        _load(
+          controller,
+          accountId: 'first',
+          contextVersion: 1,
+          ruleState: _ruleState,
+        );
+        final sub = controller
+            .lineUpdatesForEpisode(
+              _subject,
+              _episode,
+              cancellationToken: caller,
+            )
+            .listen((_) => fail('retired discovery published a result'));
+        await _waitUntil(() => raw.hasListener && active.length == 2);
+        sub.pause();
+        switch (retirement) {
+          case 'caller':
+            caller.cancel();
+          case 'account':
+            _load(controller, accountId: 'second', contextVersion: 1);
+          case 'rules':
+            controller.applyRuleState(
+              const RulePluginState(),
+              contextVersion: 1,
+            );
+          case 'services':
+            controller.applyServices(
+              const ExternalServiceSettings(),
+              contextVersion: 1,
+            );
+          case 'cache':
+            controller.clearCaches();
+          case 'dispose':
+            controller.dispose();
+        }
+        await Future<void>.delayed(Duration.zero);
+        final retained = raw.hasListener;
+        final stopped = active.every((token) => token.isCancelled);
+        waiting.complete([_line('late')]);
+        sub.resume();
+        await sub.cancel();
+        await raw.close();
+        expect(stopped, isTrue);
+        expect(retained, isFalse);
+      });
+    }
+    test(
+      'deferred discovery belongs to the account that requested it',
+      () async {
+        var calls = 0;
+        final controller = _controller(
+          activeVersion: () => 1,
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async {
+              calls++;
+              return [_line('fixture')];
+            },
+          ),
+        );
+        addTearDown(controller.dispose);
+        _load(controller, accountId: 'first', contextVersion: 1);
+        final stream = controller.lineUpdatesForEpisode(_subject, _episode);
+        expect(calls, 0);
+        _load(controller, accountId: 'second', contextVersion: 1);
+        final late = await stream.toList();
+        expect(calls, 0);
+        expect(late, isEmpty);
+        expect(
+          await controller.lineUpdatesForEpisode(_subject, _episode).toList(),
+          isNotEmpty,
+        );
+      },
+    );
+
+    for (final full in [false, true]) {
+      test(
+        'same-turn cancellation retires the old request (full=$full)',
+        () async {
+          final stale = Completer<List<PlaybackLine>>();
+          final requests = <RulePlaybackCancellationToken>[];
+          final controller = _controller(
+            activeVersion: () => 1,
+            backend: _FakePlaybackRepository(
+              load: (_, _, {required expandAll, cancellationToken}) async {
+                requests.add(cancellationToken!);
+                if (requests.length == 1) return stale.future;
+                return [_line('fresh', clientVerified: true)];
+              },
+            ),
+          );
+          addTearDown(controller.dispose);
+          _load(controller, accountId: 'fixture', contextVersion: 1);
+          Future<List<PlaybackLine>> start(
+            RulePlaybackCancellationToken token,
+          ) => controller.linesForEpisodeMode(
+            _subject,
+            _episode,
+            expandAll: full,
+            cancellationToken: token,
+          );
+          final a = RulePlaybackCancellationToken();
+          final b = RulePlaybackCancellationToken();
+          final results = [start(a), start(b)];
+          await _waitUntil(() => requests.isNotEmpty);
+          expect(requests, hasLength(1));
+          a.cancel();
+          expect(requests.single.isCancelled, isFalse);
+          b.cancel();
+          final retired = requests.single.isCancelled;
+          final fresh = start(RulePlaybackCancellationToken());
+          stale.complete([_line('abandoned', clientVerified: true)]);
+          for (final result in results) {
+            expect(await result, isEmpty);
+          }
+          expect((await fresh).single.id, 'fresh');
+          expect(requests, hasLength(2));
+          expect(retired, isTrue);
+        },
+      );
+
+      test(
+        'synchronous reentry joins an installed request (full=$full)',
+        () async {
+          var calls = 0;
+          late PlaybackDiscoveryController controller;
+          Future<List<PlaybackLine>> start() => controller.linesForEpisodeMode(
+            _subject,
+            _episode,
+            expandAll: full,
+          );
+          late Future<List<PlaybackLine>> joined;
+          controller = _controller(
+            activeVersion: () => 1,
+            backend: _FakePlaybackRepository(
+              load: (_, _, {required expandAll, cancellationToken}) async {
+                if (++calls == 1) joined = start();
+                return [_line('current', clientVerified: true)];
+              },
+            ),
+          );
+          addTearDown(controller.dispose);
+          _load(controller, accountId: 'fixture', contextVersion: 1);
+          for (final rows in await Future.wait([start(), joined])) {
+            expect(rows.single.id, 'current');
+          }
+          expect(calls, 1);
+        },
+      );
+    }
+
+    for (final earlyJoin in [true, false]) {
+      test(
+        'warmup retains a shared final probe (earlyJoin=$earlyJoin)',
+        () async {
+          final held = Completer<PlaybackLine>();
+          final probes = <RulePlaybackCancellationToken>[];
+          final candidate = _line('ready', serverVerified: true);
+          final controller = _controller(
+            activeVersion: () => 1,
+            backend: _FakePlaybackRepository(
+              load: (_, _, {required expandAll, cancellationToken}) async => [
+                candidate,
+              ],
+            ),
+            verify:
+                (
+                  line, {
+                  enrichMetadata = true,
+                  forceRefresh = false,
+                  cancellationToken,
+                }) async {
+                  probes.add(cancellationToken!);
+                  if (probes.length == 1) return held.future;
+                  return _verified(line);
+                },
+          );
+          addTearDown(controller.dispose);
+          _load(controller, accountId: 'fixture', contextVersion: 1);
+          final a = RulePlaybackCancellationToken();
+          final b = RulePlaybackCancellationToken();
+          Future<void> start(RulePlaybackCancellationToken token) =>
+              controller.prefetchPlaybackForEpisode(
+                _subject,
+                _episode,
+                cancellationToken: token,
+              );
+          final first = start(a);
+          if (!earlyJoin) await _waitUntil(() => probes.isNotEmpty);
+          final second = start(b);
+          await _waitUntil(() => probes.isNotEmpty);
+          a.cancel();
+          await first;
+          if (earlyJoin) {
+            held.complete(_verified(candidate));
+          } else {
+            expect(probes.first, same(a));
+          }
+          await second.timeout(const Duration(seconds: 2));
+          if (!held.isCompleted) held.complete(candidate);
+          expect(b.isCancelled, isFalse);
+          expect(probes, hasLength(earlyJoin ? 1 : 2));
+          expect(
+            controller.prefetchedLineForEpisode(_subject, _episode)?.id,
+            'ready',
+          );
+        },
+      );
+    }
+
+    test('forced refresh detaches all old scans before callbacks', () async {
+      late PlaybackDiscoveryController controller;
+      late Future<List<PlaybackLine>> nested;
+      final stale = Completer<List<PlaybackLine>>();
+      var calls = 0;
+      controller = _controller(
+        activeVersion: () => 1,
+        backend: _FakePlaybackRepository(
+          load: (_, episode, {required expandAll, cancellationToken}) async {
+            if (++calls == 1) {
+              cancellationToken!.register(() {
+                nested = controller.linesForEpisodeMode(
+                  _subject,
+                  _episodeFor(2),
+                  expandAll: true,
+                );
+              });
+              return stale.future;
+            }
+            return [
+              _line(
+                'fresh-${episode.id}',
+                episodeId: episode.id,
+                clientVerified: true,
+              ),
+            ];
+          },
+        ),
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'fixture', contextVersion: 1);
+      final previous = controller.linesForEpisodeMode(
+        _subject,
+        _episode,
+        expandAll: true,
+      );
+      final next = controller.linesForEpisodeMode(
+        _subject,
+        _episode,
+        expandAll: true,
+        forceRefresh: true,
+      );
+      stale.complete([_line('old', clientVerified: true)]);
+      expect(await previous, isEmpty);
+      expect((await next).single.id, 'fresh-${_episode.id}');
+      expect((await nested).single.episodeId, _episodeFor(2).id);
+      expect(calls, 3);
+    });
+
+    for (final cancelFirst in [true, false]) {
+      test(
+        'warmup detaches one caller only (cancelFirst=$cancelFirst)',
+        () async {
+          final pending = Completer<List<PlaybackLine>>();
+          final requests = <RulePlaybackCancellationToken>[];
+          final controller = _controller(
+            activeVersion: () => 1,
+            backend: _FakePlaybackRepository(
+              load: (_, _, {required expandAll, cancellationToken}) {
+                requests.add(cancellationToken!);
+                return pending.future;
+              },
+            ),
+          );
+          addTearDown(controller.dispose);
+          _load(controller, accountId: 'fixture', contextVersion: 1);
+          final a = RulePlaybackCancellationToken();
+          final b = RulePlaybackCancellationToken();
+          Future<void> start(RulePlaybackCancellationToken token) =>
+              controller.prefetchPlaybackForEpisode(
+                _subject,
+                _episode,
+                cancellationToken: token,
+              );
+          final first = start(a);
+          final second = start(b);
+          await _waitUntil(() => requests.isNotEmpty);
+          (cancelFirst ? a : b).cancel();
+          var released = false;
+          unawaited(
+            (cancelFirst ? first : second).then((_) => released = true),
+          );
+          await Future<void>.delayed(Duration.zero);
+          final releasedBeforeReply = released;
+          final keptAlive = !requests.single.isCancelled;
+          pending.complete([_line('ready', clientVerified: true)]);
+          await Future.wait([first, second]);
+          expect(keptAlive, isTrue);
+          expect(releasedBeforeReply, isTrue);
+          expect(
+            controller.prefetchedLineForEpisode(_subject, _episode)?.id,
+            'ready',
+          );
+          expect(requests, hasLength(1));
+        },
+      );
+    }
+  });
+
   group('reviewed HLS requests', () {
     final subject = AnimeSubject.fromJson({
       'id': 615453,
@@ -2363,6 +2883,27 @@ void main() {
     );
   }
 
+  test(
+    'a burst of probes preserves completion order, not input order',
+    () async {
+      final probes = <Completer<PlaybackLine>>[];
+      final results = probePlaybackLinesProgressively(
+        [_line('a'), _line('b'), _line('c')],
+        maxConcurrent: 3,
+        verify: (_) {
+          final probe = Completer<PlaybackLine>();
+          probes.add(probe);
+          return probe.future;
+        },
+      ).toList();
+      await _waitUntil(() => probes.length == 3);
+      probes[2].complete(_line('c'));
+      probes[1].complete(_line('b'));
+      probes[0].complete(_line('a'));
+      expect((await results).map((line) => line.id), ['c', 'b', 'a']);
+    },
+  );
+
   test('one throwing probe does not discard peers or stop the queue', () async {
     final lines = [
       for (final id in ['throws', 'works', 'throws-sync']) _line(id),
@@ -2447,6 +2988,41 @@ void main() {
       expect(tokens.every((t) => t.isCancelled), isTrue);
     },
   );
+
+  test('a late verifier cannot credit a different scheduled request', () async {
+    final first = _line('first', available: false, requiresClientProbe: true);
+    final peer = _line('peer', available: false, requiresClientProbe: true);
+    final controller = _controller(
+      backend: _FakePlaybackRepository(
+        load: (_, _, {required expandAll, cancellationToken}) async => [
+          first,
+          peer,
+        ],
+      ),
+      activeVersion: () => 1,
+      verify:
+          (
+            line, {
+            enrichMetadata = true,
+            forceRefresh = false,
+            cancellationToken,
+          }) async {
+            if (line.id == first.id) return _verified(peer);
+            await Future<void>.delayed(Duration.zero);
+            throw StateError('the peer itself did not verify');
+          },
+    );
+    addTearDown(controller.dispose);
+    _load(controller, accountId: 'account-a', contextVersion: 1);
+    final snapshots = await controller
+        .lineUpdatesForEpisode(_subject, _episode)
+        .toList();
+    expect(snapshots.last.lines, hasLength(2));
+    expect(
+      snapshots.expand((s) => s.lines).where((line) => line.clientVerified),
+      isEmpty,
+    );
+  });
 
   test(
     'background deadline frees four stuck slots and preserves retryable routes',
@@ -3165,6 +3741,56 @@ void main() {
       }
     },
   );
+
+  for (final mode in ['backup', 'progressive']) {
+    test(
+      '$mode uses the discovery clock at the 15-second expiry boundary',
+      () async {
+        final now = DateTime.utc(2100);
+        final checked = <String>[];
+        final controller = _controller(
+          activeVersion: () => 1,
+          now: () => now,
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async => [
+              if (expandAll)
+                for (final seconds in [14, 15, 16])
+                  _line(
+                    'expires-$seconds',
+                    available: false,
+                    requiresClientProbe: true,
+                    expiresAt: now.add(Duration(seconds: seconds)),
+                  ),
+            ],
+          ),
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) async {
+                checked.add(line.id);
+                return _verified(line);
+              },
+        );
+        addTearDown(controller.dispose);
+        _load(controller, accountId: 'fixture', contextVersion: 1);
+        if (mode == 'backup') {
+          await controller.prepareSingleBackupForEpisode(
+            _subject,
+            _episode,
+            currentLine: _line('playing'),
+          );
+        } else {
+          await controller
+              .lineUpdatesForEpisode(_subject, _episode)
+              .drain<void>();
+        }
+        expect(checked, ['expires-16']);
+      },
+    );
+  }
 
   test(
     'background checks reach independent hosts before duplicate mirrors and optional timing',
@@ -5379,6 +6005,165 @@ void main() {
   );
 
   test(
+    'retiring an account stops its expanded rules without cancelling the caller',
+    () async {
+      var version = 1;
+      final release = Completer<void>();
+      RulePlaybackCancellationToken? rules;
+      final caller = RulePlaybackCancellationToken();
+      final controller = _controller(
+        activeVersion: () => version,
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async =>
+              const [],
+        ),
+        rule: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async =>
+              const [],
+          updates: (_, _, {cancellationToken}) async* {
+            rules = cancellationToken;
+            await release.future;
+            yield PlaybackLineLookupUpdate(
+              lines: [_line('retired', provider: 'rule:enabled')],
+              completedRules: 1,
+              totalRules: 1,
+              phase: PlaybackLineLookupPhase.complete,
+            );
+          },
+        ),
+      );
+      addTearDown(controller.dispose);
+      _load(
+        controller,
+        accountId: 'account-a',
+        contextVersion: 1,
+        ruleState: _ruleState,
+      );
+      final updates = <PlaybackLineLookupUpdate>[];
+      final done = controller
+          .lineUpdatesForEpisode(_subject, _episode, cancellationToken: caller)
+          .forEach(updates.add);
+      await _waitUntil(() => rules != null && updates.isNotEmpty);
+      version = 2;
+      _load(
+        controller,
+        accountId: 'account-b',
+        contextVersion: 2,
+        ruleState: _ruleState,
+      );
+      final retired = rules!.isCancelled;
+      release.complete();
+      await done;
+      expect(caller.isCancelled, isFalse);
+      expect(retired, isTrue);
+      expect(updates.expand((u) => u.lines), isEmpty);
+    },
+  );
+
+  test(
+    'leaving an expanded scan releases both sources while neither replies',
+    () async {
+      final backendRelease = Completer<void>();
+      final rulesRelease = Completer<void>();
+      final caller = RulePlaybackCancellationToken();
+      final active = <RulePlaybackCancellationToken>[];
+      final controller = _controller(
+        activeVersion: () => 1,
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async {
+            active.add(cancellationToken!);
+            await backendRelease.future;
+            return const [];
+          },
+        ),
+        rule: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async =>
+              const [],
+          updates: (_, _, {cancellationToken}) async* {
+            active.add(cancellationToken!);
+            await rulesRelease.future;
+            yield const PlaybackLineLookupUpdate(
+              lines: [],
+              completedRules: 1,
+              totalRules: 1,
+              phase: PlaybackLineLookupPhase.complete,
+            );
+          },
+        ),
+      );
+      addTearDown(controller.dispose);
+      _load(
+        controller,
+        accountId: 'account-a',
+        contextVersion: 1,
+        ruleState: _ruleState,
+      );
+      final subscription = controller
+          .lineUpdatesForEpisode(_subject, _episode, cancellationToken: caller)
+          .listen((_) {});
+      await _waitUntil(() => active.length == 3);
+      final done = subscription.cancel();
+      await Future<void>.delayed(Duration.zero);
+      final retired = active.where((t) => t.isCancelled).length;
+      rulesRelease.complete();
+      backendRelease.complete();
+      await done;
+      expect(caller.isCancelled, isFalse);
+      expect(retired, 3);
+    },
+  );
+
+  test(
+    'a resolved rule is reported once even when later probes arrive',
+    () async {
+      final release = Completer<void>();
+      final controller = _controller(
+        activeVersion: () => 1,
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async {
+            await release.future;
+            return [_line('fresh', serverVerified: true)];
+          },
+        ),
+        rule: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async =>
+              const [],
+          updates: (_, _, {cancellationToken}) async* {
+            yield PlaybackLineLookupUpdate(
+              lines: [_line('local', provider: 'rule:enabled')],
+              resolvedProviderId: 'rule:enabled',
+              completedRules: 1,
+              totalRules: 1,
+              phase: PlaybackLineLookupPhase.verification,
+            );
+          },
+        ),
+      );
+      addTearDown(controller.dispose);
+      _load(
+        controller,
+        accountId: 'account-a',
+        contextVersion: 1,
+        ruleState: _ruleState,
+      );
+      final updates = <PlaybackLineLookupUpdate>[];
+      final done = controller
+          .lineUpdatesForEpisode(_subject, _episode)
+          .forEach(updates.add);
+      await _waitUntil(() => updates.isNotEmpty);
+      release.complete();
+      await done;
+      expect(
+        updates.last.lines.map((l) => l.id),
+        unorderedEquals(['local', 'fresh']),
+      );
+      expect(updates.map((u) => u.resolvedProviderId).nonNulls, [
+        'rule:enabled',
+      ]);
+    },
+  );
+
+  test(
     'enabled rule lookup publishes before slow backend verification completes',
     () async {
       final verification = Completer<void>();
@@ -7495,6 +8280,8 @@ void main() {
 }
 
 PlaybackDiscoveryController _controller({
+  DateTime Function()? now,
+  MediaLibraryAdapter? mediaLibrary,
   required PlaybackSourceRepository backend,
   required int Function() activeVersion,
   PlaybackSourceRepository? rule,
@@ -7508,6 +8295,8 @@ PlaybackDiscoveryController _controller({
   Duration backgroundProbeTimeout = const Duration(seconds: 12),
 }) => PlaybackDiscoveryController(
   backendRepository: (_) => backend,
+  mediaLibrary: mediaLibrary,
+  now: now,
   ruleRepository: (_) => rule ?? _FakePlaybackRepository.empty(),
   verifyLine:
       verify ??

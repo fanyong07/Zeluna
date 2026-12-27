@@ -25,9 +25,7 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
       _layout.episode,
     );
     final displayLines = withSelectedPlaybackLine(_layout.lines, _layout.line);
-    final routeCount = displayLines
-        .where((line) => line.url?.trim().isNotEmpty ?? false)
-        .length;
+    final routeCount = displayLines.where((line) => line.hasRouteUrl).length;
     final pendingCount = displayLines.length - routeCount;
     final playableCount = selectablePlaybackLines(
       displayLines,

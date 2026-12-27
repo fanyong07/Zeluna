@@ -64,7 +64,7 @@ final class PlaybackLineInventoryUpdate {
 /// Owns playback-line discovery work and the resulting line inventory.
 ///
 /// Selection and recovery policy intentionally remain in their dedicated
-/// controllers. This repository owns request serials, cancellation tokens and
+/// controllers. This repository owns the cancellation tokens and
 /// the progressive lookup subscription so stale work cannot update the page.
 final class PlaybackLineRepository {
   PlaybackLineRepository({
@@ -93,18 +93,15 @@ final class PlaybackLineRepository {
 
   final PlaybackInventoryReview? _review;
   late List<PlaybackLine> _lines;
-  int? _activeEpisodeId;
+  int _activeEpisodeId;
   StreamSubscription<PlaybackLineLookupUpdate>? _lookupSubscription;
   RulePlaybackCancellationToken? _lookupCancellationToken;
   RulePlaybackCancellationToken? _backupCancellationToken;
-  var _lookupSerial = 0;
-  var _backupSerial = 0;
   var _lookupInProgress = false;
   var _scanInProgress = false;
   var _scanComplete = false;
   var _scanCompletedRules = 0;
   var _scanTotalRules = 0;
-  var _backupInProgress = false;
   var _disposed = false;
 
   List<PlaybackLine> get lines => _lines;
@@ -113,7 +110,7 @@ final class PlaybackLineRepository {
   bool get scanComplete => _scanComplete;
   int get scanCompletedRules => _scanCompletedRules;
   int get scanTotalRules => _scanTotalRules;
-  bool get backupInProgress => _backupInProgress;
+  bool get backupInProgress => _backupCancellationToken != null;
   bool get hasExpandedLookup => _lookupSubscription != null;
   bool get isDisposed => _disposed;
   RulePlaybackCancellationToken? get activeCancellationToken =>
@@ -134,14 +131,35 @@ final class PlaybackLineRepository {
     required bool lookupInProgress,
   }) {
     if (_disposed) return;
-    _activeEpisodeId = episodeId;
     replaceLines(initialLines);
-    _lookupInProgress = lookupInProgress;
+    _resetLookup(episodeId, loading: lookupInProgress)?.ignore();
+  }
+
+  // Install the new owner before cancelling anything. Cancellation handlers
+  // are synchronous and can immediately start another lookup for the same ID.
+  Future<void>? _resetLookup(
+    int episodeId, {
+    required bool loading,
+    bool complete = false,
+    RulePlaybackCancellationToken? owner,
+  }) {
+    final previous = _lookupCancellationToken;
+    final subscription = _lookupSubscription;
+    _activeEpisodeId = episodeId;
+    _lookupCancellationToken = owner;
+    _lookupSubscription = null;
+    _lookupInProgress = loading;
     _scanInProgress = false;
-    _scanComplete = false;
+    _scanComplete = complete;
     _scanCompletedRules = 0;
     _scanTotalRules = 0;
+    cancelSingleBackupLookup();
+    previous?.cancel();
+    return subscription?.cancel();
   }
+
+  bool _ownsLookup(RulePlaybackCancellationToken owner) =>
+      identical(_lookupCancellationToken, owner) && !owner.isCancelled;
 
   Future<PlaybackLineInventory?> lookupQuick({
     required AnimeSubject subject,
@@ -151,33 +169,25 @@ final class PlaybackLineRepository {
     PreserveLoadedPlaybackLine? preserveLoadedLine,
   }) async {
     if (_disposed) return null;
-    final serial = ++_lookupSerial;
-    final episodeId = episode.id;
-    _activeEpisodeId = episodeId;
-    cancelSingleBackupLookup();
-    _lookupCancellationToken?.cancel();
-    final previousSubscription = _lookupSubscription;
-    _lookupSubscription = null;
     final token = RulePlaybackCancellationToken();
-    _lookupCancellationToken = token;
-    _lookupInProgress = true;
-    _scanInProgress = false;
-    _scanComplete = !progressive;
-    _scanCompletedRules = 0;
-    _scanTotalRules = 0;
-
-    if (previousSubscription != null) await previousSubscription.cancel();
-    if (!_isCurrentLookup(serial, episodeId, token)) return null;
-
+    // The old subscription is detached synchronously. Its cleanup may wait
+    // for a remote server and cannot own the new open or fail it.
+    _resetLookup(
+      episode.id,
+      loading: true,
+      complete: !progressive,
+      owner: token,
+    )?.ignore();
     try {
+      if (!_ownsLookup(token)) return null;
       final discovered = await _loadQuickLines(subject, episode, token);
-      if (!_isCurrentLookup(serial, episodeId, token)) return null;
+      if (!_ownsLookup(token)) return null;
       final verified = await selectFirstReadyPlaybackRoute(
         discovered,
         parent: token,
         verify: _verifyLine,
       );
-      if (!_isCurrentLookup(serial, episodeId, token)) return null;
+      if (!_ownsLookup(token)) return null;
       final published = hasActivePlayableLine && preserveLoadedLine != null
           ? preserveLoadedLine(verified)
           : verified;
@@ -186,7 +196,7 @@ final class PlaybackLineRepository {
       _lookupInProgress = inventory.playableLines.isEmpty && progressive;
       return inventory;
     } catch (_) {
-      if (!_isCurrentLookup(serial, episodeId, token)) return null;
+      if (!_ownsLookup(token)) return null;
       if (!hasActivePlayableLine) {
         replaceLines(const <PlaybackLine>[]);
       }
@@ -205,27 +215,24 @@ final class PlaybackLineRepository {
     required void Function() onDone,
   }) {
     if (_disposed ||
+        _activeEpisodeId != episode.id ||
         _scanComplete ||
         _scanInProgress ||
         _lookupSubscription != null) {
       return false;
     }
-    cancelSingleBackupLookup();
-    final serial = _lookupSerial;
-    final episodeId = episode.id;
     final token = _lookupCancellationToken ??= RulePlaybackCancellationToken();
     if (token.isCancelled) return false;
     _scanInProgress = true;
+    cancelSingleBackupLookup();
+    if (!_ownsLookup(token)) return false;
     _scanCompletedRules = 0;
     _scanTotalRules = 0;
     if (!hasActivePlayableLine) _lookupInProgress = true;
 
-    late final StreamSubscription<PlaybackLineLookupUpdate> subscription;
-    subscription = _loadExpandedLines(subject, episode, token).listen(
+    final subscription = _loadExpandedLines(subject, episode, token).listen(
       (update) {
-        if (!_isCurrentExpandedLookup(serial, episodeId, token)) {
-          return;
-        }
+        if (!_ownsLookup(token)) return;
         var merged = mergePlaybackLineSnapshot(
           currentLines: update.withdrawn.isEmpty
               ? _lines
@@ -254,20 +261,14 @@ final class PlaybackLineRepository {
         );
       },
       onError: (Object error, StackTrace stackTrace) {
-        if (!_isCurrentExpandedLookup(serial, episodeId, token)) {
-          return;
-        }
+        if (!_ownsLookup(token)) return;
         _scanInProgress = false;
         _lookupInProgress = false;
         onError(error, stackTrace);
       },
       onDone: () {
-        if (identical(_lookupSubscription, subscription)) {
-          _lookupSubscription = null;
-        }
-        if (!_isCurrentExpandedLookup(serial, episodeId, token)) {
-          return;
-        }
+        if (!_ownsLookup(token)) return;
+        _lookupSubscription = null;
         _scanInProgress = false;
         // Closing a partial/failed stream is not proof of a complete scan.
         // Keep it retryable when the user opens the inventory again.
@@ -275,6 +276,10 @@ final class PlaybackLineRepository {
         onDone();
       },
     );
+    if (!_ownsLookup(token)) {
+      unawaited(subscription.cancel());
+      return false;
+    }
     _lookupSubscription = subscription;
     return true;
   }
@@ -285,13 +290,10 @@ final class PlaybackLineRepository {
     required PlaybackLine currentLine,
     required PreserveLoadedPlaybackLine preserveLoadedLine,
   }) async {
-    if (_disposed || _backupInProgress) return null;
-    final serial = ++_backupSerial;
-    final episodeId = episode.id;
-    final token = RulePlaybackCancellationToken();
-    _backupCancellationToken?.cancel();
-    _backupCancellationToken = token;
-    _backupInProgress = true;
+    if (_disposed || backupInProgress || _activeEpisodeId != episode.id) {
+      return null;
+    }
+    final token = _backupCancellationToken = RulePlaybackCancellationToken();
     try {
       final snapshot = await _loadSingleBackup(
         subject,
@@ -299,7 +301,9 @@ final class PlaybackLineRepository {
         currentLine,
         token,
       );
-      if (!_isCurrentBackup(serial, episodeId, token) || snapshot.isEmpty) {
+      if (!identical(_backupCancellationToken, token) ||
+          token.isCancelled ||
+          snapshot.isEmpty) {
         return null;
       }
       var merged = mergePlaybackLineSnapshot(
@@ -313,31 +317,20 @@ final class PlaybackLineRepository {
       // Preparing a backup is best-effort and must not disturb current media.
       return null;
     } finally {
-      if (serial == _backupSerial) {
-        _backupInProgress = false;
-        if (identical(_backupCancellationToken, token)) {
-          _backupCancellationToken = null;
-        }
+      if (identical(_backupCancellationToken, token)) {
+        _backupCancellationToken = null;
       }
     }
   }
 
   void cancelSingleBackupLookup() {
-    _backupSerial++;
-    _backupCancellationToken?.cancel();
+    final old = _backupCancellationToken;
     _backupCancellationToken = null;
-    _backupInProgress = false;
+    old?.cancel();
   }
 
   Future<void> cancelLookup() async {
-    _lookupSerial++;
-    _lookupCancellationToken?.cancel();
-    _lookupCancellationToken = null;
-    final subscription = _lookupSubscription;
-    _lookupSubscription = null;
-    _lookupInProgress = false;
-    _scanInProgress = false;
-    if (subscription != null) await subscription.cancel();
+    await _resetLookup(_activeEpisodeId, loading: false);
   }
 
   PlaybackLineInventory _inventory() {
@@ -347,52 +340,9 @@ final class PlaybackLineRepository {
     );
   }
 
-  bool _isCurrentLookup(
-    int serial,
-    int episodeId,
-    RulePlaybackCancellationToken token,
-  ) {
-    return !_disposed &&
-        serial == _lookupSerial &&
-        _activeEpisodeId == episodeId &&
-        identical(_lookupCancellationToken, token) &&
-        !token.isCancelled;
-  }
-
-  bool _isCurrentExpandedLookup(
-    int serial,
-    int episodeId,
-    RulePlaybackCancellationToken token,
-  ) {
-    return _isCurrentLookup(serial, episodeId, token);
-  }
-
-  bool _isCurrentBackup(
-    int serial,
-    int episodeId,
-    RulePlaybackCancellationToken token,
-  ) {
-    return !_disposed &&
-        serial == _backupSerial &&
-        _activeEpisodeId == episodeId &&
-        identical(_backupCancellationToken, token) &&
-        !token.isCancelled;
-  }
-
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
-    _lookupSerial++;
-    _backupSerial++;
-    _lookupCancellationToken?.cancel();
-    _lookupCancellationToken = null;
-    _backupCancellationToken?.cancel();
-    _backupCancellationToken = null;
-    final subscription = _lookupSubscription;
-    _lookupSubscription = null;
-    _lookupInProgress = false;
-    _scanInProgress = false;
-    _backupInProgress = false;
-    if (subscription != null) await subscription.cancel();
+    await cancelLookup();
   }
 }

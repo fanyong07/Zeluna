@@ -5,6 +5,8 @@ import 'package:flutter/widgets.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import '../../core/serial_queue.dart';
+
 /// A new timestamped decoder buffer consumed by Flutter's SurfaceTexture raster
 /// output. Dimensions, clocks and media-kit's Android first-frame future are
 /// deliberately not accepted as substitutes for this evidence.
@@ -101,7 +103,7 @@ final class NativeAndroidSurfaceController
   final rect = ValueNotifier<Rect?>(null);
   late final _ImageSurfacePlatform _view;
   StreamSubscription<VideoParams>? _params;
-  Future<void> _tail = Future<void>.value();
+  final _surfaces = SerialQueue();
   var _disposed = false;
   var _suspended = false;
   var _openSerial = -1;
@@ -148,7 +150,7 @@ final class NativeAndroidSurfaceController
     required int serial,
     required int width,
     required int height,
-  }) => _serialize(() async {
+  }) => _surfaces.run(() async {
     if (_disposed || _suspended || serial != _openSerial || !_surfaceAttached) {
       return;
     }
@@ -181,14 +183,7 @@ final class NativeAndroidSurfaceController
     }
   });
 
-  Future<void> _serialize(Future<void> Function() action) {
-    final result = _tail.then((_) => action());
-    // Keep the queue usable after an explicitly reported native failure.
-    _tail = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return result;
-  }
-
-  Future<void> beginOpen(int serial) => _serialize(() async {
+  Future<void> beginOpen(int serial) => _surfaces.run(() async {
     if (_disposed) return;
     await _waitForPlayer();
     _openSerial = serial;
@@ -199,7 +194,7 @@ final class NativeAndroidSurfaceController
     if (!_suspended) await _replaceSurface();
   });
 
-  Future<void> useSoftwareOutput() => _serialize(() async {
+  Future<void> useSoftwareOutput() => _surfaces.run(() async {
     if (_disposed) return;
     _direct = false;
     _lastFrame = null;
@@ -295,27 +290,31 @@ final class NativeAndroidSurfaceController
         state == AppLifecycleState.hidden) {
       _suspended = true;
       unawaited(
-        _serialize(() async {
-          if (_disposed) return;
-          await _detach();
-          await _channel.invokeMethod<void>('dispose', {
-            'owner': identityHashCode(this),
-          });
-          _lastFrame = null;
-        }).catchError((Object _) {
-          _failure = 'surface_suspend_failed';
-        }),
+        _surfaces
+            .run(() async {
+              if (_disposed) return;
+              await _detach();
+              await _channel.invokeMethod<void>('dispose', {
+                'owner': identityHashCode(this),
+              });
+              _lastFrame = null;
+            })
+            .catchError((Object _) {
+              _failure = 'surface_suspend_failed';
+            }),
       );
     } else if (state == AppLifecycleState.resumed) {
       _suspended = false;
       unawaited(
-        _serialize(() async {
-          if (_disposed || _openSerial < 0) return;
-          await _replaceSurface();
-          // Restoring output never changes user play/pause intent.
-        }).catchError((Object _) {
-          _failure = 'surface_resume_failed';
-        }),
+        _surfaces
+            .run(() async {
+              if (_disposed || _openSerial < 0) return;
+              await _replaceSurface();
+              // Restoring output never changes user play/pause intent.
+            })
+            .catchError((Object _) {
+              _failure = 'surface_resume_failed';
+            }),
       );
     }
   }
@@ -326,7 +325,7 @@ final class NativeAndroidSurfaceController
     WidgetsBinding.instance.removeObserver(this);
     await _params?.cancel();
     await _waitForPlayer();
-    await _serialize(() async {
+    await _surfaces.run(() async {
       await _detach();
       await _channel.invokeMethod<void>('dispose', {
         'owner': identityHashCode(this),

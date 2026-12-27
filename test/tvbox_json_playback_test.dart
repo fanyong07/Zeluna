@@ -17,6 +17,116 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  for (final full in [false, true]) {
+    test(
+      'same media in concurrent lookups keeps its own cancellation (full=$full)',
+      () async {
+        final entered = [Completer<void>(), Completer<void>()];
+        final gates = [Completer<void>(), Completer<void>()];
+        final first = RulePlaybackCancellationToken();
+        var opens = 0;
+        final resolver = RulePlaybackResolver(
+          client: MockClient((request) async {
+            if (request.url.host == 'api.example.com') {
+              return http.Response(
+                jsonEncode({
+                  'list': [
+                    {
+                      'vod_name': _subject.title,
+                      'vod_play_from': 'source',
+                      'vod_play_url':
+                          r'第2集$https://cdn.example.com/shared.m3u8',
+                    },
+                  ],
+                }),
+                200,
+                headers: {'content-type': 'application/json; charset=utf-8'},
+              );
+            }
+            if (request.url.path.endsWith('.ts')) return _playableSegment();
+            final slot = opens++;
+            entered[slot].complete();
+            await gates[slot].future;
+            return _playableHls();
+          }),
+        );
+        addTearDown(() {
+          for (final gate in gates) {
+            if (!gate.isCompleted) gate.complete();
+          }
+          resolver.clearCaches();
+        });
+
+        Future<List<PlaybackLine>> lookup([
+          RulePlaybackCancellationToken? token,
+        ]) => resolver.resolveRule(
+          rule: _jsonApiRule,
+          subject: _subject,
+          episode: _episode,
+          cancellationToken: token,
+          verifyPlayable: full,
+        );
+
+        final abandoned = lookup(first);
+        await entered.first.future.timeout(const Duration(seconds: 3));
+        final current = lookup();
+        await entered.last.future.timeout(const Duration(seconds: 3));
+        first.cancel();
+        gates.last.complete();
+        final ready = await current;
+        expect(ready.single.clientVerified, isTrue);
+        gates.first.complete();
+        expect((await abandoned).any((line) => line.available), isFalse);
+        expect((await lookup()).single.url, ready.single.url);
+        expect(opens, 2);
+      },
+    );
+  }
+
+  test('only one extra batch can be opened for high-risk fallbacks', () async {
+    final manifests = <String>[];
+    final resolver = RulePlaybackResolver(
+      client: MockClient((request) async {
+        if (request.url.host == 'api.example.com') {
+          return http.Response(
+            jsonEncode({
+              'list': [
+                {
+                  'vod_name': _subject.title,
+                  'vod_play_from': List.generate(
+                    8,
+                    (i) => 'line$i',
+                  ).join(r'$$$'),
+                  'vod_play_url': [
+                    for (var i = 0; i < 8; i++)
+                      '第2集\$https://play.modujx$i.test/$i.m3u8',
+                  ].join(r'$$$'),
+                },
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        if (request.url.path.endsWith('.ts')) return _playableSegment();
+        manifests.add(request.url.path);
+        return _playableHls();
+      }),
+    );
+    addTearDown(resolver.clearCaches);
+    final lines = await resolver.resolveRule(
+      rule: _jsonApiRule,
+      subject: _subject,
+      episode: _episode,
+      verifyPlayable: false,
+    );
+    expect(lines.single.available, isTrue);
+    expect(
+      manifests,
+      unorderedEquals([for (var i = 0; i < 6; i++) '/$i.m3u8']),
+    );
+  });
+
   for (final quick in [true, false]) {
     test('short VOD does not win over the full episode (quick=$quick)', () async {
       final resolver = RulePlaybackResolver(
@@ -1065,6 +1175,11 @@ void main() {
     (['正片预告', '花絮', '正片', '第01集'], [2]),
     (['第01集', '第02集', 'HD解说'], []),
     (['第01集', '第02集'], []),
+    (['[01]', '[02]'], []),
+    (['EP-01', 'EP-02'], []),
+    (['第一集', '第二集'], []),
+    (['12 Angry Men'], [0]),
+    (['007 皇家赌场'], [0]),
   ]) {
     test('film variants must not select a TV episode from $labels', () async {
       final probes = <String>[];
@@ -1117,11 +1232,38 @@ void main() {
         (27, 2, ['第2集', '第27集'], 1),
         (27, 2, ['全集'], null),
         (1, null, ['第10集', '第11集'], null),
+        (1, null, ['第叁集', '第肆集'], null),
+        (3, null, ['第肆集', '第叁集'], 1),
+        (1, null, ['第1百集', '第2百集'], null),
+        (3, null, ['[04]', '[03]'], 1),
+        (3, null, ['04 脱出', '03 站台'], 1),
+        (3, null, ['EP04. 脱出', 'EP03. 站台'], 1),
+        (3, null, ['EP-04', 'EP-03'], 1),
+        (3, null, ['〔０４〕', '〔０３〕'], 1),
+        (3, null, ['第3、4集', '第5、6集'], null),
+        (3, null, ['EP-03.5', 'EP-04'], null),
+        (3, null, ['[03] 第四话', '[04] 第三话'], null),
+        (3, null, ['[03] 预告', '[03] 正片'], 1),
+        (1, null, ['03 站台', '04 脱出'], null),
+        (1, null, ['EP03. 站台', 'EP04. 脱出'], null),
+        (1, null, ['EP-03', 'EP-04'], null),
+        (1, null, ['〔03〕', '〔04〕'], null),
+        (1, null, ['第3、4集', '第5、6集'], null),
+        (1, null, ['[03]', '[04]'], null),
+        (1, null, ['3', '4'], null),
+        (1, null, ['站台', '脱出'], 0),
+        (1, null, ['空地址', '脱出', '终点'], null),
+        (2, null, ['空地址', '脱出', '终点'], 1),
+        (1, null, ['第3集', '第4集'], null),
         (2, null, ['第2集预告', '第2集'], 1),
       ]) {
     test('v303 TVBox $number/$local $titles', () async {
+      final playlists = <String>{};
       final client = MockClient((request) async {
         if (request.url.host == 'cdn.example.com') {
+          if (request.url.path.endsWith('.m3u8')) {
+            playlists.add(request.url.path);
+          }
           return request.url.path.endsWith('.m3u8')
               ? _playableHls()
               : _playableSegment();
@@ -1134,7 +1276,9 @@ void main() {
                 'vod_play_from': 'direct',
                 'vod_play_url': [
                   for (final e in titles.indexed)
-                    '${e.$2}\$https://cdn.example.com/${e.$1}.m3u8',
+                    e.$2 == '空地址'
+                        ? r'空地址$'
+                        : '${e.$2}\$https://cdn.example.com/${e.$1}.m3u8',
                 ].join('#'),
               },
             ],
@@ -1151,6 +1295,7 @@ void main() {
       final lines = await RulePlaybackResolver(
         client: client,
       ).resolveRule(rule: _jsonApiRule, subject: _subject, episode: ep);
+      expect(playlists, expected == null ? isEmpty : {'/$expected.m3u8'});
       expect(
         lines.where((l) => l.available).map((l) => l.url),
         expected == null ? isEmpty : ['https://cdn.example.com/$expected.m3u8'],

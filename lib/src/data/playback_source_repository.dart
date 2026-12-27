@@ -67,11 +67,19 @@ class PlaybackLineLookupUpdate {
 }
 
 abstract class PlaybackSourceRepository {
+  const PlaybackSourceRepository();
+
   Future<List<PlaybackLine>> linesForEpisode(
     AnimeSubject subject,
     AnimeEpisode episode, {
     RulePlaybackCancellationToken? cancellationToken,
-  });
+  }) {
+    return linesForEpisodeMode(
+      subject,
+      episode,
+      cancellationToken: cancellationToken,
+    );
+  }
 
   Future<List<PlaybackLine>> linesForEpisodeMode(
     AnimeSubject subject,
@@ -84,7 +92,21 @@ abstract class PlaybackSourceRepository {
     AnimeSubject subject,
     AnimeEpisode episode, {
     RulePlaybackCancellationToken? cancellationToken,
-  });
+  }) async* {
+    final lines = await linesForEpisodeMode(
+      subject,
+      episode,
+      expandAll: true,
+      cancellationToken: cancellationToken,
+    );
+    if (cancellationToken?.isCancelled ?? false) return;
+    yield PlaybackLineLookupUpdate(
+      lines: lines,
+      completedRules: 1,
+      totalRules: 1,
+      phase: PlaybackLineLookupPhase.complete,
+    );
+  }
 }
 
 /// Optional capability for sources that can put a remembered provider first
@@ -227,21 +249,8 @@ class InternetArchivePlaybackSourceRepository {
   }
 }
 
-class EmptyPlaybackSourceRepository implements PlaybackSourceRepository {
+class EmptyPlaybackSourceRepository extends PlaybackSourceRepository {
   const EmptyPlaybackSourceRepository();
-
-  @override
-  Future<List<PlaybackLine>> linesForEpisode(
-    AnimeSubject subject,
-    AnimeEpisode episode, {
-    RulePlaybackCancellationToken? cancellationToken,
-  }) {
-    return linesForEpisodeMode(
-      subject,
-      episode,
-      cancellationToken: cancellationToken,
-    );
-  }
 
   @override
   Future<List<PlaybackLine>> linesForEpisodeMode(
@@ -264,27 +273,6 @@ class EmptyPlaybackSourceRepository implements PlaybackSourceRepository {
       ),
     ];
   }
-
-  @override
-  Stream<PlaybackLineLookupUpdate> lineUpdatesForEpisode(
-    AnimeSubject subject,
-    AnimeEpisode episode, {
-    RulePlaybackCancellationToken? cancellationToken,
-  }) async* {
-    final lines = await linesForEpisodeMode(
-      subject,
-      episode,
-      expandAll: true,
-      cancellationToken: cancellationToken,
-    );
-    if (cancellationToken?.isCancelled ?? false) return;
-    yield PlaybackLineLookupUpdate(
-      lines: lines,
-      completedRules: 1,
-      totalRules: 1,
-      phase: PlaybackLineLookupPhase.complete,
-    );
-  }
 }
 
 /// Whether [rule] represents a bulk MacCMS / TVBox resource collection site
@@ -293,29 +281,24 @@ class EmptyPlaybackSourceRepository implements PlaybackSourceRepository {
 /// when dedicated anime sites are insufficient.
 @visibleForTesting
 bool isAnimeResourceCollectionRule(RulePlugin rule) {
-  final engine = rule.engine.trim().toLowerCase();
-  if (engine == 'tvbox' || engine == 'maccms' || engine == 'vod-json') {
-    return true;
+  bool collection(String text) {
+    final id = text.toLowerCase();
+    return id.contains('maccms') ||
+        id.contains('tvbox') ||
+        id.contains('lunatv');
   }
-  final id = rule.id.trim().toLowerCase();
-  if (id.contains(':tvbox:') ||
-      id.contains(':maccms:') ||
-      id.contains('maccms') ||
-      id.contains('tvbox') ||
-      id.contains('lunatv')) {
-    return true;
-  }
-  final group = rule.groupId.trim().toLowerCase();
-  if (group.contains('lunatv') ||
-      group.contains('tvbox') ||
-      group.contains('maccms')) {
-    return true;
-  }
-  final repo = rule.effectiveManifest.sourceRepository.trim().toLowerCase();
-  if (repo.contains('lunatv-config')) return true;
-  final name = rule.name.trim();
-  if (name.contains('资源')) return true;
-  return false;
+
+  return const {
+        'tvbox',
+        'maccms',
+        'vod-json',
+      }.contains(rule.engine.trim().toLowerCase()) ||
+      collection(rule.id) ||
+      collection(rule.groupId) ||
+      rule.effectiveManifest.sourceRepository.toLowerCase().contains(
+        'lunatv-config',
+      ) ||
+      rule.name.contains('资源');
 }
 
 /// Inputs that change episode matching or verification. Callers add the
@@ -354,7 +337,13 @@ List<Object?> playbackLookupContext(
   ];
 }
 
-typedef _RuleScore = ({int penalty, int health, int latency, bool cooling});
+typedef _RuleScore = ({
+  int penalty,
+  int health,
+  int latency,
+  bool cooling,
+  bool resource,
+});
 
 typedef _RuleLookupScope = ({
   Object resolver,
@@ -374,9 +363,8 @@ final class RuleStartupProgress {
   final _stalled = <String>{};
 }
 
-class RulePlaybackSourceRepository
+class RulePlaybackSourceRepository extends PlaybackSourceRepository
     implements
-        PlaybackSourceRepository,
         PreferredPlaybackSourceRepository,
         ProviderAwarePlaybackSourceRepository {
   static const expandedLookupBudget = Duration(seconds: 24);
@@ -525,19 +513,6 @@ class RulePlaybackSourceRepository
     return _repository
         .playbackRulesFor(_ruleState, type)
         .any((rule) => rule.id == provider);
-  }
-
-  @override
-  Future<List<PlaybackLine>> linesForEpisode(
-    AnimeSubject subject,
-    AnimeEpisode episode, {
-    RulePlaybackCancellationToken? cancellationToken,
-  }) {
-    return linesForEpisodeMode(
-      subject,
-      episode,
-      cancellationToken: cancellationToken,
-    );
   }
 
   @override
@@ -705,7 +680,7 @@ class RulePlaybackSourceRepository
         if (sessionToken.isCancelled) return;
         final type = _contentTypeFor(subject);
         final enabledRules = _repository.playbackRulesFor(_ruleState, type);
-        final scores = _scoresFor(enabledRules);
+        final scores = _scoresFor(enabledRules, type);
         final allRules = _boundProgressiveLookupRules(
           _selectLookupRules(
             enabledRules,
@@ -1362,7 +1337,7 @@ class RulePlaybackSourceRepository
   }) {
     if (rules.isEmpty) return const [];
     var candidates = rules.where(_isValidLookupRule).toList();
-    final ranked = scores ?? _scoresFor(candidates);
+    final ranked = scores ?? _scoresFor(candidates, contentType);
     if (!expandAll && !forceRefresh) {
       // Retain a fallback when all providers are cooling.
       final ready = candidates.where((r) => !ranked[r]!.cooling).toList();
@@ -1372,7 +1347,7 @@ class RulePlaybackSourceRepository
       preferredProviderId,
     );
     final preferDedicatedAnime = contentType == RuleContentType.anime;
-    final sorted = [...candidates]
+    final sorted = candidates
       ..sort((a, b) {
         final left = ranked[a]!;
         final right = ranked[b]!;
@@ -1383,16 +1358,9 @@ class RulePlaybackSourceRepository
           final bPreferred = b.id == preferred;
           if (aPreferred != bPreferred) return aPreferred ? -1 : 1;
         }
-        if (preferDedicatedAnime) {
-          final aResource = isAnimeResourceCollectionRule(a) ? 1 : 0;
-          final bResource = isAnimeResourceCollectionRule(b) ? 1 : 0;
-          if (aResource != bResource) return aResource.compareTo(bResource);
-        }
-        if (!expandAll) {
-          final quickSearch = _quickSearchRank(
-            a,
-          ).compareTo(_quickSearchRank(b));
-          if (quickSearch != 0) return quickSearch;
+        if (left.resource != right.resource) return left.resource ? 1 : -1;
+        if (!expandAll && a.quickSearch != b.quickSearch) {
+          return a.quickSearch ? -1 : 1;
         }
         // Expanded lookup still visits every rule, but a repeatedly failed
         // source should remain behind a healthy sibling for deterministic
@@ -1412,12 +1380,7 @@ class RulePlaybackSourceRepository
 
     final List<RulePlugin> selected;
     if (preferDedicatedAnime) {
-      final dedicated = sorted
-          .where((rule) => !isAnimeResourceCollectionRule(rule))
-          .toList(growable: false);
-      final resourceFallback = sorted
-          .where(isAnimeResourceCollectionRule)
-          .toList(growable: false);
+      final (dedicated, resourceFallback) = _animePools(sorted, ranked);
       selected = pickWithGroupFairness(dedicated, _maxRulesPerQuickLookup);
       // Several dedicated sites can resolve to the same captioned video.
       // Give one independent, sampled feed a slot in the first wave instead
@@ -1459,6 +1422,18 @@ class RulePlaybackSourceRepository
     return selected;
   }
 
+  (List<RulePlugin>, List<RulePlugin>) _animePools(
+    List<RulePlugin> sorted,
+    Map<RulePlugin, _RuleScore> scores,
+  ) {
+    final dedicated = <RulePlugin>[];
+    final fallback = <RulePlugin>[];
+    for (final rule in sorted) {
+      (scores[rule]!.resource ? fallback : dedicated).add(rule);
+    }
+    return (dedicated, fallback);
+  }
+
   Iterable<RulePlugin> _managedAnimeAlternatives(
     List<RulePlugin> dedicated,
     List<RulePlugin> resources,
@@ -1481,7 +1456,10 @@ class RulePlaybackSourceRepository
 
   // A comparator may run hundreds of times. Read mutable health and
   // serialize each rule at most once for this entire scheduling decision.
-  Map<RulePlugin, _RuleScore> _scoresFor(Iterable<RulePlugin> rules) {
+  Map<RulePlugin, _RuleScore> _scoresFor(
+    Iterable<RulePlugin> rules,
+    RuleContentType? type,
+  ) {
     final ranker = LocalRouteRanker.instance;
     final scores = <RulePlugin, _RuleScore>{};
     for (final rule in rules) {
@@ -1498,6 +1476,9 @@ class RulePlaybackSourceRepository
         health: _ruleHealthRank(health),
         latency: health?.latency?.inMilliseconds ?? 1 << 30,
         cooling: _cooling(health),
+        resource:
+            type == RuleContentType.anime &&
+            isAnimeResourceCollectionRule(rule),
       );
     }
     return scores;
@@ -1578,12 +1559,7 @@ class RulePlaybackSourceRepository
     }
 
     if (contentType == RuleContentType.anime) {
-      final dedicated = sorted
-          .where((rule) => !isAnimeResourceCollectionRule(rule))
-          .toList(growable: false);
-      final resourceFallback = sorted
-          .where(isAnimeResourceCollectionRule)
-          .toList(growable: false);
+      final (dedicated, resourceFallback) = _animePools(sorted, scores);
       final alternates = _managedAnimeAlternatives(
         dedicated,
         resourceFallback,
@@ -1650,8 +1626,6 @@ class RulePlaybackSourceRepository
     if (rule.requiresWebView || rule.kazumi?.useWebView == true) return true;
     return rule.engine.trim().toLowerCase() == 'animeko-web-selector';
   }
-
-  int _quickSearchRank(RulePlugin rule) => rule.quickSearch ? 0 : 1;
 
   int _ruleHealthRank(_RuleHealth? health) {
     if (health == null) return 1;

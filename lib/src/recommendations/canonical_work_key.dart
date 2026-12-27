@@ -13,18 +13,16 @@ String canonicalWorkKey(
   AnimeSubject subject, {
   Map<String, String> externalIds = const <String, String>{},
 }) {
-  final normalizedIds = <String, String>{
-    for (final entry in externalIds.entries)
-      _normalizeExternalIdName(entry.key): entry.value.trim().toLowerCase(),
-  }..removeWhere((key, value) => key.isEmpty || value.isEmpty);
-
-  final imdb = normalizedIds['imdb'];
-  if (imdb != null) return _externalWorkKey('imdb', imdb);
-
-  final tmdbMovie = normalizedIds['tmdb:movie'];
-  if (tmdbMovie != null) return _externalWorkKey('tmdb:movie', tmdbMovie);
-  final tmdbTv = normalizedIds['tmdb:tv'];
-  if (tmdbTv != null) return _externalWorkKey('tmdb:tv', tmdbTv);
+  if (externalIds.isNotEmpty) {
+    final ids = {
+      for (final entry in externalIds.entries)
+        _normalizeExternalIdName(entry.key): entry.value.trim().toLowerCase(),
+    };
+    for (final type in const ['imdb', 'tmdb:movie', 'tmdb:tv']) {
+      final id = ids[type];
+      if (id != null && id.isNotEmpty) return _externalWorkKey(type, id);
+    }
+  }
 
   final title = _normalizeWorkTitle(
     subject.originalTitle.trim().isNotEmpty
@@ -164,11 +162,7 @@ String _normalizeFranchiseRoot(String value) {
     final prefix = trailingDigit.group(1)?.trim() ?? '';
     final suffix = trailingDigit.group(2)?.toLowerCase() ?? '';
     final isRoman = suffix == 'ii' || suffix == 'iii' || suffix == 'iv';
-    final hasCjkPrefix =
-        RegExp(
-          r'[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]',
-        ).allMatches(prefix).length >=
-        2;
+    final hasCjkPrefix = _twoCjk(prefix);
     final hasMultiWordPrefix = prefix.contains(RegExp(r'\s+'));
     if (isRoman || hasCjkPrefix || hasMultiWordPrefix) {
       text = prefix;
@@ -178,15 +172,14 @@ String _normalizeFranchiseRoot(String value) {
   return _normalizeWorkTitle(text);
 }
 
-bool _isSafeFranchiseRoot(String normalized) {
-  if (normalized.isEmpty) return false;
-  final cjkCount = RegExp(
-    r'[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]',
-  ).allMatches(normalized).length;
-  if (cjkCount >= 2) return true;
-  final latinDigits = RegExp(r'[a-z0-9]').allMatches(normalized).length;
-  return latinDigits >= 4;
-}
+final _cjk = RegExp(r'[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]');
+final _latinDigit = RegExp(r'[a-z0-9]');
+
+bool _twoCjk(String value) => _cjk.allMatches(value).skip(1).isNotEmpty;
+
+bool _isSafeFranchiseRoot(String normalized) =>
+    _twoCjk(normalized) ||
+    _latinDigit.allMatches(normalized).skip(3).isNotEmpty;
 
 int? _releaseYear(String? value) {
   final match = RegExp(

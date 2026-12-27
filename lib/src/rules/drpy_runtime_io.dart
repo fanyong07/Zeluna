@@ -88,7 +88,7 @@ class DrpyRuntime {
     final ownedClient = client == null;
     final effectiveClient = client ?? createPublicHttpClient();
     _DrpyHttpBroker? broker;
-    late Map<String, Object?> raw;
+    late _DrpyReply? reply;
     try {
       broker = await _DrpyHttpBroker.start(
         client: effectiveClient,
@@ -100,27 +100,17 @@ class DrpyRuntime {
       );
       // Account activation can retire this resolve while the broker binds.
       if (!isCurrent()) return retired;
-      final payload = <String, Object?>{
-        'brokerPort': broker.port,
-        'brokerToken': broker.token,
-        'limits': _limitsToJson(limits),
-        'ruleId': request.ruleId,
-        'ruleSource': request.ruleSource,
-        'ruleUrl': request.ruleUrl,
-        'keyword': request.keyword,
-        'episodeNumber': request.episodeNumber,
-        'episodeTitle': request.episodeTitle,
-        'storage': storage.snapshot(request.ruleId),
-      };
-      raw = await _startDrpyWorker(payload).timeout(
-        limits.overallTimeout,
-        onTimeout: () => <String, Object?>{
-          'ok': false,
-          'error': 'drpy execution exceeded the total time budget.',
-          'candidates': const <Object?>[],
-          'logs': const <Object?>[],
-        },
-      );
+      reply = await _startDrpyWorker((
+        brokerPort: broker.port,
+        brokerToken: broker.token,
+        limits: limits,
+        ruleSource: request.ruleSource,
+        ruleUrl: request.ruleUrl,
+        keyword: request.keyword,
+        episodeNumber: request.episodeNumber,
+        episodeTitle: request.episodeTitle,
+        storage: Map.of(storage.snapshot(request.ruleId)),
+      )).timeout(limits.overallTimeout, onTimeout: () => null);
     } finally {
       try {
         await broker?.close();
@@ -131,68 +121,44 @@ class DrpyRuntime {
     // Recheck after every owner await, including broker cleanup, before a
     // worker can publish candidates or replace this scope's script storage.
     if (!isCurrent()) return retired;
-    final nextStorage = raw['storage'];
-    if (nextStorage is Map) {
-      storage.replace(
-        request.ruleId,
-        nextStorage.map((key, value) => MapEntry(key.toString(), value)),
+    if (reply == null) {
+      return const DrpyRuntimeResult(
+        candidates: [],
+        error: 'drpy execution exceeded the total time budget.',
       );
     }
-    return _runtimeResultFromJson(raw);
+    storage.replace(request.ruleId, reply.storage);
+    return reply.result;
   }
 }
 
-Map<String, Object?> _limitsToJson(DrpyRuntimeLimits limits) => {
-  'javascriptTimeoutMs': limits.javascriptTimeout.inMilliseconds,
-  'networkTimeoutMs': limits.networkTimeout.inMilliseconds,
-  'maxScriptBytes': limits.maxScriptBytes,
-  'maxResponseBytes': limits.maxResponseBytes,
-  'maxRedirects': limits.maxRedirects,
-  'maxStorageEntries': limits.maxStorageEntries,
-  'maxStorageValueBytes': limits.maxStorageValueBytes,
-};
+// Only pass the script inputs and the rule-local snapshot to the isolate.
+// Transport, credentials and scope ownership stay in the broker.
+typedef _DrpyJob = ({
+  int brokerPort,
+  String brokerToken,
+  DrpyRuntimeLimits limits,
+  String ruleSource,
+  String ruleUrl,
+  String keyword,
+  int episodeNumber,
+  String episodeTitle,
+  Map<String, Object?> storage,
+});
+typedef _DrpyReply = ({DrpyRuntimeResult result, Map<String, Object?> storage});
 
-DrpyRuntimeResult _runtimeResultFromJson(Map<String, Object?> raw) {
-  final candidates = <DrpyPlaybackCandidate>[];
-  final rawCandidates = raw['candidates'];
-  if (rawCandidates is List) {
-    for (final value in rawCandidates.whereType<Map>()) {
-      final candidate = DrpyPlaybackCandidate.fromJson(
-        value.cast<String, dynamic>(),
-      );
-      if (candidate.url.trim().isNotEmpty) candidates.add(candidate);
-    }
-  }
-  final logs = raw['logs'] is List
-      ? (raw['logs'] as List)
-            .map((value) => value.toString())
-            .toList(growable: false)
-      : const <String>[];
-  final error = raw['ok'] == true
-      ? null
-      : (raw['error']?.toString().trim().isEmpty ?? true)
-      ? 'drpy execution failed.'
-      : raw['error'].toString();
-  return DrpyRuntimeResult(candidates: candidates, error: error, logs: logs);
-}
+Future<_DrpyReply?> _startDrpyWorker(_DrpyJob job) =>
+    Isolate.run(() => (result: _runDrpyWorker(job), storage: job.storage));
 
-// Keep the isolate closure outside resolve's scope: it must capture only the
-// serializable payload, never the runtime, cancellation token or broker owner.
-Future<Map<String, Object?>> _startDrpyWorker(Map<String, Object?> payload) =>
-    Isolate.run(() => _runDrpyWorker(payload));
-
-Map<String, Object?> _runDrpyWorker(Map<String, Object?> payload) {
-  final limits = (payload['limits'] as Map).cast<String, Object?>();
-  final storage = payload['storage'] is Map
-      ? Map<String, Object?>.from(
-          (payload['storage'] as Map).map(
-            (key, value) => MapEntry(key.toString(), value),
-          ),
-        )
-      : <String, Object?>{};
+DrpyRuntimeResult _runDrpyWorker(_DrpyJob job) {
+  final limits = job.limits;
+  final storage = job.storage;
   final logs = <String>[];
-  final brokerPort = payload['brokerPort'] as int;
-  final brokerToken = payload['brokerToken'] as String;
+  DrpyRuntimeResult failure(String message) => DrpyRuntimeResult(
+    candidates: [],
+    error: message.trim().isEmpty ? 'drpy execution failed.' : message,
+    logs: logs.toList(growable: false),
+  );
 
   Map<String, Object?> brokerRequest(
     String url,
@@ -201,82 +167,83 @@ Map<String, Object?> _runDrpyWorker(Map<String, Object?> payload) {
   }) {
     final optionHeaders = _stringMap(options['headers']);
     final request = <String, Object?>{
-      'token': brokerToken,
+      'token': job.brokerToken,
       'url': url,
       'includeBaseCredentials': includeBaseCredentials,
       'options': {...options, 'headers': optionHeaders},
     };
     return _syncBrokerCall(
-      brokerPort,
+      job.brokerPort,
       request,
-      maxBytes: (limits['maxResponseBytes'] as int) * 2 + 256 * 1024,
+      maxBytes: limits.maxResponseBytes * 2 + 256 * 1024,
     );
   }
 
-  String source = payload['ruleSource']?.toString() ?? '';
+  var source = job.ruleSource;
   try {
     if (source.trim().isEmpty) {
-      final loaded = brokerRequest(payload['ruleUrl'].toString(), {
+      final loaded = brokerRequest(job.ruleUrl, {
         'method': 'GET',
         'encoding': 'utf-8',
       }, includeBaseCredentials: false);
       source = loaded['content']?.toString() ?? '';
     }
-    if (utf8.encode(source).length > (limits['maxScriptBytes'] as int)) {
+    if (utf8.encode(source).length > limits.maxScriptBytes) {
       throw const FormatException('drpy script exceeds the configured limit.');
     }
     if (source.trim().isEmpty) {
       throw const FormatException('drpy script is empty.');
     }
 
+    String argument(List<Object?> values, [int index = 0]) =>
+        index < values.length ? values[index]?.toString() ?? '' : '';
+
     final js = JsRuntime(
       options: JsRuntimeOptions(
         memoryLimitBytes: 64 * 1024 * 1024,
         maxStackSizeBytes: 1024 * 1024,
-        timeout: Duration(milliseconds: limits['javascriptTimeoutMs'] as int),
+        timeout: limits.javascriptTimeout,
       ),
     );
     try {
       js.registerFunction('req', (arguments) {
-        final url = arguments.isEmpty ? '' : arguments.first?.toString() ?? '';
+        final url = argument(arguments);
         final options = arguments.length > 1 && arguments[1] is Map
             ? (arguments[1] as Map).cast<String, Object?>()
             : <String, Object?>{};
         return brokerRequest(url, options);
       });
       js.registerFunction('__drpyLocalGet', (arguments) {
-        final key = arguments.isEmpty ? '' : arguments.first?.toString() ?? '';
+        final key = argument(arguments);
         return storage[key];
       });
       js.registerFunction('__drpyLocalSet', (arguments) {
-        final key = arguments.isEmpty ? '' : arguments.first?.toString() ?? '';
+        final key = argument(arguments);
         if (key.isEmpty || key.length > 128) {
           throw const FormatException('invalid drpy local-storage key.');
         }
         if (!storage.containsKey(key) &&
-            storage.length >= (limits['maxStorageEntries'] as int)) {
+            storage.length >= limits.maxStorageEntries) {
           throw const FormatException(
             'drpy local-storage entry limit reached.',
           );
         }
         final value = arguments.length > 1 ? arguments[1] : null;
         if (utf8.encode(jsonEncode(value)).length >
-            (limits['maxStorageValueBytes'] as int)) {
+            limits.maxStorageValueBytes) {
           throw const FormatException('drpy local-storage value is too large.');
         }
         storage[key] = value;
         return true;
       });
       js.registerFunction('__drpyLocalDelete', (arguments) {
-        final key = arguments.isEmpty ? '' : arguments.first?.toString() ?? '';
+        final key = argument(arguments);
         storage.remove(key);
         return true;
       });
       js.registerFunction('__drpyLog', (arguments) {
         if (logs.length >= _maxRuntimeLogs) return null;
-        final value = arguments.isEmpty
-            ? ''
-            : arguments.first?.toString() ?? '';
+        final value = argument(arguments);
         logs.add(
           value.length <= _maxRuntimeLogLength
               ? value
@@ -285,64 +252,45 @@ Map<String, Object?> _runDrpyWorker(Map<String, Object?> payload) {
         return null;
       });
       js.registerFunction('__drpyUrlJoin', (arguments) {
-        final base = arguments.isEmpty ? '' : arguments.first?.toString() ?? '';
-        final value = arguments.length > 1
-            ? arguments[1]?.toString() ?? ''
-            : '';
+        final base = argument(arguments);
+        final value = argument(arguments, 1);
         final baseUri = Uri.tryParse(base);
         if (baseUri == null) return value;
         return baseUri.resolve(value).toString();
       });
       js.registerFunction('__drpyBase64Encode', (arguments) {
-        final value = arguments.isEmpty
-            ? ''
-            : arguments.first?.toString() ?? '';
+        final value = argument(arguments);
         return base64Encode(utf8.encode(value));
       });
       js.registerFunction('__drpyBase64Decode', (arguments) {
-        final value = arguments.isEmpty
-            ? ''
-            : arguments.first?.toString() ?? '';
+        final value = argument(arguments);
         return utf8.decode(base64Decode(value), allowMalformed: true);
       });
       js.registerFunction('__drpyMd5', (arguments) {
-        final value = arguments.isEmpty
-            ? ''
-            : arguments.first?.toString() ?? '';
+        final value = argument(arguments);
         return md5.convert(utf8.encode(value)).toString();
       });
       js.registerFunction('__drpyPdfa', (arguments) {
-        final html = arguments.isEmpty ? '' : arguments.first?.toString() ?? '';
-        final selector = arguments.length > 1
-            ? arguments[1]?.toString() ?? ''
-            : '';
+        final html = argument(arguments);
+        final selector = argument(arguments, 1);
         return jsonEncode(
-          _drpyPdfa(
-            html,
-            selector,
-            maxInputBytes: limits['maxResponseBytes'] as int,
-          ),
+          _drpyPdfa(html, selector, maxInputBytes: limits.maxResponseBytes),
         );
       });
       js.registerFunction('__drpyPdfh', (arguments) {
-        final html = arguments.isEmpty ? '' : arguments.first?.toString() ?? '';
-        final selector = arguments.length > 1
-            ? arguments[1]?.toString() ?? ''
-            : '';
+        final html = argument(arguments);
+        final selector = argument(arguments, 1);
         return _drpyPdfh(
           html,
           selector,
-          maxInputBytes: limits['maxResponseBytes'] as int,
+          maxInputBytes: limits.maxResponseBytes,
         );
       });
       js.execInitScript(_drpySubsetBootstrap);
       js.setGlobal('__drpyRuleSource', source);
-      js.setGlobal('__drpyKeyword', payload['keyword']?.toString() ?? '');
-      js.setGlobal('__drpyEpisodeNumber', payload['episodeNumber'] ?? 1);
-      js.setGlobal(
-        '__drpyEpisodeTitle',
-        payload['episodeTitle']?.toString() ?? '',
-      );
+      js.setGlobal('__drpyKeyword', job.keyword);
+      js.setGlobal('__drpyEpisodeNumber', job.episodeNumber);
+      js.setGlobal('__drpyEpisodeTitle', job.episodeTitle);
       final encoded = js.eval(
         'JSON.stringify(__drpyResolveSafe(__drpyRuleSource, '
         '__drpyKeyword, __drpyEpisodeNumber, __drpyEpisodeTitle))',
@@ -353,33 +301,27 @@ Map<String, Object?> _runDrpyWorker(Map<String, Object?> payload) {
         throw const FormatException('drpy returned an invalid result.');
       }
       if (decoded['ok'] != true) {
-        return <String, Object?>{
-          'ok': false,
-          'error': decoded['error']?.toString() ?? 'drpy execution failed.',
-          'candidates': const <Object?>[],
-          'logs': logs,
-          'storage': storage,
-        };
+        return failure(decoded['error']?.toString() ?? '');
       }
-      return <String, Object?>{
-        'ok': true,
-        'candidates': decoded['candidates'] is List
-            ? decoded['candidates'] as List
-            : const <Object?>[],
-        'logs': logs,
-        'storage': storage,
-      };
+      final candidates = <DrpyPlaybackCandidate>[];
+      final rows = decoded['candidates'];
+      if (rows is List) {
+        for (final row in rows.whereType<Map>()) {
+          final candidate = DrpyPlaybackCandidate.fromJson(
+            row.cast<String, dynamic>(),
+          );
+          if (candidate.url.trim().isNotEmpty) candidates.add(candidate);
+        }
+      }
+      return DrpyRuntimeResult(
+        candidates: candidates,
+        logs: logs.toList(growable: false),
+      );
     } finally {
       js.dispose();
     }
   } catch (error) {
-    return <String, Object?>{
-      'ok': false,
-      'error': _friendlyRuntimeError(error),
-      'candidates': const <Object?>[],
-      'logs': logs,
-      'storage': storage,
-    };
+    return failure(_friendlyRuntimeError(error));
   }
 }
 
@@ -434,16 +376,14 @@ String _drpyPdfh(String source, String parse, {required int maxInputBytes}) {
   final document = html_parser.parse(source);
   for (final fallback in _drpySelectorFallbacks(parse)) {
     try {
-      final parsed = _drpyPdfhSelector(fallback);
-      final elements = parsed.selectors.isEmpty
-          ? [
-              if (document.body != null) document.body!,
-              if (document.body == null && document.documentElement != null)
-                document.documentElement!,
-            ]
-          : _drpySelectElements(document, parsed.selectors);
-      if (elements.isEmpty) continue;
-      final value = _drpyElementValue(elements.first, parsed.option);
+      final selectors = _drpySelectorSegments(fallback);
+      final read = selectors.isEmpty ? null : _drpyHtmlOption(selectors.last);
+      if (read != null) selectors.removeLast();
+      final element = selectors.isEmpty
+          ? document.body ?? document.documentElement
+          : _drpySelectElements(document, selectors).firstOrNull;
+      if (element == null) continue;
+      final value = (read ?? _drpyText)(element);
       if (value.isNotEmpty) return value;
     } catch (_) {
       // Keep trying explicit fallback selectors instead of failing the rule.
@@ -464,11 +404,7 @@ bool _drpyHtmlHelperInputAllowed(
 }
 
 List<String> _drpySelectorFallbacks(String parse) {
-  final raw = parse
-      .split('||')
-      .map((value) => value.trim())
-      .where((value) => value.isNotEmpty)
-      .toList(growable: false);
+  final raw = _drpySelectorSegments(parse, '||');
   if (raw.length < 2) return raw;
   final first = raw.first;
   final separator = first.lastIndexOf('&&');
@@ -481,35 +417,25 @@ List<String> _drpySelectorFallbacks(String parse) {
   ];
 }
 
-List<String> _drpySelectorSegments(String parse) => parse
-    .split('&&')
-    .map((value) => value.trim())
-    .where((value) => value.isNotEmpty)
-    .toList(growable: false);
+List<String> _drpySelectorSegments(String parse, [String separator = '&&']) =>
+    parse
+        .split(separator)
+        .map((value) => value.trim())
+        .where((value) => value.isNotEmpty)
+        .toList();
 
-_DrpyPdfhSelector _drpyPdfhSelector(String parse) {
-  final parts = _drpySelectorSegments(parse).toList(growable: true);
-  if (parts.isEmpty) {
-    return const _DrpyPdfhSelector([], _DrpyHtmlOption.text);
-  }
-  final last = parts.last;
-  final option = _drpyHtmlOption(last);
-  if (option != null) {
-    parts.removeLast();
-    return _DrpyPdfhSelector(parts, option);
-  }
-  return _DrpyPdfhSelector(parts, _DrpyHtmlOption.text);
-}
+String _drpyText(html_dom.Element element) =>
+    element.text.replaceAll(RegExp(r'\s+'), ' ').trim();
 
-_DrpyHtmlOption? _drpyHtmlOption(String value) {
-  final normalized = value.trim();
-  switch (normalized.toLowerCase()) {
+String Function(html_dom.Element)? _drpyHtmlOption(String value) {
+  final normalized = value.trim().toLowerCase();
+  switch (normalized) {
     case 'text':
-      return _DrpyHtmlOption.text;
+      return _drpyText;
     case 'html':
-      return _DrpyHtmlOption.html;
+      return (element) => element.innerHtml.trim();
     case 'outerhtml':
-      return _DrpyHtmlOption.outerHtml;
+      return (element) => element.outerHtml.trim();
   }
   final attribute = normalized.startsWith('@')
       ? normalized.substring(1)
@@ -527,8 +453,8 @@ _DrpyHtmlOption? _drpyHtmlOption(String value) {
     'action',
   };
   if (_drpyAttributeOption.hasMatch(attribute) ||
-      commonAttributes.contains(attribute.toLowerCase())) {
-    return _DrpyHtmlOption.attribute(attribute);
+      commonAttributes.contains(attribute)) {
+    return (element) => (element.attributes[attribute] ?? '').trim();
   }
   return null;
 }
@@ -538,110 +464,32 @@ List<html_dom.Element> _drpySelectElements(
   List<String> selectors,
 ) {
   var current = <html_dom.Element>[];
-  for (var index = 0; index < selectors.length; index++) {
-    final parsed = _drpyCssSelector(selectors[index]);
-    if (parsed.selector.isEmpty) return const [];
-    final matches = index == 0
-        ? document.querySelectorAll(parsed.selector)
+  for (final (step, raw) in selectors.indexed) {
+    final selector = raw.replaceAll(_drpyPositionSelector, '').trim();
+    if (selector.isEmpty) return const [];
+    current = step == 0
+        ? document.querySelectorAll(selector)
         : [
             for (final element in current)
-              ...element.querySelectorAll(parsed.selector),
+              ...element.querySelectorAll(selector),
           ];
-    current = _drpyApplyPositionFilters(matches, parsed.filters);
-    if (current.isEmpty) return const [];
-  }
-  return current;
-}
-
-_DrpyCssSelector _drpyCssSelector(String raw) {
-  final filters = <_DrpyPositionFilter>[];
-  for (final match in _drpyPositionSelector.allMatches(raw)) {
-    final index = int.tryParse(match.group(2) ?? '');
-    if (index == null) continue;
-    filters.add(
-      _DrpyPositionFilter((match.group(1) ?? '').toLowerCase(), index),
-    );
-  }
-  final selector = raw.replaceAll(_drpyPositionSelector, '').trim();
-  return _DrpyCssSelector(selector, filters);
-}
-
-List<html_dom.Element> _drpyApplyPositionFilters(
-  List<html_dom.Element> elements,
-  List<_DrpyPositionFilter> filters,
-) {
-  var current = elements;
-  for (final filter in filters) {
-    final index = filter.index < 0
-        ? current.length + filter.index
-        : filter.index;
-    switch (filter.operation) {
-      case 'eq':
-        if (index < 0 || index >= current.length) return const [];
-        current = [current[index]];
-        break;
-      case 'lt':
-        final end = index.clamp(0, current.length).toInt();
-        current = current.sublist(0, end);
-        break;
-      case 'gt':
-        final start = (index + 1).clamp(0, current.length).toInt();
-        current = current.sublist(start);
-        break;
+    for (final filter in _drpyPositionSelector.allMatches(raw)) {
+      final offset = int.tryParse(filter[2]!);
+      if (offset == null) continue;
+      final index = offset < 0 ? current.length + offset : offset;
+      switch (filter[1]!.toLowerCase()) {
+        case 'eq':
+          if (index < 0 || index >= current.length) return const [];
+          current = [current[index]];
+        case 'lt':
+          current = current.sublist(0, index.clamp(0, current.length));
+        case 'gt':
+          current = current.sublist((index + 1).clamp(0, current.length));
+      }
     }
     if (current.isEmpty) return const [];
   }
   return current;
-}
-
-String _drpyElementValue(html_dom.Element element, _DrpyHtmlOption option) {
-  switch (option.kind) {
-    case _DrpyHtmlOptionKind.text:
-      return element.text.replaceAll(RegExp(r'\s+'), ' ').trim();
-    case _DrpyHtmlOptionKind.html:
-      return element.innerHtml.trim();
-    case _DrpyHtmlOptionKind.outerHtml:
-      return element.outerHtml.trim();
-    case _DrpyHtmlOptionKind.attribute:
-      return (element.attributes[option.attribute.toLowerCase()] ?? '').trim();
-  }
-}
-
-enum _DrpyHtmlOptionKind { text, html, outerHtml, attribute }
-
-class _DrpyHtmlOption {
-  const _DrpyHtmlOption._(this.kind, [this.attribute = '']);
-
-  static const text = _DrpyHtmlOption._(_DrpyHtmlOptionKind.text);
-  static const html = _DrpyHtmlOption._(_DrpyHtmlOptionKind.html);
-  static const outerHtml = _DrpyHtmlOption._(_DrpyHtmlOptionKind.outerHtml);
-
-  factory _DrpyHtmlOption.attribute(String name) =>
-      _DrpyHtmlOption._(_DrpyHtmlOptionKind.attribute, name);
-
-  final _DrpyHtmlOptionKind kind;
-  final String attribute;
-}
-
-class _DrpyPdfhSelector {
-  const _DrpyPdfhSelector(this.selectors, this.option);
-
-  final List<String> selectors;
-  final _DrpyHtmlOption option;
-}
-
-class _DrpyCssSelector {
-  const _DrpyCssSelector(this.selector, this.filters);
-
-  final String selector;
-  final List<_DrpyPositionFilter> filters;
-}
-
-class _DrpyPositionFilter {
-  const _DrpyPositionFilter(this.operation, this.index);
-
-  final String operation;
-  final int index;
 }
 
 Map<String, String> _stringMap(Object? value) {

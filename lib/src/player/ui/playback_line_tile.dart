@@ -2,7 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../domain/anime_models.dart';
-import '../../playback/playback_request_identity.dart' show samePlaybackRoute;
+import '../../playback/playback_request_identity.dart'
+    show PlaybackRouteFacts, samePlaybackRoute;
 import '../../shared_ui/app_design.dart';
 import '../playback_line_display.dart';
 
@@ -118,9 +119,7 @@ class PlaybackLineTile extends StatelessWidget {
     final provider = playbackLineProviderLabel(line);
     final title = playbackLineTitleLabel(line);
     final url = playbackLineMediaUrl(line);
-    final pendingResolver =
-        line.clientResolver != null ||
-        line.diagnosticStatus == PlaybackDiscoveryStatus.clientResolverRequired;
+    final pendingResolver = line.isChapterResolution;
     // Do not let a pending chapter task masquerade as a playable media route.
     final routeTap = pendingResolver ? null : onTap;
     final failed =

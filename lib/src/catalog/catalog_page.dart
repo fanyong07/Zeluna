@@ -11,6 +11,8 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../app/anime_app.dart';
 import '../data/anime_controller.dart';
+import '../data/async_single_flight.dart';
+import '../data/playback_backend_endpoint.dart';
 import '../data/chinese_text.dart';
 import '../downloads/batch_download_sheet.dart';
 import '../downloads/download_network_guard.dart';
@@ -225,11 +227,18 @@ extension _CatalogNavigation on BuildContext {
 }
 
 // Progress belongs to the small history widgets, not the poster grids.
+Object _catalogScope(AnimeState state) => (
+  state.accountSession.current?.id,
+  state.services.activeBackendUri,
+  state.services.mediaMetadataEnabled,
+  state.homePreferences.personalizedRecommendations,
+);
+
 Object _catalogPreferences(AnimeState state) => (
   state.history.isEmpty,
+  state.recommendationEpoch,
   state.services.preferBangumiChinese,
-  state.homePreferences.personalizedRecommendations,
-  state.accountSession.current?.id,
+  _catalogScope(state),
 );
 
 final _latestEntry = animeControllerProvider.select(
@@ -276,20 +285,13 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
           trailing: desktop ? null : schedule,
           compactAction: schedule,
           bottomPlayer: state.history.isEmpty ? null : const _MiniNowPlaying(),
-          child: _body(
-            hasHistory: state.history.isNotEmpty,
-            personalizedRecommendations:
-                state.homePreferences.personalizedRecommendations,
-          ),
+          child: _body(state),
         );
       },
     );
   }
 
-  Widget _body({
-    required bool hasHistory,
-    required bool personalizedRecommendations,
-  }) {
+  Widget _body(AnimeState state) {
     final compact = MediaQuery.sizeOf(context).width < 760;
     return Padding(
       padding: EdgeInsets.fromLTRB(
@@ -326,9 +328,14 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
                     child: _SubjectGrid(subjects: feed.recent),
                   ),
                   AnimeHomeTab.recommended => _RecommendTab(
+                    onVisible: ref
+                        .read(animeControllerProvider.notifier)
+                        .noteHomeDisplayed,
+                    key: ValueKey(state.accountSession.current?.id),
                     feed: feed,
-                    hasHistory: hasHistory,
-                    personalizedRecommendations: personalizedRecommendations,
+                    hasHistory: state.history.isNotEmpty,
+                    personalizedRecommendations:
+                        state.homePreferences.personalizedRecommendations,
                     onRefresh: _refreshHome,
                     onRotate: () {
                       zelunaSelectionHaptic();
@@ -576,11 +583,12 @@ enum _PlaybackFilter {
 // A new listing owns every cursor, row and pending request for one query.
 // Changing filters replaces the listing, so stale completions cannot mutate it.
 class _CatalogListing {
-  _CatalogListing(this.query, this.playable, this.accountId);
+  _CatalogListing(this.query, this.playable, this.scope, this.epoch);
+  final int epoch;
 
   final CatalogQuery query;
   final bool playable;
-  final String? accountId;
+  final Object scope;
   final _consumed = <String>{};
   final _rows = <String, AnimeSubject>{};
   final _downranked = <String>{};
@@ -694,8 +702,12 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
           tooltip: '刷新列表',
           onPressed: _reloadSubjects,
         );
-        final account = state.accountSession.current?.id;
-        final listing = _listing != null && _listing!.accountId == account
+        final scope = _catalogScope(state);
+        final listing =
+            _listing != null &&
+                _listing!.scope == scope &&
+                (_listing!.paged ||
+                    _listing!.epoch == state.recommendationEpoch)
             ? _listing!
             : _startListing(background: true);
         return AppChrome(
@@ -709,6 +721,7 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
           compactAction: refresh,
           bottomPlayer: state.history.isEmpty ? null : const _MiniNowPlaying(),
           child: FutureBuilder<List<AnimeSubject>>(
+            key: ValueKey(listing.scope),
             future: listing.result,
             builder: (context, snapshot) {
               final subjects = snapshot.data ?? const <AnimeSubject>[];
@@ -738,10 +751,7 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
                       physics: const AlwaysScrollableScrollPhysics(),
                       slivers: [
                         SliverToBoxAdapter(
-                          child: _MetadataHeader(
-                            kind: widget.kind,
-                            count: subjects.length,
-                          ),
+                          child: _MetadataHeader(kind: widget.kind),
                         ),
                         SliverToBoxAdapter(
                           child: SizedBox(height: compact ? 10 : 14),
@@ -879,7 +889,8 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
         year: _filters.yearNumber,
       ),
       _filters.playback == _PlaybackFilter.playable,
-      ref.read(animeControllerProvider).value?.accountSession.current?.id,
+      _catalogScope(ref.read(animeControllerProvider).requireValue),
+      ref.read(animeControllerProvider).requireValue.recommendationEpoch,
     );
     final first = listing.result = _loadSubjects(listing)..ignore();
     if (background && !listing.paged) {
@@ -991,7 +1002,8 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
       final next = _CatalogListing(
         previous.query,
         previous.playable,
-        previous.accountId,
+        previous.scope,
+        previous.epoch,
       );
       final fresh = await _loadSubjects(next, refresh: true);
       if (!mounted || previous != _listing) return;
@@ -1128,9 +1140,8 @@ class _CatalogSortControl extends StatelessWidget {
 }
 
 class _MetadataHeader extends ConsumerWidget {
-  const _MetadataHeader({required this.kind, required this.count});
+  const _MetadataHeader({required this.kind});
   final MetadataHubKind kind;
-  final int count;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -1141,7 +1152,6 @@ class _MetadataHeader extends ConsumerWidget {
             ),
           )
         : null;
-    final scheme = Theme.of(context).colorScheme;
     return Padding(
       padding: const EdgeInsets.only(top: 4, bottom: 2),
       child: Wrap(
@@ -1150,23 +1160,11 @@ class _MetadataHeader extends ConsumerWidget {
         spacing: 16,
         runSpacing: 6,
         children: [
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                kind.destination.label,
-                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-              const SizedBox(width: 8),
-              Text(
-                '$count 部',
-                style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-            ],
+          Text(
+            kind.destination.label,
+            style: Theme.of(
+              context,
+            ).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w800),
           ),
           if (subject != null)
             ConstrainedBox(
@@ -1367,7 +1365,7 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
   late final TabController _tabController;
   late final ValueNotifier<int> _selectedDay;
   late Future<Map<int, List<AnimeSubject>>> _scheduleFuture;
-  Future<Map<int, List<AnimeSubject>>>? _inFlightSchedule;
+  final _schedule = AsyncSingleFlight<(), Map<int, List<AnimeSubject>>>();
   final _searchController = TextEditingController();
 
   @override
@@ -1390,37 +1388,23 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
     );
   }
 
-  void _reloadSchedule() => setState(() {
-    _scheduleFuture = _requestSchedule()..ignore();
-  });
-
-  Future<void> _refreshSchedule() async {
+  Future<void> _refreshSchedule() {
     final future = _requestSchedule();
     setState(() {
-      _scheduleFuture = future..ignore();
+      _scheduleFuture = future;
     });
-    try {
-      await future;
-    } catch (_) {
-      // Errors are handled by FutureBuilder.
-    }
+    // FutureBuilder owns failure display for both refresh gestures.
+    return future.then<void>((_) {}, onError: (_, _) {});
   }
 
-  Future<Map<int, List<AnimeSubject>>> _requestSchedule({bool refresh = true}) {
-    final current = _inFlightSchedule;
-    if (current != null) return current;
-    final future = () async {
-      await ref.read(animeControllerProvider.future);
-      if (!mounted) return const <int, List<AnimeSubject>>{};
-      final load = ref.read(animeControllerProvider.notifier).weeklySchedule;
-      return refresh ? CatalogController.refreshWeeklySchedule(load) : load();
-    }();
-    _inFlightSchedule = future;
-    future.whenComplete(() {
-      if (identical(_inFlightSchedule, future)) _inFlightSchedule = null;
-    }).ignore();
-    return future;
-  }
+  Future<Map<int, List<AnimeSubject>>> _requestSchedule({
+    bool refresh = true,
+  }) => _schedule.run((), () async {
+    await ref.read(animeControllerProvider.future);
+    if (!mounted) return const <int, List<AnimeSubject>>{};
+    final load = ref.read(animeControllerProvider.notifier).weeklySchedule;
+    return refresh ? CatalogController.refreshWeeklySchedule(load) : load();
+  });
 
   @override
   void dispose() {
@@ -1437,7 +1421,7 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
     final refresh = AppIconButton(
       icon: Icons.refresh_rounded,
       tooltip: '刷新时间表',
-      onPressed: _reloadSchedule,
+      onPressed: _refreshSchedule,
     );
     return AppChrome(
       active: ChromeDestination.schedule,
@@ -1499,7 +1483,7 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
                               const SizedBox(height: 8),
                               const Text('不会用历史番剧代替本周更新。'),
                               TextButton(
-                                onPressed: _reloadSchedule,
+                                onPressed: _refreshSchedule,
                                 child: const Text('重试'),
                               ),
                             ],
@@ -2028,26 +2012,13 @@ Future<void> _openTorrentResource(
   BuildContext context,
   TorrentResource resource,
 ) async {
-  final confirmed = await showDialog<bool>(
-    context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: const Text('交给外部 BT 客户端？'),
-      content: const Text(
-        'BT 下载会向对等网络暴露你的公网 IP，并可能消耗较多流量和磁盘空间。应用本身不会在线播放或后台下载这个资源。',
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(dialogContext).pop(false),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(dialogContext).pop(true),
-          child: const Text('继续打开'),
-        ),
-      ],
-    ),
+  final confirmed = await confirmAction(
+    context,
+    title: '交给外部 BT 客户端？',
+    message: 'BT 下载会向对等网络暴露你的公网 IP，并可能消耗较多流量和磁盘空间。应用本身不会在线播放或后台下载这个资源。',
+    confirm: '继续打开',
   );
-  if (confirmed != true || !context.mounted) return;
+  if (!confirmed || !context.mounted) return;
 
   var launched = false;
   try {
@@ -2580,11 +2551,13 @@ class _MiniNowPlaying extends ConsumerWidget {
 
 class _RecommendTab extends StatefulWidget {
   const _RecommendTab({
+    super.key,
     required this.feed,
     required this.hasHistory,
     required this.personalizedRecommendations,
     required this.onRefresh,
     required this.onRotate,
+    required this.onVisible,
     required this.onNotInterested,
   });
 
@@ -2593,6 +2566,7 @@ class _RecommendTab extends StatefulWidget {
   final bool personalizedRecommendations;
   final Future<void> Function() onRefresh;
   final VoidCallback onRotate;
+  final VoidCallback onVisible;
   final FutureOr<void> Function(AnimeSubject subject) onNotInterested;
 
   @override
@@ -2627,6 +2601,12 @@ class _RecommendTabState extends State<_RecommendTab> {
     );
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (TickerMode.valuesOf(context).enabled) widget.onVisible();
+  }
+
   void _autoAdvance() {
     if (!mounted || _heroHovering || _heroCount < 2) return;
     if (!TickerMode.valuesOf(context).enabled) return;
@@ -2637,7 +2617,9 @@ class _RecommendTabState extends State<_RecommendTab> {
   @override
   void didUpdateWidget(covariant _RecommendTab oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.feed != widget.feed) {
+    if (!identical(oldWidget.feed.recommended, widget.feed.recommended) ||
+        oldWidget.feed.hero.identityKey != widget.feed.hero.identityKey) {
+      if (TickerMode.valuesOf(context).enabled) widget.onVisible();
       _heroIndex.value = 0;
       if (_heroController.hasClients && _heroController.page != 0) {
         _heroController.jumpToPage(0);
@@ -2739,15 +2721,17 @@ class _RecommendTabState extends State<_RecommendTab> {
 
   List<AnimeSubject> _heroSubjects(AnimeHomeFeed feed) {
     final recommendations = feed.recommended;
-    if (recommendations.isEmpty) return const [];
+    if (feed.visiblePicks.isEmpty) return const [];
     final hero = _recommendationCardKey(feed.hero);
     bool other(AnimeSubject s) => _recommendationCardKey(s) != hero;
     bool banner(AnimeSubject s) => (s.bannerUrl ?? '').trim().isNotEmpty;
     final first = recommendations.take(8);
     final leading = first.map(_recommendationCardKey).toSet();
-    final pool = feed.recent
-        .followedBy(feed.seriesHighlights)
-        .followedBy(feed.movieHighlights);
+    final pool =
+        feed.pinnedPicks?.skip(9) ??
+        feed.recent
+            .followedBy(feed.seriesHighlights)
+            .followedBy(feed.movieHighlights);
     final extra = _distinctWorks(pool).where(other);
     final fallback = _distinctWorks(
       recommendations.skip(8).followedBy(first).followedBy(extra),
@@ -2862,14 +2846,8 @@ class _SubjectGrid extends StatelessWidget {
       itemCount: subjects.length,
       itemBuilder: (context, index) {
         final subject = subjects[index];
-        final display = _publicSubjectMetadata(context, subject);
         return PosterCard(
-          subject: display,
-          // _publicMetadataValue only strips provider names; it does not
-          // translate. Using it here printed raw upstream values such as
-          // "releasing" or "Returning Series" on the poster badge while the
-          // hero and detail pages showed Chinese for the same field.
-          badge: display.status,
+          subject: _publicSubjectMetadata(context, subject),
           onTap: () => context.openDetail(subject),
         );
       },
@@ -3380,6 +3358,56 @@ class _HeroArrowButton extends StatelessWidget {
   }
 }
 
+extension _HeroArtwork on AnimeSubject {
+  String get heroMetadata {
+    final location = _publicMetadataValue(region);
+    return [
+      year,
+      if (location.isNotEmpty) location,
+      if (subjectContentTypeOf(this) != SubjectContentType.movie &&
+          totalEpisodes > 0)
+        '全$totalEpisodes集',
+    ].join(' · ');
+  }
+
+  Widget get backdrop => BackdropArt(bannerUrl: bannerUrl, posterUrl: coverUrl);
+
+  Widget heroPoster(bool compact, {bool detail = false}) {
+    final size = detail
+        ? (compact ? const Size(100, 148) : const Size(148, 214))
+        : (compact ? const Size(92, 136) : const Size(132, 186));
+    return Container(
+      width: size.width,
+      height: size.height,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        boxShadow: AppShadows.poster,
+        border: Border.all(
+          color: Colors.white.withValues(alpha: detail ? 0.18 : 0.16),
+          width: 0.75,
+        ),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(AppRadius.sm - 0.75),
+        child: PosterArt(coverUrl: coverUrl, title: title),
+      ),
+    );
+  }
+
+  Widget heroTitle(TextTheme theme, bool compact, {bool detail = false}) {
+    final small = detail ? theme.titleLarge : theme.titleMedium;
+    return Text(
+      title,
+      maxLines: detail ? 3 : 2,
+      overflow: TextOverflow.ellipsis,
+      style: (compact ? small : theme.headlineMedium)?.copyWith(
+        color: Colors.white,
+        fontWeight: FontWeight.w800,
+      ),
+    );
+  }
+}
+
 class _HeroBannerSlide extends StatelessWidget {
   const _HeroBannerSlide({
     required this.subject,
@@ -3393,14 +3421,44 @@ class _HeroBannerSlide extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final display = _publicSubjectMetadata(context, subject);
-    final contentType = subjectContentTypeOf(subject);
-    final isMovie = contentType == SubjectContentType.movie;
-    final metadata = [
-      subject.year,
-      if (display.region.isNotEmpty) display.region,
-      if (!isMovie && subject.totalEpisodes > 0) '全${subject.totalEpisodes}集',
-    ].join(' · ');
+    final theme = Theme.of(context).textTheme;
+    Widget badge({bool rating = false}) {
+      final text = Text(
+        rating ? '★ ${subject.ratingScore!.toStringAsFixed(1)}' : '精选推荐',
+        style: theme.labelSmall?.copyWith(
+          color: rating ? AppColors.gold : Colors.white,
+          fontWeight: rating ? FontWeight.w800 : FontWeight.w700,
+          fontSize: 10.5,
+          letterSpacing: rating ? 0 : null,
+        ),
+      );
+      return DecoratedBox(
+        decoration: BoxDecoration(
+          color: rating
+              ? Colors.black.withValues(alpha: 0.48)
+              : Colors.white.withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(AppRadius.xs),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+          child: rating
+              ? text
+              : Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.auto_awesome_rounded,
+                      size: 11,
+                      color: Colors.white,
+                    ),
+                    const SizedBox(width: 4),
+                    text,
+                  ],
+                ),
+        ),
+      );
+    }
+
     final hasRating = shouldShowPosterRating(
       score: subject.ratingScore,
       ratingTotal: subject.ratingTotal,
@@ -3411,11 +3469,7 @@ class _HeroBannerSlide extends StatelessWidget {
         return Stack(
           fit: StackFit.expand,
           children: [
-            BackdropArt(
-              bannerUrl: subject.bannerUrl,
-              posterUrl: subject.coverUrl,
-              title: subject.title,
-            ),
+            subject.backdrop,
             const DecoratedBox(
               decoration: BoxDecoration(gradient: AppOverlays.heroLeading),
             ),
@@ -3432,25 +3486,7 @@ class _HeroBannerSlide extends StatelessWidget {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  Container(
-                    width: compact ? 92 : 132,
-                    height: compact ? 136 : 186,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(AppRadius.sm),
-                      boxShadow: AppShadows.poster,
-                      border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.16),
-                        width: 0.75,
-                      ),
-                    ),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(AppRadius.sm - 0.75),
-                      child: PosterArt(
-                        coverUrl: subject.coverUrl,
-                        title: subject.title,
-                      ),
-                    ),
-                  ),
+                  subject.heroPoster(compact),
                   SizedBox(width: compact ? 14 : 24),
                   Expanded(
                     child: Column(
@@ -3462,87 +3498,12 @@ class _HeroBannerSlide extends StatelessWidget {
                           runSpacing: 5,
                           crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
-                            DecoratedBox(
-                              decoration: BoxDecoration(
-                                color: Colors.white.withValues(alpha: 0.14),
-                                borderRadius: BorderRadius.circular(
-                                  AppRadius.xs,
-                                ),
-                              ),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 7,
-                                  vertical: 3,
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    const Icon(
-                                      Icons.auto_awesome_rounded,
-                                      size: 11,
-                                      color: Colors.white,
-                                    ),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      '精选推荐',
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .labelSmall
-                                          ?.copyWith(
-                                            color: Colors.white,
-                                            fontWeight: FontWeight.w700,
-                                            fontSize: 10.5,
-                                          ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                            if (hasRating)
-                              DecoratedBox(
-                                decoration: BoxDecoration(
-                                  color: Colors.black.withValues(alpha: 0.48),
-                                  borderRadius: BorderRadius.circular(
-                                    AppRadius.xs,
-                                  ),
-                                ),
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 7,
-                                    vertical: 3,
-                                  ),
-                                  child: Text(
-                                    '★ ${subject.ratingScore!.toStringAsFixed(1)}',
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .labelSmall
-                                        ?.copyWith(
-                                          color: AppColors.gold,
-                                          fontWeight: FontWeight.w800,
-                                          fontSize: 10.5,
-                                          letterSpacing: 0,
-                                        ),
-                                  ),
-                                ),
-                              ),
+                            badge(),
+                            if (hasRating) badge(rating: true),
                           ],
                         ),
                         const SizedBox(height: 8),
-                        Text(
-                          subject.title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style:
-                              (compact
-                                      ? Theme.of(context).textTheme.titleMedium
-                                      : Theme.of(
-                                          context,
-                                        ).textTheme.headlineMedium)
-                                  ?.copyWith(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                        ),
+                        subject.heroTitle(theme, compact),
                         const SizedBox(height: 5),
                         if (!compact &&
                             !_preferChineseMetadata(context) &&
@@ -3556,11 +3517,12 @@ class _HeroBannerSlide extends StatelessWidget {
                                 ?.copyWith(color: AppColors.theaterMuted),
                           ),
                         Text(
-                          metadata,
+                          subject.heroMetadata,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(color: AppColors.theaterMuted),
+                          style: theme.bodySmall?.copyWith(
+                            color: AppColors.theaterMuted,
+                          ),
                         ),
                         const SizedBox(height: 12),
                         AccentButton(
@@ -3705,12 +3667,6 @@ class _DetailHero extends StatelessWidget {
   Widget build(BuildContext context) {
     final display = _publicSubjectMetadata(context, subject);
     final contentType = subjectContentTypeOf(subject);
-    final isMovie = contentType == SubjectContentType.movie;
-    final metadata = [
-      subject.year,
-      if (display.region.isNotEmpty) display.region,
-      if (!isMovie && subject.totalEpisodes > 0) '全${subject.totalEpisodes}集',
-    ].join(' · ');
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact = constraints.maxWidth < 640;
@@ -3720,61 +3676,42 @@ class _DetailHero extends StatelessWidget {
           VoidCallback onTap, {
           bool active = false,
         }) {
-          final activeColor = active ? AppColors.rose : AppColors.theaterInk;
-          if (compact) {
-            return OutlinedButton(
-              onPressed: onTap,
-              style: OutlinedButton.styleFrom(
-                foregroundColor: activeColor,
-                backgroundColor: active
-                    ? AppColors.rose.withValues(alpha: 0.18)
-                    : Colors.white.withValues(alpha: 0.10),
-                side: BorderSide(
-                  color: active
-                      ? AppColors.rose.withValues(alpha: 0.55)
-                      : Colors.white.withValues(alpha: 0.24),
-                ),
-                minimumSize: const Size(0, 44),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 4,
-                  vertical: 10,
-                ),
-              ),
-              child: Text(label, textAlign: TextAlign.center),
-            );
-          }
-          return OutlinedButton.icon(
-            onPressed: onTap,
-            style: OutlinedButton.styleFrom(
-              foregroundColor: activeColor,
-              backgroundColor: active
-                  ? AppColors.rose.withValues(alpha: 0.18)
-                  : Colors.white.withValues(alpha: 0.10),
-              side: BorderSide(
-                color: active
-                    ? AppColors.rose.withValues(alpha: 0.55)
-                    : Colors.white.withValues(alpha: 0.24),
-              ),
-              minimumSize: const Size(0, 40),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+          final color = active ? AppColors.rose : Colors.white;
+          final style = OutlinedButton.styleFrom(
+            foregroundColor: active ? AppColors.rose : AppColors.theaterInk,
+            backgroundColor: color.withValues(alpha: active ? 0.18 : 0.10),
+            side: BorderSide(
+              color: color.withValues(alpha: active ? 0.55 : 0.24),
             ),
-            icon: Icon(icon, size: 17),
-            label: Text(label),
+            minimumSize: Size(0, compact ? 44 : 40),
+            padding: EdgeInsets.symmetric(
+              horizontal: compact ? 4 : 14,
+              vertical: compact ? 10 : 9,
+            ),
           );
+          return compact
+              ? OutlinedButton(
+                  onPressed: onTap,
+                  style: style,
+                  child: Text(label, textAlign: TextAlign.center),
+                )
+              : OutlinedButton.icon(
+                  onPressed: onTap,
+                  style: style,
+                  icon: Icon(icon, size: 17),
+                  label: Text(label),
+                );
         }
 
+        final follow = switch (contentType) {
+          SubjectContentType.movie => '想看',
+          SubjectContentType.series => '追剧',
+          SubjectContentType.anime => '追番',
+        };
         final secondary = <Widget>[
           secondaryAction(
             following ? Icons.check_rounded : Icons.add_rounded,
-            following
-                ? (isMovie
-                      ? '已想看'
-                      : '已${contentType == SubjectContentType.series ? '追剧' : '追番'}')
-                : (isMovie
-                      ? '想看'
-                      : contentType == SubjectContentType.series
-                      ? '追剧'
-                      : '追番'),
+            following ? '已$follow' : follow,
             onFollowing,
             active: following,
           ),
@@ -3817,13 +3754,7 @@ class _DetailHero extends StatelessWidget {
           key: const ValueKey('detailSummaryHeader'),
           child: Stack(
             children: [
-              Positioned.fill(
-                child: BackdropArt(
-                  bannerUrl: subject.bannerUrl,
-                  posterUrl: subject.coverUrl,
-                  title: subject.title,
-                ),
-              ),
+              Positioned.fill(child: subject.backdrop),
               Positioned.fill(
                 child: DecoratedBox(
                   decoration: BoxDecoration(
@@ -3864,52 +3795,20 @@ class _DetailHero extends StatelessWidget {
                     Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Container(
-                          width: compact ? 100 : 148,
-                          height: compact ? 148 : 214,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(AppRadius.sm),
-                            boxShadow: AppShadows.poster,
-                            border: Border.all(
-                              color: Colors.white.withValues(alpha: 0.18),
-                              width: 0.75,
-                            ),
-                          ),
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(
-                              AppRadius.sm - 0.75,
-                            ),
-                            child: PosterArt(
-                              coverUrl: subject.coverUrl,
-                              title: subject.title,
-                            ),
-                          ),
-                        ),
+                        subject.heroPoster(compact, detail: true),
                         SizedBox(width: compact ? 14 : 26),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                subject.title,
-                                maxLines: 3,
-                                overflow: TextOverflow.ellipsis,
-                                style:
-                                    (compact
-                                            ? Theme.of(
-                                                context,
-                                              ).textTheme.titleLarge
-                                            : Theme.of(
-                                                context,
-                                              ).textTheme.headlineMedium)
-                                        ?.copyWith(
-                                          color: Colors.white,
-                                          fontWeight: FontWeight.w800,
-                                        ),
+                              subject.heroTitle(
+                                Theme.of(context).textTheme,
+                                compact,
+                                detail: true,
                               ),
                               const SizedBox(height: 6),
                               Text(
-                                metadata,
+                                subject.heroMetadata,
                                 style: Theme.of(context).textTheme.bodySmall
                                     ?.copyWith(color: AppColors.theaterMuted),
                               ),
@@ -4079,14 +3978,6 @@ class _DetailInfo extends StatelessWidget {
     final subject = _publicSubjectMetadata(context, bundle.subject);
     final summary = subject.summary.trim();
     final hasSummary = summary.isNotEmpty && !isMetadataPlaceholder(summary);
-    final categories = subject.categories
-        .map((item) => item.name.trim())
-        .where((name) => name.isNotEmpty)
-        .toList(growable: false);
-    final tags = subject.tags
-        .map((item) => item.name.trim())
-        .where((name) => name.isNotEmpty)
-        .toList(growable: false);
     return ListView(
       padding: const EdgeInsets.fromLTRB(0, 4, 0, 120),
       children: [
@@ -4104,18 +3995,19 @@ class _DetailInfo extends StatelessWidget {
             message: '这部作品还没有可用的中文简介。',
             compact: true,
           ),
-        if (categories.isNotEmpty) ...[
+        if (subject.categories.isNotEmpty) ...[
           const SizedBox(height: 18),
           const _BlockTitle('分类'),
           Wrap(
             spacing: 10,
             runSpacing: 8,
             children: [
-              for (final name in categories) _Chip(label: name, selected: true),
+              for (final item in subject.categories)
+                _Chip(label: item.name, selected: true),
             ],
           ),
         ],
-        if (tags.isNotEmpty) ...[
+        if (subject.tags.isNotEmpty) ...[
           const SizedBox(height: 18),
           const _BlockTitle('标签'),
           Wrap(
@@ -4519,28 +4411,24 @@ class _WeekCalendarStripState extends State<_WeekCalendarStrip> {
             ),
             if (overflow) ...[
               const SizedBox(width: 4),
-              IconButton(
-                tooltip: '前面的日期',
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints.tightFor(
-                  width: 30,
-                  height: 36,
+              for (final forward in [false, true])
+                IconButton(
+                  tooltip: forward ? '后面的日期' : '前面的日期',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 30,
+                    height: 36,
+                  ),
+                  onPressed: () =>
+                      _moveTo(_scroll.offset + pillWidth * (forward ? 2 : -2)),
+                  icon: Icon(
+                    forward
+                        ? Icons.chevron_right_rounded
+                        : Icons.chevron_left_rounded,
+                    size: 20,
+                  ),
                 ),
-                onPressed: () => _moveTo(_scroll.offset - pillWidth * 2),
-                icon: const Icon(Icons.chevron_left_rounded, size: 20),
-              ),
-              IconButton(
-                tooltip: '后面的日期',
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints.tightFor(
-                  width: 30,
-                  height: 36,
-                ),
-                onPressed: () => _moveTo(_scroll.offset + pillWidth * 2),
-                icon: const Icon(Icons.chevron_right_rounded, size: 20),
-              ),
             ],
           ],
         ),

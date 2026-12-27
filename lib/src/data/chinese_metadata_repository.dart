@@ -1,4 +1,4 @@
-import 'dart:convert';
+import 'dart:async';
 
 import 'package:http/http.dart' as http;
 
@@ -6,6 +6,7 @@ import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
 import 'bangumi_metadata_repository.dart';
+import 'catalog_json.dart';
 import 'chinese_text.dart';
 
 /// A verified Chinese title/summary returned by a public metadata provider.
@@ -55,7 +56,7 @@ class ChineseMetadataRepository {
   final Duration _cacheTtl;
   final Duration _missCacheTtl;
   final DateTime Function() _now;
-  final Map<String, _CacheEntry> _cache = {};
+  final _cache = <String, _Lookup>{};
 
   /// Enriches subjects in their original order and leaves unmatched data
   /// untouched. Existing Chinese text always wins over fetched metadata.
@@ -67,36 +68,95 @@ class ChineseMetadataRepository {
     final items = subjects.toList(growable: false);
     if (items.isEmpty) return const [];
 
-    final imdbIds = <String>{};
-    final animeByKey = <String, AnimeSubject>{};
-    for (final subject in items) {
-      if (!_needsChineseMetadata(subject)) continue;
-      final imdbId = _imdbIdFrom(subject);
-      if (imdbId != null) {
-        imdbIds.add(imdbId);
-        continue;
+    final metadata = <_Lookup?>[];
+    final ids = <String>[];
+    final anime = <String, AnimeSubject>{};
+    final waits = <Future<void>>{};
+    final fresh = <String, _Lookup>{};
+    final now = _now();
+
+    _Lookup? lookup(AnimeSubject subject) {
+      if (!_needsChineseMetadata(subject)) return null;
+      final id = _imdbIdFrom(subject);
+      if (id == null && (!useBangumiForAnime || animeLookupLimit <= 0)) {
+        return null;
       }
-      if (useBangumiForAnime && _isExternalAnime(subject)) {
-        final key = _animeCacheKey(subject);
-        if (key.isNotEmpty) animeByKey.putIfAbsent(key, () => subject);
+      final key = id ?? _animeCacheKey(subject);
+      if (key.isEmpty) return null;
+
+      final entry = _cache[key];
+      if (entry != null) {
+        if (entry.pending case final pending?) {
+          waits.add(pending.future);
+          return entry;
+        }
+        if (entry.expiresAt.isAfter(now)) return entry;
+        _cache.remove(key);
+      }
+      if (id == null) {
+        if (anime.length >= animeLookupLimit) return null;
+        anime[key] = subject;
+      }
+      final value = fresh[key] = _cache[key] = _Lookup();
+      if (id != null) ids.add(key);
+      return value;
+    }
+
+    // Reserve all keys before scheduling any work, including batches that
+    // have to wait for an available worker. Other calls can join by ID.
+    for (final item in items) {
+      metadata.add(lookup(item));
+    }
+
+    Future<void> fill(
+      Iterable<String> keys,
+      Future<Map<String, ChineseMetadata>> Function() request,
+    ) async {
+      Map<String, ChineseMetadata>? result;
+      try {
+        result = await request();
+      } catch (_) {
+        // Failures do not become negative cache entries.
+      }
+      for (final key in keys) {
+        final slot = fresh[key]!;
+        final value = result?[key];
+        if (result == null && identical(_cache[key], slot)) _cache.remove(key);
+        slot.complete(
+          value,
+          _now().add(value == null ? _missCacheTtl : _cacheTtl),
+        );
       }
     }
 
-    final imdbMatchesFuture = _lookupWikidata(imdbIds);
-    final animeMatchesFuture = useBangumiForAnime && animeLookupLimit > 0
-        ? _lookupBangumiSubjects(animeByKey, lookupLimit: animeLookupLimit)
-        : Future.value(const <String, ChineseMetadata>{});
-    final results = await Future.wait([imdbMatchesFuture, animeMatchesFuture]);
-    final imdbMatches = results[0];
-    final animeMatches = results[1];
-
-    return [
-      for (final subject in items)
-        _applyMetadata(
-          subject,
-          imdbMatches[_imdbIdFrom(subject)] ??
-              animeMatches[_animeCacheKey(subject)],
+    if (ids.isNotEmpty) {
+      final batches = [
+        for (var i = 0; i < ids.length; i += _wikidataBatchSize)
+          ids.skip(i).take(_wikidataBatchSize).toList(growable: false),
+      ];
+      waits.add(
+        _forEachConcurrent(
+          batches,
+          concurrency: 3,
+          action: (batch) => fill(batch, () => _fetchWikidataBatch(batch)),
         ),
+      );
+    }
+    if (anime.isNotEmpty) {
+      waits.add(
+        _forEachConcurrent(
+          anime.entries.toList(growable: false),
+          concurrency: _animeLookupConcurrency,
+          action: (entry) => fill([
+            entry.key,
+          ], () async => {entry.key: ?await _fetchBangumiMatch(entry.value)}),
+        ),
+      );
+    }
+    if (waits.isNotEmpty) await Future.wait(waits);
+    return [
+      for (var i = 0; i < items.length; i++)
+        _applyMetadata(items[i], metadata[i]?.metadata),
     ];
   }
 
@@ -114,45 +174,9 @@ class ChineseMetadataRepository {
 
   void clearMemoryCache() => _cache.clear();
 
-  Future<Map<String, ChineseMetadata>> _lookupWikidata(
-    Set<String> imdbIds,
+  Future<Map<String, ChineseMetadata>> _fetchWikidataBatch(
+    List<String> imdbIds,
   ) async {
-    if (imdbIds.isEmpty) return const {};
-    final matches = <String, ChineseMetadata>{};
-    final missing = <String>[];
-    for (final imdbId in imdbIds) {
-      final cached = _readCache('imdb:$imdbId');
-      if (cached != null) {
-        final metadata = cached.metadata;
-        if (metadata != null) matches[imdbId] = metadata;
-      } else {
-        missing.add(imdbId);
-      }
-    }
-
-    final batches = <List<String>>[];
-    for (var start = 0; start < missing.length; start += _wikidataBatchSize) {
-      final end = (start + _wikidataBatchSize).clamp(0, missing.length);
-      batches.add(missing.sublist(start, end));
-    }
-    await _forEachConcurrent(
-      batches,
-      concurrency: 3,
-      action: (batch) async {
-        final response = await _fetchWikidataBatch(batch);
-        if (!response.succeeded) return;
-        for (final imdbId in batch) {
-          final metadata = response.matches[imdbId];
-          _writeCache('imdb:$imdbId', metadata);
-          if (metadata != null) matches[imdbId] = metadata;
-        }
-      },
-    );
-    return matches;
-  }
-
-  Future<_WikidataBatchResult> _fetchWikidataBatch(List<String> imdbIds) async {
-    if (imdbIds.isEmpty) return const _WikidataBatchResult.succeeded({});
     final values = imdbIds.map((id) => '"$id"').join(' ');
     final query =
         '''
@@ -193,188 +217,115 @@ WHERE {
 }
 GROUP BY ?imdb
 ''';
-    try {
-      final response = await _client
-          .get(
-            Uri.parse(
-              _wikidataEndpoint,
-            ).replace(queryParameters: {'format': 'json', 'query': query}),
-            headers: const {
-              'Accept': 'application/sparql-results+json',
-              'User-Agent': 'anime-app/1.0 (Chinese metadata client)',
-            },
-          )
-          .timeout(const Duration(seconds: 16));
-      if (response.statusCode != 200) {
-        return const _WikidataBatchResult.failed();
-      }
-      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-      final bindings = decoded is Map
-          ? ((decoded['results'] as Map?)?['bindings'] as List?)
-          : null;
-      if (bindings == null) return const _WikidataBatchResult.failed();
-
-      final matches = <String, ChineseMetadata>{};
-      for (final raw in bindings.whereType<Map>()) {
-        final row = raw.cast<String, dynamic>();
-        final imdbId = _bindingValue(row['imdb']).toLowerCase();
-        if (!imdbIds.contains(imdbId)) continue;
-        final title = _firstChineseBinding(row, const [
-          'zhCnLabel',
-          'zhHansLabel',
-          'zhLabel',
-        ]);
-        final summary = _firstChineseBinding(row, const [
-          'zhCnDescription',
-          'zhHansDescription',
-          'zhDescription',
-        ]);
-        final metadata = ChineseMetadata(
-          title: title,
-          summary: summary,
-          provider: 'Wikidata',
-        );
-        if (!metadata.isEmpty) matches[imdbId] = metadata;
-      }
-      return _WikidataBatchResult.succeeded(matches);
-    } catch (_) {
-      return const _WikidataBatchResult.failed();
+    final response = await _client
+        .get(
+          Uri.parse(
+            _wikidataEndpoint,
+          ).replace(queryParameters: {'format': 'json', 'query': query}),
+          headers: const {
+            'Accept': 'application/sparql-results+json',
+            'User-Agent': 'anime-app/1.0 (Chinese metadata client)',
+          },
+        )
+        .timeout(const Duration(seconds: 16));
+    if (response.statusCode != 200) {
+      throw const FormatException('Wikidata unavailable');
     }
-  }
-
-  Future<Map<String, ChineseMetadata>> _lookupBangumiSubjects(
-    Map<String, AnimeSubject> animeByKey, {
-    required int lookupLimit,
-  }) async {
-    if (animeByKey.isEmpty) return const {};
+    final document = decodeCatalogObject(response);
+    final bindings = catalogObject(document['results'])['bindings'];
+    if (bindings is! List) throw const FormatException('Missing bindings');
     final matches = <String, ChineseMetadata>{};
-    final missing = <MapEntry<String, AnimeSubject>>[];
-    for (final entry in animeByKey.entries) {
-      final cached = _readCache(entry.key);
-      if (cached != null) {
-        final metadata = cached.metadata;
-        if (metadata != null) matches[entry.key] = metadata;
-      } else {
-        missing.add(entry);
-      }
-    }
-
-    final lookups = missing.take(lookupLimit).toList(growable: false);
-    await _forEachConcurrent(
-      lookups,
-      concurrency: _animeLookupConcurrency,
-      action: (entry) async {
-        final result = await _fetchBangumiMatch(entry.value);
-        if (!result.succeeded) return;
-        _writeCache(entry.key, result.metadata);
-        if (result.metadata != null) matches[entry.key] = result.metadata!;
-      },
-    );
-    return matches;
-  }
-
-  Future<_BangumiLookupResult> _fetchBangumiMatch(AnimeSubject subject) async {
-    final query = _bangumiLookupTerm(subject);
-    if (query.isEmpty) return const _BangumiLookupResult.succeeded(null);
-    try {
-      final candidates = await _bangumiRepository
-          .searchSubjects(keyword: query, limit: 8)
-          .timeout(const Duration(seconds: 14));
-      final aliases = {
-        _normalizeTitle(subject.title),
-        _normalizeTitle(subject.originalTitle),
-      }..remove('');
-      final exactMatches = candidates
-          .where((candidate) {
-            final candidateAliases = {
-              _normalizeTitle(candidate.title),
-              _normalizeTitle(candidate.originalTitle),
-            }..remove('');
-            return candidateAliases.any(aliases.contains);
-          })
-          .toList(growable: false);
-      if (exactMatches.isEmpty) {
-        return const _BangumiLookupResult.succeeded(null);
-      }
-      final subjectYear = _year(subject.date);
-      final candidate = exactMatches.firstWhere(
-        (item) => subjectYear != null && _year(item.date) == subjectYear,
-        orElse: () => exactMatches.first,
-      );
-      final hasDistinctLocalizedTitle =
-          candidate.title.trim() != candidate.originalTitle.trim() ||
-          // Unknown origin is not evidence that a Han-only original is Chinese.
-          const {
-            '国语',
-            '中文',
-            'zh',
-            'zh-CN',
-            'cn',
-          }.contains(candidate.language.trim());
-      final title = hasDistinctLocalizedTitle
-          ? _verifiedChinese(candidate.title, title: true)
-          : null;
-      final summary = _verifiedChinese(candidate.summary);
+    for (final row in catalogRows(bindings)) {
+      final imdbId = _bindingValue(row['imdb']).toLowerCase();
+      if (!imdbIds.contains(imdbId)) continue;
+      final title = _firstChineseBinding(row, const [
+        'zhCnLabel',
+        'zhHansLabel',
+        'zhLabel',
+      ]);
+      final summary = _firstChineseBinding(row, const [
+        'zhCnDescription',
+        'zhHansDescription',
+        'zhDescription',
+      ]);
       final metadata = ChineseMetadata(
         title: title,
         summary: summary,
-        provider: 'Bangumi',
+        provider: 'Wikidata',
       );
-      return _BangumiLookupResult.succeeded(metadata.isEmpty ? null : metadata);
-    } catch (_) {
-      return const _BangumiLookupResult.failed();
+      if (!metadata.isEmpty) matches[imdbId] = metadata;
     }
+    return matches;
+  }
+
+  Future<ChineseMetadata?> _fetchBangumiMatch(AnimeSubject subject) async {
+    final query = _bangumiLookupTerm(subject);
+    if (query.isEmpty) return null;
+    final candidates = await _bangumiRepository
+        .searchSubjects(keyword: query, limit: 8)
+        .timeout(const Duration(seconds: 14));
+    if (candidates is UnavailableBangumiSearch) {
+      throw const FormatException('Bangumi unavailable');
+    }
+    final aliases = {
+      _normalizeTitle(subject.title),
+      _normalizeTitle(subject.originalTitle),
+    }..remove('');
+    final exactMatches = candidates
+        .where((candidate) {
+          final candidateAliases = {
+            _normalizeTitle(candidate.title),
+            _normalizeTitle(candidate.originalTitle),
+          }..remove('');
+          return candidateAliases.any(aliases.contains);
+        })
+        .toList(growable: false);
+    if (exactMatches.isEmpty) return null;
+    final subjectYear = _year(subject.date);
+    final candidate = exactMatches.firstWhere(
+      (item) => subjectYear != null && _year(item.date) == subjectYear,
+      orElse: () => exactMatches.first,
+    );
+    final hasDistinctLocalizedTitle =
+        candidate.title.trim() != candidate.originalTitle.trim() ||
+        // Unknown origin is not evidence that a Han-only original is Chinese.
+        const {
+          '国语',
+          '中文',
+          'zh',
+          'zh-CN',
+          'cn',
+        }.contains(candidate.language.trim());
+    final title = hasDistinctLocalizedTitle
+        ? verifiedChineseText(candidate.title, title: true)
+        : null;
+    final summary = verifiedChineseText(candidate.summary);
+    final metadata = ChineseMetadata(
+      title: title,
+      summary: summary,
+      provider: 'Bangumi',
+    );
+    return metadata.isEmpty ? null : metadata;
   }
 
   AnimeSubject _applyMetadata(AnimeSubject subject, ChineseMetadata? metadata) {
     if (metadata == null || metadata.isEmpty) return subject;
     final fetchedTitle = metadata.title?.trim();
     final fetchedSummary = metadata.summary?.trim();
-    final title = _needsChineseTitle(subject.title) && fetchedTitle != null
+    final title = !isLikelyChineseTitle(subject.title) && fetchedTitle != null
         ? fetchedTitle
         : subject.title;
-    final summary = _needsChineseText(subject.summary) && fetchedSummary != null
+    final summary =
+        !isLikelyChineseText(subject.summary) && fetchedSummary != null
         ? fetchedSummary
         : subject.summary;
     if (title == subject.title && summary == subject.summary) return subject;
-    return AnimeSubject(
-      id: subject.id,
+    return subject.copyWith(
       title: title,
       originalTitle: subject.originalTitle.trim().isEmpty
           ? subject.title
           : subject.originalTitle,
       summary: summary,
-      coverUrl: subject.coverUrl,
-      bannerUrl: subject.bannerUrl,
-      date: subject.date,
-      platform: subject.platform,
-      language: subject.language,
-      region: subject.region,
-      status: subject.status,
-      categories: subject.categories,
-      tags: subject.tags,
-      totalEpisodes: subject.totalEpisodes,
-      ratingScore: subject.ratingScore,
-      ratingRank: subject.ratingRank,
-      ratingTotal: subject.ratingTotal,
-      source: subject.source,
-    );
-  }
-
-  _CacheEntry? _readCache(String key) {
-    final entry = _cache[key];
-    if (entry == null) return null;
-    if (!entry.expiresAt.isAfter(_now())) {
-      _cache.remove(key);
-      return null;
-    }
-    return entry;
-  }
-
-  void _writeCache(String key, ChineseMetadata? metadata) {
-    _cache[key] = _CacheEntry(
-      metadata: metadata,
-      expiresAt: _now().add(metadata == null ? _missCacheTtl : _cacheTtl),
     );
   }
 
@@ -389,18 +340,9 @@ GROUP BY ?imdb
   }
 
   static bool _needsChineseMetadata(AnimeSubject subject) {
-    return _needsChineseTitle(subject.title) ||
-        _needsChineseText(subject.summary);
+    return !isLikelyChineseTitle(subject.title) ||
+        !isLikelyChineseText(subject.summary);
   }
-
-  static bool _needsChineseTitle(String value) => !isLikelyChineseTitle(value);
-
-  static bool _needsChineseText(String value) {
-    return !isLikelyChineseText(value);
-  }
-
-  static String? _verifiedChinese(String? value, {bool title = false}) =>
-      verifiedChineseText(value, title: title);
 
   static String _animeCacheKey(AnimeSubject subject) {
     if (!_isExternalAnime(subject)) return '';
@@ -435,7 +377,7 @@ GROUP BY ?imdb
     List<String> keys,
   ) {
     for (final key in keys) {
-      final value = _verifiedChinese(_bindingValue(row[key]));
+      final value = verifiedChineseText(_bindingValue(row[key]));
       if (value != null) return value;
     }
     return null;
@@ -459,25 +401,17 @@ GROUP BY ?imdb
   }
 }
 
-class _CacheEntry {
-  const _CacheEntry({required this.metadata, required this.expiresAt});
+// Completion writes into the original reservation. Clearing the cache
+// detaches old work without keeping a second per-key generation map.
+final class _Lookup {
+  Completer<void>? pending = Completer<void>();
+  late DateTime expiresAt;
+  late ChineseMetadata? metadata;
 
-  final ChineseMetadata? metadata;
-  final DateTime expiresAt;
-}
-
-class _WikidataBatchResult {
-  const _WikidataBatchResult.succeeded(this.matches) : succeeded = true;
-  const _WikidataBatchResult.failed() : matches = const {}, succeeded = false;
-
-  final Map<String, ChineseMetadata> matches;
-  final bool succeeded;
-}
-
-class _BangumiLookupResult {
-  const _BangumiLookupResult.succeeded(this.metadata) : succeeded = true;
-  const _BangumiLookupResult.failed() : metadata = null, succeeded = false;
-
-  final ChineseMetadata? metadata;
-  final bool succeeded;
+  void complete(ChineseMetadata? value, DateTime expiry) {
+    metadata = value;
+    expiresAt = expiry;
+    pending!.complete();
+    pending = null;
+  }
 }

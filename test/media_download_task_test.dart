@@ -3,6 +3,87 @@ import 'package:anime/src/domain/anime_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'download status labels and safe fallbacks retain their distinctions',
+    () {
+      const labels = [
+        '等待下载',
+        '正在查找线路',
+        '正在下载',
+        '正在校验文件',
+        '已暂停',
+        '待校验',
+        '下载失败',
+        '已取消',
+        '本地文件缺失',
+        '本地文件损坏',
+      ];
+      const safe = [
+        '等待下载',
+        '正在查找线路',
+        '正在下载',
+        '正在校验文件',
+        '下载已暂停',
+        '下载完成',
+        '下载失败，可稍后重试',
+        '下载已取消',
+        '本地文件缺失，请重新下载',
+        '本地文件损坏，请重新下载',
+      ];
+      final now = DateTime.utc(2026);
+      final base = MediaDownloadTask(
+        id: 'x',
+        subject: _subject,
+        episode: _episode,
+        createdAt: now,
+        updatedAt: now,
+        message: 'HTTPS://example.invalid',
+      );
+      for (final (i, status) in MediaDownloadTaskStatus.values.indexed) {
+        final row = base.copyWith(status: status, verificationPending: true);
+        expect(row.statusLabel, labels[i]);
+        expect(row.toJson()['message'], safe[i]);
+      }
+      expect(
+        base.copyWith(status: MediaDownloadTaskStatus.completed).statusLabel,
+        '已完成',
+      );
+    },
+  );
+
+  test(
+    'a malformed identity cannot become a stored request or a resume proof',
+    () {
+      final now = DateTime.utc(2026);
+      final task = MediaDownloadTask(
+        id: 'x',
+        subject: _subject,
+        episode: _episode,
+        createdAt: now,
+        updatedAt: now,
+        temporaryPath: 'x.part',
+        requestIdentity: 'https://example.invalid',
+      );
+      expect(task.toJson().containsKey('requestIdentity'), isFalse);
+      final raw = task.toJson()..['requestIdentity'] = 'arbitrary text';
+      final restored = MediaDownloadTask.fromJson(raw);
+      expect(restored.requestIdentity, isNull);
+      expect(restored.hasUnboundCheckpoint, isTrue);
+    },
+  );
+
+  test(
+    'request identity keeps duplicate header order and unambiguous values',
+    () {
+      const url = 'https://example.invalid/video.mp4';
+      String digest(Map<String, String> headers) =>
+          downloadRequestIdentity(url, headers);
+      expect(digest({'A': '1', 'a': '2'}), isNot(digest({'a': '2', 'A': '1'})));
+      expect(digest({'A': '1|B:2'}), isNot(digest({'A': '1', 'B': '2'})));
+      expect(digest({'B': '2', 'A': '1'}), digest({'A': '1', 'B': '2'}));
+    },
+  );
+
   test('download task persists progress without sensitive headers', () {
     final task = MediaDownloadTask(
       id: 'task-1',

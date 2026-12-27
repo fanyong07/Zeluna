@@ -155,6 +155,14 @@ class RulePlugin {
   static final Expando<RulePermissionManifest> _effectiveManifestCache =
       Expando<RulePermissionManifest>('RulePlugin.effectiveManifest');
 
+  Map<String, dynamic> get _persistedParsers => {
+    'kazumi': kazumi?.toJson(),
+    'xbpq': xbpq?.toJson(),
+    'animeko': animeko == null ? null : {...animeko!.toJson(), 'cookies': ''},
+    'requestHeaders': ruleHeadersForPersistence(requestHeaders),
+    'rawConfig': ruleConfigForPersistence(rawConfig),
+  };
+
   RulePermissionManifest get effectiveManifest {
     final cached = _effectiveManifestCache[this];
     if (cached != null) return cached;
@@ -176,11 +184,7 @@ class RulePlugin {
       'engine': engine,
       'baseUrl': baseUrl,
       'searchUrl': searchUrl,
-      'kazumi': kazumi?.toJson(),
-      'xbpq': xbpq?.toJson(),
-      'animeko': animeko == null ? null : {...animeko!.toJson(), 'cookies': ''},
-      'requestHeaders': ruleHeadersForPersistence(requestHeaders),
-      'rawConfig': ruleConfigForPersistence(rawConfig),
+      ..._persistedParsers,
     });
     final resolved = RulePermissionManifest(
       id: id,
@@ -237,7 +241,7 @@ class RulePlugin {
   /// human verification; antiCrawlerConfig may exist with enabled=false.
   bool get requiresManualVerification =>
       requiresCaptcha ||
-      _boolFromJson(kazumi?.antiCrawlerConfig['enabled']) ||
+      ruleJsonBool(kazumi?.antiCrawlerConfig['enabled']) ||
       _reasonNeedsWebView(unsupportedReason);
 
   RuleExecutionStatus get executionStatus {
@@ -404,11 +408,7 @@ class RulePlugin {
     'requiresPrivateAuth': requiresPrivateAuth,
     'installedByDefault': installedByDefault,
     if (managedInternal) 'managedInternal': true,
-    'kazumi': kazumi?.toJson(),
-    'xbpq': xbpq?.toJson(),
-    'animeko': animeko == null ? null : {...animeko!.toJson(), 'cookies': ''},
-    'requestHeaders': ruleHeadersForPersistence(requestHeaders),
-    'rawConfig': ruleConfigForPersistence(rawConfig),
+    ..._persistedParsers,
     'groupId': groupId,
     'priority': priority,
     'unsupportedReason': unsupportedReason,
@@ -447,18 +447,18 @@ class RulePlugin {
       ),
       engine: normalizedEngine,
       updatedAt: _dateTimeFromJson(json['updatedAt']),
-      qualityScore: _intFromJson(json['qualityScore'], fallback: 60),
+      qualityScore: ruleJsonInt(json['qualityScore'], fallback: 60),
       tags: _stringList(json['tags']),
       baseUrl: json['baseUrl']?.toString() ?? json['url']?.toString() ?? '',
       searchUrl: json['searchUrl']?.toString() ?? '',
-      searchable: _boolFromJson(json['searchable'], fallback: true),
-      quickSearch: _boolFromJson(json['quickSearch'], fallback: true),
-      filterable: _boolFromJson(json['filterable'], fallback: false),
-      requiresWebView: _boolFromJson(json['requiresWebView']),
-      requiresCaptcha: _boolFromJson(json['requiresCaptcha']),
-      requiresPrivateAuth: _boolFromJson(json['requiresPrivateAuth']),
-      installedByDefault: _boolFromJson(json['installedByDefault']),
-      managedInternal: _boolFromJson(json['managedInternal']),
+      searchable: ruleJsonBool(json['searchable'], fallback: true),
+      quickSearch: ruleJsonBool(json['quickSearch'], fallback: true),
+      filterable: ruleJsonBool(json['filterable'], fallback: false),
+      requiresWebView: ruleJsonBool(json['requiresWebView']),
+      requiresCaptcha: ruleJsonBool(json['requiresCaptcha']),
+      requiresPrivateAuth: ruleJsonBool(json['requiresPrivateAuth']),
+      installedByDefault: ruleJsonBool(json['installedByDefault']),
+      managedInternal: ruleJsonBool(json['managedInternal']),
       kazumi: kazumiJson is Map
           ? KazumiParserConfig.fromJson(kazumiJson.cast<String, dynamic>())
           : hasKazumi
@@ -477,7 +477,7 @@ class RulePlugin {
       requestHeaders: _stringMapFromJson(json['requestHeaders']),
       rawConfig: _dynamicMapFromJson(json['rawConfig']),
       groupId: json['groupId']?.toString() ?? '',
-      priority: _intFromJson(json['priority'], fallback: 100),
+      priority: ruleJsonInt(json['priority'], fallback: 100),
       unsupportedReason: _blankToNull(json['unsupportedReason']?.toString()),
       note: json['note']?.toString() ?? json['description']?.toString() ?? '',
       legacyIds: _stringList(json['legacyIds']),
@@ -663,44 +663,31 @@ class AnimekoWebSelectorConfig {
   };
 
   factory AnimekoWebSelectorConfig.fromJson(Map<String, dynamic> json) {
-    final subjectAJson = json['subjectA'];
-    final subjectIndexedJson = json['subjectIndexed'];
-    final subjectJsonPathIndexedJson = json['subjectJsonPathIndexed'];
-    final channelFlattenedJson = json['channelFlattened'];
-    final channelNoChannelJson = json['channelNoChannel'];
     return AnimekoWebSelectorConfig(
       searchUrl: json['searchUrl']?.toString() ?? '',
       rawBaseUrl: json['rawBaseUrl']?.toString() ?? '',
-      searchUseOnlyFirstWord: _boolFromJson(json['searchUseOnlyFirstWord']),
-      searchRemoveSpecial: _boolFromJson(json['searchRemoveSpecial']),
-      preferShortest: _boolFromJson(json['preferShortest']),
+      searchUseOnlyFirstWord: ruleJsonBool(json['searchUseOnlyFirstWord']),
+      searchRemoveSpecial: ruleJsonBool(json['searchRemoveSpecial']),
+      preferShortest: ruleJsonBool(json['preferShortest']),
       subjectFormatId: json['subjectFormatId']?.toString() ?? 'a',
       channelFormatId: json['channelFormatId']?.toString() ?? 'index-grouped',
       defaultResolution: json['defaultResolution']?.toString() ?? '',
-      subjectA: subjectAJson is Map
-          ? AnimekoSubjectAConfig.fromJson(subjectAJson.cast<String, dynamic>())
-          : const AnimekoSubjectAConfig(),
-      subjectIndexed: subjectIndexedJson is Map
-          ? AnimekoSubjectIndexedConfig.fromJson(
-              subjectIndexedJson.cast<String, dynamic>(),
-            )
-          : const AnimekoSubjectIndexedConfig(),
-      subjectJsonPathIndexed: subjectJsonPathIndexedJson is Map
-          ? AnimekoSubjectJsonPathIndexedConfig.fromJson(
-              subjectJsonPathIndexedJson.cast<String, dynamic>(),
-            )
-          : const AnimekoSubjectJsonPathIndexedConfig(),
-      channelFlattened: channelFlattenedJson is Map
-          ? AnimekoChannelFlattenedConfig.fromJson(
-              channelFlattenedJson.cast<String, dynamic>(),
-            )
-          : const AnimekoChannelFlattenedConfig(),
-      channelNoChannel: channelNoChannelJson is Map
-          ? AnimekoChannelNoChannelConfig.fromJson(
-              channelNoChannelJson.cast<String, dynamic>(),
-            )
-          : const AnimekoChannelNoChannelConfig(),
-      enableNestedUrl: _boolFromJson(json['enableNestedUrl']),
+      subjectA: AnimekoSubjectAConfig.fromJson(
+        ruleJsonObject(json['subjectA']),
+      ),
+      subjectIndexed: AnimekoSubjectIndexedConfig.fromJson(
+        ruleJsonObject(json['subjectIndexed']),
+      ),
+      subjectJsonPathIndexed: AnimekoSubjectJsonPathIndexedConfig.fromJson(
+        ruleJsonObject(json['subjectJsonPathIndexed']),
+      ),
+      channelFlattened: AnimekoChannelFlattenedConfig.fromJson(
+        ruleJsonObject(json['channelFlattened']),
+      ),
+      channelNoChannel: AnimekoChannelNoChannelConfig.fromJson(
+        ruleJsonObject(json['channelNoChannel']),
+      ),
+      enableNestedUrl: ruleJsonBool(json['enableNestedUrl']),
       matchNestedUrl: json['matchNestedUrl']?.toString() ?? '',
       matchVideoUrl: json['matchVideoUrl']?.toString() ?? '',
       cookies: json['cookies']?.toString() ?? '',
@@ -727,7 +714,7 @@ class AnimekoSubjectAConfig {
   factory AnimekoSubjectAConfig.fromJson(Map<String, dynamic> json) {
     return AnimekoSubjectAConfig(
       selectLists: json['selectLists']?.toString() ?? '',
-      preferShorterName: _boolFromJson(json['preferShorterName']),
+      preferShorterName: ruleJsonBool(json['preferShorterName']),
     );
   }
 }
@@ -753,7 +740,7 @@ class AnimekoSubjectIndexedConfig {
     return AnimekoSubjectIndexedConfig(
       selectNames: json['selectNames']?.toString() ?? '',
       selectLinks: json['selectLinks']?.toString() ?? '',
-      preferShorterName: _boolFromJson(json['preferShorterName']),
+      preferShorterName: ruleJsonBool(json['preferShorterName']),
     );
   }
 }
@@ -785,7 +772,7 @@ class AnimekoSubjectJsonPathIndexedConfig {
       selectNames: json['selectNames']?.toString() ?? '',
       selectLinks: json['selectLinks']?.toString() ?? '',
       linkTemplate: json['linkTemplate']?.toString() ?? '',
-      preferShorterName: _boolFromJson(json['preferShorterName']),
+      preferShorterName: ruleJsonBool(json['preferShorterName']),
     );
   }
 }
@@ -932,14 +919,14 @@ class KazumiParserConfig {
       referer: json['referer']?.toString() ?? '',
       userAgent: json['userAgent']?.toString() ?? '',
       apiLevel: json['apiLevel']?.toString() ?? json['api']?.toString() ?? '',
-      multipleSources: _boolFromJson(
+      multipleSources: ruleJsonBool(
         json['multipleSources'] ?? json['muliSources'],
       ),
-      useWebView: _boolFromJson(json['useWebView'] ?? json['useWebview']),
-      useNativePlayer: _boolFromJson(json['useNativePlayer'], fallback: true),
-      usePost: _boolFromJson(json['usePost']),
-      useLegacyParser: _boolFromJson(json['useLegacyParser']),
-      adBlocker: _boolFromJson(json['adBlocker']),
+      useWebView: ruleJsonBool(json['useWebView'] ?? json['useWebview']),
+      useNativePlayer: ruleJsonBool(json['useNativePlayer'], fallback: true),
+      usePost: ruleJsonBool(json['usePost']),
+      useLegacyParser: ruleJsonBool(json['useLegacyParser']),
+      adBlocker: ruleJsonBool(json['adBlocker']),
       searchMode: json['searchMode']?.toString() ?? '',
       chapterMode: json['chapterMode']?.toString() ?? '',
       searchApiConfig: _dynamicMapFromJson(json['searchApiConfig']),
@@ -1008,7 +995,7 @@ class XbpqParserConfig {
       lineArray: json['lineArray']?.toString() ?? '',
       lineTitle: json['lineTitle']?.toString() ?? '',
       jumpPlayLink: json['jumpPlayLink']?.toString() ?? '',
-      reverseEpisodes: _boolFromJson(json['reverseEpisodes']),
+      reverseEpisodes: ruleJsonBool(json['reverseEpisodes']),
       searchPostBody: json['searchPostBody']?.toString() ?? '',
       encoding: json['encoding']?.toString() ?? 'UTF-8',
     );
@@ -1053,7 +1040,7 @@ class RuleRepositoryRecord {
       name: json['name']?.toString() ?? '用户仓库',
       url: json['url']?.toString() ?? '',
       importedAt: _dateTimeFromJson(json['importedAt']),
-      ruleCount: _intFromJson(json['ruleCount']),
+      ruleCount: ruleJsonInt(json['ruleCount']),
       autoRefresh: json['autoRefresh'] == true,
       managedInternal: json['managedInternal'] == true,
       legacyIds: _stringList(json['legacyIds']),
@@ -1161,9 +1148,12 @@ class RulePluginState {
       approvedPermissionDigests: _stringMapFromJson(
         json['approvedPermissionDigests'],
       ),
-      customRules: _ruleList(json['customRules']),
-      repositories: _repositoryList(json['repositories']),
-      communitySeedVersion: _intFromJson(
+      customRules: _records(json['customRules'], RulePlugin.fromJson),
+      repositories: _records(
+        json['repositories'],
+        RuleRepositoryRecord.fromJson,
+      ),
+      communitySeedVersion: ruleJsonInt(
         json['communitySeedVersion'],
         fallback: 0,
       ),
@@ -1176,29 +1166,22 @@ Set<String> _stringSet(Object? value) {
   return value.map((item) => item.toString()).toSet();
 }
 
-List<RulePlugin> _ruleList(Object? value) {
-  if (value is! List) return const [];
+List<T> _records<T>(Object? value, T Function(Map<String, dynamic>) decode) {
+  if (value is! List) return [];
   return value
       .whereType<Map>()
-      .map((item) => RulePlugin.fromJson(item.cast<String, dynamic>()))
-      .where((rule) => rule.id.trim().isNotEmpty)
-      .toList(growable: false);
-}
-
-List<RuleRepositoryRecord> _repositoryList(Object? value) {
-  if (value is! List) return const [];
-  return value
-      .whereType<Map>()
-      .map(
-        (item) => RuleRepositoryRecord.fromJson(item.cast<String, dynamic>()),
-      )
-      .where((record) => record.id.trim().isNotEmpty)
+      .where((item) => item['id']?.toString().trim().isNotEmpty == true)
+      .map((item) => decode(item.cast<String, dynamic>()))
       .toList(growable: false);
 }
 
 DateTime _dateTimeFromJson(Object? value) {
   if (value is DateTime) return value;
   if (value is num) {
+    // Invalid timestamps must not discard the entire collection or outrank a dated rule.
+    if (!value.isFinite || value < -8640000000000 || value > 8640000000000000) {
+      return DateTime.fromMillisecondsSinceEpoch(0);
+    }
     final number = value.round();
     if (number > 100000000000) {
       return DateTime.fromMillisecondsSinceEpoch(number);
@@ -1222,13 +1205,16 @@ Map<String, dynamic> _dynamicMapFromJson(Object? value) {
   return value.map((key, item) => MapEntry(key.toString(), item));
 }
 
-int _intFromJson(Object? value, {int fallback = 0}) {
+Map<String, dynamic> ruleJsonObject(Object? value) =>
+    value is Map ? value.cast<String, dynamic>() : const {};
+
+int ruleJsonInt(Object? value, {int fallback = 0}) {
   if (value is int) return value;
-  if (value is num) return value.round();
+  if (value is num) return value.isFinite ? value.round() : fallback;
   return int.tryParse(value?.toString() ?? '') ?? fallback;
 }
 
-bool _boolFromJson(Object? value, {bool fallback = false}) {
+bool ruleJsonBool(Object? value, {bool fallback = false}) {
   if (value is bool) return value;
   if (value is num) return value != 0;
   final text = value?.toString().trim().toLowerCase();

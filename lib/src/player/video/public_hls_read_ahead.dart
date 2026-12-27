@@ -1,10 +1,5 @@
 part of 'native_media_transport_io.dart';
 
-double? _segmentSeconds(String inf) {
-  final seconds = double.tryParse(inf.substring(8).split(',').first);
-  return seconds != null && seconds.isFinite && seconds > 0 ? seconds : null;
-}
-
 // Use the final, cleaned VOD timeline. Never rewrite timestamps or rely on
 // target duration, which is a maximum and drifts over a long episode.
 int? _resumeSegmentIndex(String playlist, Duration position) {
@@ -13,7 +8,7 @@ int? _resumeSegmentIndex(String playlist, Duration position) {
   for (final raw in const LineSplitter().convert(playlist)) {
     final line = raw.trim();
     if (!line.startsWith('#EXTINF:')) continue;
-    final seconds = _segmentSeconds(line);
+    final seconds = hlsSegmentSeconds(line);
     if (seconds == null) return null;
     elapsed += seconds * Duration.microsecondsPerSecond;
     if (!elapsed.isFinite) return null;
@@ -113,8 +108,7 @@ extension _PublicHlsSegments on NativeMediaBridge {
     Map<String, String> headers,
     VerifiedVodManifests plan,
   ) async {
-    final transfer = _Transfer(_leaseClient(), _releaseClient);
-    _transfers.add(transfer);
+    final transfer = _Transfer(this);
     VerifiedVodManifests? warmed;
     final done = Completer<void>();
     var requested = false;
@@ -130,14 +124,14 @@ extension _PublicHlsSegments on NativeMediaBridge {
             final response = await transfer.client.send(
               http.Request('GET', uri)..headers.addAll(exact),
             );
-            if (_disposed || transfer.cancelled) {
+            if (transfer.cancelled) {
               throw const HttpException('Cancelled');
             }
             _openingRejected(uri, response, manifest: true);
             return response;
           }, transfer.openingByte)
           .timeout(_AheadRead.idle);
-      if (warmed != null && !transfer.cancelled && !_disposed) {
+      if (warmed != null && !transfer.cancelled) {
         _verifiedVod = warmed;
       }
     } catch (_) {
@@ -152,7 +146,7 @@ extension _PublicHlsSegments on NativeMediaBridge {
       }
       _transfers.remove(transfer);
     }
-    if (_disposed || requested || transfer.cancelled || warmed == null) return;
+    if (requested || transfer.cancelled || warmed == null) return;
     final lead = warmed.opening;
     if (lead == null || !_supportsReadAhead(lead.text, lead.media)) {
       return;
@@ -228,8 +222,7 @@ extension _PublicHlsSegments on NativeMediaBridge {
     required bool claimed,
     bool opening = false,
   }) {
-    final transfer = _Transfer(_leaseClient(), _releaseClient);
-    _transfers.add(transfer);
+    final transfer = _Transfer(this);
     final read = _AheadRead(transfer, range, opening: opening);
     if (claimed) read.claim();
     read.ready = read.start(segment, _policy, backoff: _backoff).then((
@@ -243,14 +236,12 @@ extension _PublicHlsSegments on NativeMediaBridge {
       if (opening &&
           !read.claimed &&
           !transfer.cancelled &&
-          !_disposed &&
           response != null &&
           read.prefix.isNotEmpty) {
         final until = _verifiedVod?.openingExpiry;
         if (until != null) _segmentEvents?.send((hlsReadyUntil: until));
       }
       if (!read.claimed &&
-          !_disposed &&
           !transfer.cancelled &&
           response?.statusCode != 200 &&
           response?.statusCode != 206) {
@@ -482,7 +473,6 @@ extension _PublicHlsSegments on NativeMediaBridge {
       }
       if (!prepared.settled ||
           prepared.transfer.cancelled ||
-          _disposed ||
           _verifiedVod?.openingConsumed != true) {
         _dropAhead(prepared);
         if (_disposed) return;
@@ -512,8 +502,7 @@ extension _PublicHlsSegments on NativeMediaBridge {
     if (following || resumeLead != null) track.waitForSelection = false;
     final protect =
         following &&
-        _healthyBuffer.isRunning &&
-        _healthyBuffer.elapsed < const Duration(seconds: 5) &&
+        _hasPlaybackReserve &&
         (range == null || range == 'bytes=0-');
     // Windows can request two adjacent segments before a seek settles.
     // Limit each to one speculative successor when earlier corrections
@@ -534,30 +523,19 @@ extension _PublicHlsSegments on NativeMediaBridge {
     var read = prepared ?? _openSegment(resource, range, claimed: true);
     read.claim(claimClock);
     final out = request.response;
-    var disconnected = false;
-    Future<void> disconnect() {
-      disconnected = true;
-      return read.transfer.cancel();
-    }
-
-    unawaited(
-      out.done.then<void>(
-        (_) => disconnect(),
-        onError: (Object _) => disconnect(),
-      ),
-    );
+    out.done.whenComplete(() => read.transfer.cancel()).ignore();
     var complete = false;
     var retried = false;
     try {
       var response = await read.ready;
-      if (_disposed || disconnected || read.transfer.cancelled) return;
+      if (read.transfer.cancelled) return;
       // A failed GET can make the demuxer skip a whole segment, even when
       // minutes of frames are already buffered. Allow just one fresh GET,
       // and only before any headers or bytes reach the decoder.
       if (read.canRetry(response)) {
         await read.transfer.finish(reusable: false);
         await Future<void>.delayed(const Duration(milliseconds: 320));
-        if (_disposed || disconnected || read.transfer.cancelled) return;
+        if (read.transfer.cancelled) return;
         if (_backoff.isBlocked(resource.uri)) {
           await NativeMediaBridge._reject(request, 403);
           return;
@@ -568,7 +546,7 @@ extension _PublicHlsSegments on NativeMediaBridge {
         read = _openSegment(resource, range, claimed: true);
         read.claim(claimClock);
         response = await read.ready;
-        if (_disposed || disconnected || read.transfer.cancelled) return;
+        if (read.transfer.cancelled) return;
       }
       final blocked = read.held ?? response?.request?.url;
       if (blocked != null &&
@@ -848,11 +826,8 @@ final class _AheadRead {
             );
       final response = await client.send(request).timeout(idle);
       comparisonEndpoint = hops?.endpoint(response);
-      final reader = transfer.reader = StreamIterator(response.stream);
-      if (transfer.cancelled) {
-        await reader.cancel();
-        return null;
-      }
+      final reader = transfer.attach(response);
+      if (reader == null) return null;
       if (response.statusCode != 200 && response.statusCode != 206) {
         return response;
       }

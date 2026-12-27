@@ -40,6 +40,28 @@ void main() {
     description: '',
   );
 
+  test('one unrepresentable expiry cannot hide other candidates', () async {
+    final repository = ZelunaBackendPlaybackRepository(
+      baseUrl: 'https://backend.example.com',
+      client: MockClient(
+        (_) async => http.Response(
+          jsonEncode([
+            {
+              'expires_at': 9007199254740991,
+              'url': 'https://cdn.example/invalid.mp4',
+            },
+            {'url': 'https://cdn.example/episode.mp4'},
+          ]),
+          200,
+        ),
+      ),
+    );
+    addTearDown(repository.dispose);
+    final lines = await repository.linesForEpisode(subject, episode);
+    expect(lines.single.url, 'https://cdn.example/episode.mp4');
+    expect(lines.single.title, '聚合线路2');
+  });
+
   group('provisional public mirrors', () {
     const candidate = <String, Object>{
       'provider_id': 'crawler.anich',

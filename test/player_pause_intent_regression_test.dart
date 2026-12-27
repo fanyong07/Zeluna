@@ -40,37 +40,185 @@ import '../integration_test/support/isolated_player_environment.dart';
 void main() {
   setUp(LocalRouteRanker.instance.resetForTesting);
   tearDown(LocalRouteRanker.instance.resetForTesting);
-  testWidgets('unsent danmaku stays with its episode until account change', (
-    tester,
-  ) async {
-    final account = _PostingAccount();
-    await _mount(
+  for (final mode in ['continuous', 'gap', 'offline']) {
+    testWidgets('natural playback follows consecutive episodes only ($mode)', (
       tester,
-      account: account,
-      episodes: const [playerTestEpisode, playerTestSecondEpisode],
-    );
-    TextEditingController input() => tester
-        .widget<PlayerBottomBar>(find.byType(PlayerBottomBar))
-        .danmakuInput;
-    Future<void> select(String label) async {
-      await tester.tap(find.byTooltip(label).hitTestable());
-      await tester.pump(const Duration(milliseconds: 150));
-    }
+    ) async {
+      const third = AnimeEpisode(
+        id: -9004,
+        subjectId: -9001,
+        number: 3,
+        title: 'Third',
+        airdate: null,
+        duration: '180',
+        description: '',
+      );
+      final account = _SequenceAccount(online: mode != 'offline');
+      final fixture = await _mount(
+        tester,
+        account: account,
+        episodes: [
+          playerTestEpisode,
+          third,
+          if (mode != 'gap') playerTestSecondEpisode,
+        ],
+      );
+      final engine = fixture.engine;
+      account.episodeRequests.clear();
+      final expected = [
+        playerTestEpisode,
+        if (mode == 'continuous') ...[playerTestSecondEpisode, third],
+      ];
+      for (final (index, episode) in expected.indexed) {
+        if (index > 0) {
+          expect(
+            engine.opens.last.uri,
+            contains('/episode-${episode.number}-'),
+          );
+          engine.startFollowingEpisode();
+          await tester.pump(const Duration(milliseconds: 500));
+          await tester.pump();
+        }
+        expect(account.lastDecodedEpisode, episode.id);
+        engine.progress(engine.state.duration);
+        await tester.pump(const Duration(seconds: 1));
+        engine.finish();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 600));
+        await tester.pump();
+      }
+      expect(account.completed, expected.map((e) => e.id));
+      expect(account.episodeRequests, expected.skip(1).map((e) => e.id));
+      expect(engine.opens, hasLength(expected.length));
+      expect(account.firstFrames, expected.length);
+    });
+  }
 
-    input().text = 'draft for first';
-    await select('下一集');
-    expect(input().text, isEmpty);
-    input().text = 'draft for second';
-    await select('上一集');
-    expect(input().text, 'draft for first');
-    account.refresh('account');
-    await tester.pump();
-    await tester.pump();
-    expect(input().text, isEmpty);
-    await select('下一集');
-    expect(input().text, isEmpty);
-    expect(account.sent, isEmpty);
-  });
+  testWidgets(
+    'volume shortcuts, mute and direct adjustment share one remembered level',
+    (tester) async {
+      final fixture = await _mount(tester);
+      PlayerBottomBar bar() => tester.widget(find.byType(PlayerBottomBar));
+      Future<void> check(double volume) async {
+        await tester.pump();
+        expect(fixture.engine.state.volume, volume);
+        expect(bar().volume, volume);
+        expect(bar().muted, volume == 0);
+      }
+
+      bar().onVolumeChanged(197);
+      await check(197);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyM);
+      await check(0);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await check(200);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await check(192);
+      bar().onVolumeChanged(3);
+      await check(3);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await check(0);
+      await bar().onMute();
+      await check(3);
+      bar().onVolumeChanged(0);
+      await check(0);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyM);
+      await check(3);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.windows,
+      TargetPlatform.android,
+    }),
+  );
+
+  for (final fails in [false, true]) {
+    testWidgets(
+      'late empty lookup stop cannot fail the reopened episode (error=$fails)',
+      (tester) async {
+        final account = _PauseAccount(online: true);
+        final fixture = await _mount(
+          tester,
+          account: account,
+          subject: playerTestSubject.copyWith(source: 'direct'),
+          episodes: const [playerTestEpisode, playerTestSecondEpisode],
+        );
+        final engine = fixture.engine;
+        final switching = engine.pendingStop = Completer<void>();
+        await tester.tap(find.byTooltip('下一集').hitTestable());
+        await tester.pump();
+        expect(engine.pendingStop, isNull);
+
+        final oldStop = engine.pendingStop = Completer<void>();
+        switching.complete();
+        await tester.pump(const Duration(milliseconds: 200));
+        await tester.pump();
+        expect(account.episodeRequests.last, playerTestSecondEpisode.id);
+        expect(engine.pendingStop, isNull);
+        await tester.tap(find.byTooltip('上一集').hitTestable());
+        await tester.pump(const Duration(milliseconds: 200));
+        await tester.pump();
+        expect(engine.opens, hasLength(2));
+
+        if (fails) {
+          oldStop.completeError(StateError('stale stop'));
+        } else {
+          oldStop.complete();
+        }
+        await tester.pump();
+        await engine.play();
+        await tester.pump();
+        await _expectReadyPlayback(tester, fixture);
+      },
+    );
+  }
+
+  for (final crossSeason in [false, true]) {
+    testWidgets(
+      crossSeason
+          ? 'danmaku drafts stay with the season even with a reused episode key'
+          : 'unsent danmaku stays with its episode until account change',
+      (tester) async {
+        final account = _PostingAccount();
+        const episodes = [playerTestEpisode, playerTestSecondEpisode];
+        await _mount(
+          tester,
+          account: account,
+          episodes: crossSeason
+              ? [
+                  for (final episode in episodes)
+                    AnimeEpisode.fromJson({
+                      ...episode.toJson(),
+                      'stableKey': 'reused',
+                      'seasonNumber': episode.number,
+                      'seasonEpisodeNumber': 1,
+                    }),
+                ]
+              : episodes,
+        );
+        TextEditingController input() => tester
+            .widget<PlayerBottomBar>(find.byType(PlayerBottomBar))
+            .danmakuInput;
+        Future<void> select(String label) async {
+          await tester.tap(find.byTooltip(label).hitTestable());
+          await tester.pump(const Duration(milliseconds: 150));
+        }
+
+        input().text = 'draft for first';
+        await select('下一集');
+        expect(input().text, isEmpty);
+        input().text = 'draft for second';
+        await select('上一集');
+        expect(input().text, 'draft for first');
+        account.refresh('account');
+        await tester.pump();
+        await tester.pump();
+        expect(input().text, isEmpty);
+        await select('下一集');
+        expect(input().text, isEmpty);
+        expect(account.sent, isEmpty);
+      },
+    );
+  }
 
   for (final change in ['episode', 'return', 'account', 'line']) {
     testWidgets('pending danmaku stays with its visit across $change', (
@@ -209,6 +357,134 @@ void main() {
       },
     );
   }
+  testWidgets('track updates only refresh an open subtitle panel', (
+    tester,
+  ) async {
+    final fixture = await _mount(tester);
+    final previous = debugOnRebuildDirtyWidget;
+    var pageBuilds = 0;
+    debugOnRebuildDirtyWidget = (element, builtOnce) {
+      previous?.call(element, builtOnce);
+      if (element.widget is PlayerPage) pageBuilds++;
+    };
+    final publishTrack = fixture.engine.publishTrack;
+
+    try {
+      // media-kit deduplicates equal IDs, even if a title has changed.
+      publishTrack('1', 'early label');
+      await tester.pump();
+      publishTrack('1', 'first track');
+      await tester.pump();
+      await tester.pump();
+    } finally {
+      debugOnRebuildDirtyWidget = previous;
+    }
+    expect(pageBuilds, 0);
+    await tester.tap(find.byTooltip('字幕'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('first track'), findsOneWidget);
+    publishTrack('2', 'current track');
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('current track'), findsOneWidget);
+    expect(find.text('first track'), findsNothing);
+  });
+  for (final change in ['rules', 'account', 'tab', 'draft']) {
+    testWidgets('line panel respects later changes to $change', (tester) async {
+      final account = _RotatingAccount();
+      final fixture = await _mount(
+        tester,
+        account: account,
+        subject: change == 'tab'
+            ? playerTestSubject.copyWith(source: 'direct')
+            : null,
+      );
+      tester
+          .widget<PlayerBottomBar>(find.byType(PlayerBottomBar))
+          .onLinePanel();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      final panel = find.byType(PlaybackSourcePanel);
+      Future<void> tab(String title) async {
+        await tester.tap(find.byKey(ValueKey('playbackSourceMode:$title')));
+        await tester.pump();
+      }
+
+      final result = account.quickResult = Completer<List<PlaybackLine>>();
+      if (change == 'rules' || change == 'account') {
+        final request = tester.widget<PlaybackSourcePanel>(panel).onSearch();
+        await tester.pump();
+        account.refresh(change);
+        await tester.pump();
+        await tester.pump();
+        final calls = account.expandedRequests;
+        result.complete([_primary]);
+        await tester.pump();
+        await request;
+        expect(account.expandedRequests, calls);
+      } else {
+        if (change == 'tab') {
+          await tab('搜索');
+          await tester.tap(find.text('搜索全部线路'));
+          await tester.pump();
+        }
+        await tab('直链');
+        final field = find.byKey(const ValueKey('lineNetworkUrl'));
+        const draft = 'https://draft.example/sample.mp4';
+        await tester.enterText(field, draft);
+        await tester.pump();
+        if (change == 'draft') {
+          account.refresh('account');
+        }
+        result.complete([_primary]);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        if (change == 'draft') {
+          expect(find.text(draft), findsNothing);
+        } else {
+          expect(find.text(draft), findsOneWidget);
+        }
+      }
+      expect(fixture.engine.opens, hasLength(1));
+    });
+  }
+
+  testWidgets(
+    'a closed line drawer cannot search or replace playback on a reopened drawer',
+    (tester) async {
+      final fixture = await _mount(
+        tester,
+        account: _PauseAccount(online: true, quick: [_primary, _backup]),
+        subject: playerTestSubject.copyWith(source: 'direct'),
+      );
+      Future<void> toggle() async {
+        tester
+            .widget<PlayerBottomBar>(find.byType(PlayerBottomBar))
+            .onLinePanel();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+
+      await toggle();
+      final panel = find.byType(PlaybackSourcePanel);
+      final old = tester.widget<PlaybackSourcePanel>(panel);
+      await toggle();
+      await toggle();
+      final count = fixture.account.episodeRequests.length;
+      final stale = old.onSearch();
+      old.onReportAd!(_primary);
+      await tester.pump();
+      expect(fixture.account.episodeRequests, hasLength(count));
+      await stale;
+      expect(fixture.engine.opens, hasLength(1));
+      expect(panel, findsOneWidget);
+      final current = tester.widget<PlaybackSourcePanel>(panel).onSearch();
+      await tester.pump();
+      expect(fixture.account.episodeRequests, hasLength(count + 1));
+      await current;
+    },
+  );
   testWidgets(
     'the first moving clock requests video proof without waiting for a poll',
     (tester) async {
@@ -452,9 +728,17 @@ void main() {
     expect(fixture.engine.seeks, isNot(contains(const Duration(seconds: 30))));
   });
 
-  for (final crossesThreshold in [true, false]) {
+  for (final (change, crossesThreshold) in [
+    ('none', true),
+    ('none', false),
+    ('account', false),
+    ('offline account', false),
+    ('rules', false),
+  ]) {
     testWidgets(
-      'Bangumi write at ${crossesThreshold ? '85%' : 'end'} does not block the next episode',
+      change == 'none'
+          ? 'Bangumi write at ${crossesThreshold ? '85%' : 'end'} does not block the next episode'
+          : 'Bangumi and auto-next respect the original open across $change',
       (tester) async {
         final subject = AnimeSubject.fromJson({'id': 41, 'title': '进度同步'});
         final episode = AnimeEpisode.fromJson({
@@ -490,10 +774,10 @@ void main() {
             return response.future;
           }),
         );
-        final account = _PauseAccount(
-          online: true,
+        final account = _RotatingAccount(
+          online: change != 'offline account',
           quick: [line],
-          outroSeconds: 1,
+          outroSeconds: change == 'none' ? 1 : 0,
           syncProgress: true,
         );
         final fixture = await _mount(
@@ -509,6 +793,12 @@ void main() {
         ); // 152 / 180 < 85%
         await tester.pump();
         expect(writes, isEmpty);
+        if (change != 'none') {
+          account.refresh(change == 'offline account' ? 'account' : change);
+          await tester.pump();
+          expect(fixture.engine.opens, hasLength(1));
+          expect(fixture.engine.state.playing, isTrue);
+        }
         if (crossesThreshold) {
           fixture.engine.progress(const Duration(seconds: 153));
           await tester.pump();
@@ -517,13 +807,64 @@ void main() {
         fixture.engine.finish();
         await tester.pump();
         await tester.pump();
-        expect(writes, ['/v0/users/-/collections/-/episodes/72']);
-        expect(account.episodeRequests, contains(next.id));
+        if (change == 'account' || change == 'offline account') {
+          expect(writes, isEmpty);
+          expect(account.episodeRequests, isNot(contains(next.id)));
+        } else {
+          expect(writes, ['/v0/users/-/collections/-/episodes/72']);
+          expect(account.episodeRequests, contains(next.id));
+        }
         response.complete(http.Response('', 204));
         await tester.pump();
       },
     );
   }
+
+  for (final online in [true, false]) {
+    testWidgets(
+      'natural EOF retires late errors and timeline (online=$online)',
+      (tester) async {
+        final fixture = await _mount(
+          tester,
+          account: _PauseAccount(online: online, quick: [_primary, _backup]),
+        );
+        final engine = fixture.engine;
+        engine.progress(engine.state.duration);
+        await tester.pump(const Duration(seconds: 1));
+        engine.finish();
+        await tester.pump();
+        engine.progress(const Duration(seconds: 28));
+        engine.fail('late error from the completed open');
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump();
+        expect(engine.opens, hasLength(1));
+        expect(find.text('0:28 / 3:00'), findsNothing);
+        // A new Play after the terminal frame is a fresh attempt.
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await tester.pump();
+        await tester.pump();
+        expect(engine.opens, hasLength(2));
+        expect(engine.opens.last.uri, engine.opens.first.uri);
+        expect(engine.state.playing, isTrue);
+        expect(engine.seeks, isNot(contains(engine.state.duration)));
+      },
+    );
+  }
+
+  testWidgets('a late playing event cannot reverse manual pause', (
+    tester,
+  ) async {
+    final fixture = await _mount(tester);
+    _pauseCommand(tester)();
+    await tester.pump();
+    await fixture.engine.play();
+    await tester.pump();
+    await tester.pump();
+    expect(fixture.engine.state.playing, isFalse);
+    expect(find.byTooltip('播放'), findsWidgets);
+    expect(fixture.engine.opens, hasLength(1));
+  });
 
   testWidgets(
     'silent premature EOF recovers the same episode and preserves its position',
@@ -693,6 +1034,18 @@ void main() {
       }
       // Real page and native event guard, no substituted progress widget.
       expect(builds['_PlayerCanvas'] ?? 0, greaterThanOrEqualTo(29));
+      expect(builds['_PlayerHeader'] ?? 0, 0, reason: '$builds');
+      expect(builds['PlayerGestureSurface'] ?? 0, 0, reason: '$builds');
+      expect(
+        tester
+            .widget<PlayerGestureSurface>(find.byType(PlayerGestureSurface))
+            .position,
+        const Duration(milliseconds: 16500),
+      );
+      expect(builds['Video'] ?? 0, 0, reason: '$builds');
+      expect(builds['_MobilePlayerControls'] ?? 0, 0, reason: '$builds');
+      expect(builds['DanmakuQuickSwitch'] ?? 0, 0, reason: '$builds');
+      expect(builds['_BufferedSeekBar'] ?? 0, greaterThanOrEqualTo(29));
       expect(builds['PlayerPage'] ?? 0, 0, reason: '$builds');
       expect(builds['_ResponsivePlayerLayout'] ?? 0, 0, reason: '$builds');
       expect(builds['_PortraitPlayerDetails'] ?? 0, 0, reason: '$builds');
@@ -701,6 +1054,31 @@ void main() {
       expect(fixture.engine.opens, hasLength(1));
     },
   );
+
+  testWidgets('timeline ticks reuse the header and input callbacks', (
+    tester,
+  ) async {
+    final fixture = await _mount(tester);
+    PlayerBottomBar bar() => tester.widget(find.byType(PlayerBottomBar));
+    Widget subtitle() =>
+        tester.widget(find.byKey(const ValueKey('playerSubtitles')));
+    final first = bar();
+    final headerButton = subtitle();
+    final playButton = _pauseCommand(tester);
+    for (var second = 16; second <= 45; second++) {
+      fixture.engine.progress(Duration(seconds: second));
+      await tester.pump();
+      await tester.pump();
+      expect(bar().position, Duration(seconds: second));
+      expect(subtitle(), same(headerButton));
+      expect(bar().onSendDanmaku, same(first.onSendDanmaku));
+      expect(bar().onFullscreen, same(first.onFullscreen));
+      expect(_pauseCommand(tester), same(playButton));
+    }
+    _pauseCommand(tester)();
+    await tester.pump();
+    expect(bar().playing, isFalse);
+  });
 
   testWidgets(
     'first frame fills the full inventory without replacing healthy playback',
@@ -725,6 +1103,32 @@ void main() {
       expect(fixture.engine.state.playing, isTrue);
     },
   );
+
+  for (final change in ['account', 'rules']) {
+    testWidgets(
+      'only the current viewer can warm the next episode after $change',
+      (tester) async {
+        final account = _RotatingAccount(rememberLine: true);
+        final fixture = await _mount(
+          tester,
+          account: account,
+          episodes: const [playerTestEpisode, playerTestSecondEpisode],
+        );
+        account.refresh(change);
+        await tester.pump();
+        await tester.pump();
+        fixture.engine.buffered(fixture.engine.state.duration);
+        fixture.engine.progress(const Duration(seconds: 30));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 15));
+        expect(
+          account.warmed,
+          change == 'account' ? isEmpty : [playerTestSecondEpisode.id],
+        );
+        expect(fixture.engine.opens, hasLength(1));
+      },
+    );
+  }
 
   for (final change in ['account', 'rules', 'cache', 'paused']) {
     testWidgets('active inventory after $change change', (tester) async {
@@ -3048,6 +3452,29 @@ void main() {
     );
   }
 
+  testWidgets(
+    'native lock discards a queued pause overtaken by Play',
+    (tester) async {
+      final fixture = await _mount(tester, nativeLock: true);
+      final held = Completer<void>();
+      final blocker = NativePlayer.lock.synchronized(() => held.future);
+      final pauses = fixture.engine.pauseCalls;
+      try {
+        _pauseCommand(tester)();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await tester.pump();
+      } finally {
+        held.complete();
+        await blocker;
+      }
+      await tester.pump();
+      expect(fixture.engine.pauseCalls, pauses);
+      expect(fixture.engine.state.playing, isTrue);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+  );
+
   for (final interrupt in ['Pause', 'manual selection']) {
     testWidgets(
       'R2 native lock queued resume loses permission after $interrupt',
@@ -3762,9 +4189,22 @@ class _RecordingEngine extends PlatformPlayer {
   }
 
   void fail(String message) => errorController.add(message);
+  void startFollowingEpisode() {
+    // media_kit emits distinct completion transitions for consecutive media.
+    state = state.copyWith(completed: false);
+    completedController.add(false);
+    progress(const Duration(seconds: 15));
+  }
+
   void finish() {
     state = state.copyWith(completed: true);
     completedController.add(true);
+  }
+
+  void publishTrack(String id, String label) {
+    final tracks = Tracks(audio: [AudioTrack(id, label, null)]);
+    state = state.copyWith(tracks: tracks);
+    tracksController.add(tracks);
   }
 
   void progress(Duration value) {
@@ -3975,10 +4415,30 @@ const _unverifiedBackup = PlaybackLine(
 );
 
 class _RotatingAccount extends _PauseAccount {
-  _RotatingAccount({super.rememberLine, super.quick}) : super(online: true);
+  _RotatingAccount({
+    super.online = true,
+    super.rememberLine,
+    super.quick,
+    super.syncProgress,
+    super.outroSeconds,
+  });
 
   int _account = 0;
   int _rules = 0;
+  int expandedRequests = 0;
+  final warmed = <int>[];
+
+  @override
+  Future<void> prefetchPlaybackForEpisode(
+    AnimeSubject subject,
+    AnimeEpisode episode, {
+    String? preferredProviderId,
+    bool forceRefresh = false,
+    RulePlaybackCancellationToken? cancellationToken,
+  }) async {
+    warmed.add(episode.id);
+  }
+
   @override
   int get accountContextVersion => _account;
   @override
@@ -4007,6 +4467,7 @@ class _RotatingAccount extends _PauseAccount {
     AnimeEpisode episode, {
     RulePlaybackCancellationToken? cancellationToken,
   }) {
+    expandedRequests++;
     if (_rules == 0 && _account == 0) return expanded.stream;
     return Stream.value(
       PlaybackLineLookupUpdate(
@@ -4070,6 +4531,37 @@ class _RefreshAccount extends _PauseAccount {
       forceRefresh: true,
     );
   }
+}
+
+class _SequenceAccount extends _PauseAccount {
+  _SequenceAccount({required super.online}) : super(outroSeconds: 1);
+  final completed = <int>[];
+
+  @override
+  Future<void> recordRecommendationCompleted(
+    AnimeSubject subject,
+    AnimeEpisode episode, {
+    int? expectedAccountContextVersion,
+  }) async {
+    completed.add(episode.id);
+  }
+
+  @override
+  Future<List<PlaybackLine>> linesForEpisode(
+    AnimeSubject subject,
+    AnimeEpisode episode, {
+    RulePlaybackCancellationToken? cancellationToken,
+  }) async {
+    episodeRequests.add(episode.id);
+    return [lineFor(episode)];
+  }
+
+  @override
+  Stream<PlaybackLineLookupUpdate> lineUpdatesForEpisode(
+    AnimeSubject subject,
+    AnimeEpisode episode, {
+    RulePlaybackCancellationToken? cancellationToken,
+  }) => const Stream.empty();
 }
 
 class _PauseAccount extends IsolatedPlayerTestAccount {

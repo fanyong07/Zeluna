@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:anime/src/core/local_store.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/rules/bundled_community_subscriptions.dart';
@@ -319,15 +320,15 @@ RulePlugin _sampleRule({
   );
 }
 
-class _MemorySourceStorage implements SourceStorage {
+class _MemorySourceStorage implements BatchStore {
   final Map<String, Object?> values = {};
 
   @override
   Object? get(String key) => values[key];
 
   @override
-  Future<void> put(String key, Object? value) async {
-    values[key] = value;
+  Future<void> putAll(Map<String, Object?> entries) async {
+    values.addAll(entries);
   }
 }
 

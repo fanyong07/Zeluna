@@ -29,6 +29,65 @@ void main() {
   });
 
   test(
+    'legacy downloads with no episode keep their generated ID after Hive restart',
+    () async {
+      final entry =
+          _entry(
+              subjectId: 101,
+              episodeId: 1001,
+              updatedAt: '2026-01-01T00:00:00Z',
+              positionSeconds: 120,
+            )
+            ..remove('episode')
+            ..['note'] = '已下载\r\nlegacy.mp4\r\n';
+      await library.put('offlineTasks', [entry]);
+      final migration = LocalIdentityMigration(
+        settings: settings,
+        library: library,
+      );
+      await migration.run();
+      await library.close();
+      library = await Hive.openBox<dynamic>('anime.library.v2');
+      final row = _map((library.get('offlineTasks') as List).single);
+      final episode = _map(row['episode']);
+      final exact = stableInt63(episode['stableKey'] as String);
+      expect(exact, greaterThan(9007199254740991));
+      expect(episode['id'].toString(), exact.toString());
+      expect(row['status'], 'completed');
+      expect(row['localPath'], 'legacy.mp4');
+      expect(row['completedUnits'], 1);
+    },
+  );
+
+  test(
+    'migration keeps both downloads when stable IDs repeat across seasons',
+    () async {
+      final entries = [
+        for (final n in [1, 2])
+          _entry(
+            subjectId: 101,
+            episodeId: 1001,
+            updatedAt: '2026-01-01T00:00:00Z',
+            positionSeconds: 120,
+          )..['episode']['seasonNumber'] = n,
+      ];
+      await library.put('offlineTasks', [
+        for (final (i, entry) in entries.indexed)
+          _task(
+            id: 'old-$i',
+            entry: entry,
+            status: 'completed',
+            localPath: 's$i.mp4',
+          ),
+      ]);
+      await LocalIdentityMigration(settings: settings, library: library).run();
+      final rows = library.get('offlineTasks') as List;
+      expect(rows.map((row) => row['id']).toSet(), hasLength(2));
+      expect(rows.map((row) => row['localPath']).toSet(), {'s0.mp4', 's1.mp4'});
+    },
+  );
+
+  test(
     'migrates scoped records, merges duplicates and preserves files',
     () async {
       final older = _entry(

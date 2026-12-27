@@ -1,6 +1,5 @@
-import 'dart:async';
-
 import '../core/identity/account_scope.dart';
+import '../core/serial_queue.dart';
 import 'recommendation_models.dart';
 import 'recommendation_profile.dart';
 
@@ -18,9 +17,10 @@ class RecommendationSnapshot {
     required this.contextVersion,
     required List<RecommendationEvent> behaviors,
     required List<RecommendationServedEvent> served,
-    required this.profile,
+    RecommendationProfile? profile,
     required this.generatedAt,
-  }) : behaviors = List<RecommendationEvent>.unmodifiable(behaviors),
+  }) : _providedProfile = profile,
+       behaviors = List<RecommendationEvent>.unmodifiable(behaviors),
        served = List<RecommendationServedEvent>.unmodifiable(served);
 
   factory RecommendationSnapshot.empty({
@@ -40,7 +40,15 @@ class RecommendationSnapshot {
   final int contextVersion;
   final List<RecommendationEvent> behaviors;
   final List<RecommendationServedEvent> served;
-  final RecommendationProfile profile;
+  // Impression writes don't need to replay the entire viewing timeline.
+  final RecommendationProfile? _providedProfile;
+  late final RecommendationProfile profile =
+      _providedProfile ??
+      RecommendationProfile.fromEvents(
+        behaviors: behaviors,
+        served: served,
+        now: generatedAt,
+      );
   final DateTime generatedAt;
 }
 
@@ -69,7 +77,8 @@ final class RecommendationController {
     closed: 'RecommendationController is disposed.',
     stale: () => StateError('Recommendation account context changed.'),
   );
-  Future<void> _writeQueue = Future<void>.value();
+  final _writeQueue = SerialQueue();
+  int _pageVersion = 0;
 
   RecommendationSnapshot get snapshot => _snapshot;
   String? get accountId => _scope.accountId;
@@ -81,82 +90,87 @@ final class RecommendationController {
     required int contextVersion,
   }) async {
     _scope.ensureOpen();
-    final normalizedAccountId = _normalizeAccountId(accountId);
-    final scope = _scope.begin(normalizedAccountId, contextVersion);
-    await _writeQueue;
-    _scope.ensureConfigured(scope);
-    final now = _clock();
-    final behaviors = _readBehaviors(normalizedAccountId, now);
-    final served = _readServed(normalizedAccountId, now);
-    _snapshot = _buildSnapshot(scope, behaviors, served, now);
+    final scope = _scope.begin(_normalizeAccountId(accountId), contextVersion);
+    await _writeQueue.settled;
     _scope.ready(scope);
-    _onChanged?.call(_snapshot);
+    _restore(scope);
     return _snapshot;
+  }
+
+  void _restore(_RecommendationScope scope) {
+    final now = _clock();
+    final id = scope.accountId;
+    _publish(
+      scope,
+      _cached(() => _behaviors.read(_store, id, now)) ?? const [],
+      _cached(() => _served.read(_store, id, now)) ?? const [],
+      now,
+    );
   }
 
   Future<bool> record(
     RecommendationEvent event, {
     int? expectedContextVersion,
   }) => _mutate((scope) async {
-    if (expectedContextVersion != null &&
-        expectedContextVersion != scope.contextVersion) {
-      return false;
-    }
     final now = _clock();
-    final next = _boundedBehaviors(<RecommendationEvent>[
+    final id = scope.accountId;
+    final current = _behaviors.read(_store, id, now, _snapshot.behaviors);
+    final next = _behaviors.bound([
       event,
-      ..._snapshot.behaviors.where((item) => item.id != event.id),
+      ...current.where((item) => item.id != event.id),
     ], now);
-    await _store.write(
-      recommendationScopedStorageKey(
-        scope.accountId,
-        recommendationBehaviorStorageKey,
-      ),
-      _behaviorPayload(next),
-    );
-    _scope.ensureCurrent(scope);
+    await _behaviors.write(_store, id, next);
     _publish(scope, next, _snapshot.served, now);
-    return true;
-  });
+  }, version: expectedContextVersion);
+
+  Object? readDailySelection() =>
+      _cached<Object?>(() => _store.read(_dailyKey(accountId)));
+
+  Future<void> saveDailySelection(Object? value) => _mutate((scope) {
+    final key = _dailyKey(scope.accountId);
+    return value == null ? _store.deleteAll([key]) : _store.write(key, value);
+  }, page: true);
+
+  String _dailyKey(String? id) =>
+      recommendationScopedStorageKey(id, recommendationDailyRotationStorageKey);
 
   Future<bool> recordServed(
     Iterable<RecommendationServedEvent> events, {
+    bool oncePerDay = false,
     int? expectedContextVersion,
-  }) => _mutate((scope) async {
-    if (expectedContextVersion != null &&
-        expectedContextVersion != scope.contextVersion) {
-      return false;
-    }
-    final incoming = events.toList(growable: false);
-    if (incoming.isEmpty) return true;
-    final ids = incoming.map((item) => item.id).toSet();
-    final now = _clock();
-    final next = _boundedServed(<RecommendationServedEvent>[
-      ...incoming,
-      ..._snapshot.served.where((item) => !ids.contains(item.id)),
-    ], now);
-    await _store.write(
-      recommendationScopedStorageKey(
-        scope.accountId,
-        recommendationServedStorageKey,
-      ),
-      _servedPayload(next),
-    );
-    _scope.ensureCurrent(scope);
-    _publish(scope, _snapshot.behaviors, next, now);
-    return true;
-  });
+  }) => _mutate(
+    (scope) async {
+      final incoming = events.toList(growable: false);
+      if (incoming.isEmpty) return;
+      final now = _clock();
+      final id = scope.accountId;
+      final current = _served.read(_store, id, now, _snapshot.served);
+      final first = incoming.first;
+      if (oncePerDay &&
+          current.any(
+            (item) =>
+                item.surface == first.surface &&
+                sameRecommendationDay(item.servedAt, first.servedAt),
+          )) {
+        return;
+      }
+      final ids = incoming.map((item) => item.id).toSet();
+      final next = _served.bound([
+        ...incoming,
+        ...current.where((item) => !ids.contains(item.id)),
+      ], now);
+      await _served.write(_store, id, next);
+      _publish(scope, _snapshot.behaviors, next, now);
+    },
+    version: expectedContextVersion,
+    page: true,
+  );
 
   Future<void> clearForCurrentAccount({int? expectedContextVersion}) =>
       _mutate((scope) async {
-        if (expectedContextVersion != null &&
-            expectedContextVersion != scope.contextVersion) {
-          return;
-        }
         await _deleteScope(scope.accountId);
         _scope.ensureCurrent(scope);
-        _publish(scope, const [], const [], _clock());
-      });
+      }, version: expectedContextVersion);
 
   /// Merges guest events into a new account without overwriting existing
   /// account events, then removes the guest keys. This is idempotent by event
@@ -165,144 +179,47 @@ final class RecommendationController {
     _scope.ensureOpen();
     final normalized = _normalizeAccountId(accountId);
     if (normalized == null) throw ArgumentError.value(accountId, 'accountId');
-    final operation = _writeQueue.then((_) async {
+    return _writeQueue.run(() async {
       final now = _clock();
-      final guestBehaviors = _readBehaviors(null, now);
-      final accountBehaviors = _readBehaviors(normalized, now);
-      final guestServed = _readServed(null, now);
-      final accountServed = _readServed(normalized, now);
-      final behaviors = _mergeBehaviors(accountBehaviors, guestBehaviors, now);
-      final served = _mergeServed(accountServed, guestServed, now);
-      await _store.write(
-        recommendationScopedStorageKey(
-          normalized,
-          recommendationBehaviorStorageKey,
-        ),
-        _behaviorPayload(behaviors),
-      );
-      await _store.write(
-        recommendationScopedStorageKey(
-          normalized,
-          recommendationServedStorageKey,
-        ),
-        _servedPayload(served),
-      );
+      final behaviors = await _behaviors.migrate(_store, normalized, now);
+      final served = await _served.migrate(_store, normalized, now);
       await _deleteScope(null);
       if (_scope.loaded && _scope.accountId == normalized) {
         final scope = _scope.capture();
         _publish(scope, behaviors, served, now);
-      } else if (_scope.loaded && _scope.accountId == null) {
-        final scope = _scope.capture();
-        _publish(scope, const [], const [], now);
       }
     });
-    _writeQueue = operation.then<void>((_) {}, onError: (_, _) {});
-    await operation;
   }
 
-  Future<void> clearForAccount(String? accountId) async {
+  Future<void> clearForAccount(String? accountId) {
     _scope.ensureOpen();
-    final normalized = _normalizeAccountId(accountId);
-    final operation = _writeQueue.then((_) async {
-      await _deleteScope(normalized);
-      if (_scope.loaded && _scope.accountId == normalized) {
-        final scope = _scope.capture();
-        _publish(scope, const [], const [], _clock());
-      }
-    });
-    _writeQueue = operation.then<void>((_) {}, onError: (_, _) {});
-    await operation;
+    return _writeQueue.run(() => _deleteScope(_normalizeAccountId(accountId)));
   }
 
-  Future<void> settleWrites() => _writeQueue;
+  Future<void> settleWrites() => _writeQueue.settled;
 
   void dispose() {
     if (_scope.disposed) return;
     _scope.dispose();
   }
 
-  Future<T> _mutate<T>(Future<T> Function(_RecommendationScope scope) action) {
+  Future<bool> _mutate(
+    Future<void> Function(_RecommendationScope scope) action, {
+    int? version,
+    bool page = false,
+  }) {
     final scope = _scope.capture();
-    final completer = Completer<T>();
-    final operation = _writeQueue.then((_) async {
-      try {
-        _scope.ensureCurrent(scope);
-        completer.complete(await action(scope));
-      } catch (error, stackTrace) {
-        completer.completeError(error, stackTrace);
+    final issued = _pageVersion;
+    return _writeQueue.run(() async {
+      _scope.ensureCurrent(scope);
+      if (version != null && version != scope.contextVersion ||
+          page && issued != _pageVersion) {
+        return false;
       }
+      await action(scope);
+      return true;
     });
-    _writeQueue = operation.then<void>((_) {}, onError: (_, _) {});
-    return completer.future;
   }
-
-  List<RecommendationEvent> _readBehaviors(String? accountId, DateTime now) {
-    try {
-      final raw = _store.read(
-        recommendationScopedStorageKey(
-          accountId,
-          recommendationBehaviorStorageKey,
-        ),
-      );
-      final rows = raw is Map ? raw['events'] : raw;
-      if (rows is! Iterable) return const [];
-      final events = <RecommendationEvent>[];
-      for (final row in rows.whereType<Map>()) {
-        try {
-          events.add(RecommendationEvent.fromJson(row.cast<String, dynamic>()));
-        } catch (_) {
-          // One corrupt event never blocks the account's remaining profile.
-        }
-      }
-      return _boundedBehaviors(events, now);
-    } catch (_) {
-      return const [];
-    }
-  }
-
-  List<RecommendationServedEvent> _readServed(String? accountId, DateTime now) {
-    try {
-      final raw = _store.read(
-        recommendationScopedStorageKey(
-          accountId,
-          recommendationServedStorageKey,
-        ),
-      );
-      final rows = raw is Map ? raw['events'] : raw;
-      if (rows is! Iterable) return const [];
-      final events = <RecommendationServedEvent>[];
-      for (final row in rows.whereType<Map>()) {
-        try {
-          events.add(
-            RecommendationServedEvent.fromJson(row.cast<String, dynamic>()),
-          );
-        } catch (_) {
-          // Ignore only the malformed event.
-        }
-      }
-      return _boundedServed(events, now);
-    } catch (_) {
-      return const [];
-    }
-  }
-
-  RecommendationSnapshot _buildSnapshot(
-    _RecommendationScope scope,
-    List<RecommendationEvent> behaviors,
-    List<RecommendationServedEvent> served,
-    DateTime now,
-  ) => RecommendationSnapshot(
-    accountId: scope.accountId,
-    contextVersion: scope.contextVersion,
-    behaviors: behaviors,
-    served: served,
-    profile: RecommendationProfile.fromEvents(
-      behaviors: behaviors,
-      served: served,
-      now: now,
-    ),
-    generatedAt: now,
-  );
 
   void _publish(
     _RecommendationScope scope,
@@ -311,94 +228,136 @@ final class RecommendationController {
     DateTime now,
   ) {
     _scope.ensureCurrent(scope);
-    _snapshot = _buildSnapshot(scope, behaviors, served, now);
+    _snapshot = RecommendationSnapshot(
+      accountId: scope.accountId,
+      contextVersion: scope.contextVersion,
+      behaviors: behaviors,
+      served: served,
+      generatedAt: now,
+    );
     _onChanged?.call(_snapshot);
   }
 
-  Future<void> _deleteScope(String? accountId) async {
-    await _store.delete(
-      recommendationScopedStorageKey(
-        accountId,
-        recommendationBehaviorStorageKey,
-      ),
-    );
-    await _store.delete(
-      recommendationScopedStorageKey(accountId, recommendationServedStorageKey),
-    );
+  Future<void> _deleteScope(String? id) async {
+    try {
+      await _store.deleteAll([
+        _behaviors.key(id),
+        _served.key(id),
+        _dailyKey(id),
+      ]);
+    } finally {
+      if (_scope.loaded && accountId == id) {
+        // A late page must not undo the clear. Re-read even on errors since
+        // the store may have committed before reporting a failure.
+        _pageVersion++;
+        _restore(_scope.capture());
+      }
+    }
+  }
+}
+
+// Failed reads may degrade display, never a write or migration.
+T? _cached<T>(T Function() read) {
+  try {
+    return read();
+  } catch (_) {
+    return null;
   }
 }
 
 typedef _RecommendationScope = AccountScope<RecommendationController>;
 
-List<RecommendationEvent> _boundedBehaviors(
-  Iterable<RecommendationEvent> events,
-  DateTime now,
-) {
-  final cutoff = now.subtract(recommendationBehaviorRetention);
-  final byId = <String, RecommendationEvent>{};
-  for (final event in events) {
-    if (event.occurredAt.isBefore(cutoff)) continue;
-    final current = byId[event.id];
-    if (current == null || event.occurredAt.isAfter(current.occurredAt)) {
-      byId[event.id] = event;
+const _behaviors = _Timeline(
+  recommendationBehaviorStorageKey,
+  recommendationBehaviorRetention,
+  recommendationBehaviorLimit,
+  RecommendationEvent.fromJson,
+);
+const _served = _Timeline(
+  recommendationServedStorageKey,
+  recommendationServedRetention,
+  recommendationServedLimit,
+  RecommendationServedEvent.fromJson,
+);
+
+final class _Timeline<T extends RecommendationLogEntry> {
+  const _Timeline(this.name, this.retention, this.limit, this.decode);
+  final String name;
+  final Duration retention;
+  final int limit;
+  final T Function(Map<String, dynamic>) decode;
+
+  String key(String? id) => recommendationScopedStorageKey(id, name);
+
+  List<T> read(
+    RecommendationEventStore store,
+    String? id,
+    DateTime now, [
+    List<T>? cached,
+  ]) {
+    // An empty UI can also mean a transient failure. Recheck before replacing it.
+    if (cached != null && cached.isNotEmpty) return cached;
+    final raw = store.read(key(id));
+    final rows = raw is Map ? raw['events'] : raw;
+    if (rows is! Iterable) return [];
+    final events = <T>[];
+    for (final row in rows.whereType<Map>()) {
+      try {
+        events.add(decode(row.cast<String, dynamic>()));
+      } catch (_) {
+        // Ignore only the malformed row.
+      }
     }
+    return bound(events, now);
   }
-  final bounded = byId.values.toList(growable: false)
-    ..sort((a, b) {
-      final byTime = b.occurredAt.compareTo(a.occurredAt);
-      return byTime != 0 ? byTime : a.id.compareTo(b.id);
-    });
-  return List<RecommendationEvent>.unmodifiable(
-    bounded.take(recommendationBehaviorLimit),
-  );
-}
 
-List<RecommendationServedEvent> _boundedServed(
-  Iterable<RecommendationServedEvent> events,
-  DateTime now,
-) {
-  final cutoff = now.subtract(recommendationServedRetention);
-  final byId = <String, RecommendationServedEvent>{};
-  for (final event in events) {
-    if (event.servedAt.isBefore(cutoff)) continue;
-    final current = byId[event.id];
-    if (current == null || event.servedAt.isAfter(current.servedAt)) {
-      byId[event.id] = event;
+  List<T> bound(Iterable<T> events, DateTime now) {
+    final cutoff = now.subtract(retention);
+    final byId = <String, T>{};
+    final aliases = <String>{};
+    for (final event in events) {
+      if (event.recordedAt.isBefore(cutoff)) continue;
+      final current = byId[event.id];
+      if (current == null || event.recordedAt.isAfter(current.recordedAt)) {
+        byId[event.id] = event;
+      }
     }
+    for (final event in byId.values) {
+      if (event.legacyPlaybackId case final id?) aliases.add(id);
+    }
+    for (final alias in aliases) {
+      byId.remove(alias);
+    }
+    final next = byId.values.toList(growable: false)
+      ..sort((a, b) {
+        final time = b.recordedAt.compareTo(a.recordedAt);
+        return time != 0 ? time : a.id.compareTo(b.id);
+      });
+    return next.take(limit).toList(growable: false);
   }
-  final bounded = byId.values.toList(growable: false)
-    ..sort((a, b) {
-      final byTime = b.servedAt.compareTo(a.servedAt);
-      return byTime != 0 ? byTime : a.id.compareTo(b.id);
-    });
-  return List<RecommendationServedEvent>.unmodifiable(
-    bounded.take(recommendationServedLimit),
-  );
+
+  Future<void> write(
+    RecommendationEventStore store,
+    String? id,
+    List<T> events,
+  ) => store.write(key(id), {
+    'version': 1,
+    'events': events.map((e) => e.toJson()).toList(growable: false),
+  });
+
+  Future<List<T>> migrate(
+    RecommendationEventStore store,
+    String id,
+    DateTime now,
+  ) async {
+    final merged = bound([
+      ...read(store, id, now),
+      ...read(store, null, now),
+    ], now);
+    await write(store, id, merged);
+    return merged;
+  }
 }
-
-List<RecommendationEvent> _mergeBehaviors(
-  Iterable<RecommendationEvent> first,
-  Iterable<RecommendationEvent> second,
-  DateTime now,
-) => _boundedBehaviors(<RecommendationEvent>[...first, ...second], now);
-
-List<RecommendationServedEvent> _mergeServed(
-  Iterable<RecommendationServedEvent> first,
-  Iterable<RecommendationServedEvent> second,
-  DateTime now,
-) => _boundedServed(<RecommendationServedEvent>[...first, ...second], now);
-
-Map<String, Object> _behaviorPayload(List<RecommendationEvent> events) =>
-    <String, Object>{
-      'version': 1,
-      'events': events.map((item) => item.toJson()).toList(growable: false),
-    };
-
-Map<String, Object> _servedPayload(List<RecommendationServedEvent> events) =>
-    <String, Object>{
-      'version': 1,
-      'events': events.map((item) => item.toJson()).toList(growable: false),
-    };
 
 String? _normalizeAccountId(String? value) {
   final normalized = value?.trim() ?? '';

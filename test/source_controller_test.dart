@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:anime/src/accounts/local_account_repository.dart';
+import 'package:anime/src/core/local_store.dart';
 import 'package:anime/src/rules/bundled_community_subscriptions.dart';
 import 'package:anime/src/rules/rule_importer.dart';
 import 'package:anime/src/rules/rule_models.dart';
@@ -15,6 +16,152 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  test(
+    'a failed rule write cannot leak an enabled plugin or block retry',
+    () async {
+      final storage = _MemorySourceStorage();
+      var publications = 0;
+      final rule = _fixtureManagedRule(
+        id: 'custom:retry',
+        name: 'retry',
+        host: 'retry.example',
+        managedInternal: false,
+      );
+      final controller = SourceController(
+        storage: storage,
+        catalogRepository: const _EmptyCatalogRepository(),
+        sourceRuleBridge: const SourceRuleBridge(),
+        publishSnapshot: (_) => publications++,
+      );
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      await controller.importSelectedRulePlugins(
+        repositoryName: 'fixture',
+        rules: [rule],
+      );
+      await controller.toggleRulePlugin(rule.id, false);
+      final saved = controller.snapshot;
+      final initial = publications;
+      storage.failWrites = true;
+      await expectLater(
+        controller.approveRulePluginPermissionsAndEnable(rule.id),
+        throwsStateError,
+      );
+      expect(controller.snapshot, same(saved));
+      expect(publications, initial);
+      storage.failWrites = false;
+      await controller.approveRulePluginPermissionsAndEnable(rule.id);
+      expect(controller.snapshot.rulePlugins.enabledIds, contains(rule.id));
+      expect(
+        (storage.values['account.a.rulePlugins'] as Map)['enabledIds'],
+        contains(rule.id),
+      );
+      await controller.toggleRulePlugin(rule.id, true);
+      expect(publications, initial + 1);
+    },
+  );
+
+  test(
+    'failed group update leaves source overrides and rules together',
+    () async {
+      final storage = _MemorySourceStorage();
+      final controller = SourceController(
+        storage: storage,
+        catalogRepository: const _FixtureCatalogRepository(),
+        sourceRuleBridge: _SwitchBridge(),
+        publishSnapshot: (_) {},
+      );
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      final saved = controller.snapshot;
+      storage.failWrites = true;
+      await expectLater(
+        controller.setAllInstalledRulePluginsEnabled(false),
+        throwsStateError,
+      );
+      expect(controller.snapshot, same(saved));
+      storage.failWrites = false;
+      await controller.setAllInstalledRulePluginsEnabled(false);
+      expect(storage.values['account.a.sourceEnabled'], {
+        'source:fixture': false,
+      });
+      expect(
+        (storage.values['account.a.rulePlugins'] as Map)['enabledIds'],
+        isEmpty,
+      );
+      expect(storage.writes, 1);
+    },
+  );
+  test('a late import cannot enter a fresh load of the same account', () async {
+    final importer = _DeferredRuleImporter();
+    final storage = _MemorySourceStorage();
+    final controller = SourceController(
+      storage: storage,
+      catalogRepository: const _EmptyCatalogRepository(),
+      sourceRuleBridge: const SourceRuleBridge(),
+      importer: importer,
+      publishSnapshot: (_) {},
+    );
+    addTearDown(controller.dispose);
+    await controller.loadForAccount(accountId: 'same', contextVersion: 3);
+    final importing = controller.importRuleRepositoryUrl(
+      'https://feed.example/test',
+    );
+    await controller.loadForAccount(accountId: 'same', contextVersion: 3);
+    importer.response.complete(
+      RuleImportBundle(
+        name: 'stale',
+        sourceUrl: 'https://feed.example/test',
+        rules: [_officialClaimingRule],
+      ),
+    );
+    await expectLater(importing, throwsA(isA<AccountException>()));
+    expect(controller.snapshot.rulePlugins.customRules, isEmpty);
+    expect(storage.values['account.same.rulePlugins'], isNull);
+  });
+
+  test(
+    'queued health results are checked when the mutation actually runs',
+    () async {
+      final rule = _fixtureManagedRule(
+        id: 'custom:health:delayed',
+        name: 'delayed',
+        host: 'delayed.example',
+        managedInternal: false,
+      );
+      var failed = true;
+      final storage = _MemorySourceStorage();
+      final controller = SourceController(
+        storage: storage,
+        catalogRepository: const _EmptyCatalogRepository(),
+        sourceRuleBridge: const SourceRuleBridge(),
+        publishSnapshot: (_) {},
+        ruleHealthProbe: (rule, _) async => RuleHealthProbeResult(
+          ruleId: rule.id,
+          ruleName: rule.name,
+          status: failed
+              ? RuleHealthStatus.unreachable
+              : RuleHealthStatus.healthy,
+        ),
+      );
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      await controller.importSelectedRulePlugins(
+        repositoryName: 'fixture',
+        rules: [rule],
+      );
+      await controller.approveRulePluginPermissionsAndEnable(rule.id);
+      final obsolete = await controller.probeEnabledRulePlugins();
+      expect(obsolete.single.shouldDisable, isTrue);
+      final pending = controller.disableFailedRulePlugins(obsolete);
+      failed = false;
+      final newer = controller.probeEnabledRulePlugins();
+      expect((await newer).single.shouldDisable, isFalse);
+      expect(await pending, 0);
+      expect(controller.snapshot.rulePlugins.enabledIds, contains(rule.id));
+    },
+  );
+
   test(
     'a selected import persists the effective rule once and keeps unsupported engines off',
     () async {
@@ -927,18 +1074,22 @@ final class _SequencedCommunityRepository
   }) async => forceRefresh ? refreshed : initial;
 }
 
-class _MemorySourceStorage implements SourceStorage {
+class _MemorySourceStorage implements BatchStore {
   _MemorySourceStorage([Map<String, Object?> initial = const {}])
     : values = {...initial};
 
   final Map<String, Object?> values;
+  bool failWrites = false;
+  int writes = 0;
 
   @override
   Object? get(String key) => values[key];
 
   @override
-  Future<void> put(String key, Object? value) async {
-    values[key] = value;
+  Future<void> putAll(Map<String, Object?> entries) async {
+    if (failWrites) throw StateError('storage unavailable');
+    writes++;
+    values.addAll(entries);
   }
 }
 
@@ -962,10 +1113,10 @@ final class _GatedSourceStorage extends _MemorySourceStorage {
   final releaseWrite = Completer<void>();
 
   @override
-  Future<void> put(String key, Object? value) async {
+  Future<void> putAll(Map<String, Object?> entries) async {
     if (!writeStarted.isCompleted) writeStarted.complete();
     await releaseWrite.future;
-    await super.put(key, value);
+    await super.putAll(entries);
   }
 }
 

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:anime/src/accounts/account_controller.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/bangumi_credential_store.dart';
+import 'package:anime/src/data/credential_backend.dart';
 import 'package:anime/src/data/tmdb_credential_store.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/rules/drpy_runtime.dart';
@@ -271,8 +272,7 @@ class _Catalog extends SourceCatalogRepository {
   }
 }
 
-class _MemoryCredentials
-    implements BangumiCredentialBackend, TmdbCredentialBackend {
+class _MemoryCredentials implements CredentialBackend {
   final values = <String, String>{};
   @override
   Future<void> delete(String key) async => values.remove(key);

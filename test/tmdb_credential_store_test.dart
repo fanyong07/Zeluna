@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:anime/src/data/credential_backend.dart';
 import 'package:anime/src/data/tmdb_credential_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -331,7 +332,7 @@ String _recordId(String raw) {
   return decoded['recordId'] as String;
 }
 
-class _MemoryCredentialBackend implements TmdbCredentialBackend {
+class _MemoryCredentialBackend implements CredentialBackend {
   final values = <String, String>{};
 
   Iterable<String> get primaryKeys =>

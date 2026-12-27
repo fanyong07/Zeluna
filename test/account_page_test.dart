@@ -9,6 +9,53 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('passwords and visibility belong only to the current form', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1100, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          animeControllerProvider.overrideWith(_GuestAnimeController.new),
+        ],
+        child: const MaterialApp(home: AccountSettingsPage()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    Future<void> press(String name) async {
+      await tester.tap(find.text(name));
+      await tester.pumpAndSettle();
+    }
+
+    await press('创建新账号');
+    final inputs = find.byType(TextField);
+    await tester.enterText(inputs.at(1), 'sample@example.com');
+    await tester.enterText(inputs.at(3), 'registration-draft');
+    await tester.tap(find.byTooltip('显示密码'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(inputs.at(3)).obscureText, isFalse);
+    await press('已有账号，去登录');
+    expect(
+      tester.widget<TextField>(inputs.first).controller!.text,
+      'sample@example.com',
+    );
+    final login = tester.widget<TextField>(inputs.last);
+    expect(login.controller!.text, isEmpty);
+    expect(login.obscureText, isTrue);
+
+    await tester.enterText(inputs.last, 'login-draft');
+    await press('忘记密码');
+    await tester.enterText(inputs.at(2), 'reset-draft');
+    await press('返回登录');
+    expect(tester.widget<TextField>(inputs.last).controller!.text, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('guest account page offers real login and registration forms', (
     tester,
   ) async {
