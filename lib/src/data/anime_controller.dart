@@ -670,7 +670,13 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       },
       loadDetail: (subject, settings) async {
         final repository = _backendCatalogRepositoryFor(settings);
-        return await repository?.detail(subject) ?? _fallbackDetail(subject);
+        return await repository?.detail(
+              subject,
+              bangumi: settings.mediaMetadataEnabled && settings.bangumiEnabled
+                  ? bangumiRepository
+                  : null,
+            ) ??
+            _fallbackDetail(subject);
       },
       enrichDetail: (bundle, _) => _enrichSparseDetail(bundle),
       prefetchPlayback: (subject, episodes) {

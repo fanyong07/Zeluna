@@ -158,6 +158,7 @@ final class AccountController {
     recommendationServedStorageKey,
     recommendationDailyRotationStorageKey,
     'metadata.cache.home',
+    'metadata.cache.details',
   ];
 
   final CloudAccountService _cloudService;

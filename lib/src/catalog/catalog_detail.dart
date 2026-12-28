@@ -1,4 +1,49 @@
 import '../domain/anime_models.dart';
+import '../domain/subject_content_type.dart';
+
+/// Only a bounded, declared TV part can be checked against a single page.
+bool supportsBangumiChapters(AnimeSubject subject) =>
+    subject.source == 'bangumi' &&
+    subject.id > 0 &&
+    subject.identityKey == 'bangumi:${subject.id}' &&
+    subjectContentTypeOf(subject) == SubjectContentType.anime &&
+    subject.totalEpisodes > 0 &&
+    subject.totalEpisodes <= 100;
+
+bool verifiedBangumiEpisodes(
+  AnimeSubject subject,
+  List<AnimeEpisode> episodes, {
+  int? trailingSpecialId,
+}) {
+  if (!supportsBangumiChapters(subject) || episodes.isEmpty) {
+    return false;
+  }
+  final ids = <int>{};
+  final first = episodes.first.number;
+  // A card may count an aired special after its regular run. Accept only
+  // the real prefix for display. Cache callers require the entire list.
+  if (episodes.length != subject.totalEpisodes) {
+    if (first != 1 ||
+        episodes.length + 1 != subject.totalEpisodes ||
+        trailingSpecialId == null ||
+        trailingSpecialId <= 0) {
+      return false;
+    }
+    ids.add(trailingSpecialId);
+  }
+  for (final (index, episode) in episodes.indexed) {
+    if (first < 1 ||
+        episode.number != first + index ||
+        episode.subjectId != subject.id ||
+        episode.id <= 0 ||
+        !ids.add(episode.id) ||
+        episode.stableKey != '${subject.identityKey}:episode:${episode.id}' ||
+        episode.displayNumber != index + 1) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /// The catalogue answered, but the episode identity cannot be trusted.
 /// Unlike a missing connection, this must never activate offline placeholders.

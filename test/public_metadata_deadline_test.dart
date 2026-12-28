@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:anime/src/core/network/network_security.dart';
+import 'package:anime/src/data/bangumi_metadata_repository.dart';
 import 'package:anime/src/data/zeluna_backend_catalog_repository.dart';
+import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/rules/bundled_community_subscriptions.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -56,6 +58,46 @@ class _Peer extends http.BaseClient {
 }
 
 void main() {
+  testWidgets(
+    'verified chapters abort a stalled official read before its spare',
+    (tester) async {
+      final stuck = Completer<http.StreamedResponse>();
+      final peer = _Peer((_) => stuck.future);
+      final direct = _Peer(
+        (_) async => http.StreamedResponse(
+          Stream.value(
+            utf8.encode(
+              '{"id":293049,"type":2,"eps":[{"type":0,"sort":1,"id":938052}]}',
+            ),
+          ),
+          200,
+        ),
+      );
+      final bgm = BangumiMetadataRepository(
+        client: direct.client(NetworkServiceKind.metadataApi),
+      );
+      addTearDown(bgm.close);
+      final repo = ZelunaBackendCatalogRepository(
+        baseUrl: _base,
+        client: peer.client(),
+      );
+      final card = AnimeSubject.fromJson({
+        'id': 293049,
+        'title': '番剧',
+        'totalEpisodes': 1,
+      });
+      final result = repo.detail(card, bangumi: bgm);
+      await tester.pump(const Duration(seconds: 1));
+      expect(direct.requests, hasLength(1));
+      expect((await result)!.episodes.single.id, 938052);
+      expect(peer.aborted, [1]);
+      await tester.pump(const Duration(seconds: 4));
+      expect(peer.requests, hasLength(1));
+      stuck.completeError(http.ClientException('late close'));
+      await tester.pump();
+    },
+  );
+
   testWidgets('a throttled body cannot open a second request', (tester) async {
     final partial = StreamController<List<int>>();
     final peer = _Peer(

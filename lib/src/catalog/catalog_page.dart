@@ -2129,6 +2129,8 @@ class _DetailPageState extends ConsumerState<DetailPage> {
         final waiting = snapshot.connectionState != ConnectionState.done;
         final detail =
             selected.detail ?? (waiting ? null : snapshot.data) ?? _preview;
+        final loading =
+            waiting && (detail == null || detail is CatalogDetailPending);
         final bundle =
             detail ??
             AnimeDetailBundle(
@@ -2185,13 +2187,15 @@ class _DetailPageState extends ConsumerState<DetailPage> {
         final start = episodeToStart(bundle.episodes, historyEntry);
         // One ordered definition keeps tab counts, labels and bodies in sync.
         final tabs = <String, Widget>{
-          '简介': _DetailInfo(bundle: bundle),
+          '简介': _DetailInfo(bundle: bundle, loading: loading),
           if (showEpisodes)
-            '选集': _EpisodeGrid(
-              bundle: bundle,
-              onPlay: play,
-              onBatch: canBatch ? batchDownload : null,
-            ),
+            '选集': loading
+                ? const DetailTabsSkeleton()
+                : _EpisodeGrid(
+                    bundle: bundle,
+                    onPlay: play,
+                    onBatch: canBatch ? batchDownload : null,
+                  ),
           if (bundle.characters.isNotEmpty)
             '角色': _DetailGrid(
               items: bundle.characters,
@@ -2241,16 +2245,9 @@ class _DetailPageState extends ConsumerState<DetailPage> {
             child: NestedScrollView(
               key: const ValueKey('detailUnifiedScroll'),
               headerSliverBuilder: (context, innerBoxIsScrolled) => [
-                if (waiting &&
-                    (detail == null || detail is CatalogDetailPending))
-                  const SliverToBoxAdapter(
-                    child: Padding(
-                      padding: EdgeInsets.fromLTRB(24, 8, 16, 4),
-                      child: Text('正在获取分集资料，可先查看作品介绍。'),
-                    ),
-                  )
-                else if (detail is CatalogDetailPending ||
-                    (detail == null && snapshot.hasError))
+                if (!loading &&
+                    (detail is CatalogDetailPending ||
+                        (detail == null && snapshot.hasError)))
                   _retryNotice(
                     snapshot.error is FormatException
                         ? '作品或分集信息有误，暂时无法播放。'
@@ -2268,6 +2265,7 @@ class _DetailPageState extends ConsumerState<DetailPage> {
                     subject: bundle.subject,
                     following: following,
                     collected: collected,
+                    loading: loading,
                     onPlay: start == null ? null : () => play(start),
                     missingHistory: start == null && bundle.episodes.isNotEmpty,
                     onFollowing: () async {
@@ -2339,9 +2337,9 @@ class _DetailPageState extends ConsumerState<DetailPage> {
                   compact ? 14 : 24,
                   0,
                 ),
-                child: waiting
-                    ? const DetailTabsSkeleton()
-                    : TabBarView(children: tabs.values.toList(growable: false)),
+                child: TabBarView(
+                  children: tabs.values.toList(growable: false),
+                ),
               ),
             ),
           ),
@@ -3648,6 +3646,7 @@ class _DetailHero extends StatelessWidget {
     required this.subject,
     required this.following,
     required this.collected,
+    required this.loading,
     required this.onPlay,
     required this.missingHistory,
     required this.onFollowing,
@@ -3657,6 +3656,7 @@ class _DetailHero extends StatelessWidget {
   final AnimeSubject subject;
   final bool following;
   final bool collected;
+  final bool loading;
   final VoidCallback? onPlay;
   final bool missingHistory;
   final VoidCallback onFollowing;
@@ -3667,6 +3667,11 @@ class _DetailHero extends StatelessWidget {
   Widget build(BuildContext context) {
     final display = _publicSubjectMetadata(context, subject);
     final contentType = subjectContentTypeOf(subject);
+    final playLabel = !loading
+        ? '立即播放'
+        : contentType == SubjectContentType.movie
+        ? '正在加载…'
+        : '正在加载选集…';
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact = constraints.maxWidth < 640;
@@ -3850,7 +3855,7 @@ class _DetailHero extends StatelessWidget {
                                   children: [
                                     AccentButton(
                                       icon: Icons.play_arrow_rounded,
-                                      label: '立即播放',
+                                      label: playLabel,
                                       onTap: onPlay,
                                     ),
                                     ...secondary,
@@ -3867,7 +3872,7 @@ class _DetailHero extends StatelessWidget {
                       FilledButton.icon(
                         onPressed: onPlay,
                         icon: const Icon(Icons.play_arrow_rounded),
-                        label: const Text('立即播放'),
+                        label: Text(playLabel),
                       ),
                       const SizedBox(height: 10),
                       Row(
@@ -3879,7 +3884,7 @@ class _DetailHero extends StatelessWidget {
                         ],
                       ),
                     ],
-                    if (onPlay == null) ...[
+                    if (!loading && onPlay == null) ...[
                       const SizedBox(height: 10),
                       Text(
                         missingHistory ? '上次观看的集数暂未找到，请手动选集' : '暂无可播放集数',
@@ -3969,9 +3974,10 @@ class _DetailTabsHeaderDelegate extends SliverPersistentHeaderDelegate {
 }
 
 class _DetailInfo extends StatelessWidget {
-  const _DetailInfo({required this.bundle});
+  const _DetailInfo({required this.bundle, required this.loading});
 
   final AnimeDetailBundle bundle;
+  final bool loading;
 
   @override
   Widget build(BuildContext context) {
@@ -3988,6 +3994,8 @@ class _DetailInfo extends StatelessWidget {
               context,
             ).textTheme.bodyLarge?.copyWith(color: context.ink, height: 1.72),
           )
+        else if (loading)
+          const Text('正在加载简介…')
         else
           const EmptyState(
             icon: Icons.article_outlined,

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:anime/src/catalog/catalog_page.dart';
@@ -14,6 +15,36 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('a slow episode request never hides the card synopsis', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(412, 915);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final controller = _SlowDetailController();
+    final card = _subjectA.copyWith(summary: '从海报打开就能读到的作品介绍');
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [animeControllerProvider.overrideWith(() => controller)],
+        child: MaterialApp(home: DetailPage(subject: card)),
+      ),
+    );
+    await tester.pump();
+    expect(find.text(card.summary), findsOneWidget);
+    expect(find.text('暂无可播放集数'), findsNothing);
+    expect(find.text('正在加载选集…'), findsOneWidget);
+    await tester.tap(find.text('选集'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('第一集'), findsNothing);
+    controller.ready.complete();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('detailEpisodeGrid')), findsOneWidget);
+    expect(find.text('立即播放'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'pending details show the summary immediately and retry only once before manual retry',
     (tester) async {
@@ -196,6 +227,15 @@ class _DetailHarnessState extends State<_DetailHarness> {
 
   @override
   Widget build(BuildContext context) => DetailPage(subject: _subject);
+}
+
+class _SlowDetailController extends _DetailController {
+  final ready = Completer<void>();
+  @override
+  Future<AnimeDetailBundle> detail(AnimeSubject subject) async {
+    await ready.future;
+    return super.detail(subject);
+  }
 }
 
 class _PendingDetailController extends _DetailController {

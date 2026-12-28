@@ -9,6 +9,122 @@ import 'package:anime/src/recommendations/recommendations.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  group('verified anime details across restarts', () {
+    late _MemoryCatalogStorage storage;
+    late DateTime clock;
+    late AnimeDetailBundle response;
+    var requests = 0;
+    final card = _numberedSubject(316247).copyWith(totalEpisodes: 2);
+    AnimeDetailBundle part({bool gap = false}) => AnimeDetailBundle(
+      subject: card.copyWith(summary: '已保存的简介'),
+      episodes: [
+        for (var i = 0; i < 2; i++)
+          AnimeEpisode(
+            id: 994750 + i,
+            subjectId: card.id,
+            number: 39 + i * (gap ? 2 : 1),
+            seasonEpisodeNumber: i + 1,
+            title: '',
+            airdate: null,
+            duration: '',
+            description: '',
+            stableKey: 'bangumi:316247:episode:${994750 + i}',
+          ),
+      ],
+      characters: const [],
+      staff: const [],
+      recommendations: const [],
+    );
+    setUp(() {
+      storage = _MemoryCatalogStorage();
+      clock = DateTime.utc(2026, 12, 28);
+      requests = 0;
+      response = part();
+    });
+    Future<CatalogController> open({
+      String account = 'one',
+      bool selfHosted = false,
+    }) async {
+      final controller = _controller(
+        storage,
+        now: () => clock,
+        loadDetail: (_, _) async {
+          requests++;
+          return response;
+        },
+      );
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(
+        accountId: account,
+        contextVersion: 1,
+        services: ExternalServiceSettings(
+          playbackBackendEnabled: true,
+          playbackBackendSelfHosted: selfHosted,
+        ),
+        fallbackHomeFeed: _feed,
+      );
+      return controller;
+    }
+
+    Future<void> save() async {
+      final first = await open();
+      await first.detail(card);
+      await first.settleWrites();
+      first.dispose();
+      response = CatalogDetailPending(card);
+    }
+
+    test(
+      'restores the real IDs and split numbering before network I/O',
+      () async {
+        await save();
+        final restarted = await open();
+        final detail = await restarted.detail(card);
+        expect(requests, 1);
+        expect(detail.subject.summary, '已保存的简介');
+        expect(detail.episodes.map((e) => e.number), [39, 40]);
+        expect(detail.episodes.map((e) => e.displayNumber), [1, 2]);
+        expect(detail.episodes.map((e) => e.id), [994750, 994751]);
+        expect(
+          restarted.snapshot.selectedSubjects[catalogDetailKey(card)],
+          same(detail),
+        );
+        restarted.clearDetailCache();
+        expect(await restarted.detail(card), isA<CatalogDetailPending>());
+        await restarted.settleWrites();
+        expect(await (await open()).detail(card), isA<CatalogDetailPending>());
+      },
+    );
+    test('never crosses account, provider, changed count or expiry', () async {
+      await save();
+      expect(
+        await (await open(account: 'two')).detail(card),
+        isA<CatalogDetailPending>(),
+      );
+      expect(
+        await (await open(selfHosted: true)).detail(card),
+        isA<CatalogDetailPending>(),
+      );
+      expect(
+        await (await open()).detail(card.copyWith(totalEpisodes: 3)),
+        isA<CatalogDetailPending>(),
+      );
+      clock = clock.add(const Duration(days: 1));
+      expect(await (await open()).detail(card), isA<CatalogDetailPending>());
+    });
+    test('never persists offline guesses, pending details, or gaps', () async {
+      for (final bad in [
+        CatalogOfflineDetail(card),
+        CatalogDetailPending(card),
+        part(gap: true),
+      ]) {
+        response = bad;
+        await save();
+        expect(await (await open()).detail(card), isA<CatalogDetailPending>());
+      }
+    });
+  });
+
   group('catalog isolation', () {
     late _MemoryCatalogStorage storage;
     var clock = DateTime.utc(2026, 8, 2, 12);

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import '../accounts/local_account_repository.dart';
 import '../core/identity/account_scope.dart';
@@ -242,6 +243,7 @@ final class CatalogController {
   static const seriesMetadataCacheKey = 'metadata.cache.series';
   static const movieMetadataCacheKey = 'metadata.cache.movie';
   static const homeFeedCacheKey = 'metadata.cache.home';
+  static const _detailCacheKey = 'metadata.cache.details';
   static const scheduleCacheKey = 'metadata.cache.schedule';
 
   /// Full episode/cast bundles are heavier than home cards. Keep only recent
@@ -305,6 +307,7 @@ final class CatalogController {
   // Insertion order is least-to-most recently accessed. Tokens also revoke an
   // evicted load's optional enrichment, even if a reload reuses its base object.
   final _detailRecency = <CatalogDetailKey, Object>{};
+  Map<String, String>? _savedDetails;
   final _writeQueue = SerialQueue();
 
   CatalogSnapshot get snapshot => _snapshot;
@@ -643,10 +646,11 @@ final class CatalogController {
     late final Future<AnimeDetailBundle> request;
     return request = _detailLoads.run(cacheKey, () async {
       final services = _services;
-      final base = await _loadDetail(
-        cached is CatalogDetailPending ? cached.subject : subject,
-        services,
-      );
+      final card = cached is CatalogDetailPending ? cached.subject : subject;
+      final saved = _readDetail(card);
+      final base = await (saved == null
+          ? _loadDetail(card, services)
+          : Future.value(saved));
       _scope.ensureCurrent(scope);
       if (!identical(request, _detailLoads.pending(cacheKey))) {
         throw const AccountException('目录设置已更新，请重新打开详情');
@@ -664,6 +668,7 @@ final class CatalogController {
         _detailRecency.remove(oldest);
         details.remove(oldest);
       }
+      if (saved == null) _saveDetail(scope, card, base);
       _publish(scope, _snapshot.copyWith(selectedSubjects: details));
       if (base is CatalogDetailPending) return base;
       _prefetchPlayback(base.subject, base.episodes);
@@ -739,6 +744,7 @@ final class CatalogController {
   }
 
   void _clearRequests() {
+    _savedDetails = null;
     _homeRefresh = null;
     _sampledDay = null;
     _homeFetchedAt = null;
@@ -782,6 +788,7 @@ final class CatalogController {
     final deletion = _deleteCaches({
       homeFeedCacheKey,
       _homeFeedStorageKey,
+      _detailStorageKey,
       if (includeAnime) animeMetadataCacheKey,
       seriesMetadataCacheKey,
       movieMetadataCacheKey,
@@ -806,6 +813,8 @@ final class CatalogController {
     final scope = _scope.capture();
     _detailLoads.clear();
     _detailRecency.clear();
+    _savedDetails = {};
+    _deleteCaches({_detailStorageKey}).ignore();
     if (_snapshot.selectedSubjects.isEmpty) return;
     _publish(scope, _snapshot.copyWith(selectedSubjects: const {}));
   }
@@ -1383,11 +1392,96 @@ final class CatalogController {
         : (rating * 0.85 + voteConfidence * 0.15).clamp(0.0, 1.0);
   }
 
-  String get _homeFeedStorageKey {
+  String get _homeFeedStorageKey => _accountKey(homeFeedCacheKey);
+  String get _detailStorageKey => _accountKey(_detailCacheKey);
+
+  String _accountKey(String key) {
     final account = _scope.accountId?.trim() ?? '';
-    return account.isEmpty
-        ? homeFeedCacheKey
-        : 'account.$account.$homeFeedCacheKey';
+    return account.isEmpty ? key : 'account.$account.$key';
+  }
+
+  // Decode only the selected title. No history, credentials or playback URLs.
+  Map<String, String> _readDetailIndex() {
+    try {
+      final value = _storage.get(_detailStorageKey);
+      if (value is Map &&
+          value['scope'] == recommendationScope &&
+          value['items'] is Map) {
+        return Map<String, String>.from(value['items'] as Map);
+      }
+    } catch (_) {
+      // An unavailable local cache must not prevent a network load.
+    }
+    return {};
+  }
+
+  bool _canSaveDetail(AnimeSubject card) =>
+      !_services.playbackBackendSelfHosted &&
+      _services.activeBackendUri != null &&
+      supportsBangumiChapters(card);
+
+  AnimeDetailBundle? _readDetail(AnimeSubject card) {
+    if (!_canSaveDetail(card)) return null;
+    final raw = (_savedDetails ??= _readDetailIndex())[card.identityKey];
+    if (raw == null) return null;
+    try {
+      final value = jsonDecode(raw) as Map<String, dynamic>;
+      final time = DateTime.tryParse(value['at'] as String);
+      if (!_fresh(time, _now(), const Duration(hours: 6))) return null;
+      final subject = AnimeSubject.fromJson(
+        value['subject'] as Map<String, dynamic>,
+      );
+      if (catalogDetailKey(subject) != catalogDetailKey(card) ||
+          subject.totalEpisodes != card.totalEpisodes) {
+        return null;
+      }
+      final episodes = (value['episodes'] as List)
+          .cast<Map<String, dynamic>>()
+          .map(AnimeEpisode.fromJson)
+          .toList(growable: false);
+      if (!verifiedBangumiEpisodes(subject, episodes)) return null;
+      return AnimeDetailBundle(
+        subject: subject,
+        episodes: List.unmodifiable(episodes),
+        characters: const [],
+        staff: const [],
+        recommendations: const [],
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _saveDetail(
+    _CatalogScope scope,
+    AnimeSubject card,
+    AnimeDetailBundle detail,
+  ) {
+    if (detail is ProvisionalCatalogDetail ||
+        !_canSaveDetail(card) ||
+        catalogDetailKey(card) != catalogDetailKey(detail.subject) ||
+        card.totalEpisodes != detail.subject.totalEpisodes ||
+        !verifiedBangumiEpisodes(detail.subject, detail.episodes)) {
+      return;
+    }
+    final raw = jsonEncode({
+      'at': _now().toUtc().toIso8601String(),
+      'subject': detail.subject.toJson(),
+      'episodes': [for (final episode in detail.episodes) episode.toJson()],
+    });
+    if (raw.length > 65536) return;
+    final items = _savedDetails ??= _readDetailIndex();
+    items.remove(card.identityKey);
+    items[card.identityKey] = raw;
+    while (items.length > detailCacheLimit) {
+      items.remove(items.keys.first);
+    }
+    unawaited(
+      _enqueueWrite(scope, _detailStorageKey, {
+        'scope': recommendationScope,
+        'items': Map.of(items),
+      }),
+    );
   }
 
   String _metadataCacheKey(SubjectContentType type) => switch (type) {

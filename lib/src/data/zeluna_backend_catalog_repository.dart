@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import '../core/identity/stable_identity.dart';
 import '../catalog/catalog_detail.dart';
 import '../catalog/catalog_query.dart';
+import '../core/network/connection_race.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
@@ -13,6 +14,7 @@ import '../recommendations/recommendation_models.dart';
 import 'playback_backend_endpoint.dart';
 import 'bangumi_metadata_repository.dart';
 import 'catalog_json.dart';
+import 'chinese_text.dart';
 
 class ZelunaBackendCatalogRepository {
   ZelunaBackendCatalogRepository({
@@ -22,7 +24,8 @@ class ZelunaBackendCatalogRepository {
     bool allowInsecureSelfHosted = false,
     Duration? requestTimeout,
     Duration? detailTimeout,
-  }) : _baseUri = PlaybackBackendEndpoint.normalizeBaseUrl(
+  }) : _official = service == NetworkServiceKind.officialPlaybackBackend,
+       _baseUri = PlaybackBackendEndpoint.normalizeBaseUrl(
          baseUrl,
          service: service,
          allowInsecureSelfHosted: allowInsecureSelfHosted,
@@ -34,6 +37,7 @@ class ZelunaBackendCatalogRepository {
            detailTimeout ?? requestTimeout ?? const Duration(seconds: 22);
 
   final Uri? _baseUri;
+  final bool _official;
   final http.Client _client;
   final Duration requestTimeout;
   final Duration detailTimeout;
@@ -204,21 +208,86 @@ class ZelunaBackendCatalogRepository {
     );
   }
 
-  Future<AnimeDetailBundle?> detail(AnimeSubject subject) async {
+  Future<AnimeDetailBundle?> detail(
+    AnimeSubject subject, {
+    BangumiMetadataRepository? bangumi,
+  }) async {
     final stableId = stableSubjectId(subject);
     if (_baseUri == null || stableId == null) return null;
-    final http.Response response;
+    final uri = _endpoint(['subject', stableId]);
+    final useBackup =
+        _official && bangumi != null && supportsBangumiChapters(subject);
+    var pending = CatalogDetailPending(subject);
     try {
-      response = await getPublicMetadata(
-        _client,
-        _endpoint(['subject', stableId]),
-        detailTimeout,
-      );
+      if (!useBackup) {
+        final response = await getPublicMetadata(_client, uri, detailTimeout);
+        return _decodeDetail(subject, stableId, response);
+      }
+      // Fast catalogue hits need only one request. On slow connections keep
+      // the relay alive until a complete, same-subject backup has arrived.
+      final budget = detailTimeout < const Duration(seconds: 5)
+          ? detailTimeout
+          : const Duration(seconds: 5);
+      Future<ConnectionAttempt<AnimeDetailBundle>> start({
+        bool direct = false,
+      }) async {
+        final abort = Completer<void>();
+        Future<AnimeDetailBundle> read() async {
+          if (direct) {
+            final result = await bangumi.publicChapters(
+              pending.subject,
+              abortTrigger: abort.future,
+            );
+            if (result != null) return result;
+          } else {
+            final response = await getPublicMetadata(
+              _client,
+              uri,
+              budget,
+              abortTrigger: abort.future,
+            );
+            if (response.statusCode >= 400 && response.statusCode < 500) {
+              return pending;
+            }
+            final result = _decodeDetail(subject, stableId, response);
+            if (result is CatalogDetailPending) {
+              pending = result;
+            } else if (result != null) {
+              return result;
+            }
+          }
+          throw http.ClientException('Incomplete public episode list');
+        }
+
+        return ConnectionAttempt(read(), abort.complete);
+      }
+
+      return await raceConnections<AnimeDetailBundle>(
+        candidates: [start, () => start(direct: true)],
+        stagger: const Duration(milliseconds: 850),
+        timeout: budget,
+        retryable: (error) =>
+            error is! CatalogDetailFormatException &&
+            error is! NetworkSecurityException,
+        close: (_) {},
+      ).value;
+    } on CatalogDetailFormatException {
+      rethrow;
     } on http.ClientException {
-      return null;
+      return useBackup ? pending : null;
     } on TimeoutException {
-      return CatalogDetailPending(subject);
+      return pending;
+    } on FormatException {
+      if (!useBackup) rethrow;
+      return pending;
     }
+  }
+
+  AnimeDetailBundle? _decodeDetail(
+    AnimeSubject subject,
+    String stableId,
+    http.Response response,
+  ) {
     if (response.statusCode != 200) return CatalogDetailPending(subject);
     final Object? decoded;
     try {
@@ -259,6 +328,11 @@ class ZelunaBackendCatalogRepository {
     if (decodedSubject == null) throw const CatalogDetailFormatException();
     final detailed = decodedSubject.copyWith(
       animation: mergedAnimation(decodedSubject, subject),
+      summary:
+          isMetadataPlaceholder(decodedSubject.summary) &&
+              !isMetadataPlaceholder(subject.summary)
+          ? subject.summary
+          : null,
     );
     final episodes = <AnimeEpisode>[];
     final seenEpisodeKeys = <String>{};

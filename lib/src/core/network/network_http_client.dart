@@ -25,6 +25,7 @@ Future<http.Response> getPublicMetadata(
   Uri uri,
   Duration timeout, {
   bool sendAcceptHeader = false,
+  Future<void>? abortTrigger,
 }) {
   final headers = sendAcceptHeader
       ? const {'Accept': 'application/json'}
@@ -60,7 +61,7 @@ Future<http.Response> getPublicMetadata(
     return ConnectionAttempt(read(), abort.complete);
   }
 
-  return raceConnections<http.Response>(
+  final attempt = raceConnections<http.Response>(
     candidates: [
       start,
       if (timeout >= const Duration(seconds: 5)) () => start(spare: true),
@@ -71,7 +72,9 @@ Future<http.Response> getPublicMetadata(
         e is TimeoutException ||
         (e is http.ClientException && e is! http.RequestAbortedException),
     close: (_) {},
-  ).value;
+  );
+  unawaited(abortTrigger?.then((_) => attempt.cancel()));
+  return attempt.value;
 }
 
 http.Client createUntrustedSourceHttpClient({

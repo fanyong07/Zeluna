@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:anime/src/catalog/catalog_detail.dart';
+import 'package:anime/src/data/bangumi_metadata_repository.dart';
 import 'package:anime/src/data/zeluna_backend_catalog_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/domain/subject_content_type.dart';
@@ -9,6 +11,179 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  group('direct public Bangumi backup', () {
+    final card = _bangumiSubject(
+      316247,
+    ).copyWith(totalEpisodes: 2, summary: '海报已有的简介');
+    const first = {'id': 994750, 'type': 0, 'sort': 39};
+    const second = {'id': 994751, 'type': 0, 'sort': 40};
+    final chapters = {
+      'id': card.id,
+      'type': 2,
+      'eps': [
+        second,
+        first,
+        {'id': 88, 'type': 1, 'sort': 1},
+      ],
+    };
+    Future<AnimeDetailBundle?> request(
+      Future<http.Response> Function(http.Request) relay,
+      Future<http.Response> Function(http.Request) direct,
+    ) {
+      final client = MockClient(relay);
+      final bgm = BangumiMetadataRepository(
+        client: MockClient(direct),
+        publicMetadataToken: 'fixture',
+      );
+      addTearDown(client.close);
+      addTearDown(bgm.close);
+      return ZelunaBackendCatalogRepository(
+        baseUrl: defaultPlaybackBackendEndpoint,
+        client: client,
+      ).detail(card, bangumi: bgm);
+    }
+
+    test('an aired special cannot become a missing regular episode', () async {
+      final regular = {...first, 'sort': 1};
+      final special = {...second, 'sort': 2, 'type': 1, 'status': 'Air'};
+      Future<AnimeDetailBundle?> read(Map<String, Object?> change) => request(
+        (_) async => http.Response('', 503),
+        (_) async => _jsonResponse({
+          ...chapters,
+          'eps': [
+            regular,
+            {...special, ...change},
+          ],
+        }),
+      );
+      final result = (await read({}))!;
+      expect(result.episodes.single.id, 994750);
+      expect(result.episodes.single.number, 1);
+      expect(result.subject.totalEpisodes, 2);
+      expect(verifiedBangumiEpisodes(card, result.episodes), isFalse);
+      for (final bad in [
+        {'id': 994750},
+        {'status': 'NA'},
+        {'sort': 3},
+        {'type': 2},
+        {'subject_id': 99},
+      ]) {
+        expect(await read(bad), isA<CatalogDetailPending>());
+      }
+    });
+
+    testWidgets('a stalled relay can lose to complete anonymous chapters', (
+      tester,
+    ) async {
+      final stalled = Completer<http.Response>();
+      http.Request? backup;
+      final detail = request((_) => stalled.future, (req) async {
+        backup = req;
+        return _jsonResponse(chapters);
+      });
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(backup, isNull);
+      await tester.pump(const Duration(seconds: 1));
+      expect(backup?.url.toString(), 'https://api.bgm.tv/subject/316247/ep');
+      expect(backup?.headers.containsKey('authorization'), isFalse);
+      final eps = (await detail)!.episodes;
+      expect(eps.map((e) => e.number), [39, 40]);
+      expect(eps.map((e) => e.displayNumber), [1, 2]);
+      expect(eps.first.stableKey, 'bangumi:316247:episode:994750');
+      stalled.complete(http.Response('', 503));
+      await tester.pump();
+    });
+
+    test(
+      'invalid ownership, fractions, duplicates and missing slots stay pending',
+      () async {
+        for (final bad in [
+          {...chapters, 'id': 7},
+          {...chapters, 'type': 3},
+          {
+            ...chapters,
+            'eps': [first],
+          },
+          for (final change in [
+            {'id': 994750},
+            {'id': 0},
+            {'sort': 40.5},
+            {'sort': 41},
+            {'subject_id': 8},
+            {'ep': 1},
+          ])
+            {
+              ...chapters,
+              'eps': [
+                first,
+                {...second, ...change},
+              ],
+            },
+        ]) {
+          var calls = 0;
+          final result = await request((_) async => http.Response('', 503), (
+            _,
+          ) async {
+            calls++;
+            return _jsonResponse(bad);
+          });
+          expect(calls, 1);
+          expect(result, isA<CatalogDetailPending>());
+          expect(result!.episodes, isEmpty);
+        }
+      },
+    );
+
+    test(
+      'a fast response, denial or invalid identity never starts a second request',
+      () async {
+        var calls = 0;
+        Future<http.Response> direct(http.Request _) async {
+          calls++;
+          return _jsonResponse(chapters);
+        }
+
+        for (final status in [403, 429]) {
+          expect(
+            await request((_) async => http.Response('', status), direct),
+            isA<CatalogDetailPending>(),
+          );
+        }
+        await expectLater(
+          request(
+            (_) async => _jsonResponse({'stable_id': 'bangumi:7'}),
+            direct,
+          ),
+          throwsA(isA<CatalogDetailFormatException>()),
+        );
+        final valid = await request(
+          (_) async => _jsonResponse({
+            'stable_id': card.identityKey,
+            'title': 'TV',
+            'total_episodes': 2,
+            'detail_complete': true,
+            'episodes': [
+              {
+                'number': 39,
+                'source_episode_id': 994750,
+                'season_episode_number': 1,
+              },
+              {
+                'number': 40,
+                'source_episode_id': 994751,
+                'season_episode_number': 2,
+              },
+            ],
+          }),
+          direct,
+        );
+        expect(valid!.episodes.first.number, 39);
+        expect(valid.subject.summary, card.summary);
+        expect(calls, 0);
+      },
+    );
+  });
+
   group('catalogue episode ownership', () {
     Future<AnimeDetailBundle?> read(
       List<Map<String, Object?>> rows, {

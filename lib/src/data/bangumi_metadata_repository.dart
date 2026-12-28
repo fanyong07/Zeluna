@@ -6,6 +6,7 @@ import 'dart:math';
 
 import 'package:http/http.dart' as http;
 
+import '../catalog/catalog_detail.dart';
 import '../catalog/catalog_query.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
@@ -959,6 +960,70 @@ class BangumiMetadataRepository {
       if (page.data.isEmpty || rows.length >= page.total) break;
     }
     return _episodesFromRows(rows, subject);
+  }
+
+  /// Anonymous, single-page backup for slow catalogue reads. The public
+  /// subject page can mix specials with chapters and omits part-local "ep".
+  Future<AnimeDetailBundle?> publicChapters(
+    AnimeSubject subject, {
+    required Future<void> abortTrigger,
+  }) async {
+    if (!supportsBangumiChapters(subject)) return null;
+    final uri = Uri.parse('$_baseUrl/subject/${subject.id}/ep');
+    _ensureRequestAllowed(uri);
+    final request =
+        http.AbortableRequest('GET', uri, abortTrigger: abortTrigger)
+          ..followRedirects = false
+          ..headers.addAll(_headers);
+    final response = _acceptResponse(
+      await http.Response.fromStream(await _client.send(request)),
+      uri,
+    );
+    if (response.statusCode != 200) return null;
+    final page = decodeCatalogObject(response);
+    final rows = page['eps'];
+    if (page['id'] != subject.id || page['type'] != 2 || rows is! List) {
+      return null;
+    }
+    final episodes = <AnimeEpisode>[];
+    final trailingSpecials = <int>[];
+    for (final row in rows) {
+      if (row is! Map<String, dynamic> || row['type'] is! int) return null;
+      if (row['type'] == 1 &&
+          row['status'] == 'Air' &&
+          row['sort'] == subject.totalEpisodes &&
+          (!row.containsKey('subject_id') || row['subject_id'] == subject.id)) {
+        trailingSpecials.add(row['id'] is int ? row['id'] as int : 0);
+      }
+      if (row['type'] != 0) continue;
+      if (row.containsKey('subject_id') && row['subject_id'] != subject.id ||
+          row['id'] is! int ||
+          row['sort'] is! int ||
+          row['ep'] != null && (row['ep'] is! int || row['ep'] <= 0)) {
+        return null;
+      }
+      episodes.add(_episodeFromJson(row, subject));
+    }
+    episodes.sort((a, b) => a.number.compareTo(b.number));
+    for (final (index, episode) in episodes.indexed) {
+      if (episode.seasonEpisodeNumber == null) {
+        episodes[index] = episode.withSeasonMetadata(local: index + 1);
+      }
+    }
+    if (!verifiedBangumiEpisodes(
+      subject,
+      episodes,
+      trailingSpecialId: trailingSpecials.singleOrNull,
+    )) {
+      return null;
+    }
+    return AnimeDetailBundle(
+      subject: subject,
+      episodes: List.unmodifiable(episodes),
+      characters: const [],
+      staff: const [],
+      recommendations: const [],
+    );
   }
 
   List<AnimeEpisode> _episodesFromRows(
