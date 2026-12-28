@@ -2,7 +2,10 @@
 
 #include <flutter/encodable_value.h>
 #include <flutter_windows.h>
+#include <commctrl.h>
+#include <windowsx.h>
 
+#include <cstdlib>
 #include <optional>
 #include <string>
 
@@ -12,6 +15,76 @@ namespace {
 
 constexpr char kStorageChannelName[] = "app.anime.anime/storage";
 constexpr char kWindowChannelName[] = "app.anime.anime/window";
+
+// Flutter draws to a child HWND. Let Windows own the outside resize handles
+// and a small strip just inside each edge, including the new top edge.
+LRESULT FrameHitTest(HWND window, LPARAM position) {
+  if (::IsZoomed(window) ||
+      !(::GetWindowLongPtr(window, GWL_STYLE) & WS_THICKFRAME)) {
+    return HTCLIENT;
+  }
+  POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+  RECT client{};
+  if (!::ScreenToClient(window, &point) || !::GetClientRect(window, &client)) {
+    return HTCLIENT;
+  }
+  const int dpi = FlutterDesktopGetDpiForHWND(window);
+  const int edge = ::MulDiv(2, dpi, 96);
+  const int corner = ::MulDiv(10, dpi, 96);
+  const bool left = point.x < edge;
+  const bool right = point.x >= client.right - edge;
+  if (point.y < ::MulDiv(5, dpi, 96) ||
+      ((left || right) && point.y < corner)) {
+    if (point.x < corner) return HTTOPLEFT;
+    if (point.x >= client.right - corner) return HTTOPRIGHT;
+    return HTTOP;
+  }
+  if (point.y >= client.bottom - edge ||
+      ((left || right) && point.y >= client.bottom - corner)) {
+    if (point.x < corner) return HTBOTTOMLEFT;
+    if (point.x >= client.right - corner) return HTBOTTOMRIGHT;
+    return HTBOTTOM;
+  }
+  if (left) return HTLEFT;
+  if (right) return HTRIGHT;
+  return HTCLIENT;
+}
+
+// Native non-client hits start the move on mouse-down, including a fast
+// drag or a drag from maximized. Never hit a button using stale resize data.
+LRESULT CaptionHitTest(HWND window, LPARAM position,
+                       const std::vector<int32_t>& areas) {
+  const auto edge = FrameHitTest(window, position);
+  if (edge != HTCLIENT || areas.size() != 6 ||
+      !(::GetWindowLongPtr(window, GWL_STYLE) & WS_CAPTION)) {
+    return edge;
+  }
+  RECT client{};
+  POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+  if (!::GetClientRect(window, &client) ||
+      std::abs(client.right - areas[0]) > 1 ||
+      !::ScreenToClient(window, &point) ||
+      point.y < 0 || point.y >= areas[1]) {
+    return HTCLIENT;
+  }
+  return ((point.x >= areas[2] && point.x < areas[3]) ||
+          (point.x >= areas[4] && point.x < areas[5]))
+             ? HTCAPTION
+             : HTCLIENT;
+}
+
+LRESULT CALLBACK FlutterFrameProc(HWND child, UINT message, WPARAM wparam,
+                                  LPARAM lparam, UINT_PTR id, DWORD_PTR data) {
+  const auto* areas = reinterpret_cast<const std::vector<int32_t>*>(data);
+  if (message == WM_NCHITTEST &&
+      CaptionHitTest(::GetParent(child), lparam, *areas) != HTCLIENT) {
+    return HTTRANSPARENT;
+  }
+  if (message == WM_NCDESTROY) {
+    ::RemoveWindowSubclass(child, FlutterFrameProc, id);
+  }
+  return ::DefSubclassProc(child, message, wparam, lparam);
+}
 
 bool RectEquals(const RECT& left, const RECT& right) {
   return left.left == right.left && left.top == right.top &&
@@ -115,6 +188,25 @@ bool FlutterWindow::OnCreate() {
       [this](const flutter::MethodCall<flutter::EncodableValue>& call,
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
                  result) {
+        if (call.method_name() == "setIntegratedTitleBar") {
+          const auto* enabled = std::get_if<bool>(call.arguments());
+          if (enabled == nullptr || !SetIntegratedTitleBar(*enabled)) {
+            result->Error("window_caption_failed", "Could not change title bar.");
+          } else {
+            result->Success();
+          }
+          return;
+        }
+        if (call.method_name() == "setCaptionAreas") {
+          const auto* areas = std::get_if<std::vector<int32_t>>(call.arguments());
+          if (!areas || areas->size() != 6) {
+            result->Error("invalid_caption_areas", "Invalid title bar bounds.");
+          } else {
+            caption_areas_ = *areas;
+            result->Success();
+          }
+          return;
+        }
         if (call.method_name() == "isMiniWindow") {
           result->Success(flutter::EncodableValue(mini_window_));
           return;
@@ -178,6 +270,29 @@ void FlutterWindow::OnDestroy() {
   }
 
   Win32Window::OnDestroy();
+}
+
+bool FlutterWindow::SetIntegratedTitleBar(bool enabled) {
+  if (integrated_title_bar_ == enabled) return true;
+  const HWND child = flutter_controller_->view()->GetNativeWindow();
+  if (enabled && !::SetWindowSubclass(
+                     child, FlutterFrameProc, 1,
+                     reinterpret_cast<DWORD_PTR>(&caption_areas_))) {
+    return false;
+  }
+  // Keep WS_OVERLAPPEDWINDOW, the outer bounds, z-order and placement intact.
+  // Only the non-client calculation changes when entering/leaving browsing.
+  integrated_title_bar_ = enabled;
+  if (!::SetWindowPos(GetHandle(), nullptr, 0, 0, 0, 0,
+                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                          SWP_NOOWNERZORDER | SWP_FRAMECHANGED)) {
+    integrated_title_bar_ = !enabled;
+  }
+  if (!integrated_title_bar_) {
+    caption_areas_.clear();
+    ::RemoveWindowSubclass(child, FlutterFrameProc, 1);
+  }
+  return integrated_title_bar_ == enabled;
 }
 
 bool FlutterWindow::SetMiniWindow(bool enabled) {
@@ -363,6 +478,30 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (integrated_title_bar_ && !mini_window_) {
+    if (message == WM_NCCALCSIZE && wparam != 0 &&
+        (::GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CAPTION)) {
+      // Retain the system-calculated side and bottom insets at every DPI.
+      // A maximized window extends past the work area by one frame thickness.
+      auto& client = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam)->rgrc[0];
+      const RECT outer = client;
+      ::DefWindowProc(hwnd, message, wparam, lparam);
+      client.top = outer.top + (::IsZoomed(hwnd) ? client.left - outer.left : 0);
+      return 0;
+    }
+    if (message == WM_NCHITTEST) {
+      return CaptionHitTest(hwnd, lparam, caption_areas_);
+    }
+    // window_manager consumes this message, so apply the browsing-only
+    // minimum here, before the plugin. The 560 x 315 mini window is unaffected.
+    if (message == WM_GETMINMAXINFO && !fullscreen_state_saved_) {
+      const int dpi = FlutterDesktopGetDpiForHWND(hwnd);
+      auto& size = reinterpret_cast<MINMAXINFO*>(lparam)->ptMinTrackSize;
+      size.x = ::MulDiv(430, dpi, 96);
+      size.y = ::MulDiv(340, dpi, 96);
+      return 0;
+    }
+  }
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
@@ -374,6 +513,11 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_NCACTIVATE:
+      if (integrated_title_bar_ && !mini_window_) {
+        return ::DefWindowProc(hwnd, message, wparam, -1);
+      }
+      break;
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;

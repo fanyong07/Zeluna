@@ -87,6 +87,10 @@ and APScheduler. Development tooling includes pytest, Ruff, and pip-audit.
 
 ## Bundled assets and external services
 
+- The six outlines of the ZELUNA launch wordmark use Instrument Serif Regular
+  (https://github.com/Instrument/instrument-serif), Copyright 2022 The
+  Instrument Serif Project Authors. SIL Open Font License 1.1. The complete
+  notice is bundled as `assets/licenses/OFL-InstrumentSerif.txt`.
 - Flutter Material/Cupertino assets and the Noto Sans SC/Noto Serif SC fonts
   remain subject to their upstream notices; the font license text shipped in
   `assets/fonts/OFL-NotoSerifSC.txt` is part of the artifact.

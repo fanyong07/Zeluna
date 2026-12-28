@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
 /// Shared visual tokens for Zeluna v3.0 — neutral matte cinema surfaces
@@ -229,6 +230,15 @@ class AppBreakpoints {
 class AppLayout {
   const AppLayout._();
 
+  static bool isWindows(BuildContext context) =>
+      !kIsWeb && Theme.of(context).platform == TargetPlatform.windows;
+
+  /// The shell and catalog share one outer inset, independent of rail state.
+  static double windowsGutter(BuildContext context) {
+    final width = MediaQuery.sizeOf(context).width;
+    return ((width - 480) / 60 + 12).clamp(12.0, 28.0).roundToDouble();
+  }
+
   static const maxContentWidth = 1720.0;
   static const sideNavigationWidth = 216.0;
   static const sideRailCollapsedWidth = 72.0;
@@ -252,8 +262,13 @@ class AppLayout {
     return const EdgeInsets.fromLTRB(28, 16, 28, 32);
   }
 
-  static EdgeInsets pagePadding(BuildContext context) =>
-      pagePaddingForWidth(MediaQuery.sizeOf(context).width);
+  static EdgeInsets pagePadding(BuildContext context) {
+    if (isWindows(context)) {
+      final gutter = windowsGutter(context);
+      return EdgeInsets.fromLTRB(gutter, 12, gutter, 24);
+    }
+    return pagePaddingForWidth(MediaQuery.sizeOf(context).width);
+  }
 }
 
 class AppMotion {

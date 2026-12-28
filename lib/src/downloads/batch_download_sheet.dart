@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/anime_controller.dart';
+import '../data/episode_schedule_provider.dart';
 import '../data/media_download_task.dart';
 import '../domain/anime_models.dart';
 import '../domain/episode_matching.dart';
@@ -96,6 +97,9 @@ class _BatchSheetState extends ConsumerState<_BatchSheet> {
       ),
     );
     final labels = blocked(tasks);
+    final schedule = ref.watch(
+      episodeScheduleProvider((widget.bundle.subject, widget.bundle.episodes)),
+    );
     final available = episodes.where((e) => !labels.containsKey(episodeKey(e)));
     final picked = available
         .where((e) => selected.contains(episodeKey(e)))
@@ -205,6 +209,7 @@ class _BatchSheetState extends ConsumerState<_BatchSheet> {
                   final e = episodes[index];
                   final key = episodeKey(e);
                   final label = labels[key];
+                  final release = schedule[e];
                   final watched = widget.history?.hasWatchedEpisode(e) == true;
                   final statusText = label ?? (watched ? '已看' : '未缓存');
                   final isSelected = label == null && selected.contains(key);
@@ -229,6 +234,7 @@ class _BatchSheetState extends ConsumerState<_BatchSheet> {
                     child: CheckboxListTile(
                       dense: true,
                       controlAffinity: ListTileControlAffinity.leading,
+                      subtitle: release == null ? null : Text(release.label),
                       title: Text(
                         e.displayTitle,
                         maxLines: 1,

@@ -23,6 +23,31 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  test(
+    'early episode remains discoverable when the catalogue date is late',
+    () async {
+      final future = AnimeEpisode.fromJson({
+        ..._episode.toJson(),
+        'airdate': '2099-01-03',
+      });
+      final lookedUp = <int>[];
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, episode, {required expandAll, cancellationToken}) async {
+            lookedUp.add(episode.id);
+            return [_line('early', clientVerified: true)];
+          },
+        ),
+        activeVersion: () => 1,
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'guest', contextVersion: 1);
+      final lines = await controller.linesForEpisode(_subject, future);
+      expect(lookedUp, contains(future.id));
+      expect(lines.map((line) => line.id), contains('early'));
+    },
+  );
+
   group('private discovery lifetime', () {
     Future<
       (PlaybackDiscoveryController, Completer<void>, Completer<http.Response>)

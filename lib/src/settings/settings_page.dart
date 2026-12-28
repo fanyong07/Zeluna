@@ -155,12 +155,14 @@ class SettingsHubPage extends ConsumerWidget {
             notes: const ['在线服务提供番剧、电视剧和电影的资料，也可添加私有播放源', '日常使用无需自行添加或配置播放来源'],
           ),
           child: ListView(
-            padding: EdgeInsets.fromLTRB(
-              compact ? 14 : 24,
-              compact ? 6 : 12,
-              compact ? 14 : 20,
-              120,
-            ),
+            padding: AppLayout.isWindows(context)
+                ? context.pagePadding
+                : EdgeInsets.fromLTRB(
+                    compact ? 14 : 24,
+                    compact ? 6 : 12,
+                    compact ? 14 : 20,
+                    120,
+                  ),
             children: [
               if (!compact) ...[
                 const SectionTitle(
@@ -204,12 +206,26 @@ class SettingsPage extends ConsumerWidget {
     return AsyncAnimeGate(
       select: (state) => (state.accountSession, state.settings),
       builder: (context, state) {
-        return PlaybackSettingsView(
+        final windows = AppLayout.isWindows(context);
+        void back() => safeNavigateBack(
+          context,
+          fallbackRoute: windows ? '/settings' : '/profile',
+        );
+        final view = PlaybackSettingsView(
           settings: state.settings,
           onChanged: (settings) => ref
               .read(animeControllerProvider.notifier)
               .updateSettings(settings),
-          onBack: () => safeNavigateBack(context, fallbackRoute: '/profile'),
+          onBack: back,
+          showHeader: !windows,
+        );
+        if (!windows) return view;
+        return AppChrome(
+          active: ChromeDestination.settings,
+          title: '播放设置',
+          showSearch: false,
+          onBack: back,
+          child: view,
         );
       },
     );
@@ -223,6 +239,7 @@ class PlaybackSettingsView extends StatefulWidget {
     required this.onChanged,
     required this.onBack,
     this.compact = false,
+    this.showHeader = true,
     this.subject,
     this.episode,
     this.line,
@@ -239,6 +256,7 @@ class PlaybackSettingsView extends StatefulWidget {
   final ValueChanged<PlaybackSettings> onChanged;
   final VoidCallback onBack;
   final bool compact;
+  final bool showHeader;
   final AnimeSubject? subject;
   final AnimeEpisode? episode;
   final PlaybackLine? line;
@@ -272,9 +290,11 @@ class _PlaybackSettingsViewState extends State<PlaybackSettingsView> {
     final narrow = compact || MediaQuery.sizeOf(context).width < 620;
     final subject = widget.subject;
     final content = <Widget>[
-      _title((
-        compact,
-      ), () => _SettingsTitle(onBack: () => widget.onBack(), compact: compact)),
+      if (widget.showHeader)
+        _title(
+          (compact,),
+          () => _SettingsTitle(onBack: () => widget.onBack(), compact: compact),
+        ),
       if (compact) ...[
         SettingsDisclosure(
           icon: Icons.info_outline_rounded,
@@ -1386,6 +1406,41 @@ class ServiceSettingsPage extends ConsumerWidget {
       builder: (context, state) {
         final form = _ServiceForm(context, PageAccount(ref), state.services);
         void back() => safeNavigateBack(context, fallbackRoute: '/settings');
+        final fields = switch (kind) {
+          'sync' => form.sync(),
+          'danmaku' => form.danmaku(),
+          'playback' => form.playback(),
+          _ => const [
+            _InfoCard(title: '未知设置', lines: ['这个页面暂时没有可调整的设置。']),
+          ],
+        };
+        if (AppLayout.isWindows(context)) {
+          return AppChrome(
+            active: ChromeDestination.settings,
+            title: switch (kind) {
+              'sync' => '同步设置',
+              'danmaku' => '弹幕来源',
+              'playback' => '在线服务',
+              _ => '外部服务',
+            },
+            showSearch: false,
+            onBack: back,
+            child: ListView(
+              padding: context.pagePadding,
+              children: [
+                Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 880),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: fields,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        }
         return Scaffold(
           body: SafeArea(
             child: Stack(
@@ -1400,14 +1455,7 @@ class ServiceSettingsPage extends ConsumerWidget {
                       subtitle: '管理资料来源与第三方接口',
                     ),
                     const SizedBox(height: 12),
-                    ...switch (kind) {
-                      'sync' => form.sync(),
-                      'danmaku' => form.danmaku(),
-                      'playback' => form.playback(),
-                      _ => const [
-                        _InfoCard(title: '未知设置', lines: ['这个页面暂时没有可调整的设置。']),
-                      ],
-                    },
+                    ...fields,
                   ],
                 ),
                 Positioned(

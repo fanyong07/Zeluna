@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/legacy.dart';
 import '../data/anime_controller.dart';
 import '../data/bangumi_metadata_repository.dart';
 import '../domain/anime_models.dart';
+import '../domain/episode_schedule.dart';
 
 @immutable
 class FollowingUpdateStatus {
@@ -83,21 +84,14 @@ int latestAiredEpisodeNumber(
   DateTime now,
   int fallback,
 ) {
-  final local = now.toLocal();
-  final tomorrow = DateTime(local.year, local.month, local.day + 1);
   final regular = episodes.where((e) => e.number > 0).toList();
   final aired = <AnimeEpisode>[];
   var dated = false;
   for (final episode in regular) {
-    final raw = episode.airdate;
-    if (raw == null) continue;
-    final day = DateTime.tryParse(raw);
-    if (day == null ||
-        (raw.length == 10 && !day.toIso8601String().startsWith('${raw}T'))) {
-      continue;
-    }
+    final time = episodeAirTime(episode);
+    if (time == null) continue;
     dated = true;
-    if (day.isBefore(tomorrow)) aired.add(episode);
+    if (!time.isAfter(now)) aired.add(episode);
   }
   final visible = dated ? aired : regular;
   var latest = regular.isEmpty ? fallback : 0;

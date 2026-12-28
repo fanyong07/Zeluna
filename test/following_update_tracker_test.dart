@@ -40,6 +40,15 @@ http.Response _json(Object body) =>
     http.Response.bytes(utf8.encode(jsonEncode(body)), 200);
 
 void main() {
+  test('a precise premiere counts only from its broadcast instant', () {
+    final scheduled = [_ep(1, '2026-03-07'), _ep(2, '2026-03-07T18:30:00')];
+    expect(latestAiredEpisodeNumber(scheduled, now: _today), 1);
+    expect(
+      latestAiredEpisodeNumber(scheduled, now: DateTime(2026, 3, 7, 18, 30)),
+      2,
+    );
+  });
+
   test('a part numbered 39 to 50 counts only its own aired episodes', () async {
     final repo = BangumiMetadataRepository(
       client: MockClient(

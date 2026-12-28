@@ -12,23 +12,30 @@ import 'package:url_launcher/url_launcher.dart';
 import '../app/anime_app.dart';
 import '../data/anime_controller.dart';
 import '../data/async_single_flight.dart';
+import '../data/episode_schedule_provider.dart';
 import '../data/playback_backend_endpoint.dart';
 import '../data/chinese_text.dart';
 import '../downloads/batch_download_sheet.dart';
 import '../downloads/download_network_guard.dart';
 import '../domain/anime_models.dart';
 import '../domain/episode_matching.dart';
+import '../domain/episode_schedule.dart';
 import '../domain/subject_content_type.dart';
 import '../library/following_update_tracker.dart';
+import '../profile/profile_page.dart' show playHistoryEntry;
 import '../shared_ui/app_chrome.dart';
 import '../shared_ui/app_interactions.dart';
 import '../shared_ui/app_navigation.dart';
 import '../shared_ui/poster_card.dart';
+import '../shared_ui/windows_poster_grid.dart';
 import '../sources/external_source_adapters.dart';
 import 'catalog_controller.dart';
 import 'subject_playability.dart';
 import 'search_ranking.dart';
 import '../shared_ui/skeleton.dart';
+
+part 'windows_detail.dart';
+part 'windows_catalog.dart';
 
 const _internalMetadataProviderNames = <String>[
   'Internet Archive',
@@ -269,6 +276,7 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
     return AsyncAnimeGate(
       select: _catalogPreferences,
       builder: (context, state) {
+        final windows = AppLayout.isWindows(context);
         final desktop =
             MediaQuery.sizeOf(context).width >= AppBreakpoints.desktop;
         final schedule = AppIconButton(
@@ -282,8 +290,15 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
           searchController: _searchController,
           onSearch: context.openSearch,
           onOpenSuggestion: context.openDetail,
-          trailing: desktop ? null : schedule,
-          compactAction: schedule,
+          trailing: desktop || windows ? null : schedule,
+          compactAction: windows ? null : schedule,
+          windowsTabs: windows
+              ? _WindowsTabs(
+                  labels: [for (final tab in AnimeHomeTab.values) tab.label],
+                  selected: _tab.index,
+                  onChanged: (index) => _selectTab(AnimeHomeTab.values[index]),
+                )
+              : null,
           bottomPlayer: state.history.isEmpty ? null : const _MiniNowPlaying(),
           child: _body(state),
         );
@@ -291,28 +306,40 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
     );
   }
 
+  void _selectTab(AnimeHomeTab tab) {
+    if (tab == _tab) return;
+    zelunaSelectionHaptic();
+    setState(() => _tab = tab);
+  }
+
   Widget _body(AnimeState state) {
+    final windows = AppLayout.isWindows(context);
     final compact = MediaQuery.sizeOf(context).width < 760;
+    final gutter = windows
+        ? AppLayout.windowsGutter(context)
+        : (compact ? 12.0 : 20.0);
     return Padding(
       padding: EdgeInsets.fromLTRB(
-        compact ? 12 : 20,
-        compact ? 6 : 8,
-        compact ? 12 : 20,
+        gutter,
+        windows
+            ? (MediaQuery.sizeOf(context).width >= 1210 ? 16 : 4)
+            : compact
+            ? 6
+            : 8,
+        gutter,
         0,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _HomeCategoryBar(
-            selected: _tab,
-            onChanged: (tab) {
-              if (tab == _tab) return;
-              zelunaSelectionHaptic();
-              setState(() => _tab = tab);
-            },
-            onSchedule: () => context.push('/schedule'),
-          ),
-          const SizedBox(height: 10),
+          if (!windows) ...[
+            _HomeCategoryBar(
+              selected: _tab,
+              onChanged: _selectTab,
+              onSchedule: () => context.push('/schedule'),
+            ),
+            const SizedBox(height: 10),
+          ],
           Expanded(
             child: Consumer(
               builder: (context, ref, _) {
@@ -512,12 +539,14 @@ class _SubjectListPageState extends ConsumerState<SubjectListPage> {
           }
           final compact = MediaQuery.sizeOf(context).width < 760;
           return Padding(
-            padding: EdgeInsets.fromLTRB(
-              compact ? 14 : 24,
-              compact ? 0 : 6,
-              compact ? 14 : 0,
-              24,
-            ),
+            padding: AppLayout.isWindows(context)
+                ? _windowsListInsets(context, top: 4, bottom: 0)
+                : EdgeInsets.fromLTRB(
+                    compact ? 14 : 24,
+                    compact ? 0 : 6,
+                    compact ? 14 : 0,
+                    24,
+                  ),
             child: _SubjectResultView(subjects: subjects, title: widget.title),
           );
         },
@@ -550,12 +579,9 @@ class _SubjectListLoading extends StatelessWidget {
       key: const ValueKey('subject-list-loading'),
       child: PosterGridSkeleton(
         count: 12,
-        padding: EdgeInsets.fromLTRB(
-          compact ? 14 : 24,
-          12,
-          compact ? 14 : 8,
-          24,
-        ),
+        padding: AppLayout.isWindows(context)
+            ? _windowsListInsets(context)
+            : EdgeInsets.fromLTRB(compact ? 14 : 24, 12, compact ? 14 : 8, 24),
       ),
     );
   }
@@ -652,6 +678,7 @@ class MetadataHubPage extends ConsumerStatefulWidget {
 
 class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
   var _filters = _FilterSelection();
+  bool? _showWindowsFilters;
   CatalogSortMode _sortMode = CatalogSortMode.recommended;
   _CatalogListing? _listing;
   bool _loadMoreCheckScheduled = false;
@@ -697,11 +724,17 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
     return AsyncAnimeGate(
       select: _catalogPreferences,
       builder: (context, state) {
-        final refresh = AppIconButton(
-          icon: Icons.refresh_rounded,
-          tooltip: '刷新列表',
-          onPressed: _reloadSubjects,
-        );
+        final refresh = AppLayout.isWindows(context)
+            ? IconButton(
+                tooltip: '刷新列表',
+                onPressed: _reloadSubjects,
+                icon: const Icon(Icons.refresh_rounded, size: 20),
+              )
+            : AppIconButton(
+                icon: Icons.refresh_rounded,
+                tooltip: '刷新列表',
+                onPressed: _reloadSubjects,
+              );
         final scope = _catalogScope(state);
         final listing =
             _listing != null &&
@@ -728,6 +761,10 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
               final loading =
                   snapshot.connectionState == ConnectionState.waiting;
               final compact = MediaQuery.sizeOf(context).width < 760;
+              final windows = AppLayout.isWindows(context);
+              final showFilters =
+                  _showWindowsFilters ??
+                  (!compact && MediaQuery.sizeOf(context).height >= 600);
               if (!loading && listing.next != null) _scheduleLoadMoreCheck();
               return NotificationListener<ScrollMetricsNotification>(
                 onNotification: (notification) {
@@ -738,43 +775,72 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
                   return false;
                 },
                 child: Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    compact ? 14 : 24,
-                    compact ? 0 : 2,
-                    compact ? 14 : 24,
-                    24,
-                  ),
+                  padding: windows
+                      ? _windowsListInsets(context, top: 6, bottom: 0)
+                      : EdgeInsets.fromLTRB(
+                          compact ? 14 : 24,
+                          compact ? 0 : 2,
+                          compact ? 14 : 24,
+                          24,
+                        ),
                   child: RefreshIndicator(
                     onRefresh: _reloadSubjects,
                     child: CustomScrollView(
                       controller: _scrollController,
                       physics: const AlwaysScrollableScrollPhysics(),
                       slivers: [
-                        SliverToBoxAdapter(
-                          child: _MetadataHeader(kind: widget.kind),
-                        ),
-                        SliverToBoxAdapter(
-                          child: SizedBox(height: compact ? 10 : 14),
-                        ),
-                        SliverToBoxAdapter(
-                          child: _CatalogSortControl(
-                            selected: _sortMode,
-                            onChanged: _selectSortMode,
+                        if (windows) ...[
+                          SliverToBoxAdapter(
+                            child: _WindowsCatalogHeader(
+                              kind: widget.kind,
+                              selected: _sortMode,
+                              onSort: _selectSortMode,
+                              filters: _filters,
+                              expanded: showFilters,
+                              onToggle: () => setState(
+                                () => _showWindowsFilters = !showFilters,
+                              ),
+                              onReset: () => _changeFilters(
+                                () => _filters = _FilterSelection(),
+                              ),
+                            ),
                           ),
-                        ),
-                        SliverToBoxAdapter(
-                          child: SizedBox(height: compact ? 10 : 14),
-                        ),
-                        SliverToBoxAdapter(
-                          child: _FilterPanel(
-                            selection: _filters,
-                            kind: widget.kind,
-                            update: _changeFilters,
+                          if (showFilters)
+                            SliverToBoxAdapter(
+                              child: _FilterPanel(
+                                selection: _filters,
+                                kind: widget.kind,
+                                update: _changeFilters,
+                              ),
+                            ),
+                          const SliverToBoxAdapter(child: SizedBox(height: 12)),
+                        ] else ...[
+                          SliverToBoxAdapter(
+                            child: _MetadataHeader(kind: widget.kind),
                           ),
-                        ),
-                        SliverToBoxAdapter(
-                          child: SizedBox(height: compact ? 10 : 14),
-                        ),
+                          SliverToBoxAdapter(
+                            child: SizedBox(height: compact ? 10 : 14),
+                          ),
+                          SliverToBoxAdapter(
+                            child: _CatalogSortControl(
+                              selected: _sortMode,
+                              onChanged: _selectSortMode,
+                            ),
+                          ),
+                          SliverToBoxAdapter(
+                            child: SizedBox(height: compact ? 10 : 14),
+                          ),
+                          SliverToBoxAdapter(
+                            child: _FilterPanel(
+                              selection: _filters,
+                              kind: widget.kind,
+                              update: _changeFilters,
+                            ),
+                          ),
+                          SliverToBoxAdapter(
+                            child: SizedBox(height: compact ? 10 : 14),
+                          ),
+                        ],
                         if (loading)
                           const SliverToBoxAdapter(
                             child: SizedBox(
@@ -851,7 +917,9 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
                               ),
                             ),
                           ),
-                        const SliverToBoxAdapter(child: SizedBox(height: 120)),
+                        SliverToBoxAdapter(
+                          child: SizedBox(height: windows ? 24 : 120),
+                        ),
                       ],
                     ),
                   ),
@@ -1298,6 +1366,38 @@ class _FilterPanel extends StatelessWidget {
           }),
         ),
     ];
+    if (AppLayout.isWindows(context)) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final fontScale = MediaQuery.textScalerOf(context).scale(13) / 13;
+            if (rows.length != 4 ||
+                constraints.maxWidth < 1270 * math.max(1, fontScale)) {
+              return Column(children: rows);
+            }
+            // Keep the longest option set (years) in the wider column.
+            final left = math.max(
+              824.0 * fontScale,
+              constraints.maxWidth * .56,
+            );
+            return Column(
+              children: [
+                for (final pair in [(0, 1), (2, 3)])
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SizedBox(width: left, child: rows[pair.$1]),
+                      const SizedBox(width: 24),
+                      Expanded(child: rows[pair.$2]),
+                    ],
+                  ),
+              ],
+            );
+          },
+        ),
+      );
+    }
     if (kind == null) {
       return Padding(
         padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
@@ -1364,6 +1464,7 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
     with SingleTickerProviderStateMixin {
   late final TabController _tabController;
   late final ValueNotifier<int> _selectedDay;
+  bool _daysInitialized = false;
   late Future<Map<int, List<AnimeSubject>>> _scheduleFuture;
   final _schedule = AsyncSingleFlight<(), Map<int, List<AnimeSubject>>>();
   final _searchController = TextEditingController();
@@ -1371,14 +1472,22 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
   @override
   void initState() {
     super.initState();
+    _scheduleFuture = _requestSchedule(refresh: false)..ignore();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_daysInitialized) return;
+    _daysInitialized = true;
     _tabController = TabController(
       length: SchedulePage._weekdays.length,
       vsync: this,
       initialIndex: DateTime.now().weekday % 7,
+      animationDuration: AppLayout.isWindows(context) ? Duration.zero : null,
     );
     _selectedDay = ValueNotifier(_tabController.index);
     _tabController.animation!.addListener(_trackDay);
-    _scheduleFuture = _requestSchedule(refresh: false)..ignore();
   }
 
   void _trackDay() {
@@ -1417,12 +1526,20 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
 
   @override
   Widget build(BuildContext context) {
-    final desktop = MediaQuery.sizeOf(context).width >= AppBreakpoints.desktop;
-    final refresh = AppIconButton(
-      icon: Icons.refresh_rounded,
-      tooltip: '刷新时间表',
-      onPressed: _refreshSchedule,
-    );
+    final desktop =
+        AppLayout.isWindows(context) ||
+        MediaQuery.sizeOf(context).width >= AppBreakpoints.desktop;
+    final refresh = AppLayout.isWindows(context)
+        ? IconButton(
+            tooltip: '刷新时间表',
+            onPressed: _refreshSchedule,
+            icon: const Icon(Icons.refresh_rounded, size: 20),
+          )
+        : AppIconButton(
+            icon: Icons.refresh_rounded,
+            tooltip: '刷新时间表',
+            onPressed: _refreshSchedule,
+          );
     return AppChrome(
       active: ChromeDestination.schedule,
       title: '新番时间表',
@@ -1448,12 +1565,14 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
           final schedule = snapshot.data ?? const <int, List<AnimeSubject>>{};
           final compact = MediaQuery.sizeOf(context).width < 760;
           return Padding(
-            padding: EdgeInsets.fromLTRB(
-              compact ? 12 : 20,
-              compact ? 6 : 10,
-              compact ? 12 : 20,
-              0,
-            ),
+            padding: AppLayout.isWindows(context)
+                ? _windowsListInsets(context, bottom: 0)
+                : EdgeInsets.fromLTRB(
+                    compact ? 12 : 20,
+                    compact ? 6 : 10,
+                    compact ? 12 : 20,
+                    0,
+                  ),
             child: Column(
               children: [
                 ValueListenableBuilder<int>(
@@ -1678,7 +1797,14 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       },
     );
     return AppChrome(
-      active: ChromeDestination.anime,
+      active: AppLayout.isWindows(context)
+          ? switch (_scope) {
+              SubjectContentType.movie => ChromeDestination.movie,
+              SubjectContentType.series => ChromeDestination.series,
+              _ => ChromeDestination.anime,
+            }
+          : ChromeDestination.anime,
+      windowsHighlight: _scope != null,
       title: _keyword.isEmpty ? '搜索' : '搜索：$_keyword',
       searchController: _queryController,
       searchScope: _scope,
@@ -1749,20 +1875,35 @@ class _SearchResultBody extends StatelessWidget {
     final externalError =
         external.hasError || external.value?.hasFailures == true;
     final loading = catalog.isLoading || external.isLoading;
+    final windows = AppLayout.isWindows(context);
+    final gridInsets = windows
+        ? _windowsListInsets(context, top: 0, bottom: 0)
+        : const EdgeInsets.only(left: 24);
     final scopeChips = SliverToBoxAdapter(
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(24, 10, 8, 2),
-        child: Wrap(
-          spacing: 8,
-          children: [
-            for (final option in _searchScopeOptions)
-              FilterChip(
-                label: Text(option.$2),
-                selected: scope == option.$1,
-                onSelected: (_) => onScopeChanged(option.$1),
+        padding: windows
+            ? _windowsListInsets(context, top: 6, bottom: 0)
+            : const EdgeInsets.fromLTRB(24, 10, 8, 2),
+        child: windows
+            ? _WindowsTabs(
+                labels: [for (final option in _searchScopeOptions) option.$2],
+                selected: _searchScopeOptions.indexWhere(
+                  (option) => option.$1 == scope,
+                ),
+                onChanged: (index) =>
+                    onScopeChanged(_searchScopeOptions[index].$1),
+              )
+            : Wrap(
+                spacing: 8,
+                children: [
+                  for (final option in _searchScopeOptions)
+                    FilterChip(
+                      label: Text(option.$2),
+                      selected: scope == option.$1,
+                      onSelected: (_) => onScopeChanged(option.$1),
+                    ),
+                ],
               ),
-          ],
-        ),
       ),
     );
     if (mediaSubjects.isEmpty && liveSubjects.isEmpty && torrents.isEmpty) {
@@ -1772,7 +1913,10 @@ class _SearchResultBody extends StatelessWidget {
             scopeChips,
             SliverFillRemaining(
               child: loading
-                  ? const PosterGridSkeleton(count: 10)
+                  ? PosterGridSkeleton(
+                      count: 10,
+                      padding: windows ? gridInsets : null,
+                    )
                   : _SearchLoadError(onRetry: onRetry),
             ),
           ],
@@ -1799,10 +1943,12 @@ class _SearchResultBody extends StatelessWidget {
       slivers: [
         scopeChips,
         if (catalog.isLoading && preview.isNotEmpty)
-          const SliverToBoxAdapter(
+          SliverToBoxAdapter(
             child: Padding(
-              padding: EdgeInsets.fromLTRB(24, 8, 16, 4),
-              child: Text('首页匹配，正在查找更多结果…'),
+              padding: windows
+                  ? _windowsListInsets(context, top: 8, bottom: 4)
+                  : const EdgeInsets.fromLTRB(24, 8, 16, 4),
+              child: const Text('首页匹配，正在查找更多结果…'),
             ),
           ),
         if (catalog.hasError || externalError)
@@ -1820,7 +1966,7 @@ class _SearchResultBody extends StatelessWidget {
             title: '影视与资料',
           ),
           SliverPadding(
-            padding: const EdgeInsets.fromLTRB(24, 0, 0, 0),
+            padding: gridInsets,
             sliver: _SubjectGridSliver(subjects: mediaSubjects),
           ),
         ],
@@ -1831,7 +1977,7 @@ class _SearchResultBody extends StatelessWidget {
             subtitle: '来自已启用的 M3U 源，打开后会直接进入播放器',
           ),
           SliverPadding(
-            padding: const EdgeInsets.fromLTRB(24, 0, 0, 0),
+            padding: gridInsets,
             sliver: _SubjectGridSliver(subjects: liveSubjects),
           ),
         ],
@@ -1842,7 +1988,9 @@ class _SearchResultBody extends StatelessWidget {
             subtitle: '需要用外部 BT 客户端打开，应用内不播放',
           ),
           SliverPadding(
-            padding: const EdgeInsets.fromLTRB(24, 0, 8, 0),
+            padding: windows
+                ? gridInsets
+                : const EdgeInsets.fromLTRB(24, 0, 8, 0),
             sliver: SliverList.separated(
               itemCount: torrents.length,
               itemBuilder: (context, index) => _TorrentResourceCard(
@@ -1853,7 +2001,7 @@ class _SearchResultBody extends StatelessWidget {
             ),
           ),
         ],
-        const SliverToBoxAdapter(child: SizedBox(height: 120)),
+        SliverToBoxAdapter(child: SizedBox(height: windows ? 24 : 120)),
       ],
     );
   }
@@ -1874,7 +2022,9 @@ class _SearchSectionHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     return SliverToBoxAdapter(
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(24, 18, 8, 12),
+        padding: AppLayout.isWindows(context)
+            ? _windowsListInsets(context, top: 12, bottom: 12)
+            : const EdgeInsets.fromLTRB(24, 18, 8, 12),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -2146,6 +2296,8 @@ class _DetailPageState extends ConsumerState<DetailPage> {
         final following = selected.following;
         final collected = selected.collected;
         final historyEntry = selected.history;
+        final windows = AppLayout.isWindows(context);
+        final gutter = windows ? AppLayout.windowsGutter(context) : null;
         final compact = MediaQuery.sizeOf(context).width < 760;
 
         final owner = ref.read(animeControllerProvider.notifier);
@@ -2154,6 +2306,9 @@ class _DetailPageState extends ConsumerState<DetailPage> {
         final live = bundle.subject.source.startsWith('m3u-channel:');
         final canBatch =
             downloadsSupported && !live && bundle.episodes.any(isMainEpisode);
+        final schedule = ref.watch(
+          episodeScheduleProvider((bundle.subject, bundle.episodes)),
+        );
         void batchDownload() => showBatchDownloadSheet(
           context,
           ref,
@@ -2185,14 +2340,18 @@ class _DetailPageState extends ConsumerState<DetailPage> {
         }
 
         final start = episodeToStart(bundle.episodes, historyEntry);
+        final resume = windows && historyEntry?.episode != null ? start : null;
         // One ordered definition keeps tab counts, labels and bodies in sync.
         final tabs = <String, Widget>{
           '简介': _DetailInfo(bundle: bundle, loading: loading),
-          if (showEpisodes)
+          if (showEpisodes ||
+              (windows && start == null && bundle.episodes.isNotEmpty))
             '选集': loading
                 ? const DetailTabsSkeleton()
                 : _EpisodeGrid(
                     bundle: bundle,
+                    schedule: schedule,
+                    selected: start,
                     onPlay: play,
                     onBatch: canBatch ? batchDownload : null,
                   ),
@@ -2234,9 +2393,12 @@ class _DetailPageState extends ConsumerState<DetailPage> {
 
         return DefaultTabController(
           length: tabs.length,
+          animationDuration: windows ? Duration.zero : null,
           child: AppChrome(
-            active: _activeForSubject(bundle.subject),
-            showSearch: false,
+            active: _activeForSubject(bundle.subject, windows: windows),
+            showSearch: windows,
+            onSearch: windows ? context.openSearch : null,
+            onOpenSuggestion: windows ? context.openDetail : null,
             title: bundle.subject.title,
             onBack: () => safeNavigateBack(context),
             bottomPlayer: historyEntry == null
@@ -2267,6 +2429,8 @@ class _DetailPageState extends ConsumerState<DetailPage> {
                     collected: collected,
                     loading: loading,
                     onPlay: start == null ? null : () => play(start),
+                    resume: resume,
+                    nextRelease: schedule.next,
                     missingHistory: start == null && bundle.episodes.isNotEmpty,
                     onFollowing: () async {
                       zelunaSelectionHaptic();
@@ -2332,9 +2496,9 @@ class _DetailPageState extends ConsumerState<DetailPage> {
               ],
               body: Padding(
                 padding: EdgeInsets.fromLTRB(
-                  compact ? 14 : 24,
+                  gutter ?? (compact ? 14 : 24),
                   12,
-                  compact ? 14 : 24,
+                  gutter ?? (compact ? 14 : 24),
                   0,
                 ),
                 child: TabBarView(
@@ -2349,9 +2513,13 @@ class _DetailPageState extends ConsumerState<DetailPage> {
   }
 }
 
-ChromeDestination _activeForSubject(AnimeSubject subject) {
+ChromeDestination _activeForSubject(
+  AnimeSubject subject, {
+  required bool windows,
+}) {
   return switch (subjectContentTypeOf(subject)) {
-    SubjectContentType.anime => ChromeDestination.home,
+    SubjectContentType.anime =>
+      windows ? ChromeDestination.anime : ChromeDestination.home,
     SubjectContentType.series => ChromeDestination.series,
     SubjectContentType.movie => ChromeDestination.movie,
   };
@@ -2463,6 +2631,9 @@ class _MiniNowPlaying extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final entry = current ?? ref.watch(_latestEntry);
     if (entry == null) return const SizedBox.shrink();
+    if (AppLayout.isWindows(context)) {
+      return _WindowsResumeTile(entry: entry);
+    }
     final subject = entry.subject;
     final progress = entry.playbackProgress;
     final scheme = Theme.of(context).colorScheme;
@@ -2580,6 +2751,7 @@ class _RecommendTabState extends State<_RecommendTab> {
   int _heroCount = 0;
   Timer? _heroTimer;
   bool _heroHovering = false;
+  bool _showAllRecommendations = false;
   final Set<String> _dismissedRecommendationKeys = {};
   final _posters = _HomePosterPool();
 
@@ -2648,10 +2820,56 @@ class _RecommendTabState extends State<_RecommendTab> {
     final recommendations = _dismissedRecommendationKeys.isEmpty
         ? recommended
         : recommended.where(_notDismissed).toList(growable: false);
+    if (AppLayout.isWindows(context)) {
+      return LayoutBuilder(
+        builder: (context, constraints) => _buildFeed(
+          context,
+          heroSubjects,
+          recommendations,
+          windowsWidth: constraints.maxWidth,
+        ),
+      );
+    }
+    return _buildFeed(context, heroSubjects, recommendations);
+  }
+
+  Widget _buildFeed(
+    BuildContext context,
+    List<AnimeSubject> heroSubjects,
+    List<AnimeSubject> recommendations, {
+    double? windowsWidth,
+  }) {
+    final windows = windowsWidth != null;
+    final columns = windows ? WindowsPosterGrid.columns(windowsWidth) : 1;
+    final sidePanel =
+        windows &&
+        windowsWidth >= 900 &&
+        heroSubjects.isNotEmpty &&
+        (widget.hasHistory || heroSubjects.length > 1);
+    final total = recommendations.length;
+    // Preview full rows without reordering the batch or dropping its tail.
+    final preview = windows && total > columns && total != columns * 3
+        ? math.min(2, total ~/ columns) * columns
+        : total;
+    final visible = preview < total && !_showAllRecommendations
+        ? recommendations.take(preview).toList(growable: false)
+        : recommendations;
     final posters = _posters.bind(
-      recommendations,
+      visible,
       _preferChineseMetadata(context),
       widget.personalizedRecommendations,
+    );
+    final carousel = _HeroCarousel(
+      controller: _heroController,
+      subjects: heroSubjects,
+      currentPage: _heroIndex,
+      onDotTap: _animateToHero,
+    );
+    final rotate = TextButton.icon(
+      key: const ValueKey('rotate-home-recommendations'),
+      onPressed: recommendations.isEmpty ? null : widget.onRotate,
+      icon: const Icon(Icons.shuffle_rounded, size: 18),
+      label: const Text('换一批'),
     );
     return RefreshIndicator(
       onRefresh: widget.onRefresh,
@@ -2666,12 +2884,16 @@ class _RecommendTabState extends State<_RecommendTab> {
                 child: MouseRegion(
                   onEnter: (_) => _heroHovering = true,
                   onExit: (_) => _heroHovering = false,
-                  child: _HeroCarousel(
-                    controller: _heroController,
-                    subjects: heroSubjects,
-                    currentPage: _heroIndex,
-                    onDotTap: _animateToHero,
-                  ),
+                  child: windows
+                      ? _windowsSpotlight(
+                          context,
+                          carousel,
+                          heroSubjects,
+                          windowsWidth,
+                          columns,
+                          sidePanel,
+                        )
+                      : carousel,
                 ),
               ),
             ),
@@ -2679,26 +2901,52 @@ class _RecommendTabState extends State<_RecommendTab> {
             child: SectionTitle(
               title: '为你推荐',
               icon: Icons.auto_awesome_rounded,
-              action: TextButton.icon(
-                key: const ValueKey('rotate-home-recommendations'),
-                onPressed: recommendations.isEmpty ? null : widget.onRotate,
-                icon: const Icon(Icons.shuffle_rounded, size: 18),
-                label: const Text('换一批'),
-              ),
+              action: preview == total
+                  ? rotate
+                  : Wrap(
+                      children: [
+                        rotate,
+                        TextButton.icon(
+                          key: const ValueKey('expand-home-recommendations'),
+                          onPressed: () => setState(() {
+                            _showAllRecommendations = !_showAllRecommendations;
+                          }),
+                          icon: Icon(
+                            _showAllRecommendations
+                                ? Icons.expand_less_rounded
+                                : Icons.expand_more_rounded,
+                            size: 18,
+                          ),
+                          label: Text(
+                            _showAllRecommendations ? '收起' : '展开全部 $total 部',
+                          ),
+                        ),
+                      ],
+                    ),
             ),
           ),
           const SliverToBoxAdapter(child: SizedBox(height: 10)),
           if (recommendations.isEmpty)
-            const SliverToBoxAdapter(child: Text('暂时没有新的推荐，试试下拉刷新'))
+            SliverToBoxAdapter(
+              child: windows
+                  ? Center(
+                      child: TextButton.icon(
+                        icon: const Icon(Icons.refresh_rounded),
+                        label: const Text('暂无推荐，点击刷新'),
+                        onPressed: widget.onRefresh,
+                      ),
+                    )
+                  : const Text('暂时没有新的推荐，试试下拉刷新'),
+            )
           else
             _SubjectGridSliver(
-              subjects: recommendations,
+              subjects: visible,
               pool: posters,
               onDismiss: widget.personalizedRecommendations
                   ? _markNotInterested
                   : null,
             ),
-          if (widget.hasHistory) ...[
+          if (widget.hasHistory && !sidePanel) ...[
             const SliverToBoxAdapter(child: SizedBox(height: 20)),
             SliverToBoxAdapter(child: const _HomeContinueWatchingStrip()),
           ],
@@ -2708,7 +2956,51 @@ class _RecommendTabState extends State<_RecommendTab> {
           ),
           const SliverToBoxAdapter(child: SizedBox(height: 10)),
           _SubjectGridSliver(subjects: widget.feed.recent),
-          const SliverToBoxAdapter(child: SizedBox(height: 120)),
+          SliverToBoxAdapter(child: SizedBox(height: windows ? 28 : 120)),
+        ],
+      ),
+    );
+  }
+
+  Widget _windowsSpotlight(
+    BuildContext context,
+    Widget carousel,
+    List<AnimeSubject> subjects,
+    double width,
+    int columns,
+    bool sidePanel,
+  ) {
+    const gap = WindowsPosterGrid.gap;
+    // Use the same column edges as the posters below, even during rail resize.
+    final sideWidth = sidePanel
+        ? (width + gap) / columns * (columns / 3).round() - gap
+        : 0.0;
+    final extra = math.max(0.0, MediaQuery.textScalerOf(context).scale(1) - 1);
+    // Keep the poster rows stationary when the rail or the queue changes.
+    // Tiny landscape windows still need space for the first row of results.
+    final height = math
+        .min(110 + width / 8, MediaQuery.sizeOf(context).height * 0.34)
+        .clamp(168.0, 344.0);
+    return SizedBox(
+      key: const ValueKey('windows-home-spotlight'),
+      height: height + extra * 150,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(child: carousel),
+          if (sidePanel) ...[
+            const SizedBox(width: gap),
+            SizedBox(
+              key: const ValueKey('windows-home-queue'),
+              width: sideWidth,
+              child: _WindowsHomeQueue(
+                history: widget.hasHistory,
+                subjects: subjects,
+                currentPage: _heroIndex,
+                onSelect: _animateToHero,
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -2774,6 +3066,11 @@ class _RecommendTabState extends State<_RecommendTab> {
 
   void _animateToHero(int index) {
     if (!_heroController.hasClients) return;
+    if (AppLayout.isWindows(context) &&
+        MediaQuery.disableAnimationsOf(context)) {
+      _heroController.jumpToPage(index);
+      return;
+    }
     _heroController.animateToPage(
       index,
       duration: const Duration(milliseconds: 260),
@@ -2839,7 +3136,9 @@ class _SubjectGrid extends StatelessWidget {
   Widget build(BuildContext context) {
     return GridView.builder(
       physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(0, 12, 8, 120),
+      padding: AppLayout.isWindows(context)
+          ? const EdgeInsets.only(top: 8, bottom: 24)
+          : const EdgeInsets.fromLTRB(0, 12, 8, 120),
       gridDelegate: _gridDelegate(context),
       itemCount: subjects.length,
       itemBuilder: (context, index) {
@@ -2868,9 +3167,11 @@ class _SubjectGridSliver extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final compact = MediaQuery.sizeOf(context).width < 760;
+    final reserveScrollbar =
+        !AppLayout.isWindows(context) &&
+        MediaQuery.sizeOf(context).width >= 760;
     return SliverPadding(
-      padding: EdgeInsets.fromLTRB(0, 0, compact ? 0 : 8, 0),
+      padding: EdgeInsets.only(right: reserveScrollbar ? 8 : 0),
       sliver: SliverGrid(
         gridDelegate: _gridDelegate(context),
         delegate: _PosterDelegate(this, _preferChineseMetadata(context)),
@@ -2982,6 +3283,34 @@ class _TileCloud extends StatelessWidget {
           if (!_isInternalMetadataLabel(c.name)) (c.name, c.count, c.imageUrl),
       ],
     ];
+    if (AppLayout.isWindows(context)) {
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          final width = constraints.maxWidth;
+          final target = (156 + width / 17).clamp(178.0, 266.0);
+          final columns = math.max(1, ((width + 12) / (target + 12)).round());
+          return GridView.builder(
+            padding: const EdgeInsets.only(top: 8, bottom: 24),
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: columns,
+              mainAxisSpacing: 12,
+              crossAxisSpacing: 12,
+              childAspectRatio: 1.95,
+            ),
+            itemCount: items.length,
+            itemBuilder: (context, index) {
+              final (name, count, imageUrl) = items[index];
+              return _WindowsCategoryTile(
+                name: name,
+                count: count,
+                imageUrl: imageUrl,
+                onTap: () => _open(context, name),
+              );
+            },
+          );
+        },
+      );
+    }
     return GridView.builder(
       padding: const EdgeInsets.fromLTRB(0, 8, 8, 120),
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
@@ -3051,6 +3380,78 @@ class _TileCloud extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+class _WindowsCategoryTile extends StatelessWidget {
+  const _WindowsCategoryTile({
+    required this.name,
+    required this.count,
+    required this.imageUrl,
+    required this.onTap,
+  });
+
+  final String name;
+  final int count;
+  final String? imageUrl;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Semantics(
+      button: true,
+      label: '$name，$count 部',
+      onTap: onTap,
+      excludeSemantics: true,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(AppRadius.md),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            PosterArt(coverUrl: imageUrl),
+            const DecoratedBox(
+              decoration: BoxDecoration(gradient: AppOverlays.categoryCard),
+            ),
+            Align(
+              alignment: Alignment.bottomLeft,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(14, 8, 14, 12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '$count 部',
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: Colors.white.withValues(alpha: 0.88),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Material(
+              color: Colors.transparent,
+              child: InkWell(
+                hoverColor: Colors.white.withValues(alpha: 0.10),
+                onTap: onTap,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -3202,6 +3603,262 @@ class _HomeContinueWatchingStrip extends ConsumerWidget {
   }
 }
 
+class _WindowsHomeQueue extends ConsumerStatefulWidget {
+  const _WindowsHomeQueue({
+    required this.history,
+    required this.subjects,
+    required this.currentPage,
+    required this.onSelect,
+  });
+
+  final bool history;
+  final List<AnimeSubject> subjects;
+  final ValueNotifier<int> currentPage;
+  final ValueChanged<int> onSelect;
+
+  @override
+  ConsumerState<_WindowsHomeQueue> createState() => _WindowsHomeQueueState();
+}
+
+class _WindowsHomeQueueState extends ConsumerState<_WindowsHomeQueue> {
+  int _page = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final history = widget.history;
+    final count = history
+        ? ref.watch(
+            animeControllerProvider.select(
+              (state) => math.min(8, state.value?.history.length ?? 0),
+            ),
+          )
+        : widget.subjects.length - 1;
+    if (count == 0) return const SizedBox.shrink();
+    return Material(
+      color: scheme.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(AppRadius.lg),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final columns = constraints.maxWidth >= 580 && count >= 4 ? 2 : 1;
+            final scale = MediaQuery.textScalerOf(context);
+            final space =
+                constraints.maxHeight - math.max(48, scale.scale(20) + 20);
+            final rowHeight = scale.scale(25.5) * 1.2 + 25;
+            final capacity = (space / rowHeight).floor().clamp(1, 4);
+            final rows = math.min(count ~/ columns, capacity);
+            final pageSize = rows * columns;
+            final lastPage = (count - 1) ~/ pageSize;
+            final page = _page.clamp(0, lastPage);
+            Widget entries(int start) => Column(
+              children: [
+                for (var row = 0; row < rows; row++)
+                  Expanded(
+                    child: Row(
+                      children: [
+                        for (var col = 0; col < columns; col++)
+                          Expanded(
+                            child: _entry(
+                              start + row * columns + col,
+                              large: rows == 1,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+              ],
+            );
+            return Column(
+              children: [
+                Row(
+                  children: [
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        history ? '继续观看' : '更多精选',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                    if (history && lastPage > 0) ...[
+                      IconButton(
+                        tooltip: '上一组',
+                        icon: const Icon(Icons.chevron_left_rounded),
+                        onPressed: page == 0
+                            ? null
+                            : () => setState(() => _page = page - 1),
+                      ),
+                      IconButton(
+                        tooltip: '下一组',
+                        icon: const Icon(Icons.chevron_right_rounded),
+                        onPressed: page == lastPage
+                            ? null
+                            : () => setState(() => _page = page + 1),
+                      ),
+                    ],
+                    if (history)
+                      TextButton(
+                        onPressed: () => context.push('/history'),
+                        child: const Text('全部'),
+                      )
+                    else
+                      const SizedBox(height: 40),
+                  ],
+                ),
+                Expanded(
+                  child: history
+                      ? entries(math.min(page * pageSize, count - pageSize))
+                      : ValueListenableBuilder<int>(
+                          valueListenable: widget.currentPage,
+                          builder: (context, index, _) => entries(index + 1),
+                        ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _entry(int index, {required bool large}) {
+    if (!widget.history) {
+      final page = index % widget.subjects.length;
+      final subject = widget.subjects[page];
+      return _WindowsQueueItem(
+        subject: subject,
+        subtitle: subject.heroMetadata,
+        large: large,
+        onTap: () => widget.onSelect(page),
+      );
+    }
+    // A changing position only updates this item, never the whole home feed.
+    return Consumer(
+      builder: (context, ref, _) {
+        final entry = ref.watch(
+          animeControllerProvider.select(
+            (state) => state.value?.history.elementAtOrNull(index),
+          ),
+        );
+        if (entry == null) return const SizedBox.shrink();
+        final episode = (entry.episode?.displayTitle ?? entry.note).trim();
+        final subtitle = [
+          if (episode.isNotEmpty && episode != entry.subject.title) episode,
+          if (entry.positionSeconds > 0 &&
+              !episode.contains(entry.positionLabel))
+            entry.positionLabel,
+        ].join(' · ');
+        return _WindowsQueueItem(
+          subject: entry.subject,
+          subtitle: subtitle.isEmpty ? entry.subject.heroMetadata : subtitle,
+          progress: entry.playbackProgress,
+          large: large,
+          onTap: () => context.openDetail(entry.subject),
+        );
+      },
+    );
+  }
+}
+
+class _WindowsQueueItem extends StatelessWidget {
+  const _WindowsQueueItem({
+    required this.subject,
+    required this.subtitle,
+    required this.large,
+    required this.onTap,
+    this.progress,
+  });
+
+  final AnimeSubject subject;
+  final String subtitle;
+  final bool large;
+  final VoidCallback onTap;
+  final double? progress;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final radius = BorderRadius.circular(AppRadius.sm);
+    final portrait = large && (subject.coverUrl ?? '').isNotEmpty;
+    return Tooltip(
+      message: '${subject.title}\n$subtitle',
+      excludeFromSemantics: true,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: radius,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+          child: Row(
+            children: [
+              ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: large ? 148 : 116),
+                child: AspectRatio(
+                  aspectRatio: portrait
+                      ? WindowsPosterGrid.aspectRatio
+                      : 16 / 9,
+                  child: ClipRRect(
+                    borderRadius: radius,
+                    child: PosterArt(
+                      coverUrl: portrait ? subject.coverUrl : subject.bannerUrl,
+                      fallbackCoverUrl: subject.coverUrl,
+                      retainOnResize: true,
+                      alignment: const Alignment(0, -0.4),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      subject.title,
+                      maxLines: large ? 2 : 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        color: scheme.onSurface,
+                        fontWeight: FontWeight.w700,
+                        height: 1.2,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        height: 1.2,
+                      ),
+                    ),
+                    if (progress != null) ...[
+                      const SizedBox(height: 6),
+                      LinearProgressIndicator(
+                        value: progress,
+                        minHeight: 3,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _HeroCarousel extends StatelessWidget {
   const _HeroCarousel({
     required this.controller,
@@ -3295,7 +3952,9 @@ class _HeroCarousel extends StatelessWidget {
                                 ),
                               ),
                             const Spacer(),
-                            if (!compact) ...[
+                            if (!compact ||
+                                (AppLayout.isWindows(context) &&
+                                    constraints.maxWidth >= 264)) ...[
                               _HeroArrowButton(
                                 icon: Icons.chevron_left_rounded,
                                 tooltip: '上一张',
@@ -3419,6 +4078,9 @@ class _HeroBannerSlide extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (AppLayout.isWindows(context)) {
+      return LayoutBuilder(builder: _windowsSlide);
+    }
     final theme = Theme.of(context).textTheme;
     Widget badge({bool rating = false}) {
       final text = Text(
@@ -3540,6 +4202,198 @@ class _HeroBannerSlide extends StatelessWidget {
       },
     );
   }
+
+  Widget _windowsSlide(BuildContext context, BoxConstraints constraints) {
+    final theme = Theme.of(context);
+    final display = _publicSubjectMetadata(context, subject);
+    final width = constraints.maxWidth;
+    final height = constraints.maxHeight;
+    final extra = math.max(0.0, MediaQuery.textScalerOf(context).scale(1) - 1);
+    final baseHeight = height - extra * 150;
+    final inset = (width * 0.035).clamp(16.0, 40.0);
+    final hasBanner = (display.bannerUrl ?? '').trim().isNotEmpty;
+    final showPoster =
+        hasBanner &&
+        width >= 1100 &&
+        baseHeight >= 236 &&
+        (display.coverUrl ?? '').isNotEmpty;
+    final posterHeight = math.min(228.0, baseHeight - 66);
+    // Limit the image itself instead of cropping a full-window backdrop down
+    // to a narrow strip. The leading scrim fades into the artwork at its edge.
+    final artWidth = math.min(
+      width,
+      (width * 0.7).clamp(height * 1.78, height * 2.35),
+    );
+    final textWidth = (width * 0.48 - (showPoster ? 120 : 0)).clamp(
+      255.0,
+      590.0,
+    );
+    final original = display.originalTitle.trim();
+    final showOriginal =
+        !_preferChineseMetadata(context) &&
+        original.isNotEmpty &&
+        original != display.title;
+    final summary = showOriginal
+        ? original
+        : display.summary.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final showSummary =
+        baseHeight >= (showOriginal ? 204 : 230) &&
+        width >= 480 &&
+        summary.isNotEmpty &&
+        summary != '暂无中文简介。' &&
+        summary != '内容资料正在完善。';
+    final showRating = shouldShowPosterRating(
+      score: display.ratingScore,
+      ratingTotal: display.ratingTotal,
+    );
+    final ink = Color.alphaBlend(
+      theme.colorScheme.primary.withValues(alpha: 0.055),
+      AppColors.theaterPanel,
+    );
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: onTap,
+        excludeFromSemantics: true,
+        child: ColoredBox(
+          color: ink,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              Positioned(
+                key: const ValueKey('windows-home-artwork'),
+                right: 0,
+                top: 0,
+                bottom: 0,
+                width: artWidth,
+                child: hasBanner
+                    ? PosterArt(
+                        coverUrl: display.bannerUrl,
+                        fallbackCoverUrl: display.coverUrl,
+                        allowHtmlFallback: false,
+                        retainOnResize: true,
+                        alignment: const Alignment(0, -0.35),
+                      )
+                    : ClipRect(child: display.backdrop),
+              ),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [
+                      ink,
+                      ink.withValues(alpha: 0.78),
+                      ink.withValues(alpha: 0.02),
+                    ],
+                    stops: [
+                      1 - artWidth / width,
+                      math.max(0.52, 1 - artWidth / width * 0.74),
+                      1 - artWidth / width * 0.08,
+                    ],
+                  ),
+                ),
+              ),
+              Padding(
+                padding: EdgeInsets.fromLTRB(
+                  inset,
+                  12,
+                  inset,
+                  hasControls ? 42 : 12,
+                ),
+                child: Row(
+                  children: [
+                    if (showPoster) ...[
+                      SizedBox(
+                        width: posterHeight * WindowsPosterGrid.aspectRatio,
+                        height: posterHeight,
+                        child: display.heroPoster(false),
+                      ),
+                      const SizedBox(width: 24),
+                    ],
+                    Flexible(
+                      child: SizedBox(
+                        width: textWidth,
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Flexible(
+                              child: Text(
+                                display.title,
+                                maxLines: baseHeight >= 230 ? 2 : 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.headlineSmall?.copyWith(
+                                  fontSize: (width * 0.034).clamp(
+                                    21.0,
+                                    baseHeight < 194 ? 24.0 : 30.0,
+                                  ),
+                                  height: 1.2,
+                                  fontWeight: FontWeight.w800,
+                                  color: AppColors.theaterInk,
+                                ),
+                              ),
+                            ),
+                            SizedBox(height: baseHeight < 194 ? 6 : 8),
+                            Row(
+                              children: [
+                                if (showRating) ...[
+                                  Text(
+                                    '★ ${display.ratingScore!.toStringAsFixed(1)}',
+                                    style: theme.textTheme.labelLarge?.copyWith(
+                                      color: AppColors.gold,
+                                      fontWeight: FontWeight.w800,
+                                      height: 1.2,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                ],
+                                Expanded(
+                                  child: Text(
+                                    display.heroMetadata,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      color: AppColors.theaterMuted,
+                                      height: 1.2,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            if (showSummary) ...[
+                              const SizedBox(height: 10),
+                              Text(
+                                summary,
+                                maxLines: !showOriginal && baseHeight >= 264
+                                    ? 2
+                                    : 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  color: AppColors.theaterInk,
+                                  fontSize: 13,
+                                  height: 1.45,
+                                ),
+                              ),
+                            ],
+                            SizedBox(height: baseHeight < 194 ? 10 : 14),
+                            AccentButton(
+                              icon: Icons.arrow_forward_rounded,
+                              label: '查看详情',
+                              onTap: onTap,
+                              compact: true,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _FilterRow extends StatelessWidget {
@@ -3558,6 +4412,14 @@ class _FilterRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    if (AppLayout.isWindows(context)) {
+      return _WindowsFilterRow(
+        title: label,
+        values: values,
+        selected: selected,
+        onChanged: onChanged,
+      );
+    }
     final chips = <Widget>[
       for (final value in values)
         FilterChip(
@@ -3648,6 +4510,8 @@ class _DetailHero extends StatelessWidget {
     required this.collected,
     required this.loading,
     required this.onPlay,
+    required this.resume,
+    required this.nextRelease,
     required this.missingHistory,
     required this.onFollowing,
     required this.onCollect,
@@ -3658,20 +4522,55 @@ class _DetailHero extends StatelessWidget {
   final bool collected;
   final bool loading;
   final VoidCallback? onPlay;
+  final AnimeEpisode? resume;
+  final EpisodeRelease? nextRelease;
   final bool missingHistory;
   final VoidCallback onFollowing;
   final VoidCallback onCollect;
   final VoidCallback onDownload;
 
+  Widget _scheduleHint(BuildContext context) {
+    final release = nextRelease;
+    if (loading || release == null) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Row(
+        children: [
+          const Icon(
+            Icons.schedule_rounded,
+            size: 15,
+            color: AppColors.theaterInk,
+          ),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(
+              release.episodeLabel,
+              style: Theme.of(
+                context,
+              ).textTheme.bodySmall?.copyWith(color: AppColors.theaterInk),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final display = _publicSubjectMetadata(context, subject);
     final contentType = subjectContentTypeOf(subject);
-    final playLabel = !loading
-        ? '立即播放'
-        : contentType == SubjectContentType.movie
-        ? '正在加载…'
-        : '正在加载选集…';
+    final windows = AppLayout.isWindows(context);
+    final String playLabel;
+    if (loading) {
+      playLabel = contentType == SubjectContentType.movie ? '正在加载…' : '正在加载选集…';
+    } else if (resume case final episode?) {
+      playLabel =
+          contentType == SubjectContentType.movie && subject.totalEpisodes <= 1
+          ? '继续播放'
+          : '继续第 ${episode.displayNumber} 集';
+    } else {
+      playLabel = '立即播放';
+    }
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact = constraints.maxWidth < 640;
@@ -3682,6 +4581,20 @@ class _DetailHero extends StatelessWidget {
           bool active = false,
         }) {
           final color = active ? AppColors.rose : Colors.white;
+          if (windows && constraints.maxWidth < 720) {
+            return IconButton.outlined(
+              tooltip: label,
+              onPressed: onTap,
+              icon: Icon(icon, size: 18),
+              color: color,
+              style: IconButton.styleFrom(
+                backgroundColor: color.withValues(alpha: active ? 0.18 : 0.10),
+                side: BorderSide(
+                  color: color.withValues(alpha: active ? 0.55 : 0.24),
+                ),
+              ),
+            );
+          }
           final style = OutlinedButton.styleFrom(
             foregroundColor: active ? AppColors.rose : AppColors.theaterInk,
             backgroundColor: color.withValues(alpha: active ? 0.18 : 0.10),
@@ -3754,6 +4667,15 @@ class _DetailHero extends StatelessWidget {
           );
         }
 
+        if (windows) {
+          return _windowsBanner(
+            context,
+            constraints,
+            display,
+            playLabel,
+            secondary,
+          );
+        }
         final scheme = Theme.of(context).colorScheme;
         return SizedBox(
           key: const ValueKey('detailSummaryHeader'),
@@ -3817,6 +4739,7 @@ class _DetailHero extends StatelessWidget {
                                 style: Theme.of(context).textTheme.bodySmall
                                     ?.copyWith(color: AppColors.theaterMuted),
                               ),
+                              _scheduleHint(context),
                               const SizedBox(height: 10),
                               Wrap(
                                 spacing: 6,
@@ -3932,7 +4855,13 @@ class _DetailTabsHeaderDelegate extends SliverPersistentHeaderDelegate {
     return ColoredBox(
       color: scheme.surfaceContainerLowest,
       child: Padding(
-        padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 16),
+        padding: EdgeInsets.symmetric(
+          horizontal: AppLayout.isWindows(context)
+              ? AppLayout.windowsGutter(context) - 10
+              : compact
+              ? 8
+              : 16,
+        ),
         child: Align(
           alignment: Alignment.bottomLeft,
           // Flat underline tabs only — no rounded dark card behind the labels.
@@ -3955,7 +4884,13 @@ class _DetailTabsHeaderDelegate extends SliverPersistentHeaderDelegate {
             unselectedLabelStyle: Theme.of(
               context,
             ).textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
-            labelPadding: EdgeInsets.symmetric(horizontal: compact ? 14 : 18),
+            labelPadding: EdgeInsets.symmetric(
+              horizontal: AppLayout.isWindows(context)
+                  ? 10
+                  : compact
+                  ? 14
+                  : 18,
+            ),
             tabs: [
               for (final label in labels)
                 Tab(height: compact ? 44 : 52, text: label),
@@ -3984,71 +4919,111 @@ class _DetailInfo extends StatelessWidget {
     final subject = _publicSubjectMetadata(context, bundle.subject);
     final summary = subject.summary.trim();
     final hasSummary = summary.isNotEmpty && !isMetadataPlaceholder(summary);
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(0, 4, 0, 120),
-      children: [
-        if (hasSummary)
-          Text(
+    final windows = AppLayout.isWindows(context);
+    final description = hasSummary
+        ? Text(
             summary,
+            key: windows ? const ValueKey('windowsDetailSummary') : null,
             style: Theme.of(
               context,
             ).textTheme.bodyLarge?.copyWith(color: context.ink, height: 1.72),
           )
-        else if (loading)
-          const Text('正在加载简介…')
-        else
-          const EmptyState(
+        : loading
+        ? const Text('正在加载简介…')
+        : const EmptyState(
             icon: Icons.article_outlined,
             title: '暂无简介',
             message: '这部作品还没有可用的中文简介。',
             compact: true,
-          ),
-        if (subject.categories.isNotEmpty) ...[
-          const SizedBox(height: 18),
-          const _BlockTitle('分类'),
-          Wrap(
-            spacing: 10,
-            runSpacing: 8,
+          );
+    if (windows) {
+      final hasFacets =
+          subject.categories.isNotEmpty || subject.tags.isNotEmpty;
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          final split = constraints.maxWidth >= 880 && hasFacets;
+          final summaryWidth = math.min(
+            split ? constraints.maxWidth * 0.60 : constraints.maxWidth,
+            760.0,
+          );
+          return ListView(
+            padding: const EdgeInsets.only(top: 4, bottom: 36),
             children: [
-              for (final item in subject.categories)
-                _Chip(label: item.name, selected: true),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(width: summaryWidth, child: description),
+                  if (split) ...[
+                    const SizedBox(width: 36),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: _detailFacets(subject, topGap: false),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              if (!split) ..._detailFacets(subject),
             ],
-          ),
-        ],
-        if (subject.tags.isNotEmpty) ...[
-          const SizedBox(height: 18),
-          const _BlockTitle('标签'),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              for (final tag in subject.tags.take(32))
-                _Chip(
-                  label: tag.count > 0 ? '${tag.name}  ${tag.count}' : tag.name,
-                ),
-            ],
-          ),
-        ],
-      ],
+          );
+        },
+      );
+    }
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(0, 4, 0, 120),
+      children: [description, ..._detailFacets(subject)],
     );
   }
 }
 
+List<Widget> _detailFacets(AnimeSubject subject, {bool topGap = true}) => [
+  if (subject.categories.isNotEmpty) ...[
+    if (topGap) const SizedBox(height: 18),
+    const _BlockTitle('分类'),
+    Wrap(
+      spacing: 10,
+      runSpacing: 8,
+      children: [
+        for (final item in subject.categories)
+          _Chip(label: item.name, selected: true),
+      ],
+    ),
+  ],
+  if (subject.tags.isNotEmpty) ...[
+    if (topGap || subject.categories.isNotEmpty) const SizedBox(height: 18),
+    const _BlockTitle('标签'),
+    Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        for (final tag in subject.tags.take(32))
+          _Chip(label: tag.count > 0 ? '${tag.name}  ${tag.count}' : tag.name),
+      ],
+    ),
+  ],
+];
+
 class _EpisodeGrid extends StatelessWidget {
   const _EpisodeGrid({
     required this.bundle,
+    required this.schedule,
+    required this.selected,
     required this.onPlay,
     required this.onBatch,
   });
   final VoidCallback? onBatch;
 
   final AnimeDetailBundle bundle;
+  final EpisodeSchedule schedule;
+  final AnimeEpisode? selected;
   final ValueChanged<AnimeEpisode> onPlay;
 
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
+        final windows = AppLayout.isWindows(context);
         final columns = (constraints.maxWidth / 210).floor().clamp(1, 6);
         return CustomScrollView(
           key: const ValueKey('detailEpisodeGrid'),
@@ -4072,24 +5047,34 @@ class _EpisodeGrid extends StatelessWidget {
                   crossAxisCount: columns,
                   mainAxisSpacing: 10,
                   crossAxisSpacing: 10,
-                  mainAxisExtent: 58,
+                  mainAxisExtent: schedule.next == null
+                      ? 58
+                      : math.max(
+                          60.0,
+                          12 + 3.2 * MediaQuery.textScalerOf(context).scale(13),
+                        ),
                 ),
                 itemCount: bundle.episodes.length,
                 itemBuilder: (context, index) {
                   final episode = bundle.episodes[index];
                   final scheme = Theme.of(context).colorScheme;
-                  return InkWell(
+                  final release = schedule[episode];
+                  // Follow the same exact row as the desktop resume button.
+                  final active = windows
+                      ? identical(episode, selected)
+                      : index == 0;
+                  final tile = InkWell(
                     borderRadius: BorderRadius.circular(AppRadius.md),
                     onTap: () => onPlay(episode),
                     child: AppPanel(
-                      padding: const EdgeInsets.symmetric(
+                      padding: EdgeInsets.symmetric(
                         horizontal: 16,
-                        vertical: 10,
+                        vertical: release == null ? 10 : 4,
                       ),
-                      color: index == 0
+                      color: active
                           ? scheme.primaryContainer
                           : scheme.surfaceContainer,
-                      borderColor: index == 0
+                      borderColor: active
                           ? scheme.primary
                           : scheme.outlineVariant,
                       child: Row(
@@ -4098,7 +5083,7 @@ class _EpisodeGrid extends StatelessWidget {
                             '${episode.displayNumber}',
                             style: Theme.of(context).textTheme.titleLarge
                                 ?.copyWith(
-                                  color: index == 0
+                                  color: active
                                       ? scheme.primary
                                       : scheme.onSurfaceVariant,
                                   fontWeight: FontWeight.w900,
@@ -4106,19 +5091,36 @@ class _EpisodeGrid extends StatelessWidget {
                           ),
                           const SizedBox(width: 12),
                           Expanded(
-                            child: Text(
-                              episode.title.trim().isEmpty
-                                  ? '第${episode.displayNumber}集'
-                                  : episode.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(context).textTheme.titleSmall
-                                  ?.copyWith(
-                                    color: Theme.of(
-                                      context,
-                                    ).colorScheme.onSurface,
-                                    fontWeight: FontWeight.w800,
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  episode.title.trim().isEmpty
+                                      ? '第${episode.displayNumber}集'
+                                      : episode.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context).textTheme.titleSmall
+                                      ?.copyWith(
+                                        color: scheme.onSurface,
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                ),
+                                if (release != null)
+                                  FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    child: Text(
+                                      release.label,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall
+                                          ?.copyWith(
+                                            color: scheme.onSurfaceVariant,
+                                          ),
+                                    ),
                                   ),
+                              ],
                             ),
                           ),
                           Icon(
@@ -4127,6 +5129,24 @@ class _EpisodeGrid extends StatelessWidget {
                           ),
                         ],
                       ),
+                    ),
+                  );
+                  if (!windows) return tile;
+                  final season = episode.seasonNumber;
+                  final number = episode.displayNumber;
+                  final title = episode.title.trim();
+                  return Tooltip(
+                    key: ValueKey('windowsEpisode-$index'),
+                    message: [
+                      if (season != null && season > 0) '第$season季',
+                      if (!title.startsWith('第$number集')) '第$number集',
+                      if (title.isNotEmpty) title,
+                      if (release != null) release.label,
+                    ].join('  '),
+                    child: Semantics(
+                      selected: active,
+                      button: true,
+                      child: tile,
                     ),
                   );
                 },
@@ -4153,7 +5173,9 @@ class _DetailGrid<T> extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return GridView.builder(
-      padding: const EdgeInsets.fromLTRB(0, 0, 8, 120),
+      padding: AppLayout.isWindows(context)
+          ? const EdgeInsets.only(bottom: 36)
+          : const EdgeInsets.fromLTRB(0, 0, 8, 120),
       gridDelegate: delegate(context),
       itemCount: items.length,
       itemBuilder: (context, index) => tile(context, items[index]),
@@ -4346,13 +5368,22 @@ class _WeekCalendarStripState extends State<_WeekCalendarStrip> {
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
       final textScale = MediaQuery.textScalerOf(context).scale(1);
-      final pillWidth = (94.0 * textScale).clamp(90.0, 148.0);
-      _revealSelectedDay(pillWidth, constraints.maxWidth);
-      final totalWidth = pillWidth * SchedulePage._weekdays.length + 56;
-      final overflow = constraints.maxWidth < totalWidth;
+      final windows = AppLayout.isWindows(context);
+      final days = SchedulePage._weekdays.length;
+      final gap = windows && constraints.maxWidth < 600 ? 4.0 : 8.0;
+      final pillWidth = windows
+          ? (constraints.maxWidth - gap * (days - 1)) / days
+          : (94.0 * textScale).clamp(90.0, 148.0);
+      if (!windows) _revealSelectedDay(pillWidth, constraints.maxWidth);
+      final overflow = !windows && constraints.maxWidth < pillWidth * days + 56;
+      // Keep the entire week visible. Stack the count under its weekday
+      // before the last day would be clipped by horizontal scroll controls.
+      final stacked = windows && pillWidth < 90 * textScale;
       final todayWeekday = DateTime.now().weekday % 7;
       return SizedBox(
-        height: (42 * textScale).clamp(42.0, 56.0),
+        height: stacked
+            ? (52 * textScale).clamp(50.0, 82.0)
+            : (42 * textScale).clamp(42.0, 56.0),
         child: Row(
           children: [
             Expanded(
@@ -4389,9 +5420,8 @@ class _WeekCalendarStripState extends State<_WeekCalendarStrip> {
                   child: ListView.separated(
                     controller: _scroll,
                     scrollDirection: Axis.horizontal,
-                    itemCount: SchedulePage._weekdays.length,
-                    separatorBuilder: (context, index) =>
-                        const SizedBox(width: 8),
+                    itemCount: days,
+                    separatorBuilder: (context, index) => SizedBox(width: gap),
                     itemBuilder: (context, index) {
                       final day = SchedulePage._weekdays[index];
                       return Semantics(
@@ -4405,6 +5435,7 @@ class _WeekCalendarStripState extends State<_WeekCalendarStrip> {
                             borderRadius: BorderRadius.circular(AppRadius.sm),
                             child: _DayCard(
                               label: day.$2,
+                              stacked: stacked,
                               subjects: widget.schedule[day.$1] ?? const [],
                               active: index == widget.selectedIndex,
                               isToday: day.$1 == todayWeekday,
@@ -4450,6 +5481,7 @@ class _DayCard extends StatelessWidget {
     required this.label,
     required this.subjects,
     required this.active,
+    required this.stacked,
     this.isToday = false,
   });
 
@@ -4457,6 +5489,7 @@ class _DayCard extends StatelessWidget {
   final List<AnimeSubject> subjects;
   final bool active;
   final bool isToday;
+  final bool stacked;
 
   @override
   Widget build(BuildContext context) {
@@ -4466,6 +5499,21 @@ class _DayCard extends StatelessWidget {
     final muted = active
         ? scheme.onPrimary.withValues(alpha: 0.78)
         : scheme.onSurfaceVariant;
+    final weekday = Text(
+      label,
+      maxLines: 1,
+      overflow: TextOverflow.clip,
+      style: Theme.of(context).textTheme.labelLarge?.copyWith(
+        color: fg,
+        fontWeight: active ? FontWeight.w700 : FontWeight.w600,
+      ),
+    );
+    final count = Text(
+      '${subjects.length}',
+      style: Theme.of(
+        context,
+      ).textTheme.labelSmall?.copyWith(color: muted, fontSize: 10.5),
+    );
     return DecoratedBox(
       decoration: BoxDecoration(
         color: bg,
@@ -4481,43 +5529,37 @@ class _DayCard extends StatelessWidget {
       ),
       child: Center(
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (isToday) ...[
-                Container(
-                  width: 5,
-                  height: 5,
-                  decoration: BoxDecoration(
-                    color: active ? scheme.onPrimary : scheme.primary,
-                    shape: BoxShape.circle,
+          padding: EdgeInsets.symmetric(horizontal: stacked ? 3 : 10),
+          child: stacked
+              ? FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [weekday, const SizedBox(height: 2), count],
                   ),
+                )
+              : Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (isToday) ...[
+                      Container(
+                        width: 5,
+                        height: 5,
+                        decoration: BoxDecoration(
+                          color: active ? scheme.onPrimary : scheme.primary,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                    ],
+                    weekday,
+                    if (subjects.isNotEmpty) ...[
+                      const SizedBox(width: 4),
+                      count,
+                    ],
+                  ],
                 ),
-                const SizedBox(width: 5),
-              ],
-              Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.clip,
-                style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                  color: fg,
-                  fontWeight: active ? FontWeight.w700 : FontWeight.w600,
-                ),
-              ),
-              if (subjects.isNotEmpty) ...[
-                const SizedBox(width: 4),
-                Text(
-                  '${subjects.length}',
-                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                    color: muted,
-                    fontSize: 10.5,
-                  ),
-                ),
-              ],
-            ],
-          ),
         ),
       ),
     );
@@ -4627,6 +5669,7 @@ class _StatBlock extends StatelessWidget {
 }
 
 SliverGridDelegate _gridDelegate(BuildContext context) {
+  if (AppLayout.isWindows(context)) return WindowsPosterGrid(context);
   final width = MediaQuery.sizeOf(context).width;
   if (width < AppBreakpoints.mobile) {
     // Bilibili / Kazumi high-density mobile grid: 3 crisp columns on standard
@@ -4646,9 +5689,15 @@ SliverGridDelegate _gridDelegate(BuildContext context) {
   );
 }
 
-SliverGridDelegateWithFixedCrossAxisCount _peopleDelegate(
-  BuildContext context,
-) {
+SliverGridDelegate _peopleDelegate(BuildContext context) {
+  if (AppLayout.isWindows(context)) {
+    return const SliverGridDelegateWithMaxCrossAxisExtent(
+      maxCrossAxisExtent: 208,
+      mainAxisSpacing: 14,
+      crossAxisSpacing: 12,
+      childAspectRatio: 0.72,
+    );
+  }
   final width = MediaQuery.sizeOf(context).width;
   return SliverGridDelegateWithFixedCrossAxisCount(
     crossAxisCount: (width / 180).floor().clamp(2, 7),

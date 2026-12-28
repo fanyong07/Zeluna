@@ -1,10 +1,14 @@
 import 'dart:async';
+import 'dart:math' as math;
+import 'dart:typed_data';
 
+import 'package:flutter/gestures.dart' show kBackMouseButton;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../app/desktop_window.dart';
 import '../catalog/search_ranking.dart';
 import '../data/anime_controller.dart';
 import '../data/search_history_store.dart';
@@ -18,6 +22,8 @@ import 'poster_card.dart';
 export 'app_design.dart';
 export 'app_empty_state.dart';
 export 'section_scaffold.dart' show EmptyState, ErrorState, LoadingState;
+
+part 'windows_chrome.dart';
 
 class AppChrome extends StatelessWidget {
   const AppChrome({
@@ -36,6 +42,8 @@ class AppChrome extends StatelessWidget {
     this.showSearch = true,
     this.onBack,
     this.onOpenSuggestion,
+    this.windowsTabs,
+    this.windowsHighlight = true,
   });
 
   final ChromeDestination active;
@@ -51,6 +59,8 @@ class AppChrome extends StatelessWidget {
   final String? title;
   final bool showSearch;
   final VoidCallback? onBack;
+  final Widget? windowsTabs;
+  final bool windowsHighlight;
 
   /// Opens a suggested subject directly (usually the detail page). When null,
   /// picking a suggestion falls back to a normal keyword search.
@@ -60,6 +70,7 @@ class AppChrome extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (AppLayout.isWindows(context)) return _WindowsChrome(chrome: this);
     final width = MediaQuery.sizeOf(context).width;
     final desktop = width >= AppBreakpoints.desktop;
     final showRightRail =
@@ -1251,9 +1262,14 @@ class _SearchFieldState extends ConsumerState<_SearchField> {
       },
     );
     final scheme = Theme.of(context).colorScheme;
+    final windows = AppLayout.isWindows(context);
     final border = OutlineInputBorder(
-      borderRadius: BorderRadius.circular(AppRadius.pill),
-      borderSide: BorderSide(color: scheme.outlineVariant),
+      borderRadius: BorderRadius.circular(windows ? 11 : AppRadius.pill),
+      borderSide: BorderSide(
+        color: windows
+            ? scheme.outlineVariant.withValues(alpha: 0.45)
+            : scheme.outlineVariant,
+      ),
     );
     return Align(
       alignment: Alignment.centerLeft,
@@ -1288,24 +1304,53 @@ class _SearchFieldState extends ConsumerState<_SearchField> {
                   onSubmitted: _submit,
                   style: Theme.of(context).textTheme.bodyMedium,
                   decoration: InputDecoration(
-                    prefixIcon: const Icon(Icons.search_rounded, size: 20),
-                    suffixIcon: IconButton(
-                      key: const ValueKey('appSearchSubmit'),
-                      tooltip: '搜索',
-                      onPressed: widget.onSearch == null
-                          ? null
-                          : () => _submit(_controller.text),
-                      icon: const Icon(Icons.arrow_forward_rounded, size: 20),
-                    ),
-                    suffixIconConstraints: const BoxConstraints.tightFor(
-                      width: 48,
-                      height: 48,
-                    ),
+                    isDense: windows ? true : null,
+                    contentPadding: windows
+                        ? const EdgeInsets.only(
+                            left: 14,
+                            right: 4,
+                            top: 9,
+                            bottom: 9,
+                          )
+                        : null,
+                    prefixIcon: windows
+                        ? null
+                        : const Icon(Icons.search_rounded, size: 20),
+                    suffixIcon: windows
+                        ? _WindowsSearchActions(
+                            controller: _controller,
+                            focus: _focus,
+                            wide: constraints.maxWidth >= 300,
+                            onSubmit: widget.onSearch == null
+                                ? null
+                                : () => _submit(_controller.text),
+                            onClear: () {
+                              _controller.clear();
+                              _focus.requestFocus();
+                              _refreshOverlay();
+                            },
+                          )
+                        : IconButton(
+                            key: const ValueKey('appSearchSubmit'),
+                            tooltip: '搜索',
+                            onPressed: widget.onSearch == null
+                                ? null
+                                : () => _submit(_controller.text),
+                            icon: const Icon(
+                              Icons.arrow_forward_rounded,
+                              size: 20,
+                            ),
+                          ),
+                    suffixIconConstraints: windows
+                        ? const BoxConstraints(maxHeight: 36)
+                        : const BoxConstraints.tightFor(width: 48, height: 48),
                     // 演员 was in this list, but nothing searches people:
                     // the backend query sends content_type 'anime,tv,movie'
                     // and search_ranking only scores title/originalTitle, so
                     // a cast search always came back empty.
-                    hintText: '搜索番剧、剧集、电影',
+                    hintText: windows && constraints.maxWidth < 240
+                        ? '搜索'
+                        : '搜索番剧、剧集、电影',
                     fillColor: scheme.surfaceContainerHigh.withValues(
                       alpha: 0.78,
                     ),
@@ -1368,7 +1413,11 @@ class _SearchFieldState extends ConsumerState<_SearchField> {
       ),
       clipBehavior: Clip.antiAlias,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxHeight: 336),
+        constraints: BoxConstraints(
+          maxHeight: AppLayout.isWindows(context)
+              ? (MediaQuery.sizeOf(context).height - 76).clamp(80.0, 336.0)
+              : 336,
+        ),
         child: ListView(
           shrinkWrap: true,
           padding: const EdgeInsets.symmetric(vertical: 6),
@@ -1443,7 +1492,9 @@ class _ThemeModeButton extends ConsumerWidget {
     return Tooltip(
       message: dark ? '切换到日间模式' : '切换到夜间模式',
       child: Material(
-        color: scheme.surfaceContainerHigh.withValues(alpha: 0.72),
+        color: AppLayout.isWindows(context)
+            ? Colors.transparent
+            : scheme.surfaceContainerHigh.withValues(alpha: 0.72),
         shape: const CircleBorder(),
         clipBehavior: Clip.antiAlias,
         child: InkWell(

@@ -16,6 +16,10 @@ void main() {
       final manifest = await AssetManifest.loadFromAssetBundle(rootBundle);
       final assets = manifest.listAssets();
       expect(assets, contains('assets/brand/anime_logo_app_icon.png'));
+      expect(assets, contains('assets/brand/zeluna_contours.png'));
+      expect(assets, contains('assets/licenses/OFL-InstrumentSerif.txt'));
+      final shader = await rootBundle.load('assets/shaders/zeluna_launch.frag');
+      expect(shader.lengthInBytes, greaterThan(0));
       for (final original in [
         'assets/brand/anime_logo_app_icon_192.png',
         'assets/brand/anime_logo_app_icon_512.png',
@@ -111,7 +115,7 @@ void main() {
     );
   });
 
-  testWidgets('startup loading state is plain without artwork', (tester) async {
+  testWidgets('in-app loading does not replay the cold launch', (tester) async {
     tester.view.physicalSize = const Size(1080, 1920);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -131,6 +135,7 @@ void main() {
       find.byKey(const ValueKey<String>('zeluna-startup-background')),
       findsOneWidget,
     );
+    expect(find.byKey(const ValueKey('zeluna-wordmark')), findsNothing);
     expect(find.byType(Image), findsNothing);
     final startup = tester.widget<Scaffold>(
       find.descendant(

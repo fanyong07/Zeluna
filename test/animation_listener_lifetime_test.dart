@@ -1,5 +1,6 @@
 import 'package:anime/src/app/app_theme.dart';
 import 'package:anime/src/shared_ui/skeleton.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -24,7 +25,7 @@ class _CountedController extends AnimationController {
 
 void main() {
   testWidgets(
-    'route rebuilds preserve both curves without retaining listeners',
+    'route rebuilds keep Windows still and preserve other platforms’ curves without retaining listeners',
     (tester) async {
       const key = ValueKey('route-context');
       await tester.pumpWidget(
@@ -52,15 +53,19 @@ void main() {
               } else {
                 input.forward(from: t);
               }
-              final fade =
-                  transition.buildTransitions<dynamic>(
-                        route,
-                        context,
-                        input,
-                        kAlwaysDismissedAnimation,
-                        child,
-                      )
-                      as FadeTransition;
+              final result = transition.buildTransitions<dynamic>(
+                route,
+                context,
+                input,
+                kAlwaysDismissedAnimation,
+                child,
+              );
+              if (!kIsWeb && platform == TargetPlatform.windows) {
+                expect(result, same(child));
+                expect(input.statusListeners, 0);
+                continue;
+              }
+              final fade = result as FadeTransition;
               final slide = fade.child! as SlideTransition;
               final curve = reverse ? Curves.easeInCubic : Curves.easeOutCubic;
               final value = curve.transform(t);

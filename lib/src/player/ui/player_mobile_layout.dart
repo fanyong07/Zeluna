@@ -140,6 +140,7 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
                             return _PortraitEpisodeCard(
                               subject: _layout.subject,
                               episode: episode,
+                              release: _layout.schedule[episode],
                               selected: episode.id == _layout.episode.id,
                               onTap: () => _layout.onEpisodeSelected(episode),
                             );
@@ -356,12 +357,14 @@ class _PortraitEpisodeCard extends StatelessWidget {
   const _PortraitEpisodeCard({
     required this.subject,
     required this.episode,
+    required this.release,
     required this.selected,
     required this.onTap,
   });
 
   final AnimeSubject subject;
   final AnimeEpisode episode;
+  final EpisodeRelease? release;
   final bool selected;
   final VoidCallback onTap;
 
@@ -440,13 +443,17 @@ class _PortraitEpisodeCard extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 2),
-            Text(
-              episode.airdate ?? '播出日期未知',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(
-                context,
-              ).textTheme.labelSmall?.copyWith(color: AppColors.theaterFaint),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                release?.label ?? episode.airdate ?? '播出日期未知',
+                maxLines: 1,
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                  color: release == null
+                      ? AppColors.theaterFaint
+                      : AppColors.theaterMuted,
+                ),
+              ),
             ),
           ],
         ),

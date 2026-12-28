@@ -1,6 +1,9 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import 'app_design.dart';
+import 'windows_poster_grid.dart';
 
 /// Breathing placeholder scaffolding shown while real content loads. Blocks
 /// mirror the final layout so the page keeps its shape instead of jumping
@@ -72,21 +75,40 @@ class SkeletonBox extends StatelessWidget {
 
 /// Poster wall placeholder matching the live grid metrics.
 class PosterGridSkeleton extends StatelessWidget {
-  const PosterGridSkeleton({
-    super.key,
-    this.count = 12,
-    this.padding = const EdgeInsets.fromLTRB(24, 12, 8, 24),
-  });
+  const PosterGridSkeleton({super.key, this.count = 12, this.padding});
 
   final int count;
-  final EdgeInsetsGeometry padding;
+  final EdgeInsetsGeometry? padding;
 
   @override
   Widget build(BuildContext context) {
+    if (AppLayout.isWindows(context)) {
+      final grid = WindowsPosterGrid(context);
+      final insets = padding ?? EdgeInsets.zero;
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          final size = insets.collapsedSize;
+          final width = math.max(0.0, constraints.maxWidth - size.width);
+          final layout = grid.metrics(width);
+          final height = constraints.maxHeight - size.height;
+          final rows = (height / (layout.height + WindowsPosterGrid.gap))
+              .ceil();
+          return SkeletonPulse(
+            child: GridView.builder(
+              padding: insets,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: grid,
+              itemCount: math.max(count, rows * layout.count),
+              itemBuilder: (context, index) => const _PosterCellSkeleton(),
+            ),
+          );
+        },
+      );
+    }
     final compact = MediaQuery.sizeOf(context).width < AppBreakpoints.compact;
     return SkeletonPulse(
       child: GridView.builder(
-        padding: padding,
+        padding: padding ?? const EdgeInsets.fromLTRB(24, 12, 8, 24),
         physics: const NeverScrollableScrollPhysics(),
         gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
           maxCrossAxisExtent: compact ? 232 : 188,
@@ -106,6 +128,31 @@ class _PosterCellSkeleton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (AppLayout.isWindows(context)) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Expanded(child: SkeletonBox(width: double.infinity)),
+          SizedBox(
+            height: WindowsPosterGrid.captionHeightOf(context),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(height: 4),
+                SizedBox(
+                  height: WindowsPosterGrid.titleHeightOf(context),
+                  child: const Align(
+                    alignment: Alignment.centerLeft,
+                    child: SkeletonBox(width: 96, height: 13),
+                  ),
+                ),
+                const SkeletonBox(width: 64, height: 11),
+              ],
+            ),
+          ),
+        ],
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [

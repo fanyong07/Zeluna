@@ -24,6 +24,7 @@ import '../shared_ui/app_interactions.dart';
 import '../theme/theme_ripple_transition.dart';
 import '../updates/app_update_host.dart';
 import 'app_theme.dart';
+import 'startup_overlay.dart';
 
 final routerProvider = Provider<GoRouter>((ref) {
   final rootNavigatorKey = GlobalKey<NavigatorState>(debugLabel: 'root');
@@ -249,7 +250,11 @@ final routerProvider = Provider<GoRouter>((ref) {
 });
 
 class AnimeApp extends ConsumerWidget {
-  const AnimeApp({super.key});
+  const AnimeApp({super.key, this.deferFirstPage = false});
+
+  /// Keep the controller, theme and update host live while the launch
+  /// wordmark is moving. Only the initial page tree waits for layout.
+  final bool deferFirstPage;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -270,7 +275,9 @@ class AnimeApp extends ConsumerWidget {
           catalogBase: services?.activeBackendUri,
           child: AppUpdateHost(
             router: router,
-            child: child ?? const SizedBox.shrink(),
+            child: deferFirstPage
+                ? const SizedBox.expand()
+                : child ?? const SizedBox.shrink(),
           ),
         ),
         title: 'Zeluna',
@@ -409,14 +416,7 @@ class ZelunaStartupView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: const SystemUiOverlayStyle(
-        statusBarColor: Colors.black,
-        statusBarIconBrightness: Brightness.light,
-        statusBarBrightness: Brightness.dark,
-        systemNavigationBarColor: Colors.black,
-        systemNavigationBarIconBrightness: Brightness.light,
-        systemNavigationBarContrastEnforced: false,
-      ),
+      value: startupSystemUi,
       child: Scaffold(
         backgroundColor: Colors.black,
         body: Semantics(

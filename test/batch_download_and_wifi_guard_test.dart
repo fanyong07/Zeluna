@@ -58,9 +58,13 @@ void main() {
         await tester.tap(find.text('打开'));
         await tester.pumpAndSettle();
         expect(find.text(pending ? '待校验' : '已缓存'), findsOneWidget);
+        await tester.drag(find.byType(ListView), const Offset(0, -400));
+        await tester.pumpAndSettle();
+        expect(find.text('暂未播出'), findsNothing);
+        expect(find.textContaining('预计 2099年1月3日'), findsOneWidget);
         await tester.tap(find.text('全选未缓存'));
         await tester.pump();
-        expect(find.text('已选 3 集'), findsOneWidget);
+        expect(find.text('已选 4 集'), findsOneWidget);
         await tester.tap(find.text('清空选择'));
         await tester.pump();
         expect(
@@ -75,7 +79,7 @@ void main() {
           find.byKey(const ValueKey('batchDownloadRemainingUnwatched')),
         );
         await tester.pumpAndSettle();
-        expect(find.text('已选 2 集'), findsOneWidget);
+        expect(find.text('已选 3 集'), findsOneWidget);
         expect(find.textContaining('SP1'), findsNothing);
         final confirm = find.byKey(const ValueKey('batchDownloadConfirm'));
         await tester.tap(confirm);
@@ -91,8 +95,8 @@ void main() {
           await tester.tap(find.text('仅本次使用流量下载'));
           await tester.pumpAndSettle();
         }
-        expect(controller.calls, [2, 5]);
-        expect(find.text('已加入 2 集到下载队列'), findsOneWidget);
+        expect(controller.calls, [2, 5, 8]);
+        expect(find.text('已加入 3 集到下载队列'), findsOneWidget);
       },
     );
   }
@@ -194,7 +198,7 @@ class _Downloads extends AnimeController {
 }
 
 final _episodes = List.generate(
-  7,
+  8,
   (i) => AnimeEpisode(
     id: 100 + i,
     subjectId: 1,
@@ -204,7 +208,7 @@ final _episodes = List.generate(
       6 => 'SP1',
       _ => '',
     },
-    airdate: null,
+    airdate: i == 7 ? '2099-01-03' : null,
     duration: '',
     description: '',
   ),

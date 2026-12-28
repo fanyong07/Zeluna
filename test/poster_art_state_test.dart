@@ -16,16 +16,59 @@ class _Binding extends AutomatedTestWidgetsFlutterBinding {
 }
 
 class _PendingImages extends ImageCache {
+  late Completer<ImageInfo> pending;
+
   @override
   ImageStreamCompleter putIfAbsent(
     Object key,
     ImageStreamCompleter Function() loader, {
     ImageErrorListener? onError,
-  }) => OneFrameImageStreamCompleter(Completer<ImageInfo>().future);
+  }) {
+    pending = Completer<ImageInfo>();
+    return OneFrameImageStreamCompleter(pending.future);
+  }
 }
 
 void main() {
   _Binding();
+
+  testWidgets(
+    'desktop keeps a decoded cover on resize only for the same work',
+    (tester) async {
+      final cache = PaintingBinding.instance.imageCache as _PendingImages;
+      Future<void> show(double width, String cover) => tester.pumpWidget(
+        MaterialApp(
+          home: Center(
+            child: SizedBox(
+              width: width,
+              height: 220,
+              child: PosterArt(coverUrl: cover, retainOnResize: true),
+            ),
+          ),
+        ),
+      );
+      const art = 'https://image.tmdb.org/t/p/w500/test.jpg';
+      await show(143, art);
+      final first = cache.pending;
+      expect(find.byType(PosterPlaceholder), findsOneWidget);
+      final frame = await tester.runAsync(
+        () => createTestImage(width: 12, height: 18, cache: false),
+      );
+      first.complete(ImageInfo(image: frame!));
+      await tester.pumpAndSettle();
+      final raw = find.byType(RawImage);
+      expect(tester.widget<RawImage>(raw).image, isNotNull);
+      await show(149, art);
+      expect(cache.pending, same(first));
+      await show(482, art);
+      expect(cache.pending, isNot(same(first)));
+      expect(find.byType(PosterPlaceholder), findsNothing);
+      expect(tester.widget<RawImage>(raw).image, isNotNull);
+      await show(482, _second);
+      expect(find.byType(PosterPlaceholder), findsOneWidget);
+      expect(raw, findsNothing);
+    },
+  );
 
   testWidgets(
     'equivalent display models reuse the card and keep the latest action',

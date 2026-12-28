@@ -14,7 +14,7 @@ publish_to: 'none'
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 3.4.2+116
+version: 3.5.0+117
 environment:
   sdk: ^3.11.1
 
@@ -93,14 +93,19 @@ flutter:
     - LICENSE
     - THIRD_PARTY_NOTICES.md
     - assets/brand/anime_logo_app_icon.png
+    - assets/brand/zeluna_contours.png
     - assets/shaders/anime4k/
     - assets/data/sources_catalog.json
     - assets/licenses/KazumiRules-LICENSE.txt
+    - assets/licenses/OFL-InstrumentSerif.txt
     - assets/fonts/OFL-NotoSerifSC.txt
     # Deferred fonts: injected via FontLoader after first frame so the web
     # engine's blocking font download stays at the single 400-weight sans.
     - assets/fonts/NotoSansSC-600.ttf
     - assets/fonts/NotoSerifSC-SemiBold.ttf
+
+  shaders:
+    - assets/shaders/zeluna_launch.frag
 
   fonts:
     - family: NotoSansSC

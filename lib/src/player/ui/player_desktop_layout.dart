@@ -9,6 +9,7 @@ class _ResponsivePlayerLayout extends StatelessWidget {
     required this.player,
     required this.subject,
     required this.episodes,
+    required this.schedule,
     required this.episode,
     required this.line,
     required this.lines,
@@ -28,6 +29,7 @@ class _ResponsivePlayerLayout extends StatelessWidget {
   final Widget player;
   final AnimeSubject subject;
   final List<AnimeEpisode> episodes;
+  final EpisodeSchedule schedule;
   final AnimeEpisode episode;
   final PlaybackLine? line;
   final List<PlaybackLine> lines;
@@ -274,6 +276,7 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                   child: _sidebarTab == 0
                       ? _DesktopEpisodeGrid(
                           episodes: _layout.episodes,
+                          schedule: _layout.schedule,
                           selected: _layout.episode,
                           onSelected: _layout.onEpisodeSelected,
                         )
@@ -351,11 +354,13 @@ class _TheaterSidebarTab extends StatelessWidget {
 class _DesktopEpisodeGrid extends StatelessWidget {
   const _DesktopEpisodeGrid({
     required this.episodes,
+    required this.schedule,
     required this.selected,
     required this.onSelected,
   });
 
   final List<AnimeEpisode> episodes;
+  final EpisodeSchedule schedule;
   final AnimeEpisode selected;
   final ValueChanged<AnimeEpisode> onSelected;
 
@@ -369,18 +374,22 @@ class _DesktopEpisodeGrid extends StatelessWidget {
     }
     return GridView.builder(
       padding: const EdgeInsets.all(12),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: 4,
         mainAxisSpacing: 8,
         crossAxisSpacing: 8,
+        mainAxisExtent: schedule.next == null ? null : 64,
         childAspectRatio: 1.55,
       ),
       itemCount: episodes.length,
       itemBuilder: (context, index) {
         final ep = episodes[index];
+        final release = schedule[ep];
         final isSelected = ep.id == selected.id;
         return Tooltip(
-          message: ep.displayTitle,
+          message: release == null
+              ? ep.displayTitle
+              : '${ep.displayTitle}\n${release.label}',
           child: Material(
             color: isSelected ? scheme.primary : AppColors.theaterPanelHigh,
             borderRadius: BorderRadius.circular(AppRadius.sm),
@@ -388,11 +397,32 @@ class _DesktopEpisodeGrid extends StatelessWidget {
             child: InkWell(
               onTap: () => onSelected(ep),
               child: Center(
-                child: Text(
-                  ep.displayNumber.toString().padLeft(2, '0'),
-                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                    color: isSelected ? scheme.onPrimary : AppColors.theaterInk,
-                    fontWeight: FontWeight.w700,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        ep.displayNumber.toString().padLeft(2, '0'),
+                        style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                          color: isSelected
+                              ? scheme.onPrimary
+                              : AppColors.theaterInk,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      if (release != null)
+                        Text(
+                          release.compactLabel,
+                          textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.labelSmall
+                              ?.copyWith(
+                                color: isSelected
+                                    ? scheme.onPrimary
+                                    : AppColors.theaterMuted,
+                              ),
+                        ),
+                    ],
                   ),
                 ),
               ),

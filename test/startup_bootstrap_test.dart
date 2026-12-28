@@ -14,7 +14,7 @@ Widget _bootstrap(Future<void> Function() initialize) => ProviderScope(
 );
 
 void main() {
-  testWidgets('startup stays plain while runtime initialization is pending', (
+  testWidgets('startup keeps a black backdrop while runtime is pending', (
     tester,
   ) async {
     final initialization = Completer<void>();
@@ -51,7 +51,7 @@ void main() {
     },
   );
 
-  testWidgets('failed initialization can be retried without showing artwork', (
+  testWidgets('failed initialization can be retried without an overlay', (
     tester,
   ) async {
     var calls = 0;
@@ -65,6 +65,7 @@ void main() {
     );
     await tester.pump();
     expect(find.text('启动失败，点击重试'), findsOneWidget);
+    expect(find.byKey(const ValueKey('zeluna-wordmark')), findsNothing);
     expect(find.byType(Image), findsNothing);
     await tester.tap(find.text('启动失败，点击重试'));
     await tester.pump();
@@ -97,6 +98,8 @@ void main() {
     expect(launcher, contains('android:theme="@style/LaunchTheme"'));
     expect(launcher, isNot(contains('android:noHistory="true"')));
     expect(splash, contains('class SplashActivity : MainActivity()'));
+    expect(splash, contains('Build.VERSION.SDK_INT >= Build.VERSION_CODES.R'));
+    expect(splash, contains('window.setDecorFitsSystemWindows(false)'));
     expect(main, contains('open class MainActivity : FlutterActivity()'));
     for (final obsolete in [
       'ImageView',
@@ -109,8 +112,12 @@ void main() {
   });
 
   test(
-    'both Android launch themes and Flutter bundle exclude startup artwork',
+    'native launch uses the same black and excludes the legacy splash image',
     () {
+      final colors = File(
+        'android/app/src/main/res/values/colors.xml',
+      ).readAsStringSync();
+      expect(colors, contains('name="zeluna_splash_background">#000000'));
       for (final folder in ['drawable', 'drawable-v21']) {
         final background = File(
           'android/app/src/main/res/$folder/launch_background.xml',

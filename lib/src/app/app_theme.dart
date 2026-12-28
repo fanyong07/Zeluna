@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
 import '../domain/anime_models.dart';
@@ -454,7 +455,9 @@ class AnimeTheme {
                 TargetPlatform.iOS: _NoAnimationPageTransitionsBuilder(),
                 TargetPlatform.linux: _NoAnimationPageTransitionsBuilder(),
                 TargetPlatform.macOS: _NoAnimationPageTransitionsBuilder(),
-                TargetPlatform.windows: _NoAnimationPageTransitionsBuilder(),
+                TargetPlatform.windows: kIsWeb
+                    ? _NoAnimationPageTransitionsBuilder()
+                    : _WindowsPageTransitionsBuilder(),
               },
             )
           : const PageTransitionsTheme(
@@ -464,7 +467,9 @@ class AnimeTheme {
                 TargetPlatform.fuchsia: _GentlePageTransitionsBuilder(),
                 TargetPlatform.linux: _GentlePageTransitionsBuilder(),
                 TargetPlatform.macOS: _GentlePageTransitionsBuilder(),
-                TargetPlatform.windows: _GentlePageTransitionsBuilder(),
+                TargetPlatform.windows: kIsWeb
+                    ? _GentlePageTransitionsBuilder()
+                    : _WindowsPageTransitionsBuilder(),
               },
             ),
     );
@@ -654,4 +659,17 @@ class _NoAnimationPageTransitionsBuilder extends PageTransitionsBuilder {
     Animation<double> secondaryAnimation,
     Widget child,
   ) => child;
+}
+
+// Match the indexed home and catalog branches, including on back navigation.
+// Returning the child alone still keeps the departing route alive for 300 ms.
+class _WindowsPageTransitionsBuilder
+    extends _NoAnimationPageTransitionsBuilder {
+  const _WindowsPageTransitionsBuilder();
+
+  @override
+  Duration get transitionDuration => Duration.zero;
+
+  @override
+  Duration get reverseTransitionDuration => Duration.zero;
 }

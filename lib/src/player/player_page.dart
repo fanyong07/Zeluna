@@ -16,6 +16,7 @@ import '../app/anime_app.dart';
 import '../app/app_theme.dart';
 import '../accounts/local_account_repository.dart';
 import '../data/anime_controller.dart';
+import '../data/episode_schedule_provider.dart';
 import '../data/danmaku_repository.dart' show ManualDanmakuCandidate;
 import '../data/playback_prefetch_cache.dart';
 import '../playback/catalog_short_clip.dart';
@@ -26,6 +27,7 @@ import '../playback/playback_request_identity.dart';
 import '../data/playback_source_repository.dart';
 import '../domain/anime_models.dart';
 import '../domain/episode_matching.dart';
+import '../domain/episode_schedule.dart';
 import '../domain/subject_content_type.dart';
 import '../library/bangumi_sync_service.dart';
 import '../sources/media_library_adapter.dart';
@@ -1140,6 +1142,14 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   @override
   Widget build(BuildContext context) {
+    final schedule = widget.request.offlineOnly
+        ? EpisodeSchedule.empty
+        : ref.watch(
+            episodeScheduleProvider((
+              widget.request.subject,
+              widget.request.episodes,
+            )),
+          );
     ref.listen<bool>(
       animeControllerProvider.select(
         (state) => state.value?.danmaku.enabled ?? false,
@@ -1301,6 +1311,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                           onToggleTheaterMode: _toggleTheaterMode,
                           subject: widget.request.subject,
                           episodes: widget.request.episodes,
+                          schedule: schedule,
                           episode: _episode,
                           line: _line,
                           lines: _lines,
@@ -1363,6 +1374,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                                 ),
                             child: _buildActivePlayerPanel(
                               state,
+                              schedule,
                               superResolutionPanelStatus,
                             ),
                           ),
@@ -1429,6 +1441,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   Widget _buildActivePlayerPanel(
     AnimeState state,
+    EpisodeSchedule schedule,
     Widget? superResolutionPanelStatus,
   ) {
     final owner = _panel;
@@ -1460,6 +1473,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           _EpisodePanel(
             subject: widget.request.subject,
             episodes: widget.request.episodes,
+            schedule: schedule,
             selected: _episode,
             onSelected: select(_selectEpisode),
           ),

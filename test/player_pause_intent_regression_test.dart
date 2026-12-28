@@ -40,6 +40,48 @@ import '../integration_test/support/isolated_player_environment.dart';
 void main() {
   setUp(LocalRouteRanker.instance.resetForTesting);
   tearDown(LocalRouteRanker.instance.resetForTesting);
+  for (final portrait in [false, true]) {
+    testWidgets(
+      'a future estimate keeps the next episode selectable (portrait=$portrait)',
+      (tester) async {
+        final account = _SequenceAccount(online: true);
+        final future = AnimeEpisode.fromJson({
+          ...playerTestSecondEpisode.toJson(),
+          'airdate': '2099-01-03T11:00:00',
+        });
+        final fixture = await _mount(
+          tester,
+          account: account,
+          episodes: [playerTestEpisode, future],
+          viewport: portrait ? const Size(390, 844) : const Size(1280, 800),
+          theme: ThemeData.dark().copyWith(
+            platform: portrait
+                ? TargetPlatform.android
+                : TargetPlatform.windows,
+          ),
+        );
+        final engine = fixture.engine;
+        account.episodeRequests.clear();
+        final tile = find.textContaining(portrait ? '预计 2099年1月3日' : '预计 1/3');
+        await tester.ensureVisible(tile);
+        if (!portrait) {
+          expect(
+            tester
+                .widget<PlayerBottomBar>(find.byType(PlayerBottomBar))
+                .onNextEpisode,
+            isNotNull,
+          );
+        }
+        await tester.tap(tile);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump();
+        expect(account.episodeRequests, contains(future.id));
+        expect(engine.opens, hasLength(2));
+        expect(engine.opens.last.uri, contains('/episode-2-'));
+      },
+    );
+  }
   for (final mode in ['continuous', 'gap', 'offline']) {
     testWidgets('natural playback follows consecutive episodes only ($mode)', (
       tester,

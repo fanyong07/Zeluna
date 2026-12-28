@@ -10,6 +10,7 @@ import 'package:media_kit/media_kit.dart';
 import 'src/app/anime_app.dart';
 import 'src/app/deferred_fonts.dart';
 import 'src/app/desktop_window.dart';
+import 'src/app/startup_overlay.dart';
 import 'src/player/video/native_video_compatibility.dart';
 
 Future<void> main() async {
@@ -18,6 +19,9 @@ Future<void> main() async {
     yield LicenseEntryWithLineBreaks([
       'KazumiRules',
     ], await rootBundle.loadString('assets/licenses/KazumiRules-LICENSE.txt'));
+    yield LicenseEntryWithLineBreaks([
+      'Instrument Serif',
+    ], await rootBundle.loadString('assets/licenses/OFL-InstrumentSerif.txt'));
   });
   // Desktop plugins must be initialized before the first frame.
   await initializeDesktopWindow();
@@ -36,6 +40,8 @@ class ZelunaBootstrap extends StatefulWidget {
 class _ZelunaBootstrapState extends State<ZelunaBootstrap> {
   bool _ready = false;
   bool _initializing = false;
+  bool _launchFinished = false;
+  bool _wordStill = false;
   Object? _initializationError;
 
   @override
@@ -77,8 +83,44 @@ class _ZelunaBootstrapState extends State<ZelunaBootstrap> {
 
   @override
   Widget build(BuildContext context) {
-    if (_ready) return const ProviderScope(child: AnimeApp());
+    final showLaunch =
+        !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.windows);
+    if (!showLaunch) {
+      return _ready ? const ProviderScope(child: AnimeApp()) : _bootstrapView();
+    }
 
+    // On phones the first poster layout can monopolize the UI thread. Use
+    // the still beat at the end of the word for that layout, while settings
+    // and catalog data load from the start.
+    final deferPage =
+        defaultTargetPlatform == TargetPlatform.android &&
+        !_wordStill &&
+        !_launchFinished;
+    final app = deferPage
+        ? const AnimeApp(deferFirstPage: true)
+        : const AnimeApp();
+    return ProviderScope(
+      child: Stack(
+        textDirection: TextDirection.ltr,
+        fit: StackFit.expand,
+        children: [
+          _ready ? app : _bootstrapView(),
+          if (!_launchFinished && _initializationError == null)
+            ZelunaStartupOverlay(
+              initialized: _ready,
+              onWordStill: deferPage
+                  ? () => setState(() => _wordStill = true)
+                  : null,
+              onFinished: () => setState(() => _launchFinished = true),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _bootstrapView() {
     return MaterialApp(
       title: 'Zeluna',
       debugShowCheckedModeBanner: false,

@@ -269,11 +269,13 @@ class _EpisodePanel extends StatelessWidget {
   const _EpisodePanel({
     required this.subject,
     required this.episodes,
+    required this.schedule,
     required this.selected,
     required this.onSelected,
   });
   final AnimeSubject subject;
   final List<AnimeEpisode> episodes;
+  final EpisodeSchedule schedule;
   final AnimeEpisode selected;
   final ValueChanged<AnimeEpisode> onSelected;
 
@@ -296,6 +298,7 @@ class _EpisodePanel extends StatelessWidget {
           );
         }
         final episode = episodes[index - 1];
+        final release = schedule[episode];
         final active = episode.id == selected.id;
         return Semantics(
           selected: active,
@@ -350,7 +353,9 @@ class _EpisodePanel extends StatelessWidget {
                           if (active || (episode.airdate ?? '').isNotEmpty) ...[
                             const SizedBox(height: 5),
                             Text(
-                              active ? '当前选集' : episode.airdate!,
+                              active
+                                  ? '当前选集'
+                                  : (release?.label ?? episode.airdate!),
                               style: Theme.of(context).textTheme.bodySmall
                                   ?.copyWith(color: AppColors.theaterMuted),
                             ),

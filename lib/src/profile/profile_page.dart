@@ -86,12 +86,14 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
             controller: _scrollController,
             slivers: [
               SliverPadding(
-                padding: EdgeInsets.fromLTRB(
-                  compact ? 14 : 24,
-                  compact ? 4 : 8,
-                  compact ? 14 : 20,
-                  120,
-                ),
+                padding: AppLayout.isWindows(context)
+                    ? context.pagePadding
+                    : EdgeInsets.fromLTRB(
+                        compact ? 14 : 24,
+                        compact ? 4 : 8,
+                        compact ? 14 : 20,
+                        120,
+                      ),
                 sliver: SliverMainAxisGroup(
                   slivers: [
                     SliverList.list(
@@ -508,7 +510,7 @@ class _ProfilePreview extends StatelessWidget {
           : (MediaQuery.sizeOf(context).width < 760 ? 150 : 170),
       child: InkWell(
         onTap: inHistory
-            ? () => _playEntry(context, entry)
+            ? () => playHistoryEntry(context, entry)
             : () => _openDetail(context, subject),
         borderRadius: radius,
         child: AppPanel(
@@ -1046,12 +1048,14 @@ class DownloadManagementPage extends ConsumerWidget {
           title: '下载管理',
           onBack: () => safeNavigateBack(context, fallbackRoute: '/profile'),
           child: Padding(
-            padding: EdgeInsets.fromLTRB(
-              compact ? 14 : 24,
-              compact ? 0 : 6,
-              compact ? 14 : 24,
-              120,
-            ),
+            padding: AppLayout.isWindows(context)
+                ? context.pagePadding
+                : EdgeInsets.fromLTRB(
+                    compact ? 14 : 24,
+                    compact ? 0 : 6,
+                    compact ? 14 : 24,
+                    120,
+                  ),
             child: Column(
               children: [
                 SwitchListTile(
@@ -1696,7 +1700,14 @@ class _LibraryGrid extends StatelessWidget {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
-      final columns = (constraints.maxWidth / 360).floor().clamp(1, 4);
+      final windows = AppLayout.isWindows(context);
+      final gutter = AppLayout.windowsGutter(context);
+      final columns = windows
+          ? ((constraints.maxWidth - 2 * gutter + 14) / 354).floor().clamp(
+              1,
+              12,
+            )
+          : (constraints.maxWidth / 360).floor().clamp(1, 4);
       final extra = (MediaQuery.textScalerOf(context).scale(1) - 1).clamp(
         0.0,
         2.0,
@@ -1704,7 +1715,10 @@ class _LibraryGrid extends StatelessWidget {
       return CustomScrollView(
         slivers: [
           SliverPadding(
-            padding: const EdgeInsets.fromLTRB(24, 18, 24, 18),
+            padding: EdgeInsets.symmetric(
+              horizontal: windows ? gutter : 24,
+              vertical: 18,
+            ),
             sliver: SliverToBoxAdapter(
               child: Text(
                 '${entries.length} 部作品',
@@ -1716,9 +1730,17 @@ class _LibraryGrid extends StatelessWidget {
           ),
           SliverPadding(
             padding: EdgeInsets.fromLTRB(
-              columns == 1 ? 14 : 24,
+              windows
+                  ? gutter
+                  : columns == 1
+                  ? 14
+                  : 24,
               0,
-              columns == 1 ? 14 : 24,
+              windows
+                  ? gutter
+                  : columns == 1
+                  ? 14
+                  : 24,
               24,
             ),
             sliver: SliverGrid(
@@ -1733,7 +1755,7 @@ class _LibraryGrid extends StatelessWidget {
                   entry: entries[index],
                   status: statuses[entries[index].subject.identityKey],
                   onTap: playEntries
-                      ? () => _playEntry(context, entries[index])
+                      ? () => playHistoryEntry(context, entries[index])
                       : () => _openDetail(context, entries[index].subject),
                   trailingIcon: playEntries
                       ? Icons.play_arrow_rounded
@@ -1774,7 +1796,9 @@ class HistoryPage extends ConsumerWidget {
                 ),
           rightRail: const _ProfileRightRail(),
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(24, 6, 0, 120),
+            padding: AppLayout.isWindows(context)
+                ? context.pagePadding
+                : const EdgeInsets.fromLTRB(24, 6, 0, 120),
             child: count == 0
                 ? const EmptyState(
                     icon: Icons.inbox_outlined,
@@ -1830,7 +1854,7 @@ class _HistoryListTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final primary = Theme.of(context).colorScheme.primary;
     return InkWell(
-      onTap: () => _playEntry(context, entry),
+      onTap: () => playHistoryEntry(context, entry),
       borderRadius: BorderRadius.circular(8),
       child: AppPanel(
         padding: const EdgeInsets.all(12),
@@ -2411,6 +2435,21 @@ class _ProfileScaffold extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     void back() => safeNavigateBack(context, fallbackRoute: '/profile');
+    if (AppLayout.isWindows(context)) {
+      return AppChrome(
+        title: title,
+        active: ChromeDestination.favorite,
+        showSearch: false,
+        onBack: back,
+        trailing: action,
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: AppLayout.windowsGutter(context) - 8,
+          ),
+          child: child,
+        ),
+      );
+    }
     final header = SizedBox(
       height: 48,
       child: Row(
@@ -2784,7 +2823,7 @@ String _downloadBytesLabel(int bytes) {
   return '${(bytes / 1024).toStringAsFixed(1)} KB';
 }
 
-Future<void> _playEntry(BuildContext context, LibraryEntry entry) async {
+Future<void> playHistoryEntry(BuildContext context, LibraryEntry entry) async {
   final ref = ProviderScope.containerOf(context, listen: false);
   final controller = ref.read(animeControllerProvider.notifier);
   final accountContextVersion = controller.accountContextVersion;

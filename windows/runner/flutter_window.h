@@ -6,7 +6,9 @@
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
 
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "win32_window.h"
 
@@ -25,6 +27,7 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  bool SetIntegratedTitleBar(bool enabled);
   bool SetMiniWindow(bool enabled);
   bool EnterFullscreen();
   bool ExitFullscreen();
@@ -42,6 +45,8 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       window_channel_;
 
+  bool integrated_title_bar_ = false;
+  std::vector<int32_t> caption_areas_;
   bool mini_window_ = false;
   RECT mini_original_rect_{};
   WINDOWPLACEMENT mini_original_placement_{};

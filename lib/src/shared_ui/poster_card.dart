@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../domain/anime_models.dart';
 import 'app_design.dart';
 import 'poster_image_provider.dart';
+import 'windows_poster_grid.dart';
 
 /// Whether a subject's rating deserves pixels. Backend fallbacks emit a
 /// uniform 10.0 with no vote count; those placeholders stay hidden.
@@ -54,6 +55,7 @@ class _PosterCardState extends State<PosterCard> {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final desktop = !widget.landscape && AppLayout.isWindows(context);
     // Public catalog metadata is remapped to a new subject on each build.
     // Compare the visible values, retaining no previous subject or tap closure.
     final subject = widget.subject;
@@ -93,6 +95,12 @@ class _PosterCardState extends State<PosterCard> {
         : _pressed
         ? AppMotion.quick
         : AppMotion.standard;
+    final outline = Border.all(
+      color: _hovered || _pressed
+          ? scheme.primary.withValues(alpha: 0.72)
+          : scheme.outlineVariant.withValues(alpha: 0.45),
+      width: _hovered || _pressed ? 1.2 : 0.6,
+    );
     return _card = Semantics(
       button: true,
       label: '查看$title',
@@ -105,7 +113,9 @@ class _PosterCardState extends State<PosterCard> {
           onPointerUp: (_) => _setPressed(false),
           onPointerCancel: (_) => _setPressed(false),
           child: AnimatedScale(
-            scale: _pressed
+            scale: desktop
+                ? 1
+                : _pressed
                 ? 0.97
                 : _hovered
                 ? 1.018
@@ -129,14 +139,21 @@ class _PosterCardState extends State<PosterCard> {
                         decoration: BoxDecoration(
                           color: scheme.surfaceContainerHigh,
                           borderRadius: BorderRadius.circular(AppRadius.sm),
-                          border: Border.all(
-                            color: _hovered || _pressed
-                                ? scheme.primary.withValues(alpha: 0.72)
-                                : scheme.outlineVariant.withValues(alpha: 0.45),
-                            width: _hovered || _pressed ? 1.2 : 0.6,
-                          ),
-                          boxShadow: _hovered ? AppShadows.posterHover : null,
+                          border: desktop ? null : outline,
+                          boxShadow: _hovered && !desktop
+                              ? AppShadows.posterHover
+                              : null,
                         ),
+                        // Paint focus inside the same 2:3 frame. A border on
+                        // the container itself would resize the decoded image.
+                        foregroundDecoration: desktop
+                            ? BoxDecoration(
+                                borderRadius: BorderRadius.circular(
+                                  AppRadius.sm,
+                                ),
+                                border: outline,
+                              )
+                            : null,
                         child: ClipRRect(
                           borderRadius: BorderRadius.circular(
                             AppRadius.sm - 0.6,
@@ -149,6 +166,7 @@ class _PosterCardState extends State<PosterCard> {
                                 fallbackCoverUrl: secondary,
                                 title: title,
                                 allowHtmlFallback: !widget.landscape,
+                                retainOnResize: desktop,
                               ),
                               const DecoratedBox(
                                 decoration: BoxDecoration(
@@ -171,7 +189,7 @@ class _PosterCardState extends State<PosterCard> {
                                   bottom: 6,
                                   child: _RatingPill(score: score),
                                 ),
-                              if (_hovered)
+                              if (_hovered && !desktop)
                                 const Positioned.fill(
                                   child: Center(child: _HoverPlayButton()),
                                 ),
@@ -198,55 +216,132 @@ class _PosterCardState extends State<PosterCard> {
                         ),
                       ),
                     ),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(2, 6, 2, 1),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.center,
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: theme.textTheme.labelLarge?.copyWith(
-                                    color: _hovered
-                                        ? scheme.primary
-                                        : scheme.onSurface,
-                                    fontWeight: FontWeight.w700,
-                                    fontSize: 12.5,
-                                    height: 1.25,
+                    if (desktop)
+                      _WindowsPosterCaption(
+                        title: title,
+                        subtitle: subtitle,
+                        trailing: widget.trailing,
+                        highlighted: _hovered || _pressed,
+                      )
+                    else
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(2, 6, 2, 1),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.labelLarge?.copyWith(
+                                      color: _hovered
+                                          ? scheme.primary
+                                          : scheme.onSurface,
+                                      fontWeight: FontWeight.w700,
+                                      fontSize: 12.5,
+                                      height: 1.25,
+                                    ),
                                   ),
                                 ),
-                              ),
-                              if (widget.trailing != null) ...[
-                                const SizedBox(width: 2),
-                                widget.trailing!,
+                                if (widget.trailing != null) ...[
+                                  const SizedBox(width: 2),
+                                  widget.trailing!,
+                                ],
                               ],
-                            ],
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            subtitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: scheme.onSurfaceVariant,
-                              fontWeight: FontWeight.w400,
-                              fontSize: 11,
-                              height: 1.2,
                             ),
-                          ),
-                        ],
+                            const SizedBox(height: 2),
+                            Text(
+                              subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                                fontWeight: FontWeight.w400,
+                                fontSize: 11,
+                                height: 1.2,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
                   ],
                 ),
               ),
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _WindowsPosterCaption extends StatelessWidget {
+  const _WindowsPosterCaption({
+    required this.title,
+    required this.subtitle,
+    required this.trailing,
+    required this.highlighted,
+  });
+
+  final String title;
+  final String subtitle;
+  final Widget? trailing;
+  final bool highlighted;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return SizedBox(
+      height: WindowsPosterGrid.captionHeightOf(context),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(1, 4, 1, 0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(
+              height: WindowsPosterGrid.titleHeightOf(context),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Tooltip(
+                      message: title,
+                      excludeFromSemantics: true,
+                      child: Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelLarge?.copyWith(
+                          color: highlighted
+                              ? scheme.primary
+                              : scheme.onSurface,
+                          fontWeight: FontWeight.w600,
+                          fontSize: WindowsPosterGrid.titleSize,
+                          height: WindowsPosterGrid.lineHeight,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (trailing != null)
+                    SizedBox(width: 28, height: 26, child: trailing),
+                ],
+              ),
+            ),
+            Text(
+              subtitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+                fontSize: WindowsPosterGrid.subtitleSize,
+                height: WindowsPosterGrid.lineHeight,
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -278,6 +373,7 @@ class PosterArt extends StatefulWidget {
     this.fit = BoxFit.cover,
     this.alignment = Alignment.center,
     this.allowHtmlFallback = true,
+    this.retainOnResize = false,
   });
 
   final String? coverUrl;
@@ -287,6 +383,9 @@ class PosterArt extends StatefulWidget {
   final AlignmentGeometry alignment;
   final bool allowHtmlFallback;
 
+  /// Desktop browsing can request several sizes of the same art during a drag.
+  final bool retainOnResize;
+
   @override
   State<PosterArt> createState() => _PosterArtState();
 }
@@ -295,6 +394,7 @@ class _PosterArtState extends State<PosterArt> {
   List<String> _urls = const [];
   var _index = 0;
   var _advanceScheduled = false;
+  Key? _painted;
   Record? _inputs;
   Widget? _art;
 
@@ -323,6 +423,7 @@ class _PosterArtState extends State<PosterArt> {
       widget.fit,
       widget.alignment,
       widget.allowHtmlFallback,
+      widget.retainOnResize,
       kIsWeb ? Uri.base : null,
     );
     if (_art != null && _inputs == inputs) return _art!;
@@ -337,6 +438,7 @@ class _PosterArtState extends State<PosterArt> {
     final primary = _networkUrl(widget.coverUrl) ?? secondary;
     if (primary == null) {
       _urls = const [];
+      _painted = null;
       return _art = placeholder();
     }
 
@@ -344,14 +446,20 @@ class _PosterArtState extends State<PosterArt> {
       builder: (context, constraints) {
         final ratio = MediaQuery.devicePixelRatioOf(context);
         // Limit one dimension so decoding preserves the source aspect ratio.
-        final width = _decodeDimension(constraints.maxWidth, ratio);
+        final retain = widget.retainOnResize;
+        final requested = _decodeDimension(constraints.maxWidth, ratio);
+        // Small resizes should not issue a new image request for every pixel.
+        final width = retain && requested != null
+            ? _desktopDecodeWidth(requested)
+            : requested;
         final height = width == null
             ? _decodeDimension(constraints.maxHeight, ratio)
             : null;
+        final relay = PosterNetworkScope.catalogBaseOf(context);
         final next = posterImageCandidates(
           primary,
           targetPixelWidth: width,
-          catalogProxyBase: PosterNetworkScope.catalogBaseOf(context),
+          catalogProxyBase: relay,
           webProxyBase: kIsWeb ? Uri.base : null,
           fallbackValues: [
             if (secondary != null && secondary != primary) secondary,
@@ -367,6 +475,12 @@ class _PosterArtState extends State<PosterArt> {
         final index = _index;
         final url = urls[index];
         final hasFallback = index < urls.length - 1;
+        // Keep the frame across resolution changes only. A different title's
+        // artwork, fallback or catalog must never inherit the previous frame.
+        final key = retain
+            ? ValueKey((primary, secondary, relay))
+            : ValueKey(url);
+        if (key != _painted) _painted = null;
         return Image(
           image: ResizeImage.resizeIfNeeded(
             width,
@@ -376,11 +490,14 @@ class _PosterArtState extends State<PosterArt> {
               allowHtmlFallback: widget.allowHtmlFallback,
             ),
           ),
-          key: ValueKey(url),
+          key: key,
+          gaplessPlayback: retain,
           fit: widget.fit,
           alignment: widget.alignment,
           filterQuality: FilterQuality.low,
           frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+            if (retain && _painted == key) return child;
+            if (retain && frame != null) _painted = key;
             if (wasSynchronouslyLoaded) return child;
             if (frame == null) {
               return placeholder(loading: true);
@@ -671,6 +788,15 @@ String? _networkUrl(String? raw) {
 
 bool _isNetworkUrl(String value) =>
     value.startsWith('http://') || value.startsWith('https://');
+
+int _desktopDecodeWidth(int width) {
+  final step = width <= 400
+      ? 20
+      : width <= 800
+      ? 50
+      : 128;
+  return ((width + step - 1) ~/ step) * step;
+}
 
 int? _decodeDimension(double logicalPixels, double pixelRatio) {
   if (!logicalPixels.isFinite ||

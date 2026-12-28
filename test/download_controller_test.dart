@@ -881,6 +881,25 @@ void main() {
   );
 
   test(
+    'an estimated release date never blocks an available download',
+    () async {
+      final storage = _MemoryDownloadStorage();
+      final backend = _ControlledDownloadBackend();
+      final controller = makeController(storage, backend);
+      await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+      final ep = AnimeEpisode.fromJson({
+        ..._episode.toJson(),
+        'airdate': '2099-01-03',
+      });
+      expect(await controller.queueOffline(_subject, ep), '已加入下载队列');
+      await _waitUntil(() => backend.calls.isNotEmpty);
+      expect(controller.snapshot.tasks.single.episode.id, ep.id);
+      backend.calls.single.completeSuccess('early.mp4');
+      await _waitUntil(() => controller.snapshot.tasks.single.isPlayable);
+    },
+  );
+
+  test(
     'a batch is stored once, deduplicated, and starts within the slot cap',
     () async {
       final storage = _MemoryDownloadStorage();
