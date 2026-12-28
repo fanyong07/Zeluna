@@ -40,6 +40,87 @@ import '../integration_test/support/isolated_player_environment.dart';
 void main() {
   setUp(LocalRouteRanker.instance.resetForTesting);
   tearDown(LocalRouteRanker.instance.resetForTesting);
+  for (final (count, start) in [(12, 1), (500, 275), (12, 12)]) {
+    testWidgets(
+      'portrait strip browses all $count episodes starting at $start without opening media',
+      (tester) async {
+        final account = _SequenceAccount(online: true);
+        final episodes = [
+          for (int i = 1; i <= count; i++)
+            AnimeEpisode(
+              id: -9001 - i,
+              subjectId: playerTestSubject.id,
+              number: i,
+              title: '测试 $i',
+              airdate: null,
+              duration: '180',
+              description: '',
+            ),
+        ];
+        final fixture = await _mount(
+          tester,
+          account: account,
+          episodes: episodes,
+          initialEpisode: episodes[start - 1],
+          initialLine: account.lineFor(episodes[start - 1]),
+          viewport: const Size(390, 844),
+          theme: ThemeData.dark().copyWith(platform: TargetPlatform.android),
+        );
+        account.episodeRequests.clear();
+        final strip = find.descendant(
+          of: find.byKey(const ValueKey('portraitPlayerDetails')),
+          matching: find.byWidgetPredicate(
+            (w) => w is ListView && w.scrollDirection == Axis.horizontal,
+          ),
+        );
+        await tester.ensureVisible(strip);
+        await tester.pump();
+        Finder card(int n) => find
+            .descendant(
+              of: strip,
+              matching: find.text(episodes[n - 1].displayTitle),
+            )
+            .hitTestable();
+        expect(card(start), findsWidgets);
+        final scroll = tester
+            .state<ScrollableState>(
+              find.descendant(of: strip, matching: find.byType(Scrollable)),
+            )
+            .position;
+        if (count == 12) {
+          for (final direction in [-1, 1, -1]) {
+            for (var i = 0; i < 8; i++) {
+              await tester.drag(strip, Offset(direction * 260, 0));
+              await tester.pump(const Duration(milliseconds: 80));
+            }
+            expect(card(direction < 0 ? count : 1), findsWidgets);
+          }
+        } else {
+          expect(scroll.pixels, greaterThan(0));
+          expect(card(1), findsNothing);
+          expect(find.text(episodes.last.displayTitle), findsNothing);
+          scroll.jumpTo(scroll.maxScrollExtent);
+          await tester.pump();
+        }
+        final target = start == count ? 1 : count;
+        if (target == 1) scroll.jumpTo(0);
+        await tester.pump(const Duration(seconds: 1));
+        expect(card(target), findsWidgets);
+        expect(account.episodeRequests, isEmpty);
+        expect(fixture.engine.opens, hasLength(1));
+        await tester.tap(card(target).last);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump();
+        expect(account.episodeRequests, [episodes[target - 1].id]);
+        expect(fixture.engine.opens, hasLength(2));
+        expect(fixture.engine.opens.last.uri, contains('/episode-$target-'));
+        expect(card(target), findsWidgets);
+        expect(find.text('$target/$count'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
   for (final portrait in [false, true]) {
     testWidgets(
       'a future estimate keeps the next episode selectable (portrait=$portrait)',
@@ -4246,6 +4327,7 @@ Future<_Fixture> _mount(
   Future<bool> Function()? readDecodedFrame,
   Duration? resumePosition,
   List<AnimeEpisode> episodes = const [playerTestEpisode],
+  AnimeEpisode? initialEpisode,
   PlaybackLine? initialLine = _primary,
   Size viewport = const Size(1280, 800),
   ThemeData? theme,
@@ -4322,7 +4404,7 @@ Future<_Fixture> _mount(
                     ? playerTestSubject.copyWith(source: 'integration')
                     : playerTestSubject),
             episodes: episodes,
-            episode: episodes.first,
+            episode: initialEpisode ?? episodes.first,
             offlineOnly: !account.online,
             initialLine: initialLine,
             resumePosition: resumePosition,

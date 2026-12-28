@@ -25,7 +25,8 @@
 | 平台 | 说明 |
 | --- | --- |
 | **Android** | Android 7.0 及以上，下载 `Zeluna-vX.Y.Z-Android.apk` 直接安装，支持应用内检查更新 |
-| **Windows** | Windows 10 / 11（x64），下载 `Zeluna-vX.Y.Z-Windows.zip` 解压后运行 `Zeluna.exe` |
+| **Windows 安装版（推荐）** | Windows 10 / 11（x64），下载 `Zeluna-vX.Y.Z-Windows.exe`，双击运行 Windows 安装器，无需手动解压 |
+| **Windows 免安装版** | 下载 `Zeluna-vX.Y.Z-Windows.zip`，将整个压缩包解压到独立文件夹后运行 `Zeluna.exe` |
 | **Web** | 支持自行构建并部署至 HTTPS 站点 |
 
 ---

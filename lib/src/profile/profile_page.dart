@@ -523,7 +523,12 @@ class _ProfilePreview extends StatelessWidget {
                 PosterArt(
                   coverUrl: subject.bannerUrl,
                   fallbackCoverUrl: subject.coverUrl,
-                  title: inHistory ? entry.title : subject.title,
+                  // The caption below already identifies the media.
+                  title: AppLayout.isWindows(context)
+                      ? ''
+                      : inHistory
+                      ? entry.title
+                      : subject.title,
                 ),
                 const DecoratedBox(
                   decoration: BoxDecoration(gradient: AppOverlays.mediaCaption),
@@ -645,13 +650,14 @@ class _ProfileShortcutSection extends ConsumerWidget {
         '/profile/favorites',
         context.sakura,
       ),
-      SettingsShortcut(
-        icon: Icons.history_rounded,
-        accent: AppColors.cyan,
-        title: '观看记录',
-        value: '${counts.history}',
-        onTap: () => _scrollToHistory(context),
-      ),
+      if (!AppLayout.isWindows(context))
+        SettingsShortcut(
+          icon: Icons.history_rounded,
+          accent: AppColors.cyan,
+          title: '观看记录',
+          value: '${counts.history}',
+          onTap: () => _scrollToHistory(context),
+        ),
       links.downloads(offlineCount),
     ];
     final preferenceTiles = [
@@ -1368,7 +1374,9 @@ class _ProfileRightRail extends ConsumerWidget {
             icon: Icons.schedule,
             title: '观看记录',
             value: '$count',
-            onTap: () => _scrollToHistory(context),
+            onTap: AppLayout.isWindows(context)
+                ? () => context.push('/history')
+                : () => _scrollToHistory(context),
           ),
           link(
             Icons.bookmark_border,

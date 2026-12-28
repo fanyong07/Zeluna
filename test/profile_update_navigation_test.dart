@@ -1,9 +1,12 @@
 import 'dart:async';
 
+import 'package:anime/src/app/anime_app.dart';
 import 'package:anime/src/app/app_theme.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/profile/profile_page.dart';
+import 'package:anime/src/shared_ui/app_chrome.dart';
+import 'package:anime/src/shared_ui/settings_navigation.dart';
 import 'package:anime/src/updates/app_update_card.dart';
 import 'package:anime/src/updates/app_update_controller.dart';
 import 'package:anime/src/updates/app_update_download.dart';
@@ -13,11 +16,134 @@ import 'package:anime/src/updates/app_update_repository.dart';
 import 'package:anime/src/updates/app_update_store.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 void main() {
+  testWidgets(
+    'Windows profile cards and rail open immediately and return in place',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(2048, 1080);
+      addTearDown(tester.view.reset);
+      FlutterSecureStorage.setMockInitialValues({});
+      PackageInfo.setMockInitialValues(
+        appName: 'Zeluna',
+        packageName: appUpdatePackageName,
+        version: '1.3.1',
+        buildNumber: '87',
+        buildSignature: '',
+      );
+      final updates = AppUpdateController(
+        supported: true,
+        repository: _UpdateRepository(),
+        downloader: _UnexpectedDownloader(),
+        platform: _UpdatePlatform(),
+        store: _MemoryUpdateStore(),
+      );
+      addTearDown(updates.dispose);
+      final owner = ProviderContainer(
+        overrides: [
+          animeControllerProvider.overrideWith(() => _ProfileController(7)),
+          appUpdateControllerProvider.overrideWithValue(updates),
+        ],
+      );
+      addTearDown(owner.dispose);
+      final router = owner.read(routerProvider)..go('/profile');
+      addTearDown(router.dispose);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: owner,
+          child: MaterialApp.router(
+            theme: AnimeTheme.light(),
+            routerConfig: router,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Finder tile(String title) => find.byWidgetPredicate(
+        (w) => w is SettingsShortcut && w.title == title,
+      );
+      Finder rail(String title) => find.byWidgetPredicate(
+        (w) => w is SettingsRailRow && w.title == title,
+      );
+      expect(tile('观看记录'), findsNothing);
+      expect(find.byType(SettingsShortcut), findsNWidgets(12));
+      expect(
+        find.descendant(
+          of: find.byKey(AppChrome.profileHistorySectionKey),
+          matching: find.text('历史 1'),
+        ),
+        findsOneWidget,
+      );
+      final right = tester.getRect(tile('版本信息')).right;
+      for (final title in ['打开媒体', '下载管理']) {
+        expect(tester.getRect(tile(title)).right, closeTo(right, 0.01));
+      }
+      final profile = find.byType(ProfilePage);
+      final element = tester.element(profile);
+      final scroll = Scrollable.of(tester.element(tile('账号管理'))).position;
+      await tester.drag(tile('账号管理'), const Offset(0, -100));
+      await tester.pumpAndSettle();
+      expect(scroll.pixels, greaterThan(0));
+      final offset = scroll.pixels;
+      for (final (target, path) in [
+        (tile('扩展来源'), '/profile/rules'),
+        (tile('私有媒体库'), '/settings/media-sources'),
+        (tile('打开媒体'), '/player/open'),
+        (tile('账号管理'), '/profile/account'),
+        (tile('追番列表'), '/profile/following'),
+        (tile('全部收藏'), '/profile/favorites'),
+        (tile('下载管理'), '/profile/offline'),
+        (tile('外观与主题'), '/profile/appearance'),
+        (tile('播放设置'), '/settings/playback'),
+        (tile('弹幕设置'), '/profile/danmaku'),
+        (tile('系统设置'), '/settings'),
+        (tile('版本信息'), '/profile/version'),
+        (rail('观看记录'), '/history'),
+        (rail('追番列表'), '/profile/following'),
+        (rail('收藏列表'), '/profile/favorites'),
+        (rail('反馈记录'), '/profile/feedback'),
+      ]) {
+        await tester.tap(target);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 16));
+        final chrome = find.byType(AppChrome);
+        expect(profile, findsNothing, reason: path);
+        final context = tester.element(chrome);
+        expect(GoRouterState.of(context).uri.path, path);
+        final route = ModalRoute.of(context)! as PageRoute;
+        expect(route.transitionDuration, Duration.zero, reason: path);
+        expect(route.reverseTransitionDuration, Duration.zero, reason: path);
+        expect(tester.getTopLeft(chrome).dx, 0, reason: path);
+        await tester.tap(find.byTooltip('返回'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(tester.element(profile), same(element), reason: path);
+        expect(scroll.pixels, closeTo(offset, 0.01), reason: path);
+        expect(tester.takeException(), isNull, reason: path);
+      }
+      await tester.tap(find.text('全部历史 ›'));
+      await tester.pumpAndSettle();
+      expect(find.text('收起历史'), findsOneWidget);
+      tester.view.physicalSize = const Size(900, 800);
+      await tester.pumpAndSettle();
+      expect(
+        tester.getRect(tile('账号管理')).left,
+        tester.getRect(tile('全部收藏')).left,
+      );
+      expect(
+        tester.getRect(tile('追番列表')).right,
+        tester.getRect(tile('下载管理')).right,
+      );
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+
   for (final viewport in const {
     'mobile': Size(390, 844),
     'desktop': Size(1280, 900),
@@ -76,6 +202,12 @@ void main() {
         final profile = find.byType(ProfilePage);
         expect(profile, findsOneWidget);
         expect(find.text('个人中心'), findsOneWidget);
+        expect(
+          find.byWidgetPredicate(
+            (w) => w is SettingsShortcut && w.title == '观看记录',
+          ),
+          findsOneWidget,
+        );
         expect(find.byType(VersionInfoPage), findsNothing);
         expect(repository.calls, 0);
         expect(router.canPop(), isFalse);
@@ -202,8 +334,20 @@ void main() {
 }
 
 class _ProfileController extends AnimeController {
+  _ProfileController([this.count = 0]);
+  final int count;
+
   @override
-  Future<AnimeState> build() async => const AnimeState(homeFeed: _feed);
+  Future<AnimeState> build() async => AnimeState(
+    homeFeed: _feed,
+    history: [
+      for (var i = 1; i <= count; i++)
+        LibraryEntry(
+          subject: AnimeSubject.fromJson({'id': i, 'title': '历史 $i'}),
+          updatedAt: DateTime.utc(2026, 1, i),
+        ),
+    ],
+  );
 }
 
 // Null artwork keeps the real profile widgets independent of image networking.

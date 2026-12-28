@@ -13,17 +13,85 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
   _ResponsivePlayerLayout get _layout => widget.layout;
 
   var _summaryExpanded = false;
+  static const _inset = 4.0;
+  static const _stride = _PortraitEpisodeCard.width + 2 * _inset;
+  ScrollController? _episodeScroll;
+  late int _episodeIndex = _selectedIndex();
+
+  int _selectedIndex() =>
+      _layout.episodes.indexWhere((item) => item.id == _layout.episode.id);
+
+  double _episodeOffset(double width) {
+    final center = (_episodeIndex + 0.5) * _stride;
+    final end = math.max(0.0, _layout.episodes.length * _stride - width);
+    return (center - width / 2).clamp(0.0, end);
+  }
+
+  @override
+  void didUpdateWidget(_PortraitPlayerDetails oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final old = oldWidget.layout;
+    if (old.episode.id == _layout.episode.id &&
+        identical(old.episodes, _layout.episodes)) {
+      return;
+    }
+    final index = _selectedIndex();
+    if (index == _episodeIndex) return;
+    _episodeIndex = index;
+    if (index < 0) return;
+    // Playback ticks must not pull the user back while browsing other episodes.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final scroll = _episodeScroll;
+      if (!mounted ||
+          scroll == null ||
+          !scroll.hasClients ||
+          index != _episodeIndex) {
+        return;
+      }
+      final position = scroll.position;
+      final start = index * _stride + _inset - position.pixels;
+      if (start < 0 ||
+          start + _PortraitEpisodeCard.width > position.viewportDimension) {
+        scroll.jumpTo(_episodeOffset(position.viewportDimension));
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _episodeScroll?.dispose();
+    super.dispose();
+  }
+
+  Widget _episodeStrip(BuildContext context, BoxConstraints constraints) {
+    final scroll = _episodeScroll ??= ScrollController(
+      initialScrollOffset: _episodeOffset(constraints.maxWidth),
+      keepScrollOffset: false,
+    );
+    return ListView.builder(
+      controller: scroll,
+      scrollDirection: Axis.horizontal,
+      itemExtent: _stride,
+      itemCount: _layout.episodes.length,
+      itemBuilder: (context, index) {
+        final episode = _layout.episodes[index];
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: _inset),
+          child: _PortraitEpisodeCard(
+            subject: _layout.subject,
+            episode: episode,
+            release: _layout.schedule[episode],
+            selected: index == _episodeIndex,
+            onTap: () => _layout.onEpisodeSelected(episode),
+          ),
+        );
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final summary = _portraitPlayerSummary(_layout.subject, _layout.episode);
-    final episodeIndex = _layout.episodes.indexWhere(
-      (item) => item.id == _layout.episode.id,
-    );
-    final previewEpisodes = _portraitEpisodePreview(
-      _layout.episodes,
-      _layout.episode,
-    );
     final displayLines = withSelectedPlaybackLine(_layout.lines, _layout.line);
     final routeCount = displayLines.where((line) => line.hasRouteUrl).length;
     final pendingCount = displayLines.length - routeCount;
@@ -115,11 +183,11 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
                       title: '选集 · ${_layout.episode.displayTitle}',
                       trailing: _layout.episodes.isEmpty
                           ? '0/0'
-                          : '${episodeIndex < 0 ? 1 : episodeIndex + 1}/${_layout.episodes.length}',
+                          : '${_episodeIndex < 0 ? 1 : _episodeIndex + 1}/${_layout.episodes.length}',
                       onTap: _layout.onEpisodePanel,
                     ),
                     const Divider(height: 25, color: AppColors.theaterBorder),
-                    if (previewEpisodes.isEmpty)
+                    if (_layout.episodes.isEmpty)
                       const Padding(
                         padding: EdgeInsets.only(bottom: 4),
                         child: Text(
@@ -129,23 +197,8 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
                       )
                     else
                       SizedBox(
-                        height: 142,
-                        child: ListView.separated(
-                          scrollDirection: Axis.horizontal,
-                          itemCount: previewEpisodes.length,
-                          separatorBuilder: (context, index) =>
-                              const SizedBox(width: 10),
-                          itemBuilder: (context, index) {
-                            final episode = previewEpisodes[index];
-                            return _PortraitEpisodeCard(
-                              subject: _layout.subject,
-                              episode: episode,
-                              release: _layout.schedule[episode],
-                              selected: episode.id == _layout.episode.id,
-                              onTap: () => _layout.onEpisodeSelected(episode),
-                            );
-                          },
-                        ),
+                        height: _PortraitEpisodeCard.heightFor(context),
+                        child: LayoutBuilder(builder: _episodeStrip),
                       ),
                   ],
                 ),
@@ -354,6 +407,15 @@ class _PortraitSectionHeader extends StatelessWidget {
 }
 
 class _PortraitEpisodeCard extends StatelessWidget {
+  static const width = 160.0;
+
+  static double heightFor(BuildContext context) {
+    final scaler = MediaQuery.textScalerOf(context);
+    // Reserve two lines below the 16:9 thumbnail, including large system text.
+    final labels = (scaler.scale(14) + scaler.scale(11)) * 1.5;
+    return width * 9 / 16 + 14 + math.max(38.0, labels);
+  }
+
   const _PortraitEpisodeCard({
     required this.subject,
     required this.episode,
@@ -370,8 +432,11 @@ class _PortraitEpisodeCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final hasCover =
+        (episode.thumbnailUrl?.trim().isNotEmpty ?? false) ||
+        (subject.coverUrl?.trim().isNotEmpty ?? false);
     return SizedBox(
-      width: 160,
+      width: width,
       child: InkWell(
         borderRadius: BorderRadius.circular(10),
         onTap: onTap,
@@ -381,6 +446,7 @@ class _PortraitEpisodeCard extends StatelessWidget {
             AspectRatio(
               aspectRatio: 16 / 9,
               child: DecoratedBox(
+                position: DecorationPosition.foreground,
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(9),
                   border: Border.all(
@@ -396,9 +462,16 @@ class _PortraitEpisodeCard extends StatelessWidget {
                     fit: StackFit.expand,
                     children: [
                       PosterArt(
-                        coverUrl: episode.thumbnailUrl ?? subject.coverUrl,
-                        title: episode.displayTitle,
+                        coverUrl: episode.thumbnailUrl,
+                        fallbackCoverUrl: subject.coverUrl,
                       ),
+                      if (!hasCover)
+                        const Center(
+                          child: Icon(
+                            Icons.movie_filter_rounded,
+                            color: AppColors.theaterMuted,
+                          ),
+                        ),
                       Positioned(
                         left: 6,
                         bottom: 5,
@@ -472,15 +545,4 @@ String _portraitPlayerSummary(AnimeSubject subject, AnimeEpisode episode) {
     return episodeSummary;
   }
   return '这部作品暂时没有可用的简介。';
-}
-
-List<AnimeEpisode> _portraitEpisodePreview(
-  List<AnimeEpisode> episodes,
-  AnimeEpisode selected,
-) {
-  if (episodes.length <= 4) return episodes;
-  final selectedIndex = episodes.indexWhere((item) => item.id == selected.id);
-  final safeIndex = selectedIndex < 0 ? 0 : selectedIndex;
-  final start = (safeIndex - 1).clamp(0, episodes.length - 4);
-  return episodes.sublist(start, start + 4);
 }

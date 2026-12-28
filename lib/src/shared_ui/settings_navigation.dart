@@ -129,6 +129,36 @@ Widget settingsGrid(List<SettingsShortcut> tiles) => LayoutBuilder(
   builder: (context, constraints) {
     final width = constraints.maxWidth;
     final hub = tiles.firstOrNull?.hub ?? false;
+    if (!hub && tiles.isNotEmpty && AppLayout.isWindows(context)) {
+      // Each profile group fills its own rows. Split four as 2+2, not 3+1.
+      const gap = 8.0;
+      final scale = MediaQuery.textScalerOf(context).scale(14);
+      final minWidth = 192 + (scale - 14).clamp(0.0, 14.0) * 7;
+      final capacity = ((width + gap) / (minWidth + gap)).floor().clamp(
+        1,
+        tiles.length,
+      );
+      final rows = (tiles.length / capacity).ceil();
+      final columns = (tiles.length / rows).ceil();
+      return Column(
+        spacing: gap,
+        children: [
+          for (var i = 0; i < tiles.length; i += columns)
+            Row(
+              spacing: gap,
+              children: [
+                for (final tile in tiles.skip(i).take(columns))
+                  Expanded(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 76),
+                      child: tile,
+                    ),
+                  ),
+              ],
+            ),
+        ],
+      );
+    }
     final columns = hub
         ? (width >= 1080
               ? 4

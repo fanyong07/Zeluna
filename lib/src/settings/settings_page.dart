@@ -144,6 +144,9 @@ class SettingsHubPage extends ConsumerWidget {
           active: ChromeDestination.settings,
           showSearch: false,
           title: '设置',
+          onBack: AppLayout.isWindows(context) && Navigator.canPop(context)
+              ? () => safeNavigateBack(context, fallbackRoute: '/profile')
+              : null,
           rightRail: SettingsStatusRail(
             title: '当前状态',
             values: [
