@@ -3,10 +3,27 @@ import 'dart:ui' show AppLifecycleState;
 
 import 'package:anime/src/data/playback_prefetch_cache.dart';
 import 'package:anime/src/domain/anime_models.dart';
+import 'package:anime/src/player/playback_budget.dart';
 import 'package:anime/src/player/playback_continuity.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('network cache can cover the reserve at every persistent speed', () {
+    expect(networkCacheSeconds(1), 60);
+    expect(networkCacheSeconds(2), 120);
+    for (final speed in [0.25, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0]) {
+      final window = Duration(seconds: networkCacheSeconds(speed));
+      expect(
+        playbackWallTime(window, speed),
+        greaterThan(healthyPlaybackReserve),
+      );
+      expect(window.inSeconds, inInclusiveRange(60, 240));
+    }
+    for (final invalid in [double.nan, double.infinity, -1.0, 0.0]) {
+      expect(networkCacheSeconds(invalid), 60);
+    }
+  });
+
   test('an incomplete VOD is never certified by EOF alone', () {
     bool early(
       int seconds,

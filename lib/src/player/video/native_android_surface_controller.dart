@@ -52,11 +52,9 @@ final class NativeSurfaceFrame {
       );
 }
 
-/// App-owned Android output for the narrowly detected emulator EGL problem.
-/// MediaCodec renders into a Flutter-owned SurfaceTexture. Its raster callback
-/// confirms distinct consumed buffers in the same Texture widget used by
-/// media_kit_video. No mpv/EGL context is involved on the direct path; Flutter's
-/// own texture composition remains intact. Physical/default output is unchanged.
+/// Keep one SurfaceTexture for the current open. The GPU can resize its buffer
+/// queue without recreating the video output or seeking the network stream.
+/// The emulator workaround renders directly from MediaCodec instead.
 final class NativeAndroidSurfaceController
     with WidgetsBindingObserver
     implements VideoController {
@@ -67,7 +65,7 @@ final class NativeAndroidSurfaceController
   // NativeVideoController creates this output only on native Android. The web
   // NativePlayer stub lacks command, so keep this native-only dispatch dynamic
   // like the other mpv property calls; no native method runs on the web path.
-  NativeAndroidSurfaceController({required this.player})
+  NativeAndroidSurfaceController({required this.player, this.gpu = false})
     : _setProperty = ((key, value) => (player.platform as dynamic).command([
         'set',
         key,
@@ -81,6 +79,7 @@ final class NativeAndroidSurfaceController
   @visibleForTesting
   NativeAndroidSurfaceController.forTesting({
     required this.player,
+    this.gpu = false,
     required Future<void> Function(String, String) setProperty,
     required Future<void> Function() waitForPlayer,
   }) : _setProperty = setProperty,
@@ -110,12 +109,15 @@ final class NativeAndroidSurfaceController
   var _epoch = 0;
   var _width = 1;
   var _height = 1;
-  var _direct = true;
+  final bool gpu;
+  var _software = false;
   var _surfaceAttached = false;
   var _failure = 'awaiting_image';
   NativeSurfaceFrame? _lastFrame;
+  ValueChanged<int>? onOutputFailure;
 
-  bool get directOutput => _direct;
+  bool get directOutput => !gpu && !_software;
+  bool get softwareOutput => _software;
   String get probeReason => _failure;
   NativeSurfaceFrame? get lastFrame => _lastFrame;
 
@@ -123,7 +125,7 @@ final class NativeAndroidSurfaceController
     // Complete immediately: there is no native surface until beginOpen, and
     // initializing a video controller while waiting for itself deadlocks mpv.
     player.platform?.isVideoControllerAttached = true;
-    _view = _ImageSurfacePlatform(player);
+    _view = _ImageSurfacePlatform(player, gpu);
     platform.complete(_view);
     notifier.value = _view;
     final ready = player.platform?.videoControllerCompleter;
@@ -138,7 +140,9 @@ final class NativeAndroidSurfaceController
       unawaited(
         _resizeSurface(serial: serial, width: width, height: height).catchError(
           (Object _) {
+            if (_disposed || _suspended || serial != _openSerial) return;
             _failure = 'surface_resize_failed';
+            onOutputFailure?.call(serial);
           },
         ),
       );
@@ -164,7 +168,7 @@ final class NativeAndroidSurfaceController
       'epoch': _epoch,
       'width': width,
       'height': height,
-      'resize_buffers': !_direct,
+      'resize_buffers': !directOutput,
     });
     if (resized != true) throw PlatformException(code: 'surface_resize_failed');
     if (_disposed || _suspended || serial != _openSerial) return;
@@ -176,7 +180,7 @@ final class NativeAndroidSurfaceController
       width.toDouble(),
       height.toDouble(),
     );
-    if (!_direct) {
+    if (!directOutput) {
       // Software/GPU output owns its viewport. Resize the existing buffer queue
       // in place, without changing vo/wid/vid or its ownership epoch.
       await _setProperty('android-surface-size', '${width}x$height');
@@ -196,7 +200,7 @@ final class NativeAndroidSurfaceController
 
   Future<void> useSoftwareOutput() => _surfaces.run(() async {
     if (_disposed) return;
-    _direct = false;
+    _software = true;
     _lastFrame = null;
     if (!_suspended) await _replaceSurface();
   });
@@ -236,14 +240,28 @@ final class NativeAndroidSurfaceController
       _height.toDouble(),
     );
     try {
-      await _setProperty('hwdec', _direct ? 'mediacodec' : 'no');
+      if (gpu) await _setProperty('vo', 'null');
+      await _setProperty(
+        'hwdec',
+        _software ? 'no' : _view.configuration.hwdec!,
+      );
+      if (gpu) {
+        // Preserve the codec and subtitle defaults of the Android plugin.
+        await _setProperty(
+          'hwdec-codecs',
+          'h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1',
+        );
+        await _setProperty('sub-use-margins', 'no');
+        await _setProperty('sub-font-provider', 'none');
+        await _setProperty('sub-scale-with-window', 'yes');
+      }
       await _setProperty('opengl-es', 'yes');
       await _setProperty('gpu-context', 'android');
       await _setProperty('force-window', 'yes');
       await _setProperty('android-surface-size', '${_width}x$_height');
       await _setProperty('wid', '$wid');
       _surfaceAttached = true;
-      await _setProperty('vo', _direct ? 'mediacodec_embed' : 'gpu');
+      await _setProperty('vo', directOutput ? 'mediacodec_embed' : 'gpu');
       await _setProperty('vid', 'auto');
     } catch (_) {
       _failure = 'surface_attach_failed';
@@ -261,7 +279,11 @@ final class NativeAndroidSurfaceController
       'open_serial': serial,
       'epoch': epoch,
     });
-    if (_disposed || serial != _openSerial || epoch != _epoch || raw == null) {
+    if (_disposed ||
+        _suspended ||
+        serial != _openSerial ||
+        epoch != _epoch ||
+        raw == null) {
       return false;
     }
     final frame = NativeSurfaceFrame.fromMap(raw);
@@ -284,39 +306,38 @@ final class NativeAndroidSurfaceController
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.inactive ||
-        state == AppLifecycleState.paused ||
-        state == AppLifecycleState.detached ||
-        state == AppLifecycleState.hidden) {
-      _suspended = true;
-      unawaited(
-        _surfaces
-            .run(() async {
-              if (_disposed) return;
-              await _detach();
-              await _channel.invokeMethod<void>('dispose', {
-                'owner': identityHashCode(this),
-              });
-              _lastFrame = null;
-            })
-            .catchError((Object _) {
-              _failure = 'surface_suspend_failed';
-            }),
-      );
-    } else if (state == AppLifecycleState.resumed) {
-      _suspended = false;
-      unawaited(
-        _surfaces
-            .run(() async {
-              if (_disposed || _openSerial < 0) return;
-              await _replaceSurface();
-              // Restoring output never changes user play/pause intent.
-            })
-            .catchError((Object _) {
-              _failure = 'surface_resume_failed';
-            }),
-      );
-    }
+    // A visible PiP or split-screen window can resume without taking focus.
+    final suspend =
+        state != AppLifecycleState.resumed &&
+        !(gpu && state == AppLifecycleState.inactive);
+    if (_disposed || suspend == _suspended) return;
+    _suspended = suspend;
+    final serial = _openSerial;
+    unawaited(
+      _surfaces
+          .run(() async {
+            if (_disposed || suspend != _suspended || _openSerial < 0) return;
+            if (!suspend) {
+              if (!_surfaceAttached) await _replaceSurface();
+              return;
+            }
+            await _detach();
+            await _channel.invokeMethod<void>('dispose', {
+              'owner': identityHashCode(this),
+            });
+            _view.id.value = id.value = null;
+            _lastFrame = null;
+          })
+          .catchError((Object _) {
+            if (_disposed || suspend != _suspended || serial != _openSerial) {
+              return;
+            }
+            _failure = suspend
+                ? 'surface_suspend_failed'
+                : 'surface_resume_failed';
+            if (!suspend) onOutputFailure?.call(serial);
+          }),
+    );
   }
 
   Future<void> dispose() async {
@@ -327,9 +348,11 @@ final class NativeAndroidSurfaceController
     await _waitForPlayer();
     await _surfaces.run(() async {
       await _detach();
-      await _channel.invokeMethod<void>('dispose', {
-        'owner': identityHashCode(this),
-      });
+      if (id.value != null) {
+        await _channel.invokeMethod<void>('dispose', {
+          'owner': identityHashCode(this),
+        });
+      }
       _view.dispose();
       id.dispose();
       rect.dispose();
@@ -339,13 +362,15 @@ final class NativeAndroidSurfaceController
 }
 
 final class _ImageSurfacePlatform extends PlatformVideoController {
-  _ImageSurfacePlatform(Player player)
+  _ImageSurfacePlatform(Player player, bool gpu)
     : super(
         player,
-        const VideoControllerConfiguration(
-          vo: 'mediacodec_embed',
-          hwdec: 'mediacodec',
-        ),
+        gpu
+            ? const VideoControllerConfiguration(vo: 'gpu', hwdec: 'auto-safe')
+            : const VideoControllerConfiguration(
+                vo: 'mediacodec_embed',
+                hwdec: 'mediacodec',
+              ),
       );
 
   void confirmImage() {

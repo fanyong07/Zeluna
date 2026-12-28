@@ -3,27 +3,37 @@ import 'package:flutter/services.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
 /// Reads local video capabilities during app startup. No device
-/// identifiers leave Android. ARM phones and desktop keep media-kit defaults.
+/// identifiers leave Android. Keep the media-kit decoder policy on phones.
 final class NativeVideoCompatibility {
   static final instance = NativeVideoCompatibility();
   static const _channel = MethodChannel('app.anime.anime/video-compatibility');
   int _generation = 0;
-  bool _softwareDecode = false;
-  bool _directSurface = false;
+  // Use the same emulator predicate as media_kit_video's Android GPU output.
+  static const _video = MethodChannel('com.alexmercerind/media_kit_video');
+  bool? _softwareDecode;
+  bool? _directSurface;
+  bool _physical = false;
   // Reproducible A/B control, not an unscoped way to enable emulator behavior
   // on a phone. Both auto/embed still require the native capability predicate.
   static const _outputOverride = String.fromEnvironment(
     'ZELUNA_ANDROID_VIDEO_OUTPUT',
     defaultValue: 'auto',
   );
-  bool get usesDirectSurface => _directSurface;
+  bool get usesDirectSurface => _directSurface == true;
+  bool get usesGpuSurface =>
+      _outputOverride == 'auto' &&
+      _physical &&
+      _directSurface == false &&
+      _softwareDecode == false;
 
-  VideoControllerConfiguration get configuration => _directSurface
+  VideoControllerConfiguration get configuration => usesDirectSurface
       ? const VideoControllerConfiguration(
           vo: 'mediacodec_embed',
           hwdec: 'mediacodec',
         )
-      : VideoControllerConfiguration(hwdec: _softwareDecode ? 'no' : null);
+      : VideoControllerConfiguration(
+          hwdec: _softwareDecode == true ? 'no' : null,
+        );
 
   /// Called only when the user copies diagnostics; never queried or uploaded
   /// as an identifier. Explicit allowlist prevents additional native fields.
@@ -50,8 +60,8 @@ final class NativeVideoCompatibility {
         if (raw?['android_api'] is int) 'android_api': raw!['android_api'],
         if (abis.contains(raw?['primary_abi']))
           'primary_abi': raw!['primary_abi'],
-        'software_decoder': _softwareDecode && !_directSurface,
-        'video_output': _directSurface ? 'mediacodec_embed' : 'gpu',
+        'software_decoder': _softwareDecode == true && !usesDirectSurface,
+        'video_output': usesDirectSurface ? 'mediacodec_embed' : 'gpu',
       };
     } on MissingPluginException {
       return const {};
@@ -62,13 +72,18 @@ final class NativeVideoCompatibility {
 
   Future<void> initialize() async {
     final generation = ++_generation;
-    _softwareDecode = false;
-    _directSurface = false;
+    _softwareDecode = null;
+    _directSurface = null;
+    _physical = false;
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
 
-    Future<void> readFlag(String name, void Function(bool) apply) async {
+    Future<void> readFlag(
+      String name,
+      void Function(bool) apply, {
+      MethodChannel channel = _channel,
+    }) async {
       try {
-        final value = await _channel.invokeMethod<bool>(name);
+        final value = await channel.invokeMethod<bool>(name);
         if (generation == _generation && value != null) apply(value);
       } on MissingPluginException {
         // Older hosts retain the default for this particular capability.
@@ -84,6 +99,8 @@ final class NativeVideoCompatibility {
       if (_outputOverride != 'gpu')
         readFlag('requiresDirectVideoSurface', (v) => _directSurface = v),
       readFlag('requiresSoftwareVideoDecode', (v) => _softwareDecode = v),
+      if (_outputOverride == 'auto')
+        readFlag('Utils.IsEmulator', (v) => _physical = !v, channel: _video),
     ]).timeout(const Duration(seconds: 1), onTimeout: () => const []);
   }
 }

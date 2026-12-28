@@ -51,6 +51,7 @@ class NativeMediaTransport {
     void Function(VerifiedHlsOrder)? onVariantOrder,
     Object? openingOwner,
     bool fromStart = false,
+    bool reuseOpeningConnection = false,
     Duration resumePosition = Duration.zero,
     void Function(MediaTransportFailure)? onFailure,
   }) async {

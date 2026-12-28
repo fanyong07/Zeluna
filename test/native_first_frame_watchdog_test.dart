@@ -4,6 +4,40 @@ import 'package:anime/src/player/video/native_video_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('one direct request only starts a prepared public Android VOD', () {
+    String options({
+      bool ready = true,
+      bool adaptive = true,
+      bool live = false,
+      bool public = true,
+      bool private = false,
+      String format = 'HLS',
+      int resume = 0,
+    }) => NativePlaybackRequest(
+      url: 'https://video.example.test/episode.m3u8',
+      headers: const {},
+      format: format,
+      publicHttpOnly: public,
+      adaptiveVod: adaptive,
+      isLive: live,
+      resumePosition: Duration(seconds: resume),
+      privateLibraryOrigin: private ? Uri.https('video.example.test') : null,
+    ).streamOptions(publicWorker: false, preparedHls: ready);
+
+    expect(options(), contains('http_multiple=0,rw_timeout=8000000'));
+    for (final stream in [
+      options(ready: false),
+      options(adaptive: false),
+      options(live: true),
+      options(public: false),
+      options(private: true),
+      options(resume: 8),
+      options(format: 'mp4'),
+    ]) {
+      expect(stream, NativePlaybackRequest.directStreamOptions);
+    }
+  });
+
   test('only public adaptive HLS lets the worker own segment read-ahead', () {
     NativePlaybackRequest request({
       String format = 'HLS',
@@ -437,6 +471,35 @@ void main() {
       expect(frames, 1);
     },
   );
+
+  testWidgets('plugin takeover restores the slower screenshot cadence', (
+    tester,
+  ) async {
+    final monitor = NativeDecodedFrameMonitor();
+    addTearDown(monitor.dispose);
+    var counter = true;
+    var reads = 0;
+    monitor.start(
+      isCurrent: () => true,
+      canRead: () => true,
+      usesTextureCounter: () => counter,
+      readFrame: () async {
+        reads++;
+        return false;
+      },
+      onFrame: () => fail('no image'),
+    );
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(reads, 1);
+    counter = false;
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(reads, 2);
+    await tester.pump(const Duration(milliseconds: 399));
+    expect(reads, 2);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(reads, 3);
+    monitor.cancel();
+  });
 
   testWidgets('hung probe from old open does not starve replacement', (
     tester,

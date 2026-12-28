@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -26,6 +27,7 @@ void main() {
     Future<http.Response> Function(http.Request) handler, {
     Map<String, String> headers = const {},
     Uri? target,
+    Duration resumePosition = Duration.zero,
     void Function(int?)? failed,
   }) async {
     final bridge = await NativeMediaBridge.start(
@@ -33,6 +35,7 @@ void main() {
       recoverPublicMp4: true,
       primeMp4: true,
       headers: headers,
+      resumePosition: resumePosition,
       onFailure: (e) => failed?.call(e.status),
       clientFactory: () => MockClient(handler),
     );
@@ -82,6 +85,7 @@ void main() {
       for (final request in [
         {'Range': 'bytes=80-'},
         {...start, 'If-Range': '"other"'},
+        {...start, 'If-None-Match': '"other"'},
       ]) {
         final calls = <http.Request>[];
         final b = await prime((r) async {
@@ -94,13 +98,98 @@ void main() {
         expect(calls.last.headers['If-Range'], request['If-Range']);
         expect(
           first.bodyBytes,
-          data.sublist(request.containsKey('If-Range') ? 0 : 80),
+          data.sublist(request['Range'] == 'bytes=80-' ? 80 : 0),
         );
         await http.get(b.uri, headers: start);
         expect(calls, hasLength(3));
       }
     },
   );
+
+  test('resume does not fetch a speculative opening range', () async {
+    final calls = <String?>[];
+    final b = await prime((r) async {
+      calls.add(r.headers['Range']);
+      return media(r, 80);
+    }, resumePosition: const Duration(minutes: 3));
+    final reply = await http.get(b.uri, headers: {'Range': 'bytes=80-'});
+    expect(calls, ['bytes=80-']);
+    expect(reply.bodyBytes, data.sublist(80));
+  });
+
+  test(
+    'a silent speculative MP4 connection cannot stall decoder demand',
+    () async {
+      final release = Completer<void>();
+      var calls = 0;
+      final b = await prime((r) async {
+        if (++calls == 1) await release.future;
+        return media(r);
+      });
+      try {
+        await pumpEventQueue();
+        expect(calls, 1);
+        final reply = await http
+            .get(b.uri, headers: start)
+            .timeout(const Duration(seconds: 1));
+        expect(reply.statusCode, 206);
+        expect(calls, 2);
+        expect(reply.bodyBytes, data);
+      } finally {
+        release.complete();
+      }
+    },
+  );
+
+  for (final stalled in [false, true]) {
+    test('MP4 prefix handoff with stalled=$stalled', () async {
+      final stopped = Completer<void>();
+      final body = StreamController<List<int>>(onCancel: stopped.complete);
+      const count = 32768;
+      body.add(
+        stalled ? Uint8List(count) : Uint8List.sublistView(data, 0, count),
+      );
+      var calls = 0;
+      final b = await NativeMediaBridge.start(
+        source,
+        recoverPublicMp4: true,
+        primeMp4: true,
+        clientFactory: () => MockClient.streaming((r, _) async {
+          expect(r.headers['range'], 'bytes=0-');
+          if (++calls > 1) expect(stopped.isCompleted, isTrue);
+          return http.StreamedResponse(
+            calls == 1 ? body.stream : Stream.value(data),
+            206,
+            request: r,
+            contentLength: data.length,
+            headers: {
+              'content-type': 'video/mp4',
+              'content-range': 'bytes 0-${data.length - 1}/${data.length}',
+            },
+          );
+        }),
+      );
+      try {
+        await pumpEventQueue();
+        expect(calls, 1);
+        expect(body.hasListener, isTrue);
+        final pending = http.get(b.uri, headers: start);
+        if (!stalled) {
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+          body.add(Uint8List.sublistView(data, count));
+          unawaited(body.close());
+        }
+        final reply = await pending.timeout(const Duration(seconds: 1));
+        expect(calls, stalled ? 2 : 1);
+        expect(reply.statusCode, 206);
+        expect(reply.bodyBytes, data);
+        if (stalled) expect(stopped.isCompleted, isTrue);
+      } finally {
+        await b.dispose();
+        await body.close();
+      }
+    });
+  }
 
   test(
     'an origin denial never affects the previous episode or repeats on adoption',

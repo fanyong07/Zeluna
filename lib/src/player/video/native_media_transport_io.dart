@@ -37,7 +37,10 @@ class NativeMediaTransport {
   _NextOpening? _nextOpening;
   int get openingBytes => _worker?.stats.openingBytes ?? 0;
   bool get preparedHls =>
-      _worker?.stats.hlsReadyUntil?.isAfter(DateTime.now()) == true;
+      _worker?.stats.hlsReadyUntil?.isAfter(DateTime.now()) == true ||
+      (Platform.isAndroid &&
+          (_bridge?._verifiedVod?.leadSeconds ?? 0) >
+              publicWorkerResumeBuffer.inSeconds);
   void prepareNextOpening(
     Object owner,
     String url,
@@ -114,13 +117,19 @@ class NativeMediaTransport {
   bool get receivingMedia => _worker?.stats.receiving ?? false;
   void updateBufferedAhead(Duration ahead) =>
       _worker?.updateBufferedAhead(ahead);
-  int get deliveredKiB => _worker?.stats.deliveredKiB ?? 0;
+  int get deliveredKiB =>
+      _worker?.stats.deliveredKiB ?? _bridge?.deliveredKiB ?? 0;
   bool? get firstSegmentRanged => _worker?.stats.firstRange;
-  int get segmentsServed => _worker?.stats.served ?? 0;
+  int get segmentsServed =>
+      _worker?.stats.served ?? _bridge?.deliveries.served ?? 0;
   int get segmentsPrepared => _worker?.stats.prepared ?? 0;
-  int get reusedManifests => _worker?.stats.reusedManifests ?? 0;
+  int get reusedManifests =>
+      _worker?.stats.reusedManifests ?? _bridge?._reusedManifests ?? 0;
   int get manifestReconnects => _worker?.stats.manifestReconnects ?? 0;
-  bool get repeatedRootServed => _worker?.stats.repeatedRootServed ?? false;
+  bool get repeatedRootServed =>
+      _worker?.stats.repeatedRootServed ??
+      _bridge?._repeatedRootServed ??
+      false;
   int get segmentRetries => _worker?.stats.retries ?? 0;
   int get segmentRecoveries => _worker?.stats.recovered ?? 0;
   int get resumedRanges => _worker?.stats.resumedRanges ?? 0;
@@ -236,6 +245,7 @@ class NativeMediaTransport {
     void Function(VerifiedHlsOrder)? onVariantOrder,
     Object? openingOwner,
     bool fromStart = false,
+    bool reuseOpeningConnection = false,
     Duration resumePosition = Duration.zero,
     void Function(MediaTransportFailure)? onFailure,
   }) async {
@@ -385,6 +395,11 @@ class NativeMediaTransport {
           manifestOnlyRelay ||
           const {'HLS', 'M3U8'}.contains(format.trim().toUpperCase()),
       manifestOnly: manifestOnlyRelay,
+      reuseOpeningConnection:
+          Platform.isAndroid &&
+          reuseOpeningConnection &&
+          fromStart &&
+          resumePosition == Duration.zero,
       publicHttpOnly: publicHttpOnly,
       privateLibraryOrigin: privateLibraryOrigin,
       verifiedVod: verifiedVod,
@@ -485,6 +500,9 @@ class NativeMediaBridge {
   // exact media playlist. No segment bytes survive digest calculation.
   Map<Uri, _OpeningProof>? _openingProofs;
   VerifiedVodManifests? _verifiedVod;
+  Timer? _handoffExpiry;
+  int _reusedManifests = 0;
+  bool _repeatedRootServed = false;
   void Function(VerifiedHlsOrder)? _onVariantOrder;
   bool _prefersFirst = false;
   ({List<int> bytes, String? range})? _openingPlaylist;
@@ -602,6 +620,7 @@ class NativeMediaBridge {
     bool recoverPublicMp4 = false,
     bool primeMp4 = false,
     bool primeHls = false,
+    bool reuseOpeningConnection = false,
     bool publicHttpOnly = false,
     Uri? privateLibraryOrigin,
     VerifiedVodManifests? verifiedVod,
@@ -672,14 +691,32 @@ class NativeMediaBridge {
       recoverPublicMp4,
     );
     bridge._resumePosition = resumePosition;
-    // The non-worker bridge never reuses a probe response. Android may use
-    // a digest-only variant decision after fetching its own current root.
+    // An Android handoff carries manifests and, for a verified long opening,
+    // the exact first URL. Only a decoder GET can start the media transfer.
     if (manifestOnly &&
-        !publicHttpOnly &&
-        !pageRelay &&
-        verifiedVod?.identity.selectionOnly == true) {
-      bridge._verifiedVod = verifiedVod?.move(source, safeHeaders);
+        !readAheadPublicHls &&
+        verifiedVod != null &&
+        (verifiedVod.bodyExpiry != null ||
+            verifiedVod.identity.selectionOnly)) {
+      bridge._verifiedVod = verifiedVod.move(
+        source,
+        safeHeaders,
+        fromStart:
+            reuseOpeningConnection &&
+            publicHttpOnly &&
+            resumePosition == Duration.zero &&
+            verifiedVod.hasVerifiedRendition &&
+            verifiedVod.leadSeconds > publicWorkerResumeBuffer.inSeconds,
+        publicHttpOnly: publicHttpOnly,
+      );
       bridge._onVariantOrder = onVariantOrder;
+      if (bridge._verifiedVod?.bodyExpiry case final expiry?) {
+        // A direct segment stream may never ask this bridge for another URI.
+        bridge._handoffExpiry = Timer(expiry.difference(DateTime.now()), () {
+          bridge._verifiedVod = null;
+          bridge._openingPlaylist = null;
+        });
+      }
     }
     final root = bridge._register(
       source,
@@ -709,6 +746,7 @@ class NativeMediaBridge {
     }
     if (primeMp4 &&
         recoverPublicMp4 &&
+        resumePosition == Duration.zero &&
         NativeMediaTransport._canOpenFile(source) &&
         VerifiedVodManifests.isPlainResource(source, safeHeaders)) {
       final transfer = _Transfer(bridge);
@@ -738,9 +776,14 @@ class NativeMediaBridge {
     _HlsCursor? track,
     bool relayedSegment = false,
     String? occurrence,
+    Uri? verifiedOpening,
   }) {
     final segment = track != null;
-    if (_manifestOnly && !playlist && !(_readAhead && segment)) {
+    final first =
+        verifiedOpening == target &&
+        occurrence != null &&
+        VerifiedVodManifests.isPlainResource(target, headers);
+    if (_manifestOnly && !playlist && !(segment && (_readAhead || first))) {
       throw const NetworkSecurityException(
         'Manifest-only bridge does not proxy media segments.',
       );
@@ -885,7 +928,7 @@ class NativeMediaBridge {
     }
     final opening = _openingPlaylist;
     _openingPlaylist = null;
-    // Windows mpv probes the root, then immediately asks for it again in
+    // mpv can probe the root, then immediately ask for it again in
     // the HLS demuxer. Only repeat the exact, already rewritten public VOD
     // root once, on the next request, within this open's handoff window.
     final entire = unconditional && (range == null || range == 'bytes=0-');
@@ -896,7 +939,9 @@ class NativeMediaBridge {
         check.discard();
       }
       _openingProofs = null;
-      if (_verifiedVod!.supportsOpening || _verifiedVod!.expired) {
+      if (_verifiedVod!.supportsOpening ||
+          _verifiedVod!.bodyExpiry != null ||
+          _verifiedVod!.expired) {
         _verifiedVod = null;
         _pending.removeWhere((_, read) {
           if (read.opening) _dropAhead(read);
@@ -913,6 +958,7 @@ class NativeMediaBridge {
       try {
         _respondWithPlaylist(request.response, opening.bytes);
         await request.response.close();
+        _repeatedRootServed = true;
         _segmentEvents?.send('repeat');
       } catch (_) {}
       return;
@@ -974,7 +1020,7 @@ class NativeMediaBridge {
 
       // The capability, method, origin, header and resource checks above
       // still apply. All descendants go through normal cleaning and policy.
-      if (resource.playlist && request.method == 'GET') {
+      if (resource.playlist && entire) {
         final text = _verifiedVod?.take(target, headers);
         if (text != null) {
           request.response.headers.set('cache-control', 'no-store');
@@ -985,8 +1031,13 @@ class NativeMediaBridge {
             first: _verifiedVod?.takeOpeningSegment(),
             verified: true,
           );
+          _reusedManifests++;
           _segmentEvents?.send('manifest');
           return;
+        }
+        // A fresh root must never inherit a pending child of the old master.
+        if (rootRead && !_readAhead && _verifiedVod?.bodyExpiry != null) {
+          _verifiedVod = null;
         }
       }
       final isPlaylistTarget =
@@ -1008,21 +1059,25 @@ class NativeMediaBridge {
         final ifRange = request.headers.value('if-range');
         if (ifRange != null) headers['If-Range'] = ifRange;
       }
-      // Adopt the same open GET once. A seek, HEAD, changed range or
-      // If-Range invalidates it. Never replay a buffered response.
+      // Adopt the same unconditional opening GET once. A seek, HEAD or
+      // conditional request must not inherit a buffered response.
       final lead = _openingFile;
       _openingFile = null;
       http.StreamedResponse? live = continued?.origin;
       var openingBytes = 0;
       if (lead != null) {
         lead.expiry?.cancel();
-        if (request.method == 'GET' &&
+        if (unconditional &&
             request.uri.path == uri.path &&
-            range == lead.range &&
-            request.headers.value('if-range') == null) {
+            range == lead.range) {
           openingBytes = lead.prefix.fold<int>(0, (n, part) => n + part.length);
           lead.claim();
-          live = await lead.ready;
+          // Claiming stops prefetch at the next chunk. A stalled response
+          // must not lend its full idle timeout to the new episode.
+          live = await lead.ready.timeout(
+            _Transfer.openingGrace,
+            onTimeout: () => null,
+          );
           if (live != null && !transfer.cancelled) {
             transfer.exchangeReader(lead.transfer);
           }
@@ -1356,6 +1411,8 @@ class NativeMediaBridge {
     );
     final proofs = opening == null ? null : _openingProofs;
     if (opening != null) _openingProofs = null;
+    final demand = _readAhead ? null : opening;
+    var warmed = false;
     var cleaned = text;
     if (!alreadyCleaned && !(_readAhead && !_manifestOnly)) {
       final result =
@@ -1376,7 +1433,16 @@ class NativeMediaBridge {
                         : _publicSegmentDigest(base, target, headers),
                   );
                 }
-                final digest = _publicSegmentDigest(base, target, headers);
+                // Connection reuse is independent of the cleaner's decision
+                // to keep or remove the verified group.
+                final digest = _publicSegmentDigest(
+                  base,
+                  target,
+                  headers,
+                  onReusable: demand != null && demand != target
+                      ? () => warmed = true
+                      : null,
+                );
                 final first = opening;
                 opening = null;
                 if (first != null &&
@@ -1438,6 +1504,13 @@ class NativeMediaBridge {
       }
     }
     final sequential = _readAhead && _supportsReadAhead(cleaned, base);
+    var firstOnly =
+        warmed &&
+        demand != null &&
+        demand.origin == base.origin &&
+        _idleClients.isNotEmpty &&
+        _verifiedVod?.expired == false &&
+        !_disposed;
     // A finite Origin relay also serves MAP and BYTERANGE playlists. Their
     // demand reads share backoff and delivery tracking, never speculation.
     final media =
@@ -1470,6 +1543,21 @@ class NativeMediaBridge {
     String child(String value, {required bool playlist, bool segment = false}) {
       final target = base.resolve(value);
       if (_manifestOnly && !playlist && !segment) {
+        if (firstOnly) {
+          firstOnly = false;
+          if (target == demand &&
+              VerifiedVodManifests.isPlainResource(target, headers)) {
+            final id = _register(
+              target,
+              _childHeaders(base, target, headers),
+              track: cursor,
+              occurrence: '$playlistId:0',
+              verifiedOpening: demand,
+            );
+            cursor.opening = _resources[id]!;
+            return '$_localPrefix$id';
+          }
+        }
         _policy.ensureUriAllowed(target);
         return target.toString();
       }
@@ -1548,12 +1636,14 @@ class NativeMediaBridge {
     Uri target,
     Map<String, String> headers, {
     _OpeningProof? staging,
+    void Function()? onReusable,
   }) async {
     final bytes = await _publicSegmentPrefix(
       base,
       target,
       headers,
       staging: staging,
+      onReusable: onReusable,
     );
     return bytes == null ? null : sha256.convert(bytes).toString();
   }
@@ -1563,6 +1653,7 @@ class NativeMediaBridge {
     Uri target,
     Map<String, String> headers, {
     _OpeningProof? staging,
+    void Function()? onReusable,
   }) async {
     if (_disposed ||
         !_manifestOnly ||
@@ -1614,7 +1705,10 @@ class NativeMediaBridge {
         bytes.addAll(reader.current);
       }
       if (bytes.length != hlsSignatureBytes) return null;
-      consumed = true;
+      consumed =
+          response.persistentConnection &&
+          response.headers['connection']?.toLowerCase() != 'close';
+      if (consumed) onReusable?.call();
       return bytes;
     }
 
@@ -1694,6 +1788,7 @@ class NativeMediaBridge {
     _mp4Stream?.discard();
     _openingFile?.expiry?.cancel();
     _openingFile = null;
+    _handoffExpiry?.cancel();
     _verifiedVod = null;
     _forgetRecent();
     _onVariantOrder = null;
@@ -1749,16 +1844,16 @@ class _Transfer {
 
   // Let a speculative read finish only if bytes are actually arriving.
   // The decoder must never inherit its eight-second idle timeout.
+  static const openingGrace = Duration(milliseconds: 120);
   Stopwatch? _openingProgress;
   void openingByte() => (_openingProgress ??= Stopwatch())
     ..reset()
     ..start();
   Future<void> joinOpening<T>(Future<T> ready) async {
-    const grace = Duration(milliseconds: 120);
     final progress = _openingProgress;
-    if (progress == null || progress.elapsed >= grace) return;
+    if (progress == null || progress.elapsed >= openingGrace) return;
     try {
-      await ready.timeout(grace);
+      await ready.timeout(openingGrace);
     } on TimeoutException {
       // The caller abandons this transfer and starts ordinary demand I/O.
     }

@@ -110,11 +110,9 @@ extension _TvBoxApiResolution on _RuleLookup {
       budget: timeout >= const Duration(seconds: 5)
           ? timeout + const Duration(seconds: 5)
           : timeout,
-      // Only anonymous HTTPS catalogues on Windows may pass the first
-      // manifest to the native relay.
+      // Only anonymous HTTPS catalogues may pass the first manifest.
       allowHandoff:
-          !kIsWeb &&
-          defaultTargetPlatform == TargetPlatform.windows &&
+          _supportsVodHandoff &&
           rule.requestHeaders.isEmpty &&
           !rule.requiresPrivateAuth &&
           !rule.requiresManualVerification &&

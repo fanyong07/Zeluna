@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:anime/src/player/video/native_android_surface_controller.dart';
+import 'package:anime/src/player/video/native_video_controller.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,6 +22,7 @@ void main() {
   late Completer<Map<String, Object?>>? heldProbe;
   late Completer<void>? heldPlayerWait;
   late List<Map<String, Object?>> resizeRequests;
+  NativeVideoController? video;
 
   setUp(() {
     engine = _Player();
@@ -74,10 +76,185 @@ void main() {
   });
   tearDown(() async {
     failMethod = null;
-    await surface.dispose();
-    await player.dispose();
+    if (video == null) {
+      await surface.dispose();
+      await player.dispose();
+    } else {
+      await video!.dispose();
+      video = null;
+    }
     messenger.setMockMethodCallHandler(channel, null);
   });
+
+  Future<void> useGpu() async {
+    await surface.dispose();
+    surface = NativeAndroidSurfaceController.forTesting(
+      player: player,
+      gpu: true,
+      setProperty: (key, value) async => order.add('$key=$value'),
+      waitForPlayer: () async {},
+    );
+  }
+
+  test(
+    'an outstanding GPU image cannot arrive after the window hides',
+    () async {
+      await useGpu();
+      await surface.beginOpen(7);
+      final old = Map<String, Object?>.from(active)
+        ..addAll({
+          'frame_count': 1,
+          'width': 320,
+          'height': 180,
+          'reason': 'texture_frame_consumed',
+        });
+      heldProbe = Completer<Map<String, Object?>>();
+      final pending = surface.readFrame(serial: 7);
+      await Future<void>.delayed(Duration.zero);
+      surface.didChangeAppLifecycleState(AppLifecycleState.hidden);
+      await Future<void>.delayed(Duration.zero);
+      heldProbe!.complete(old);
+      expect(await pending, isFalse);
+      expect(surface.lastFrame, isNull);
+    },
+  );
+
+  test('GPU resumes in a visible but unfocused window exactly once', () async {
+    await useGpu();
+    await surface.beginOpen(7);
+    order.clear();
+    surface.didChangeAppLifecycleState(AppLifecycleState.hidden);
+    surface.didChangeAppLifecycleState(AppLifecycleState.paused);
+    await Future<void>.delayed(Duration.zero);
+    expect(order.where((e) => e == 'dispose'), hasLength(1));
+    surface.didChangeAppLifecycleState(AppLifecycleState.hidden);
+    surface.didChangeAppLifecycleState(AppLifecycleState.inactive);
+    await Future<void>.delayed(Duration.zero);
+    expect(order.where((e) => e == 'create'), hasLength(1));
+    order.clear();
+    surface.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await Future<void>.delayed(Duration.zero);
+    expect(order, isEmpty);
+    expect(active['open_serial'], 7);
+    expect(active['frame_count'], 0);
+  });
+
+  Future<bool> open(int serial) => video!.openRequest(
+    NativePlaybackRequest(
+      url: 'https://media.example/film.mp4',
+      headers: const {},
+      format: 'MP4',
+      publicHttpOnly: false,
+      resumePosition: const Duration(minutes: 6),
+    ),
+    serial: serial,
+    isCurrent: () => true,
+    canPlay: () => true,
+    onDispatched: () => order.add('dispatch'),
+  );
+
+  for (final fails in [false, true]) {
+    test(
+      'GPU attach fails, plugin failure=$fails stays local to output',
+      () async {
+        await useGpu();
+        failMethod = 'create';
+        video =
+            NativeVideoController.forTesting(
+                player: player,
+                surfaceController: surface,
+                readOpenSerial: () => 1,
+                createFallback: (configuration) {
+                  order.add('plugin=${configuration.hwdec}');
+                  if (fails) throw StateError('no video output');
+                  return NativeAndroidSurfaceController.forTesting(
+                    player: player,
+                    setProperty: (_, _) async {},
+                    waitForPlayer: () async {},
+                  );
+                },
+              )
+              ..onSurfaceChanged = () {
+                order.add('rebuild');
+              }
+              ..onSurfaceUnavailable = (serial) =>
+                  order.add('unavailable=$serial');
+        expect(await open(1), !fails);
+        expect(order.where((s) => s.startsWith('plugin=')), [
+          'plugin=auto-safe',
+        ]);
+        if (fails) {
+          expect(order, contains('unavailable=1'));
+          expect(await open(2), isFalse);
+          expect(order.where((s) => s.startsWith('plugin=')), hasLength(1));
+          expect(order, isNot(contains('dispatch')));
+          expect(engine.opened, isEmpty);
+        } else {
+          expect(
+            order,
+            containsAllInOrder([
+              'create',
+              'plugin=auto-safe',
+              'rebuild',
+              'dispatch',
+            ]),
+          );
+          expect(engine.opened.single.start, const Duration(minutes: 6));
+          expect(engine.playCalls, 1);
+        }
+      },
+    );
+  }
+
+  test('resize failure after startup reaches the owner of the open', () async {
+    await useGpu();
+    await surface.beginOpen(3);
+    final failures = <int>[];
+    surface.onOutputFailure = failures.add;
+    failMethod = 'resize';
+    engine.emitVideoParams(const VideoParams(w: 640, h: 480, dw: 640, dh: 480));
+    await Future<void>.delayed(Duration.zero);
+    expect(failures, [3]);
+  });
+
+  test(
+    'physical GPU resizes in place without a seek or a decoder restart',
+    () async {
+      await useGpu();
+      await surface.beginOpen(7);
+      final texture = surface.id.value;
+      expect(
+        order,
+        containsAllInOrder([
+          'vo=null',
+          'hwdec=auto-safe',
+          'wid=100',
+          'vo=gpu',
+          'vid=auto',
+        ]),
+      );
+      expect((await surface.platform.future).configuration.vo, 'gpu');
+      order.clear();
+      engine.emitVideoParams(
+        const VideoParams(w: 1920, h: 818, dw: 1920, dh: 818),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(order, ['resize', 'android-surface-size=1920x818']);
+      expect(resizeRequests.single['resize_buffers'], isTrue);
+      expect(surface.id.value, texture);
+      expect(await surface.readFrame(serial: 7), isFalse);
+      order.clear();
+      surface.didChangeAppLifecycleState(AppLifecycleState.inactive);
+      surface.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      await Future<void>.delayed(Duration.zero);
+      expect(order, isEmpty);
+      await surface.beginOpen(8);
+      expect(surface.id.value, isNot(texture));
+      expect(await surface.readFrame(serial: 7), isFalse);
+      await surface.useSoftwareOutput();
+      expect(order, contains('hwdec=no'));
+    },
+  );
 
   test('dimensions and a created texture are not frame evidence', () async {
     await surface.beginOpen(7);
@@ -365,6 +542,19 @@ void main() {
 
 class _Player extends PlatformPlayer {
   _Player() : super(configuration: const PlayerConfiguration());
+  final opened = <Media>[];
+  int playCalls = 0;
+
+  @override
+  Future<void> stop() async {}
+
+  @override
+  Future<void> open(Playable playable, {bool play = true}) async {
+    opened.add(playable as Media);
+  }
+
+  @override
+  Future<void> play() async => playCalls++;
 
   void emitVideoParams(VideoParams params) {
     state = state.copyWith(videoParams: params);

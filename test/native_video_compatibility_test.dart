@@ -8,12 +8,48 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('app.anime.anime/video-compatibility');
+  const video = MethodChannel('com.alexmercerind/media_kit_video');
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+  setUp(() {
+    messenger.setMockMethodCallHandler(video, (_) async => false);
+  });
 
   tearDown(() {
     debugDefaultTargetPlatformOverride = null;
     messenger.setMockMethodCallHandler(channel, null);
+    messenger.setMockMethodCallHandler(video, null);
+  });
+
+  test('in-place GPU requires a physical host and both host checks', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    var emulated = false;
+    var software = false;
+    messenger.setMockMethodCallHandler(video, (call) async {
+      expect(call.method, 'Utils.IsEmulator');
+      return emulated;
+    });
+    final compatibility = NativeVideoCompatibility();
+    await compatibility.initialize();
+    expect(compatibility.usesGpuSurface, isFalse);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return call.method == 'requiresSoftwareVideoDecode' && software;
+    });
+    await compatibility.initialize();
+    expect(compatibility.usesGpuSurface, isTrue);
+    expect(compatibility.usesDirectSurface, isFalse);
+    emulated = true;
+    await compatibility.initialize();
+    expect(compatibility.usesGpuSurface, isFalse);
+    emulated = false;
+    software = true;
+    await compatibility.initialize();
+    expect(compatibility.usesGpuSurface, isFalse);
+    software = false;
+    messenger.setMockMethodCallHandler(video, null);
+    await compatibility.initialize();
+    expect(compatibility.usesGpuSurface, isFalse);
   });
 
   test(

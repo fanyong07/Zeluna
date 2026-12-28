@@ -1007,6 +1007,54 @@ void main() {
   });
 
   test(
+    'a failed queued segment spends its retry delay before demand',
+    () async {
+      final failed = Completer<void>();
+      final demand = Stopwatch();
+      Duration? wait;
+      final parts = await segments((path, attempt) {
+        if (path == '/1.ts') {
+          if (attempt == 1) {
+            failed.complete();
+            return http.Response('', 502);
+          }
+          wait = demand.elapsed;
+        }
+        return http.Response(path, 200);
+      });
+      expect((await local.get(parts.first)).body, '/0.ts');
+      await failed.future;
+      await Future<void>.delayed(const Duration(milliseconds: 480));
+      expect(counts['/1.ts'], 1);
+      demand.start();
+      expect((await local.get(parts[1])).body, '/1.ts');
+      expect(counts['/1.ts'], 2);
+      expect(wait, lessThan(const Duration(milliseconds: 280)));
+      expect(failures, isEmpty);
+    },
+  );
+
+  test('a slow first attempt still backs off after failure', () async {
+    final failed = Stopwatch();
+    Duration? wait;
+    final parts = await segments((path, attempt) async {
+      if (path == '/0.ts') {
+        if (attempt == 1) {
+          await Future<void>.delayed(const Duration(milliseconds: 360));
+          failed.start();
+          return http.Response('', 502);
+        }
+        wait = failed.elapsed;
+      }
+      return http.Response(path, 200);
+    });
+    expect((await local.get(parts.first)).body, '/0.ts');
+    expect(wait, greaterThanOrEqualTo(const Duration(milliseconds: 300)));
+    expect(counts['/0.ts'], 2);
+    expect(failures, isEmpty);
+  });
+
+  test(
     'one socket EOF before handshake can recover on a new connection',
     () async {
       final parts = await segments((path, attempt) {

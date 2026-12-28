@@ -55,6 +55,11 @@ part 'playback_resolver/tvbox_api.dart';
 
 typedef _VodIdentity = ({int generation, VerifiedVodRoot identity});
 
+bool get _supportsVodHandoff =>
+    !kIsWeb &&
+    (defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.windows);
+
 class RulePlaybackResolver {
   RulePlaybackResolver({
     http.Client? client,
@@ -149,6 +154,12 @@ class RulePlaybackResolver {
   }
 
   void _rememberVod(PlaybackLine line, VerifiedVodManifests start) {
+    // Android plays segments directly. Keep its existing fresh-master check
+    // when verification selected a different rendition.
+    if (defaultTargetPlatform == TargetPlatform.android &&
+        _publicVod[line.probeReceipt]?.identity.selectionOnly == true) {
+      return;
+    }
     // After the one-shot body is consumed, use only the short-lived
     // failed-rendition decision on a freshly downloaded master.
     _publicVod[line.probeReceipt] ??= (
@@ -257,8 +268,7 @@ class RulePlaybackResolver {
             : createTrustedMediaProbeHttpClient());
     try {
       final catalogHls =
-          !kIsWeb &&
-          defaultTargetPlatform == TargetPlatform.windows &&
+          _supportsVodHandoff &&
           line.publicHttpOnly &&
           line.sourceInventoryId.isNotEmpty &&
           !line.isLive &&

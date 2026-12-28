@@ -7,6 +7,133 @@ void main() {
   const wanted = Duration(milliseconds: 2955003);
   const landing = Duration(milliseconds: 2995125);
   const origin = Duration(seconds: 1113);
+  test('only a short Windows worker HLS resume avoids the extra socket', () {
+    String options({
+      int seconds = 6,
+      bool worker = true,
+      String format = 'HLS',
+      bool live = false,
+      bool verified = true,
+      Uri? private,
+    }) => NativePlaybackRequest(
+      url: 'https://media.example/stream',
+      headers: const {},
+      format: format,
+      publicHttpOnly: false,
+      serverVerified: verified,
+      isLive: live,
+      privateLibraryOrigin: private,
+      resumePosition: Duration(seconds: seconds),
+    ).streamOptions(publicWorker: worker);
+
+    expect(options(), contains('http_multiple=0'));
+    for (final normal in [
+      options(worker: false),
+      options(format: 'MP4'),
+      options(seconds: 0),
+      options(seconds: 352),
+      options(live: true),
+      options(verified: false),
+      options(private: Uri.parse('https://private.example')),
+    ]) {
+      expect(normal, contains('http_multiple=1'));
+    }
+  });
+
+  for (final superseded in [false, true]) {
+    testWidgets(
+      'opening offset belongs to one HLS load, superseded=$superseded',
+      (tester) async {
+        var serial = 1;
+        const target = Duration(seconds: 6);
+        final offsets = <Duration>[];
+        final control = NativeResumeSeekController(
+          readOpenSerial: () => serial,
+          seek: (_) async => fail('the first landing is accurate'),
+          setPreroll: offsets.add,
+        );
+        addTearDown(control.dispose);
+        control.arm(
+          openSerial: serial,
+          position: target,
+          segmented: true,
+          publicVod: true,
+          startRequested: true,
+          openingPreroll: true,
+        );
+        control.handleProgress(target);
+        expect(offsets, isEmpty);
+        if (superseded) serial++;
+        control.handleProgress(const Duration(milliseconds: 6052));
+        if (!superseded) expect(control.isPending, isFalse);
+        control.cancel();
+        expect(offsets, superseded ? isEmpty : [Duration.zero]);
+      },
+    );
+  }
+
+  testWidgets('late landing near the start never seeks before the file', (
+    tester,
+  ) async {
+    const target = Duration(seconds: 6);
+    final offsets = <Duration>[];
+    final seeks = <Duration>[];
+    final control = NativeResumeSeekController(
+      readOpenSerial: () => 1,
+      seek: (time) async => seeks.add(time),
+      setPreroll: offsets.add,
+    );
+    addTearDown(control.dispose);
+    control.arm(
+      openSerial: 1,
+      position: target,
+      segmented: true,
+      publicVod: true,
+      startRequested: true,
+    );
+    control.handleProgress(target);
+    control.handleProgress(const Duration(milliseconds: 15770));
+    await tester.pump(const Duration(milliseconds: 10));
+    expect(seeks, [target]);
+    expect(offsets.single, const Duration(milliseconds: 5900));
+    control.handleProgress(target);
+    expect(control.isPending, isTrue);
+    control.handleProgress(const Duration(milliseconds: 6052));
+    expect(control.isPending, isFalse);
+    expect(offsets.last, Duration.zero);
+    await tester.pump(const Duration(seconds: 12));
+    expect(seeks, [target]);
+  });
+
+  testWidgets('a manual correction cannot demux before the first frame', (
+    tester,
+  ) async {
+    const target = Duration(seconds: 10);
+    final offsets = <Duration>[];
+    final seeks = <Duration>[];
+    final control = NativeResumeSeekController(
+      readOpenSerial: () => 1,
+      seek: (time) async => seeks.add(time),
+      setPreroll: offsets.add,
+    );
+    addTearDown(control.dispose);
+    control.arm(
+      openSerial: 1,
+      position: target,
+      segmented: true,
+      startRequested: true,
+      scrubFrom: const Duration(minutes: 1),
+    );
+    control.handleProgress(target);
+    control.handleProgress(const Duration(milliseconds: 15770));
+    await tester.pump(const Duration(milliseconds: 25));
+    expect(seeks, [target]);
+    expect(offsets.single, const Duration(milliseconds: 9900));
+    control.handleProgress(target + const Duration(milliseconds: 20));
+    expect(offsets.last, Duration.zero);
+    expect(control.isPending, isFalse);
+  });
+
   testWidgets('public HLS corrects the observed 1189 ms late landing once', (
     tester,
   ) async {

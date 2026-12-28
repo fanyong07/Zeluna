@@ -24,7 +24,10 @@ extension _PublicMediaRelay on NativeMediaBridge {
   }
 
   _Transfer? _beginReadTrial(_Transfer active, Uri target, Uri? endpoint) {
-    if (active.cancelled ||
+    // An Android playlist connection has a single demanded GET. Never
+    // overlap it with a competing header or tail read.
+    if ((_manifestOnly && !_readAhead) ||
+        active.cancelled ||
         !_canCompareRedirect(endpoint) ||
         !_backoff.canPrefetch(target) ||
         _transfers.length >= NativeMediaBridge.maxConcurrentRequests ||

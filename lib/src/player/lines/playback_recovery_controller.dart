@@ -2,11 +2,17 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 
+import '../playback_budget.dart';
 import '../playback_line_display.dart';
 
 /// Owns every timer that may initiate playback recovery. Callbacks are
 /// cancelled together so no recovery work can outlive its playback page.
 final class PlaybackRecoveryController {
+  static const stallWatchdogInterval = Duration(seconds: 1);
+  static const backupVerificationTimeout = Duration(seconds: 7);
+  static final _backupLeadTime =
+      backupVerificationTimeout + stallWatchdogInterval;
+
   PlaybackRecoveryController({DateTime Function()? now})
     : _now = now ?? DateTime.now {
     _lastProgressAt = _now();
@@ -23,6 +29,7 @@ final class PlaybackRecoveryController {
   DateTime? _stallSuppressedUntil;
   DateTime? _timelineResetAt;
   bool _readFailure = false;
+  Duration? _lastDrainBuffer;
   DateTime? _lastUnavailable;
   bool _repeatedUnavailable = false;
   Duration? _starvedAt;
@@ -169,6 +176,7 @@ final class PlaybackRecoveryController {
 
   void clearMediaLoss() {
     clearNativeUnderrun();
+    _lastDrainBuffer = null;
     _lastUnavailable = null;
     _starvedAt = null;
     _repeatedUnavailable = false;
@@ -194,23 +202,27 @@ final class PlaybackRecoveryController {
     return last != null && position == last;
   }
 
-  /// A failed read can precede decoder starvation by several minutes. Save
-  /// the one fresh device check for the final seconds of the buffered run.
-  /// A healthy download never loses playback to a speculative alternative.
+  /// A failed read can precede starvation by minutes. Leave one device check
+  /// plus a watchdog tick in viewing time, even when playback speed changes.
   bool claimBackupRefresh({
     bool Function()? needsLookup,
     bool Function()? readyAfterLookup,
     required Duration position,
     required Duration buffer,
     required bool receivingMedia,
+    double rate = 1,
+    Duration duration = Duration.zero,
   }) {
-    if (_disposed ||
-        !_readFailure ||
-        _backupRefreshClaimed ||
-        receivingMedia ||
+    if (_disposed || !_readFailure || _backupRefreshClaimed) return false;
+    // Direct streams have no worker byte counters. A growing playable end
+    // still shows delivery. A stale endpoint behind the clock proves nothing.
+    final previous = _lastDrainBuffer;
+    _lastDrainBuffer = buffer;
+    if (receivingMedia ||
         position <= Duration.zero ||
-        playbackBufferedAhead(position: position, buffer: buffer) >
-            const Duration(seconds: 8)) {
+        (duration > Duration.zero && buffer >= duration) ||
+        (previous != null && buffer > previous && buffer > position) ||
+        playbackWallTime(buffer - position, rate) > _backupLeadTime) {
       return false;
     }
     // Starting or joining discovery is not a device check. Keep one

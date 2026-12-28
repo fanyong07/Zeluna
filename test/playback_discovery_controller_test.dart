@@ -2644,6 +2644,78 @@ void main() {
     expect(await pending, orderedEquals(lines));
   });
 
+  for (final sameHost in [false, true]) {
+    test(
+      'only device verification replaces the route race (same host=$sameHost)',
+      () async {
+        final rows = [
+          for (final id in ['first', 'second'])
+            _line(
+              id,
+              provider: 'maccms:$id',
+              url: sameHost ? 'https://shared.example/$id.m3u8' : null,
+              serverVerified: true,
+              clientVerified: !sameHost,
+            ),
+        ];
+        var requests = 0;
+        final controller = _controller(
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async => rows,
+          ),
+          activeVersion: () => 1,
+          createStartupProbeClient: () => MockClient((request) async {
+            requests++;
+            return request.url.path.endsWith('/second.m3u8')
+                ? http.Response('#EXTM3U', 206)
+                : http.Response('', 503);
+          }),
+        );
+        addTearDown(controller.dispose);
+        _load(controller, accountId: 'guest', contextVersion: 1);
+        expect(
+          await controller.linesForEpisode(_subject, _episode),
+          orderedEquals(sameHost ? rows.reversed : rows),
+        );
+        expect(requests, sameHost ? 2 : 0);
+      },
+    );
+  }
+
+  test(
+    'a faster route cannot lower known resolution in a timing race',
+    () async {
+      final rows = [
+        for (final id in ['best', 'lower'])
+          _line(
+            id,
+            provider: 'maccms:$id',
+            serverVerified: true,
+          ).withEvidence(videoHeight: id == 'best' ? 1080 : 720),
+      ];
+      var requests = 0;
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => rows,
+        ),
+        activeVersion: () => 1,
+        createStartupProbeClient: () => MockClient((request) async {
+          requests++;
+          return request.url.host == 'lower.example'
+              ? http.Response('#EXTM3U', 206)
+              : http.Response('', 503);
+        }),
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'guest', contextVersion: 1);
+      expect(
+        await controller.linesForEpisode(_subject, _episode),
+        orderedEquals(rows),
+      );
+      expect(requests, isZero);
+    },
+  );
+
   test(
     'quick playback races at most four verified peers, returning the winner without changing its evidence',
     () async {
@@ -3980,6 +4052,481 @@ void main() {
       expect(lines.any((l) => l.available && l.id == 'candidate-4'), isTrue);
     },
   );
+
+  for (final local in [true, false]) {
+    testWidgets('detail keeps a late domestic result for Play (local=$local)', (
+      tester,
+    ) async {
+      final source = Completer<List<PlaybackLine>>();
+      final rule = Completer<List<PlaybackLine>>();
+      final primary = _line(
+        'domestic',
+        provider: 'zeluna:primary',
+        format: 'mp4',
+        animeMirror: true,
+        url: 'https://a.byteimg.com/m.mp4',
+        clientVerified: true,
+      );
+      var lookups = 0;
+      var rules = 0;
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) {
+            lookups++;
+            return source.future;
+          },
+        ),
+        rule: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) {
+            rules++;
+            return rule.future;
+          },
+        ),
+        activeVersion: () => 1,
+      );
+      _load(
+        controller,
+        accountId: 'guest',
+        contextVersion: 1,
+        ruleState: _ruleState,
+      );
+      controller.prefetchPlayback(_subject, const [_episode]);
+      try {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 899));
+        expect(rules, 0);
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(rules, 1);
+        if (local) {
+          rule.complete([
+            _line('local', provider: _rule.id, clientVerified: true),
+          ]);
+        }
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(controller.prefetchedLineForEpisode(_subject, _episode), isNull);
+        List<PlaybackLine>? selected;
+        final click = controller
+            .linesForEpisode(_subject, _episode)
+            .then((rows) => selected = rows);
+        source.complete([primary]);
+        await tester.pump();
+        expect(selected, contains(same(primary)));
+        expect(
+          controller.prefetchedLineForEpisode(_subject, _episode),
+          same(primary),
+        );
+        expect(lookups, 1);
+        expect(rules, 1);
+        await click;
+      } finally {
+        controller.dispose();
+        if (!source.isCompleted) source.complete([]);
+        if (!rule.isCompleted) rule.complete([]);
+        await tester.pump();
+      }
+    });
+  }
+
+  test(
+    'a ready domestic mirror needs no extra rule for a lower tier probe',
+    () async {
+      final primary = _line(
+        'domestic',
+        provider: 'zeluna:primary',
+        format: 'mp4',
+        animeMirror: true,
+        url: 'https://a.byteimg.com/m.mp4',
+        clientVerified: true,
+      );
+      var rules = 0;
+      final controller = _controller(
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            primary,
+            _line('ordinary', serverVerified: true, cacheState: 'stale'),
+          ],
+        ),
+        rule: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async {
+            rules++;
+            return [];
+          },
+        ),
+        activeVersion: () => 1,
+      );
+      addTearDown(controller.dispose);
+      _load(
+        controller,
+        accountId: 'guest',
+        contextVersion: 1,
+        ruleState: _ruleState,
+      );
+      final result = await controller.linesForEpisode(_subject, _episode);
+      expect(result.first, same(primary));
+      expect(rules, 0);
+    },
+  );
+
+  testWidgets(
+    'private library warmup keeps its match when Play remembers a public line',
+    (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final listing = Completer<http.Response>();
+      final library = MediaLibraryAdapter(
+        createClient: () => MockClient((_) => listing.future),
+      );
+      expect(
+        await library.saveLibrary(
+          kind: MediaLibraryKind.webdav,
+          name: 'Fixture',
+          secret: '',
+          endpoint: 'https://nas.invalid/',
+        ),
+        isTrue,
+      );
+      final remembered = _line('ordinary', serverVerified: true);
+      final domestic = _line(
+        'domestic',
+        provider: 'zeluna:primary',
+        format: 'mp4',
+        animeMirror: true,
+        url: 'https://a.byteimg.com/m.mp4',
+        serverVerified: true,
+        cacheState: 'stale',
+      );
+      final verification = Completer<PlaybackLine>();
+      final probes = <PlaybackLine>[];
+      final controller = _controller(
+        activeVersion: () => 1,
+        mediaLibrary: library,
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            remembered,
+            domestic,
+          ],
+        ),
+        verify:
+            (
+              line, {
+              enrichMetadata = true,
+              forceRefresh = false,
+              cancellationToken,
+            }) {
+              probes.add(line);
+              return verification.future;
+            },
+      );
+      _load(controller, accountId: 'guest', contextVersion: 1);
+      try {
+        controller.prefetchPlayback(_subject, const [_episode]);
+        await tester.pump();
+        expect(probes, [domestic]);
+        final click = controller.linesForEpisode(
+          _subject,
+          _episode,
+          preferredProviderId: remembered.providerId,
+        );
+        await tester.pump();
+        // The private match wins the detail lookup before the mirror settles.
+        listing.complete(
+          http.Response(
+            '<D:multistatus xmlns:D="DAV:"><D:response>'
+            '<D:href>/Test.subject.S01E01.mkv</D:href><D:propstat>'
+            '<D:prop><D:resourcetype/></D:prop>'
+            '<D:status>HTTP/1.1 200 OK</D:status></D:propstat>'
+            '</D:response></D:multistatus>',
+            207,
+          ),
+        );
+        await tester.pump();
+        verification.complete(_verified(domestic));
+        await tester.pump();
+        final lines = await click;
+        final matches = lines.whereType<MediaLibraryPlaybackLine>();
+        expect(matches, hasLength(1));
+        expect(matches.single.episodeId, _episode.id);
+        expect(
+          matches.single.url,
+          'https://nas.invalid/Test.subject.S01E01.mkv',
+        );
+        expect(probes, [domestic]);
+      } finally {
+        controller.dispose();
+        if (!listing.isCompleted) listing.complete(http.Response('', 503));
+        if (!verification.isCompleted) {
+          verification.complete(_verified(domestic));
+        }
+        await tester.pump();
+      }
+    },
+  );
+
+  for (final outcome in [
+    'success',
+    'remembered',
+    'stalled',
+    'remembered-stalled',
+  ]) {
+    testWidgets(
+      'Play joins a pending domestic check, not its raw fallback ($outcome)',
+      (tester) async {
+        final ordinary = _line('ordinary', serverVerified: true);
+        final primary = _line(
+          'domestic',
+          provider: 'zeluna:primary',
+          format: 'mp4',
+          animeMirror: true,
+          url: 'https://a.byteimg.com/m.mp4',
+          serverVerified: true,
+          cacheState: 'stale',
+        );
+        final verification = Completer<PlaybackLine>();
+        final preferred = outcome.startsWith('remembered')
+            ? ordinary.providerId
+            : null;
+        final stalled = outcome.endsWith('stalled');
+        var lookups = 0;
+        var probes = 0;
+        final controller = _controller(
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async {
+              lookups++;
+              return [
+                if (stalled && preferred != null)
+                  _line(
+                    'other',
+                    provider: 'zeluna:other',
+                    serverVerified: true,
+                  ),
+                ordinary,
+                primary,
+              ];
+            },
+          ),
+          activeVersion: () => 1,
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) {
+                if (line != primary) return Future.value(_verified(line));
+                probes++;
+                return verification.future;
+              },
+        );
+        _load(controller, accountId: 'guest', contextVersion: 1);
+        controller.prefetchPlayback(_subject, const [_episode]);
+        try {
+          await tester.pump();
+          expect(probes, 1);
+          await tester.pump(const Duration(milliseconds: 1100));
+          expect(
+            controller.prefetchedLineForEpisode(
+              _subject,
+              _episode,
+              preferredProviderId: preferred,
+            ),
+            isNull,
+          );
+          List<PlaybackLine>? selected;
+          final click = controller
+              .linesForEpisode(
+                _subject,
+                _episode,
+                preferredProviderId: preferred,
+              )
+              .then((rows) => selected = rows);
+          await tester.pump(const Duration(milliseconds: 1299));
+          expect(selected, isNull);
+          expect(probes, 1);
+          if (!stalled) {
+            verification.complete(_verified(primary));
+            await tester.pump();
+            expect(
+              selected?.where((line) => line.clientVerified).single.id,
+              'domestic',
+            );
+          } else {
+            await tester.pump(const Duration(milliseconds: 1));
+            expect(selected?.first, same(ordinary));
+          }
+          expect(lookups, 1);
+          expect(probes, 1);
+          expect(
+            controller
+                .prefetchedLineForEpisode(
+                  _subject,
+                  _episode,
+                  preferredProviderId: preferred,
+                )
+                ?.id,
+            stalled ? 'ordinary' : 'domestic',
+          );
+          await click;
+        } finally {
+          controller.dispose();
+          if (!verification.isCompleted) {
+            verification.complete(_verified(primary));
+          }
+          await tester.pump();
+        }
+      },
+    );
+  }
+
+  group('overlapping warmup and Play', () {
+    for (final exit in ['warmup', 'play', 'both', 'timeout', 'clear']) {
+      testWidgets('one stale request, independent owners ($exit)', (
+        tester,
+      ) async {
+        final row = _line('shared', serverVerified: true, cacheState: 'stale');
+        final gate = Completer<PlaybackLine>();
+        final tokens = <RulePlaybackCancellationToken>[];
+        var lookups = 0;
+        final controller = _controller(
+          activeVersion: () => 1,
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async {
+              lookups++;
+              return [row];
+            },
+          ),
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) {
+                tokens.add(cancellationToken!);
+                return gate.future;
+              },
+        );
+        _load(controller, accountId: 'guest', contextVersion: 1);
+        final warm = RulePlaybackCancellationToken();
+        final play = RulePlaybackCancellationToken();
+        final prefetch = controller.prefetchPlaybackForEpisode(
+          _subject,
+          _episode,
+          cancellationToken: warm,
+        );
+        try {
+          await tester.pump();
+          expect(tokens, hasLength(1));
+          await tester.pump(const Duration(milliseconds: 4500));
+          final tap = controller.linesForEpisode(
+            _subject,
+            _episode,
+            cancellationToken: play,
+          );
+          await tester.pump();
+          expect(lookups, 1);
+          expect(
+            tokens,
+            hasLength(1),
+            reason: 'the same row is still being checked',
+          );
+          if (exit == 'warmup' || exit == 'both') warm.cancel();
+          if (exit == 'play') play.cancel();
+          if (exit == 'timeout') {
+            // The first owner's 12 s deadline expires 4.5 s before Play's.
+            await tester.pump(const Duration(milliseconds: 7500));
+          }
+          await tester.pump();
+          expect(tokens.single.isCancelled, isFalse);
+          if (exit == 'both') play.cancel();
+          if (exit == 'clear') controller.clearCaches();
+          await tester.pump();
+          expect(tokens.single.isCancelled, exit == 'both' || exit == 'clear');
+          gate.complete(_verified(row));
+          await tester.pump();
+          await prefetch;
+          final chosen = await tap;
+          if (exit == 'warmup' || exit == 'timeout') {
+            expect(chosen.single.clientVerified, isTrue);
+          } else {
+            expect(chosen, isEmpty);
+          }
+          expect(controller.cachedWarmupEntries, exit == 'play' ? 1 : 0);
+        } finally {
+          controller.dispose();
+          if (!gate.isCompleted) gate.complete(_verified(row));
+          await tester.pump();
+        }
+      });
+    }
+
+    for (final change in ['none', 'headers', 'row', 'subject', 'refresh']) {
+      testWidgets('exact request only, never completed work ($change)', (
+        tester,
+      ) async {
+        final headers = {'Referer': 'https://one.example/'};
+        // A partial snapshot is not reusable, so a later call must recheck it.
+        final row = _line(
+          'same',
+          available: false,
+          requiresClientProbe: true,
+          publicHttpOnly: true,
+          cacheState: 'partial',
+          headers: headers,
+        );
+        var next = row;
+        final gate = Completer<void>();
+        final calls = <PlaybackLine>[];
+        final controller = _controller(
+          activeVersion: () => 1,
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async => [
+              next,
+            ],
+          ),
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) async {
+                calls.add(line);
+                await gate.future;
+                return _verified(line);
+              },
+        );
+        _load(controller, accountId: 'guest', contextVersion: 1);
+        final warm = controller.prefetchPlaybackForEpisode(_subject, _episode);
+        try {
+          await tester.pump();
+          expect(calls, [row]);
+          if (change == 'headers') headers['Referer'] = 'https://two.example/';
+          if (change == 'row') next = row.withEvidence(quality: '720p');
+          final tap = controller.linesForEpisode(
+            change == 'subject'
+                ? _subject.copyWith(source: 'tmdb:tv:7')
+                : _subject,
+            _episode,
+            forceRefresh: change == 'refresh',
+          );
+          await tester.pump();
+          expect(calls, change == 'none' ? [row] : [row, next]);
+          gate.complete();
+          await tester.pump();
+          await warm;
+          expect((await tap).single.clientVerified, isTrue);
+          final count = calls.length;
+          final later = controller.linesForEpisode(_subject, _episode);
+          await tester.pump();
+          expect((await later).single.clientVerified, isTrue);
+          expect(calls, hasLength(count + 1));
+        } finally {
+          controller.dispose();
+          if (!gate.isCompleted) gate.complete();
+          await tester.pump();
+        }
+      });
+    }
+  });
 
   test(
     'detail prefetch and foreground share the same in-flight candidate probe',

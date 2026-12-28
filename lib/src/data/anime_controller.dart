@@ -910,6 +910,21 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     );
   }
 
+  // History normally gives private libraries and the last successful source
+  // a head start. A cached public route must not bypass either preference.
+  PlaybackLine? prefetchedLineForHistory(
+    AnimeSubject subject,
+    AnimeEpisode episode,
+  ) {
+    if (ref.read(mediaLibraryAdapterProvider)?.mayHaveLibraries == true) {
+      return null;
+    }
+    final line = prefetchedLineForEpisode(subject, episode);
+    if (line == null || !line.clientVerified) return null;
+    final preferred = rememberedPlaybackProvider(subject);
+    return preferred == null || line.providerId == preferred ? line : null;
+  }
+
   NextEpisodeWarmupBundle? prefetchedWarmupBundleForEpisode(
     AnimeSubject subject,
     AnimeEpisode episode, {

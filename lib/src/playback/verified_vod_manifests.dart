@@ -112,7 +112,9 @@ final class VerifiedVodManifests {
     this._openingSegment, {
     required this.identity,
     Uri? recheck,
-  }) : _recheck = recheck;
+    double leadSeconds = 0,
+  }) : _recheck = recheck,
+       _leadSeconds = leadSeconds;
 
   static const lifetime = Duration(seconds: 8);
   static const _maxBytes = 256 * 1024;
@@ -121,9 +123,19 @@ final class VerifiedVodManifests {
   final Map<String, String> _headers;
   final Map<Uri, String> _manifests;
   final DateTime _expires;
+  final double _leadSeconds;
   Uri? _openingSegment;
 
   bool get expired => !DateTime.now().isBefore(_expires);
+  DateTime? get bodyExpiry => _manifests.isEmpty ? null : _expires;
+
+  // A scheduling hint for the native demuxer only. Unlike supportsOpening,
+  // this never authorizes the bridge to read a media segment in advance.
+  double get leadSeconds => expired || _manifests.isEmpty ? 0 : _leadSeconds;
+
+  // A master and its sole verified child, before either is consumed.
+  bool get hasVerifiedRendition =>
+      !identity.selectionOnly && _manifests.length == 2 && leadSeconds > 0;
 
   bool get supportsOpening => identity.openingSeconds > 0 && !expired;
   DateTime? get openingExpiry => opening == null ? null : _expires;
@@ -215,6 +227,7 @@ final class VerifiedVodManifests {
       fromStart ? _openingSegment : null,
       identity: identity,
       recheck: _recheck,
+      leadSeconds: leadSeconds,
     );
     _manifests.clear();
     _recheck = null;
@@ -294,7 +307,8 @@ final class VerifiedVodManifests {
     return _manifests.remove(target);
   }
 
-  /// A master is eligible only together with its single verified rendition.
+  /// A master requires a single verified rendition, even if only the master
+  /// can be reused.
   /// Fail closed on any uncertainty. The player will request its own copy.
   static VerifiedVodManifests? fromProbe({
     required Uri root,
@@ -358,6 +372,7 @@ final class VerifiedVodManifests {
       if (lines.isEmpty || lines.first != '#EXTM3U') return false;
       var entries = 0;
       var tags = 0;
+      var discardMedia = false;
       for (final raw in lines.skip(1)) {
         final line = raw.trim();
         if (line.isEmpty) continue;
@@ -383,10 +398,18 @@ final class VerifiedVodManifests {
           continue;
         }
         final target = uri.resolve(line);
-        if (!_plainUrl(target) ||
+        if (!_publicUrl(target) ||
             target.origin != root.origin ||
             variant != null && target != variant) {
           return false;
+        }
+        if (target.hasQuery) {
+          if (variant != null ||
+              target.query.isEmpty ||
+              !target.path.toLowerCase().endsWith('.ts')) {
+            return false;
+          }
+          discardMedia = true;
         }
         if (variant == null &&
             entries == 0 &&
@@ -400,6 +423,23 @@ final class VerifiedVodManifests {
           tags != entries ||
           (variant != null ? entries != 1 : lines.last != '#EXT-X-ENDLIST')) {
         return false;
+      }
+      if (discardMedia) {
+        // Android may replay only the original public master. Validate the
+        // entire child above but keep neither its body, digest nor first URL.
+        if (!publicHttpOnly ||
+            kIsWeb ||
+            defaultTargetPlatform != TargetPlatform.android ||
+            fallback != null ||
+            uri != child?.uri ||
+            !uri.path.endsWith('.m3u8') ||
+            opening == null ||
+            manifests[root]?.contains('?') != false ||
+            headers.values.any((value) => value.contains('?'))) {
+          return false;
+        }
+        opening = null;
+        return true;
       }
       if (variant == null) {
         canPrime =
@@ -427,6 +467,7 @@ final class VerifiedVodManifests {
         manifests,
         expires,
         opening,
+        leadSeconds: opening != null && fallback == null ? firstSeconds : 0,
         identity: VerifiedVodRoot._(
           root,
           headers,
@@ -452,11 +493,12 @@ final class VerifiedVodManifests {
   static bool isPlainResource(Uri uri, Map<String, String> headers) =>
       _plainUrl(uri) && _publicHeaders(headers);
 
-  static bool _plainUrl(Uri uri) =>
+  static bool _plainUrl(Uri uri) => !uri.hasQuery && _publicUrl(uri);
+
+  static bool _publicUrl(Uri uri) =>
       uri.isScheme('https') &&
       uri.host.isNotEmpty &&
       uri.userInfo.isEmpty &&
-      !uri.hasQuery &&
       !uri.hasFragment &&
       !uri.path.toLowerCase().contains('/api/v3/playlist/');
 

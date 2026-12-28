@@ -1081,6 +1081,35 @@ void main() {
   });
 
   testWidgets(
+    'a pending background lookup cannot cover a prefetched first frame',
+    (tester) async {
+      final account = _PauseAccount(online: true)
+        ..quickResult = Completer<List<PlaybackLine>>();
+      final fixture = await _mount(
+        tester,
+        account: account,
+        reachFirstFrame: false,
+        viewport: const Size(390, 844),
+      );
+      PlayerBottomBar bar() => tester.widget(find.byType(PlayerBottomBar));
+      expect(bar().loadingLine, isTrue);
+      expect(account.episodeRequests, [playerTestEpisode.id]);
+      fixture.engine.progress(const Duration(seconds: 1));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump();
+      expect(account.firstFrames, 1);
+      expect(account.expanded.hasListener, isTrue);
+      expect(find.text('正在查找可播放线路…'), findsNothing);
+      expect(bar().loadingLine, isFalse);
+      account.quickResult!.complete([_primary, _backup]);
+      await tester.pump();
+      expect(fixture.engine.opens, hasLength(1));
+      expect(fixture.engine.state.playing, isTrue);
+    },
+  );
+
+  testWidgets(
     'first frame fills the full inventory without replacing healthy playback',
     (tester) async {
       final account = _PauseAccount(online: true);
@@ -1362,6 +1391,158 @@ void main() {
       if (!retired) {
         expect(fixture.engine.state.playlist.medias.single.start, at);
       }
+    });
+  }
+
+  for (final mode in [
+    'promotion',
+    'clean first',
+    'changed URL',
+    'changed headers',
+    'no failure',
+    'no reason',
+    'withdrawn',
+    'disabled',
+    'paused',
+    'resume',
+    'manual',
+    'burned in only',
+    'needs reserve',
+    'other episode',
+  ]) {
+    testWidgets('expanded stale startup before dispatch ($mode)', (
+      tester,
+    ) async {
+      PlaybackLine row(String id, {bool changed = false}) => PlaybackLine(
+        id: id,
+        episodeId: id == 'promo' && mode == 'other episode'
+            ? playerTestSecondEpisode.id
+            : playerTestEpisode.id,
+        providerId: id,
+        providerName: id,
+        title: id,
+        quality: '1080P',
+        format: 'hls',
+        url:
+            'https://$id.example/${changed && mode == 'changed URL' ? 'new' : 'film'}.m3u8',
+        headers: changed && mode == 'changed headers'
+            ? const {'Referer': 'https://other.example/'}
+            : const {},
+        available: true,
+        serverVerified: true,
+        cacheState: 'stale',
+        clientVerified: id != _backup.id,
+      );
+      final stale = row(_backup.id);
+      final promo = row('promo').withEvidence(
+        captionEvidence: RouteAdRisk.promotion,
+        startupProfile: mode == 'needs reserve'
+            ? PlaybackStartupProfile.hlsLargeOpening
+            : null,
+      );
+      final clean = row('clean');
+      final burned = row(
+        'burned',
+      ).withEvidence(captionEvidence: RouteAdRisk.burnedIn);
+      final gate = Completer<PlaybackLine>();
+      final account = _PauseAccount(
+        online: true,
+        quick: const [],
+        autoSwitch: mode != 'disabled',
+      )..verification = gate;
+      final fixture = await _mount(
+        tester,
+        account: account,
+        subject: playerTestSubject.copyWith(
+          source: 'tmdb:movie:157336',
+          animation: false,
+        ),
+        initialLine: null,
+        reachFirstFrame: false,
+        resumePosition: mode == 'resume' ? const Duration(seconds: 43) : null,
+      );
+      Future<void> publish(int done, List<PlaybackLine> lines) async {
+        account.expanded.add(
+          PlaybackLineLookupUpdate(
+            lines: lines,
+            withdrawn: done == 1 && mode == 'withdrawn' ? [stale] : const [],
+            completedRules: done,
+            totalRules: 4,
+            phase: done == 0
+                ? PlaybackLineLookupPhase.discovery
+                : PlaybackLineLookupPhase.verification,
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+      }
+
+      // Stale open at +2548 ms. Its scan fails at +2926 ms, then a
+      // verified fallback arrives at +4407 ms while the forced check hangs.
+      await publish(0, [stale]);
+      await tester.pump(const Duration(milliseconds: 1999));
+      expect(account.blockedVerifications, 0);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(account.blockedVerifications, 1);
+      final original = account.lastVerificationToken!;
+      if (mode == 'manual') {
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+        await tester.pump();
+        expect(account.blockedVerifications, 2);
+      } else if (mode == 'paused') {
+        // Before dispatch the play button is Resume. The sleep timer
+        // issues a real Pause command even before the first frame.
+        await tester.tap(find.byTooltip('播放设置'));
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.pump();
+        tester
+            .widget<PlaybackSettingsView>(find.byType(PlaybackSettingsView))
+            .sleepTimer!
+            .onTriggered();
+      }
+      await tester.pump(Duration(milliseconds: mode == 'paused' ? 28 : 378));
+      final evidence = [
+        if (mode == 'no failure')
+          stale
+        else if (mode != 'withdrawn')
+          row(_backup.id, changed: true).withEvidence(
+            outcome: ClientProbeOutcome.retryable,
+            diagnosticStatus: PlaybackDiscoveryStatus.clientProbeRequired,
+            sourceErrorCategory: mode == 'no reason'
+                ? ''
+                : 'hls_segment_failed',
+          ),
+      ];
+      await publish(1, evidence);
+      expect(fixture.engine.opens, isEmpty);
+      await tester.pump(const Duration(milliseconds: 1481));
+      await publish(2, [
+        ...evidence,
+        if (mode == 'burned in only' || mode == 'clean first') burned,
+        if (mode != 'burned in only') promo,
+        if (mode == 'clean first') clean,
+      ]);
+      final winner = mode == 'clean first'
+          ? clean
+          : mode == 'promotion'
+          ? promo
+          : null;
+      expect(
+        original.isCancelled,
+        winner != null || mode == 'paused' || mode == 'manual',
+      );
+      final opens = fixture.engine.opens;
+      expect(opens.map((m) => m.uri), [if (winner != null) winner.url]);
+      if (mode == 'promotion') {
+        await tester.pump(const Duration(milliseconds: 69));
+        await publish(3, [...evidence, promo, burned]);
+      }
+      gate.complete(stale.withEvidence(outcome: ClientProbeOutcome.passed));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(opens.map((m) => m.uri), [
+        if (mode != 'paused') (winner ?? stale).url,
+      ]);
     });
   }
 
@@ -2913,6 +3094,26 @@ void main() {
     expect(fixture.engine.opens.last.uri, _backup.url);
     expect(fixture.engine.opens, hasLength(2));
     await _expectReadyPlayback(tester, fixture);
+  });
+
+  testWidgets('lost video output cannot hold a destroyed paused picture', (
+    tester,
+  ) async {
+    final fixture = await _mount(tester);
+    expect(fixture.native.hasDecodedFrame, isTrue);
+    final outputFailed = fixture.native.onSurfaceUnavailable!;
+    outputFailed(0);
+    await tester.pump();
+    expect(fixture.engine.state.playing, isTrue);
+    expect(find.byType(Video), findsOneWidget);
+
+    outputFailed(1);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(fixture.engine.state.playing, isFalse);
+    expect(fixture.engine.opens, hasLength(1));
+    expect(find.byType(Video), findsNothing);
+    expect(find.textContaining('视频画面暂时无法显示'), findsWidgets);
   });
 
   testWidgets('paused page ignores late current-media error retry', (

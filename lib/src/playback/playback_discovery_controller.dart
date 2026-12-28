@@ -126,6 +126,11 @@ final class _LookupRace {
 
   bool get current => !token.isCancelled && owner._scope.isCurrent(scope);
 
+  bool get awaitingAnimationProbe =>
+      current &&
+      _primaryDeadline != null &&
+      pending.containsKey(_LookupStep.probe);
+
   // Start the grace period with the request it protects. Only subscribe
   // when a backup is ready. With no backup the normal timeout still applies.
   Future<_LookupEvent>? _primaryDeadline;
@@ -162,6 +167,14 @@ final class _LookupRace {
     return true;
   }
 
+  bool qualified(PlaybackLine line) =>
+      line.episodeId == episode.id &&
+      compatible(line) &&
+      NextEpisodeWarmupCache.isVerifiedReusable(line, owner._minExpiry);
+
+  bool readyPrimary(PlaybackLine line) =>
+      ranker.isAnimationPrimary(line) && qualified(line);
+
   void inspectBackend(List<PlaybackLine> lines) {
     pending.remove(_LookupStep.primaryWait);
     final quickAnimation = _primaryDeadline != null;
@@ -173,8 +186,13 @@ final class _LookupRace {
       (line) => PlaybackDiscoveryController._canProbeAtStartup(line, threshold),
     );
     if (candidates.isEmpty) return;
-    if (quickAnimation && candidates.any(ranker.isAnimationPrimary)) {
-      _primaryDeadline = delay(_LookupStep.primaryWait, _mirrorSettleWindow);
+    if (quickAnimation) {
+      if (candidates.any(ranker.isAnimationPrimary)) {
+        _primaryDeadline = delay(_LookupStep.primaryWait, _mirrorSettleWindow);
+      } else if (!shortlist && lines.any(readyPrimary)) {
+        // Leave lower-tier checks for inventory expansion after first frame.
+        return;
+      }
     }
     start(
       _LookupStep.probe,
@@ -183,6 +201,9 @@ final class _LookupRace {
         lines,
         catalogKey: subject.identityKey,
         anime: anime,
+        sharedEpisode: forceRefresh || expandAll
+            ? null
+            : owner._episodePrefetchKey(scope, subject, episode),
         preferredProviderId: shortlist ? preferredProviderId : null,
         cancellationToken: token,
       ),
@@ -387,6 +408,13 @@ final class _LookupRace {
     if (primary == null) return null;
     if (ordinary) {
       if (step == _LookupStep.primaryWait) return ranker.fallbacksLast(merged);
+      // An outstanding local rule cannot outrank a qualified domestic
+      // animation source. Keep real mirror checks and their grace intact.
+      if (anime &&
+          !pending.containsKey(_LookupStep.probe) &&
+          ready.any(readyPrimary)) {
+        return ranker.fallbacksLast(merged);
+      }
       if (anime &&
           !ready.any(ranker.isAnimationPrimary) &&
           holdForAnimationSource()) {
@@ -820,6 +848,8 @@ final class PlaybackDiscoveryController {
   // In-flight only: platform scans, quick probes and warmup have separate
   // result types and keys, but exactly the same subscription lifetime.
   final _backendLookups = <String, _Lookup<_BackendRows>>{};
+  final _startupProbes =
+      <(String, PlaybackLine, PlaybackRequestKey), _Lookup<PlaybackLine>>{};
   final _quickLookups = <String, _Lookup<_QuickRows>>{};
   final _prefetches = <String, _Lookup<void>>{};
   // One handoff from the player's quick request to its own immediate expansion.
@@ -982,7 +1012,7 @@ final class PlaybackDiscoveryController {
       preferredProviderId,
     );
     RuleStartupProgress? startup;
-    _LookupRace? quickRace;
+    _Lookup<_QuickRows>? quickJob;
     Future<List<PlaybackLine>> discoverOnline(
       RulePlaybackCancellationToken? token,
     ) {
@@ -997,7 +1027,7 @@ final class PlaybackDiscoveryController {
         warmup: lookupIntent == PlaybackLookupIntent.warmup,
         caller: token,
       );
-      quickRace = race;
+      quickJob?.race = race;
       return race.run(startup: startup);
     }
 
@@ -1071,11 +1101,26 @@ final class PlaybackDiscoveryController {
     if (expandAll || lookupIntent != PlaybackLookupIntent.interactive) {
       return discover(cancellationToken);
     }
-    final key =
-        '${_episodePrefetchKey(scope, subject, episode)}|${preferred ?? ''}';
+    final base = '${_episodePrefetchKey(scope, subject, episode)}|';
+    final checking = _pendingAnimationCheck(base);
+    final join =
+        !forceRefresh &&
+        preferred != null &&
+        // An unpinned lookup can finish with just a private match before
+        // the remembered public route has finished its device check.
+        _mediaLibrary?.mayHaveLibraries != true &&
+        checking != null &&
+        checking.backend.any(
+          (line) =>
+              line.providerId == preferred &&
+              !checking.ranker.avoidForAutoplay(line) &&
+              checking.qualified(line),
+        );
+    final key = join ? base : '$base${preferred ?? ''}';
     if (forceRefresh) _quickLookups.remove(key)?.cancel();
     if (!_scope.isCurrent(scope)) return const [];
     final rows = await _quickLookups.share(key, cancellationToken, (job) async {
+      quickJob = job;
       final token = job.token;
       if (!forceRefresh &&
           (preferredProviderId?.trim().isEmpty ?? true) &&
@@ -1085,7 +1130,7 @@ final class PlaybackDiscoveryController {
       final lines = await discover(token);
       return (
         lines: await _rankInteractiveCandidates(scope, lines, preferred, token),
-        probes: quickRace?.probes ?? const <PlaybackLine>[],
+        probes: job.race?.probes ?? const <PlaybackLine>[],
         rules: startup,
       );
     });
@@ -1094,7 +1139,9 @@ final class PlaybackDiscoveryController {
         !_scope.isCurrent(scope)) {
       return const [];
     }
-    final result = rows.lines;
+    final result = join
+        ? _warmupShortlist(rows.lines.where(checking.qualified), preferred)
+        : rows.lines;
     if (cancellationToken != null) {
       // The server can return a row for every registered provider even
       // when none supplied a URL or a chapter that the device can resolve.
@@ -1211,12 +1258,23 @@ final class PlaybackDiscoveryController {
     // Only compare peers. A quicker response must not outrank a cleaner line,
     // a higher-priority domestic CDN, an already checked route, or a container
     // that starts more efficiently.
-    final peers = pool.where(
-      (line) =>
-          LocalRouteRanker.canRace(line) &&
-          _startupTier(line).compareTo(tier) == 0,
-    );
-    if (peers.take(2).length < 2) return ranked;
+    // Client verification already read the actual media. For server-only
+    // evidence, paths on the same host can still deliver different results.
+    if (first.clientVerified) return ranked;
+    final requests = <PlaybackRequestKey>{};
+    final peers = pool
+        .where(
+          (line) =>
+              LocalRouteRanker.canRace(line) &&
+              _startupTier(line).compareTo(tier) == 0 &&
+              (first.videoHeight == null ||
+                  line.videoHeight == null ||
+                  line.videoHeight! >= first.videoHeight!),
+        )
+        .take(4)
+        .where((line) => requests.add(playbackMediaRequestKey(line)))
+        .toList();
+    if (peers.length < 2) return ranked;
 
     final client = createClient();
     final unregister = token.register(client.close);
@@ -1370,6 +1428,13 @@ final class PlaybackDiscoveryController {
     return vetoes;
   }
 
+  // The raw catalogue is cached before its on-device checks finish. Keep
+  // Play on the same in-flight request until the preferred tier settles.
+  _LookupRace? _pendingAnimationCheck(String key) {
+    final race = _quickLookups[key]?.race;
+    return race != null && race.awaitingAnimationProbe ? race : null;
+  }
+
   PlaybackLine? prefetchedLineForEpisode(
     AnimeSubject subject,
     AnimeEpisode episode, {
@@ -1377,8 +1442,9 @@ final class PlaybackDiscoveryController {
     Duration minValidity = const Duration(seconds: 60),
   }) {
     final scope = _scope.capture();
+    final episodeKey = _episodePrefetchKey(scope, subject, episode);
     final prefetched = _episodeWarmupCache.read(
-      _episodePrefetchKey(scope, subject, episode),
+      episodeKey,
       minValidity: minValidity,
     );
     final cached = <PlaybackLine>[
@@ -1397,7 +1463,8 @@ final class PlaybackDiscoveryController {
     // The backend snapshot often predates the device check. Do not replace
     // the ready warmup with its stale or still-pending server version.
     final minExpiry = _now().add(minValidity);
-    return LocalRouteRanker.instance.firstReady(
+    final ranker = LocalRouteRanker.instance;
+    final selected = ranker.firstReady(
       (_cachedVetoes(scope, subject, episode)?.project(cached) ?? cached)
           .where(_compatibleEdition(subject))
           .where(
@@ -1407,6 +1474,12 @@ final class PlaybackDiscoveryController {
           ),
       preferredProviderId: preferredProviderId,
     );
+    if (selected != null &&
+        !ranker.isAnimationPrimary(selected) &&
+        _pendingAnimationCheck('$episodeKey|') != null) {
+      return null;
+    }
+    return selected;
   }
 
   NextEpisodeWarmupBundle? prefetchedWarmupBundleForEpisode(
@@ -2220,6 +2293,11 @@ final class PlaybackDiscoveryController {
             .where(
               (line) =>
                   !line.clientVerified &&
+                  // The interactive lookup already spent the domestic
+                  // check's deadline. Do not immediately start it again.
+                  (cacheEpisode ||
+                      !line.needsDeviceCheck ||
+                      !LocalRouteRanker.instance.isAnimationPrimary(line)) &&
                   (line.serverVerified || line.requiresClientProbe) &&
                   (line.hasRouteUrl || line.clientResolver != null) &&
                   (line.expiresAt == null ||
@@ -2414,17 +2492,35 @@ final class PlaybackDiscoveryController {
     RulePlaybackCancellationToken? request,
     required Duration budget,
     required bool enrichMetadata,
+    String? sharedEpisode,
   }) async {
     if (parent.isCancelled) return line;
     final child = request ?? RulePlaybackCancellationToken();
     _track(child, parent);
     try {
-      final work = verifyPlaybackLine(
-        line,
-        enrichMetadata: enrichMetadata,
-        cancellationToken: child,
-      );
-      return await child.waitFor(work, budget) ?? line;
+      Future<PlaybackLine> verify(RulePlaybackCancellationToken token) =>
+          verifyPlaybackLine(
+            line,
+            enrichMetadata: enrichMetadata,
+            cancellationToken: token,
+          );
+      if (sharedEpisode != null &&
+          !enrichMetadata &&
+          line.runtimeType == PlaybackLine &&
+          !line.isLive &&
+          !line.isChapterResolution &&
+          line.hasRouteUrl) {
+        // Only the exact backend row has the same format and evidence.
+        // Snapshot its mutable headers too. Each subscriber keeps its own
+        // deadline; share() stops the verifier when the last one leaves.
+        final probe = _startupProbes.share(
+          (sharedEpisode, line, playbackMediaRequestKey(line)),
+          child,
+          (job) => verify(job.token),
+        );
+        return await probe.timeout(budget) ?? line;
+      }
+      return await child.waitFor(verify(child), budget) ?? line;
     } catch (error) {
       return _failedPlaybackProbe(line, timedOut: error is TimeoutException);
     } finally {
@@ -2437,6 +2533,7 @@ final class PlaybackDiscoveryController {
     List<PlaybackLine> lines, {
     required bool anime,
     required String catalogKey,
+    required String? sharedEpisode,
     String? preferredProviderId,
     required RulePlaybackCancellationToken cancellationToken,
   }) async {
@@ -2498,6 +2595,7 @@ final class PlaybackDiscoveryController {
           parent: group,
           budget: perProbe,
           enrichMetadata: false,
+          sharedEpisode: sharedEpisode,
         ),
       )) {
         if (!_scope.isCurrent(scope) || cancellationToken.isCancelled) {
@@ -2752,11 +2850,13 @@ final class PlaybackDiscoveryController {
       ..._prefetches.values,
       ..._quickLookups.values,
       ..._backendLookups.values,
+      ..._startupProbes.values,
     ];
     _prefetches.clear();
     _quickLookups.clear();
     _activeLookupTokens.clear();
     _backendLookups.clear();
+    _startupProbes.clear();
     _backendCache.clear();
     _episodeWarmupCache.clear();
     for (final token in tokens) {
@@ -2895,6 +2995,8 @@ typedef _LookupSubscriber = ({
 final class _Lookup<T> {
   final token = RulePlaybackCancellationToken();
   final waiters = <Completer<T?>, _LookupSubscriber>{};
+  // Only a quick lookup owns a race shared between detail and Play.
+  _LookupRace? race;
 
   RulePlaybackCancellationToken? get soleCaller =>
       waiters.length == 1 ? waiters.values.single.owner : null;
@@ -2922,9 +3024,9 @@ final class _Lookup<T> {
   }
 }
 
-extension _ShareLookup<T> on Map<String, _Lookup<T>> {
+extension _ShareLookup<K, T> on Map<K, _Lookup<T>> {
   Future<T?> share(
-    String key,
+    K key,
     RulePlaybackCancellationToken? caller,
     Future<T> Function(_Lookup<T>) load, {
     bool cancelCallerOnRetirement = false,

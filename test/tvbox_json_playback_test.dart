@@ -612,7 +612,7 @@ void main() {
     );
   });
 
-  group('verified VOD handoff on Windows', () {
+  group('verified native VOD handoff', () {
     setUp(() {
       debugDefaultTargetPlatformOverride = TargetPlatform.windows;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
@@ -1010,8 +1010,20 @@ void main() {
         }
       },
     );
-    test('other platforms retain their usual manifest requests', () async {
+    test('Android accepts an anonymous unmodified VOD exactly once', () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final (owner, line) = await resolve(quick: true);
+      expect(line.clientVerified, isTrue);
+      final plan = owner.vodForNativeOpen(line)!;
+      final uri = Uri.parse(root);
+      expect(plan.take(uri, line.headers), master);
+      expect(plan.take(uri.resolve('vod.m3u8'), line.headers), vod);
+      expect(owner.takeVerifiedVod(line), isNull);
+      final (changed, moved) = await resolve(redirect: true);
+      expect(changed.takeVerifiedVod(moved), isNull);
+    });
+    test('other platforms retain their usual manifest requests', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
       final (owner, line) = await resolve();
       expect(line.clientVerified, isTrue);
       expect(owner.takeVerifiedVod(line), isNull);

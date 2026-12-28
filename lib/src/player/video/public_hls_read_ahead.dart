@@ -235,7 +235,10 @@ extension _PublicHlsSegments on NativeMediaBridge {
         _dropAhead(_pending.remove(segment)!);
         return null;
       }
+      // Until settlement this clock measures first-byte silence. After it,
+      // a failed prefetch is already spending its retry delay in the queue.
       read.settled = true;
+      read.age.reset();
       if (opening &&
           !read.claimed &&
           !transfer.cancelled &&
@@ -579,7 +582,7 @@ extension _PublicHlsSegments on NativeMediaBridge {
 
       // Pre-fetch time already counts. Never start a second reader until
       // the decoder actually requests this segment.
-      var response = await (read.settled
+      var response = await (read.settled || !_readAhead
           ? read.ready
           : read.ready.timeout(
               _PublicMediaRelay._stall - read.age.elapsed,
@@ -592,7 +595,8 @@ extension _PublicHlsSegments on NativeMediaBridge {
       if (!retried && read.canRetry(response)) {
         lostPeer = read.lostBeforeData;
         await read.transfer.finish(reusable: false);
-        await Future<void>.delayed(const Duration(milliseconds: 320));
+        final remaining = const Duration(milliseconds: 320) - read.age.elapsed;
+        if (remaining > Duration.zero) await Future<void>.delayed(remaining);
         if (read.transfer.cancelled) return;
         if (_backoff.isBlocked(resource.uri)) {
           await NativeMediaBridge._reject(request, 403);
@@ -615,13 +619,20 @@ extension _PublicHlsSegments on NativeMediaBridge {
         await _deferSegment(request);
         return;
       }
+      // This one segment is followed by direct decoder URLs. A partial
+      // response cannot stand in for the whole opening segment.
+      if (!_readAhead &&
+          response != null &&
+          (response.statusCode == 200 || response.statusCode == 206) &&
+          (!read.canSupersede(response) || read.startsWithDocument)) {
+        read.failure = MediaTransportFailureKind.manifest;
+        response = null;
+      }
       if (response == null ||
           (response.statusCode != 200 && response.statusCode != 206)) {
         // libavformat can treat a failed first GET as a valid start at
         // segment two. Fence this open before notifying the player.
-        if (lostPeer &&
-            read.lostBeforeData &&
-            demand == 1 &&
+        if ((!_readAhead || demand == 1 && lostPeer && read.lostBeforeData) &&
             track.demand == demand &&
             track.singleRendition &&
             resource == track.opening &&
@@ -853,6 +864,21 @@ final class _AheadRead {
       prefix.isEmpty &&
       (failure == MediaTransportFailureKind.connection ||
           failure == MediaTransportFailureKind.timeout);
+
+  // Some hosts return their error page with status 200. Mislabelled TS
+  // is common, so reject explicit documents, not the MIME type alone.
+  bool get startsWithDocument {
+    if (prefix.isEmpty) return false;
+    final text = utf8
+        .decode(prefix.first.take(128).toList(), allowMalformed: true)
+        .trimLeft()
+        .toLowerCase();
+    return text.startsWith('<!doctype html') ||
+        text.startsWith('<html') ||
+        text.startsWith('<?xml') ||
+        text.startsWith('{"') ||
+        text.startsWith('#extm3u');
+  }
 
   MediaTransportFailure asFailure(
     http.StreamedResponse? response, {

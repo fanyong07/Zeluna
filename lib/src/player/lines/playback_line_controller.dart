@@ -523,6 +523,45 @@ final class PlaybackLineController {
   static bool differentEdit(Duration duration, PlaybackLine candidate) =>
       _editRank(duration.inMilliseconds / 1000, candidate) == 2;
 
+  // A cold scan can reject the exact request that its own fallback is
+  // still checking. A withdrawn row or a changed URL is not a rejection.
+  PlaybackLine? verifiedStartupAlternative(
+    PlaybackLine current,
+    List<PlaybackLine> lines,
+  ) {
+    if (current.cacheState != 'stale' ||
+        !current.serverVerified ||
+        current.clientVerified ||
+        current.isLive ||
+        current.animeMirror ||
+        current.providerId == preferredProviderId ||
+        !lines.any(
+          (line) =>
+              !line.available &&
+              line.requiresClientProbe &&
+              line.sourceErrorCategory.isNotEmpty &&
+              samePlaybackRoute(current, line),
+        )) {
+      return null;
+    }
+    final best = nextPlayableLine(
+      currentLine: current,
+      lines: lines,
+      starting: true,
+    );
+    final ranker = LocalRouteRanker.instance;
+    if (best == null ||
+        !best.clientVerified ||
+        best.isLive ||
+        !playbackLineCanStartImmediately(best) ||
+        _editRank(current.vodSeconds, best) == 2 ||
+        ranker.adRisk(best).index > RouteAdRisk.promotion.index ||
+        ranker.needsStartupReserve(best)) {
+      return null;
+    }
+    return best;
+  }
+
   PlaybackLine? nextPlayableLine({
     required PlaybackLine? currentLine,
     required List<PlaybackLine> lines,

@@ -270,6 +270,79 @@ void main() {
     expect(prepare(2114000), isTrue);
   });
 
+  group('backup preparation during a failed read', () {
+    const position = Duration(minutes: 20);
+    late PlaybackRecoveryController controller;
+    setUp(() {
+      controller = PlaybackRecoveryController();
+      addTearDown(controller.dispose);
+    });
+
+    for (final rate in [0.5, 1.0, 1.5, 2.0]) {
+      test('leaves one full device check at ${rate}x', () {
+        final window =
+            PlaybackRecoveryController.backupVerificationTimeout +
+            PlaybackRecoveryController.stallWatchdogInterval;
+        final end = position + window * rate;
+        bool claim(Duration at, {bool active = false}) =>
+            controller.claimBackupRefresh(
+              position: at,
+              buffer: end,
+              rate: rate,
+              receivingMedia: active,
+            );
+
+        expect(claim(position), isFalse);
+        controller.noteReadFailure();
+        expect(claim(position - const Duration(microseconds: 1)), isFalse);
+        expect(claim(position, active: true), isFalse);
+        expect(claim(position), isTrue);
+        expect(claim(end), isFalse);
+      });
+    }
+
+    test('a speed change adjusts the window without waiting for a timer', () {
+      controller.noteReadFailure();
+      bool claim(double rate) => controller.claimBackupRefresh(
+        position: position,
+        buffer: position + const Duration(seconds: 12),
+        receivingMedia: false,
+        rate: rate,
+      );
+      expect(claim(double.nan), isFalse);
+      expect(claim(1), isFalse);
+      expect(claim(2), isTrue);
+    });
+
+    test('a growing native buffer defers a probe even without byte stats', () {
+      controller.noteReadFailure();
+      bool claim(int elapsed, int buffered) => controller.claimBackupRefresh(
+        position: position + Duration(seconds: elapsed),
+        buffer: position + Duration(seconds: buffered),
+        receivingMedia: false,
+      );
+      expect(claim(0, 9), isFalse);
+      expect(claim(2, 10), isFalse);
+      expect(claim(3, 11), isFalse);
+      expect(claim(4, 11), isTrue);
+    });
+
+    test('a fully buffered ending never starts another lookup', () {
+      controller.noteReadFailure();
+      const end = Duration(minutes: 20, seconds: 4);
+      expect(
+        controller.claimBackupRefresh(
+          position: position,
+          buffer: end,
+          duration: end,
+          receivingMedia: false,
+          needsLookup: () => fail('there is nothing left to fetch'),
+        ),
+        isFalse,
+      );
+    });
+  });
+
   test('a seek cannot carry an old read failure to another scene', () {
     final controller = PlaybackRecoveryController();
     addTearDown(controller.dispose);

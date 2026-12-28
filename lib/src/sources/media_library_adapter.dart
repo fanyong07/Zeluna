@@ -188,6 +188,9 @@ final class MediaLibraryAdapter {
   final _davIndexes = <String, _DavIndex>{};
   final _alistTokens = <String, ({String token, DateTime expires})>{};
 
+  // Only a completed, empty read rules out a preferred private match.
+  bool get mayHaveLibraries => _writing || (_configured?.isNotEmpty ?? true);
+
   /// Null means the secure store could not be read, not an empty library list.
   Future<List<MediaLibraryConfig>?> libraries() {
     if (_configured case final configured?) return Future.value(configured);

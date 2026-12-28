@@ -147,6 +147,7 @@ final class _OpenAttempt {
   bool pending;
   bool _openingWarmupTransitionPrimary;
   bool failed = false;
+  bool outputFailed = false;
   bool readError = false;
   bool adBackupSearched = false;
   bool stallHintShown = false;
@@ -285,7 +286,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   List<PlaybackLine> get _lines =>
       _inventoryCurrent ? _lineRepository.lines : const [];
   set _lines(List<PlaybackLine> value) => _lineRepository.replaceLines(value);
-  bool get _lineLookupInProgress => _lineRepository.lookupInProgress;
+  // A background inventory refresh must not mask an already presented frame.
+  bool get _lineLookupInProgress =>
+      !_hasFrame && _lineRepository.lookupInProgress;
   bool get _lineScanInProgress => _lineRepository.scanInProgress;
   bool get _lineScanComplete => _lineRepository.scanComplete;
   bool get _backupLookupInProgress => _lineRepository.backupInProgress;
@@ -302,6 +305,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _nativeVideo =
         widget.nativeVideoControllerFactory?.call(() => _openLineSerial) ??
         NativeVideoController(readOpenSerial: () => _openLineSerial);
+    _nativeVideo.onSurfaceChanged = () {
+      if (mounted) setState(() {});
+    };
+    _nativeVideo.onSurfaceUnavailable = _handleVideoOutputFailure;
     _webVideo = WebVideoController();
     _sleepTimerController = SleepTimerController(
       onTriggered: () {
@@ -417,7 +424,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       grace: const Duration(seconds: 5),
     );
     _recoveryController.startStallWatchdog(
-      const Duration(seconds: 1),
+      PlaybackRecoveryController.stallWatchdogInterval,
       _checkPlaybackStall,
     );
     _bindPlayer();
@@ -1299,7 +1306,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                           lines: _lines,
                           failedRequests: _lineController.failedRequestKeys,
                           loadingLines:
-                              _lineLookupInProgress || _lineScanInProgress,
+                              _lineRepository.lookupInProgress ||
+                              _lineScanInProgress,
                           onEpisodePanel: bar.onEpisodePanel,
                           onEpisodeSelected: _selectEpisode,
                           onLinePanel: bar.onLinePanel,
@@ -1408,6 +1416,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       );
     }
     return Video(
+      key: ObjectKey(_nativeVideo.surfaceController),
       controller: _nativeVideo.surfaceController,
       controls: null,
       pauseUponEnteringBackgroundMode: !_inPipMode,
@@ -1572,6 +1581,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       !_wantsPlay &&
       _hasFrame &&
       _attempt.failed &&
+      !_attempt.outputFailed &&
       !_player.state.playing;
 
   String? get _surfaceMessage {
@@ -2119,7 +2129,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     final targetRate = settings.speed <= 0 ? 1.0 : settings.speed;
     if (_appliedRate != targetRate) {
       _appliedRate = targetRate;
-      unawaited(_player.setRate(targetRate));
+      unawaited(
+        _nativeVideo.setPlaybackRate(
+          targetRate,
+          temporary: _temporaryPlaybackRate != null,
+        ),
+      );
     }
     final targetVolume = _muted
         ? 0.0
@@ -2786,6 +2801,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
               !PlaybackLineController.differentEdit(_duration, backup),
           position: _position,
           buffer: _buffer,
+          duration: _duration,
+          rate: _player.state.rate,
           receivingMedia: _nativeVideo.receivingMedia,
         )) {
       return;
@@ -2869,7 +2886,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         // check. Leave time for a second route before an unverified retry.
         timeout: starting
             ? NativeFirstFrameWatchdog.silentOpenGrace
-            : const Duration(seconds: 7),
+            : PlaybackRecoveryController.backupVerificationTimeout,
       );
       if (checked == null ||
           token.isCancelled ||
@@ -3077,6 +3094,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
     if (_scanning) return;
     _cancelSingleBackupLookup();
+    // Only a check launched by this scan's own deadline may yield. A
+    // manual choice, a new open or an unrelated scan cannot inherit it.
+    int? deferredSerial;
     final started = _lineRepository.startExpandedLookup(
       subject: widget.request.subject,
       episode: _episode,
@@ -3100,6 +3120,18 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         }
         final currentFailed =
             _playbackFailed || _lineController.hasFailed(selected);
+        final verified =
+            deferredSerial == _openLineSerial &&
+                _attempt.openProbe?.isCancelled == false &&
+                _attempt.automatic &&
+                !currentFailed &&
+                !_hasFrame &&
+                _lineResumePosition == Duration.zero &&
+                _currentSettings.autoSwitchLine &&
+                _canRecoverAutomatically(recoveryEpoch) &&
+                previous != null
+            ? _lineController.verifiedStartupAlternative(previous, merged)
+            : null;
         final initial = !currentFailed && !_isPlayableLine(selected)
             ? _lineController.expandedStartup(
                 available,
@@ -3111,11 +3143,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                     !_hasFrame,
               )
             : null;
-        final target = currentFailed
-            ? _nextPlayableLine(refreshed: selected, expanded: available)
-            : !_isPlayableLine(selected)
-            ? initial?.line
-            : selected;
+        final target =
+            verified ??
+            (currentFailed
+                ? _nextPlayableLine(refreshed: selected, expanded: available)
+                : !_isPlayableLine(selected)
+                ? initial?.line
+                : selected);
         final owner = _expandedRecoveryOwner;
         final eligible =
             owner != null &&
@@ -3133,14 +3167,18 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                 ? _currentSettings.autoSwitchLine
                 : autoplay && (!_isPlayableLine(_line) || _loadedUrl == null));
         final shouldOpen =
+            verified != null ||
             eligible &&
-            (currentFailed ||
-                update.isComplete ||
-                !_lineController.deferRiskyStartup(
-                  target,
-                  () => _openDeferredStartup(owner.epoch, owner.openSerial),
-                  hold: initial?.hold ?? false,
-                ));
+                (currentFailed ||
+                    update.isComplete ||
+                    !_lineController.deferRiskyStartup(
+                      target,
+                      () => deferredSerial = _openDeferredStartup(
+                        owner.epoch,
+                        owner.openSerial,
+                      ),
+                      hold: initial?.hold ?? false,
+                    ));
         final nextLine = shouldOpen ? target : selected;
         final nextLookupMessage =
             available.isNotEmpty &&
@@ -3185,7 +3223,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         if (!currentFailed && _pendingAdSwitch != null && _tryAdSwitch()) {
           return;
         }
-        if (shouldOpen) {
+        if (shouldOpen && target != null) {
           if (currentFailed) {
             _beginPlaybackRecovery(
               target,
@@ -3235,15 +3273,15 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (started) setState(() {});
   }
 
-  void _openDeferredStartup(int epoch, int serial) {
+  int? _openDeferredStartup(int epoch, int serial) {
     if (!_canRecoverAutomatically(epoch, open: serial) ||
         _playbackFailed ||
         _loadingLine ||
         _isPlayableLine(_line) && _loadedUrl != null) {
-      return;
+      return null;
     }
     final best = _lineController.preferredPlayableLine(_availableLines(_lines));
-    if (best == null || best.episodeId != _episode.id) return;
+    if (best == null || best.episodeId != _episode.id) return null;
     setState(() => _line = best);
     unawaited(
       _openLine(
@@ -3252,6 +3290,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         automatic: true,
       ),
     );
+    return _openLineSerial;
   }
 
   List<PlaybackLine> _preserveLoadedLineIfProbeDisagrees(
@@ -3721,13 +3760,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                   !kIsWeb &&
                   (defaultTargetPlatform == TargetPlatform.windows ||
                       defaultTargetPlatform == TargetPlatform.android)
-              ? ref
-                    .read(rulePlaybackResolverProvider)
-                    .vodForNativeOpen(
-                      line,
-                      allowBody:
-                          defaultTargetPlatform == TargetPlatform.windows,
-                    )
+              ? ref.read(rulePlaybackResolverProvider).vodForNativeOpen(line)
               : null,
           resumePosition: requestedResumePosition,
         ),
@@ -3813,6 +3846,26 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       // same URL doubles the wait and defeats its soft-timeout backup choice.
       definitive: true,
     );
+  }
+
+  void _handleVideoOutputFailure(int serial) {
+    if (!_ownsOpen(serial) || _attempt.failed) return;
+    // Both outputs failed on this player. A different CDN cannot repair it.
+    _attempt.failed = true;
+    _attempt.outputFailed = true;
+    _nativeMediaEvents.invalidate();
+    _nativeVideo.resumeSeek.cancel();
+    _cancelAutomaticRecovery();
+    _cancelStartupWatchdogs();
+    _cancelSingleBackupLookup();
+    _sessionController.dispatch(PlaybackSessionEvent.playbackPaused());
+    unawaited(_persistPlaybackProgress(force: true));
+    unawaited(_stopNativePlaybackSafely());
+    setState(() {
+      _loadingLine = _buffering = _playing = false;
+      _playbackFailed = true;
+      _playerMessage = '视频画面暂时无法显示，请退出播放页后重新打开。';
+    });
   }
 
   void _handleMediaTransportFailure(MediaTransportFailure failure) {

@@ -2791,6 +2791,7 @@ Future<void> _playEntry(BuildContext context, LibraryEntry entry) async {
   var subject = entry.subject;
   var episode = entry.episode;
   var episodes = <AnimeEpisode>[];
+  var confirmedByCatalog = false;
   try {
     final detail = await controller.detail(subject);
     if (!sameSubjectIdentity(detail.subject, subject)) {
@@ -2803,6 +2804,7 @@ Future<void> _playEntry(BuildContext context, LibraryEntry entry) async {
     if (detail is! CatalogOfflineDetail || episode == null) {
       episodes = detail.episodes;
       episode = episodeToStart(episodes, entry);
+      confirmedByCatalog = detail is! ProvisionalCatalogDetail;
     }
   } on AccountException {
     return;
@@ -2827,6 +2829,9 @@ Future<void> _playEntry(BuildContext context, LibraryEntry entry) async {
       episodes: episodes.isEmpty ? [episode] : episodes,
       episode: episode,
       inventoryScope: controller.playbackInventoryScope,
+      initialLine: confirmedByCatalog
+          ? controller.prefetchedLineForHistory(subject, episode)
+          : null,
       resumePosition: entry.resumePositionFor(episode),
     ),
   );

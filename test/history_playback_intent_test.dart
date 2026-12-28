@@ -4,8 +4,10 @@ import 'package:anime/src/data/bangumi_metadata_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/domain/subject_content_type.dart';
 import 'package:anime/src/profile/profile_page.dart';
+import 'package:anime/src/sources/media_library_adapter.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
@@ -36,10 +38,27 @@ const _episode = AnimeEpisode(
   description: '',
 );
 
+const _serverLine = PlaybackLine(
+  id: 'ready',
+  episodeId: 17,
+  providerId: 'zeluna:fixture',
+  providerName: 'Fixture',
+  title: '正片',
+  quality: '1080P',
+  format: 'hls',
+  url: 'https://example.test/episode.m3u8',
+  available: true,
+  serverVerified: true,
+);
+final _warmLine = _serverLine.withEvidence(outcome: ClientProbeOutcome.passed);
+
 class _History extends AnimeController {
-  _History(this.entry, this.result);
+  _History(this.entry, this.result, this.preferred);
   final LibraryEntry entry;
   final Object result;
+  final String? preferred;
+  @override
+  String? rememberedPlaybackProvider(AnimeSubject subject) => preferred;
   @override
   int get accountContextVersion => 1;
   @override
@@ -53,6 +72,19 @@ class _History extends AnimeController {
   Future<AnimeDetailBundle> detail(AnimeSubject subject) async {
     if (result is Exception) throw result;
     return result as AnimeDetailBundle;
+  }
+
+  @override
+  PlaybackLine? prefetchedLineForEpisode(
+    AnimeSubject subject,
+    AnimeEpisode episode, {
+    String? preferredProviderId,
+    Duration minValidity = const Duration(seconds: 60),
+  }) {
+    expect(episode, same(_episode));
+    expect(result, isNot(isA<ProvisionalCatalogDetail>()));
+    expect(result, isA<AnimeDetailBundle>());
+    return usesAnimationSources(subject) ? _warmLine : _serverLine;
   }
 }
 
@@ -70,8 +102,15 @@ AnimeDetailBundle _detail(
 Future<PlaySessionRequest?> _tap(
   WidgetTester tester,
   AnimeSubject old,
-  Object fresh,
-) async {
+  Object fresh, {
+  MediaLibraryAdapter? library,
+  String? preferred,
+}) async {
+  final adapter = library ?? MediaLibraryAdapter();
+  if (library == null) {
+    // The normal online lookup also checks for a private match.
+    expect(await adapter.lookup(old, _episode).toList(), isEmpty);
+  }
   final entry = LibraryEntry(
     subject: old,
     episode: _episode,
@@ -79,7 +118,7 @@ Future<PlaySessionRequest?> _tap(
     durationSeconds: 6420,
     updatedAt: DateTime.utc(2026, 9),
   );
-  final owner = _History(entry, fresh);
+  final owner = _History(entry, fresh, preferred);
   PlaySessionRequest? request;
   final router = GoRouter(
     routes: [
@@ -96,7 +135,10 @@ Future<PlaySessionRequest?> _tap(
   addTearDown(router.dispose);
   await tester.pumpWidget(
     ProviderScope(
-      overrides: [animeControllerProvider.overrideWith(() => owner)],
+      overrides: [
+        animeControllerProvider.overrideWith(() => owner),
+        mediaLibraryAdapterProvider.overrideWithValue(adapter),
+      ],
       child: MaterialApp.router(routerConfig: router),
     ),
   );
@@ -110,6 +152,53 @@ Future<PlaySessionRequest?> _tap(
 }
 
 void main() {
+  setUp(() => FlutterSecureStorage.setMockInitialValues({}));
+
+  for (final preferred in [_warmLine.providerId, 'remembered-rule']) {
+    testWidgets('history preserves the preferred provider $preferred', (
+      tester,
+    ) async {
+      final request = await _tap(
+        tester,
+        _film,
+        _detail(_film.copyWith(animation: true)),
+        preferred: preferred,
+      );
+      expect(
+        request!.initialLine,
+        preferred == _warmLine.providerId ? same(_warmLine) : isNull,
+      );
+    });
+  }
+
+  for (final configured in [false, true]) {
+    testWidgets(
+      'history respects a possible private match (configured=$configured)',
+      (tester) async {
+        final library = MediaLibraryAdapter();
+        if (configured) {
+          expect(
+            await library.saveLibrary(
+              kind: MediaLibraryKind.webdav,
+              name: 'Fixture',
+              endpoint: 'https://example.invalid/',
+              secret: '',
+            ),
+            isTrue,
+          );
+        }
+        final request = await _tap(
+          tester,
+          _film,
+          _detail(_film.copyWith(animation: true)),
+          library: library,
+        );
+        expect(request!.initialLine, isNull);
+        expect(request.resumePosition, const Duration(seconds: 257));
+      },
+    );
+  }
+
   for (final (name, old, fresh, expected) in [
     (
       'movie with new genre',
@@ -130,6 +219,7 @@ void main() {
       false,
     ),
     ('sparse detail', _film.copyWith(animation: true), _detail(_film), true),
+    ('offline index', _film, CatalogOfflineDetail(_film), false),
     ('offline', _film.copyWith(animation: true), Exception('offline'), true),
   ]) {
     testWidgets(
@@ -142,6 +232,9 @@ void main() {
         expect(request?.forInventory((2, null)), isNull);
         expect(usesAnimationSources(request!.subject), expected);
         expect(request.resumePosition, const Duration(seconds: 257));
+        final warm = expected && fresh is AnimeDetailBundle;
+        expect(request.initialLine, warm ? same(_warmLine) : isNull);
+        expect(request.forInventory((1, Object()))?.initialLine, isNull);
       },
     );
   }

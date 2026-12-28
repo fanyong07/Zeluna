@@ -27,7 +27,7 @@ final class _HlsProbeSamples {
   final _started = DateTime.now();
   _PlayableProbeResponse? root;
   ({Uri uri, _PlayableProbeResponse sample})? variant;
-  ({Uri uri, int? bytes})? segment;
+  ({Uri uri, int? bytes, bool direct})? segment;
   bool largeOpening = false;
   bool deferredFirst = false;
   ({String host, String prefix})? opening;
@@ -93,7 +93,12 @@ final class _HlsProbeSamples {
       started: _started,
       response: first.response,
       bytes: first.sample,
-      verifiedSegment: segment?.uri,
+      verifiedSegment:
+          line.publicHttpOnly &&
+              defaultTargetPlatform == TargetPlatform.android &&
+              segment?.direct != true
+          ? null
+          : segment?.uri,
       fallback: _fallback,
       child: child == null
           ? null
@@ -133,12 +138,11 @@ extension _MediaProbe on _MediaRequest {
     // A known playlist needs its bounded manifest, not a 2 KB binary sniff
     // followed by the same request again. Opaque URLs retain the fallback path.
     final path = target.path.toLowerCase();
+    final requestManifest = path.endsWith('.m3u8') || path.endsWith('.mpd');
     final sourceHeaders = _videoProbeHeaders(headers);
     final requestHeaders = ruleRequestHeaders(
       target,
-      path.endsWith('.m3u8') || path.endsWith('.mpd')
-          ? _manifestProbeHeaders(sourceHeaders)
-          : sourceHeaders,
+      requestManifest ? _manifestProbeHeaders(sourceHeaders) : sourceHeaders,
     );
     final requestKey = ruleRequestCacheKey(
       'PROBE${catalog ? '_CATALOG' : ''}${live ? '_LIVE' : ''}'
@@ -180,6 +184,7 @@ extension _MediaProbe on _MediaRequest {
         generation: cacheGeneration,
         sourceUri: target,
         requestUri: requestUri,
+        requestManifest: requestManifest,
         headers: requestHeaders,
         mediaHeaders: headers,
         sourceHeaders: sourceHeaders,
@@ -240,6 +245,7 @@ extension _MediaProbe on _MediaRequest {
     required int generation,
     required Uri sourceUri,
     required Uri requestUri,
+    required bool requestManifest,
     required Map<String, String> headers,
     required Map<String, String> mediaHeaders,
     required Map<String, String> sourceHeaders,
@@ -259,11 +265,16 @@ extension _MediaProbe on _MediaRequest {
       var sample = await _sendPlayableProbe(
         requestUri,
         headers,
+        manifest: requestManifest,
         timeout: _playableProbeTimeout,
       );
       var response = sample.response;
       if (response.statusCode >= 200 && response.statusCode < 300) {
-        if (!sample.sampleComplete &&
+        // Only expand a sniff. An incomplete bounded playlist is still a
+        // prefix, even if the server capped the requested range or ignored it.
+        if (!requestManifest &&
+            !sample.sampleComplete &&
+            sample.sample.length < _maxManifestProbeSampleBytes &&
             (_isManifestResponse(requestUri, response) ||
                 sample.startsWithManifest)) {
           try {
@@ -685,7 +696,13 @@ extension _MediaProbe on _MediaRequest {
           encrypted: candidate.usesAes128,
         )) {
           final bytes = _responseTotalBytes(segmentSample.response);
-          samples.segment = (uri: segmentUri, bytes: bytes);
+          samples.segment = (
+            uri: segmentUri,
+            bytes: bytes,
+            direct:
+                !segmentSample.redirected &&
+                segmentSample.response.request?.url == segmentUri,
+          );
           final secondsForRisk = metadata.isLive
               ? null
               : metadata.durationSeconds;
@@ -859,6 +876,9 @@ extension _MediaProbe on _MediaRequest {
       var redirected = false;
       late http.StreamedResponse response;
       for (var redirect = 0; ; redirect++) {
+        // Check each hop here, immediately before dispatch. A redirect only
+        // prepares the next URI and strips cross-origin headers below.
+        _throwIfLookupCancelled(currentUri);
         if (sandboxedRule) {
           _ensureSandboxedRuleUri(currentUri, RuleUrlPurpose.media);
         }
@@ -866,6 +886,9 @@ extension _MediaProbe on _MediaRequest {
           await resolver._drpyRuntime.ensurePublicUri(
             ruleProxyUpstreamUri(currentUri) ?? currentUri,
           );
+        }
+        if (abortTrigger.isCompleted) {
+          throw http.RequestAbortedException(currentUri);
         }
         final request =
             http.AbortableRequest(
@@ -895,14 +918,6 @@ extension _MediaProbe on _MediaRequest {
         }
         final nextUri = currentUri.resolve(location.trim());
         redirected = true;
-        if (sandboxedRule) {
-          _ensureSandboxedRuleUri(nextUri, RuleUrlPurpose.media);
-        }
-        if (publicHttpOnly) {
-          await resolver._drpyRuntime.ensurePublicUri(
-            ruleProxyUpstreamUri(nextUri) ?? nextUri,
-          );
-        }
         currentHeaders = _probeChildHeaders(
           currentUri,
           nextUri,
