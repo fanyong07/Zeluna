@@ -26,6 +26,7 @@ class AnimekoWebViewNativeFixture {
   // Numeric public host: the unchanged rule policy still runs, without DNS or
   // loopback exemptions. This URL is NEVER sent to native networking.
   static final pageUrl = Uri.parse('https://93.184.216.34/core005-fixture');
+  static final mediaUrl = pageUrl.resolve('core005.mp4').toString();
 
   final Directory profile;
   final WebViewEnvironment environment;
@@ -92,14 +93,26 @@ class AnimekoWebViewNativeFixture {
     return fixture;
   }
 
-  Future<AnimekoWebViewSniffResult?> sniff(bool javascript) =>
-      sniffer.sniff(_request(pageUrl, javascript));
+  Completer<String?>? _documentMedia;
+
+  Future<AnimekoWebViewSniffResult?> sniff(bool javascript) async {
+    final media = _documentMedia = Completer<String?>();
+    try {
+      return await sniffer.sniff(_request(pageUrl, javascript));
+    } finally {
+      if (!media.isCompleted) media.complete(null);
+      _documentMedia = null;
+    }
+  }
 
   AnimekoWebViewSniffRequest _request(Uri url, bool javascript) =>
       AnimekoWebViewSniffRequest(
         pageUrl: url,
         headers: const {},
-        matchVideo: (_, _) => null,
+        // NavigateToString reports about:blank. Complete the match only after
+        // the real WebView has rendered this task's inline document.
+        matchVideo: (value, _) =>
+            value == 'about:blank' ? _documentMedia?.future : null,
         matchNested: (_, _) => null,
         manifest: RulePermissionManifest.untrusted(
           id: 'integration:core005',
@@ -108,11 +121,13 @@ class AnimekoWebViewNativeFixture {
           engine: 'animeko-web-selector',
           contentTypes: const ['anime'],
           pageDomains: [url.host],
-          mediaDomains: const [],
+          mediaDomains: [pageUrl.host],
           javascript: javascript,
           webViewSniffing: true,
         ),
-        timeout: const Duration(milliseconds: 150),
+        // The deadline now includes cold controller creation and teardown.
+        // A timeout cancels the task and is not a successful empty match.
+        timeout: const Duration(seconds: 15),
       );
 
   Future<ByteData?> _send(String channel, MethodCall call) =>
@@ -235,7 +250,7 @@ class AnimekoWebViewNativeFixture {
               '''<!doctype html><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
 <title>core005-$documentId</title>
-<body data-fixture="$documentId" data-inline-runs="0">
+<body data-fixture="$documentId" data-inline-runs="0" data-media="$mediaUrl">
 <script>document.body.dataset.inlineRuns = '1';</script></body>''',
         }),
       );
@@ -260,6 +275,7 @@ class AnimekoWebViewNativeFixture {
           'source': '''JSON.stringify({
             fixture: document.body && document.body.dataset.fixture,
             inlineRuns: document.body && document.body.dataset.inlineRuns,
+            media: document.body && document.body.dataset.media,
             ready: document.readyState
           })''',
         }),
@@ -284,6 +300,7 @@ class AnimekoWebViewNativeFixture {
           'inlineRuns': value['inlineRuns'],
           'javascript': settings['javaScriptEnabled'],
         });
+        _documentMedia!.complete(value['media'] as String);
         return;
       }
       await Future<void>.delayed(const Duration(milliseconds: 25));

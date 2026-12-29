@@ -25,6 +25,7 @@ void main() {
       fixture.report('preflight');
       expect(fixture.errors, isEmpty);
       expect(result, isNotNull);
+      expect(result!.videoUrl, AnimekoWebViewNativeFixture.mediaUrl);
       expect(fixture.documents, hasLength(1));
       expect(fixture.documents.single['inlineRuns'], '1');
       expect(fixture.documents.single['javascript'], isTrue);
