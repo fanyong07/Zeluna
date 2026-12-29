@@ -2015,6 +2015,28 @@ void main() {
   }
 
   testWidgets(
+    'Windows drawer exposes slider semantics from the first animation frame',
+    (tester) async {
+      await _mount(tester, viewport: const Size(1264, 752));
+      final opacity = find.bySemanticsLabel(RegExp('透明度'));
+      expect(opacity, findsNothing);
+      await tester.tap(find.byKey(const ValueKey('playerDanmakuSettings')));
+      await tester.pump();
+      expect(opacity, findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(opacity, findsOneWidget);
+      tester
+          .widget<PlayerPanelDismissLayer>(find.byType(PlayerPanelDismissLayer))
+          .onDismiss();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump();
+      expect(opacity, findsNothing);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+  );
+
+  testWidgets(
     'same-episode empty danmaku can be reloaded once from the open panel',
     (tester) async {
       final account = _RefreshAccount();

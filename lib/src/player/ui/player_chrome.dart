@@ -644,32 +644,34 @@ class _UnifiedPlayerControls extends StatelessWidget {
         );
 
         Widget action(String label, VoidCallback onTap, {bool route = false}) {
-          return Tooltip(
-            key: route ? const ValueKey('playerLineControl') : null,
-            message: route && !windows && line != null
-                ? playbackLineProviderLabel(line)
-                : label,
-            child: SizedBox(
-              width: route && windows
-                  ? (narrow ? 44 : (dense ? 54 : 60))
-                  : (narrow ? 40 : (dense ? 44 : 50)),
-              height: 40,
-              child: TextButton(
-                onPressed: onTap,
-                style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 2),
-                  foregroundColor: AppColors.theaterInk,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    label,
-                    semanticsLabel: route && label != '线路'
-                        ? '切换线路，当前$label'
-                        : null,
-                    style: TextStyle(fontSize: dense ? 11 : 13),
-                    maxLines: 1,
+          return MergeSemantics(
+            child: Tooltip(
+              key: route ? const ValueKey('playerLineControl') : null,
+              message: route && !windows && line != null
+                  ? playbackLineProviderLabel(line)
+                  : label,
+              child: SizedBox(
+                width: route && windows
+                    ? (narrow ? 44 : (dense ? 54 : 60))
+                    : (narrow ? 40 : (dense ? 44 : 50)),
+                height: 40,
+                child: TextButton(
+                  onPressed: onTap,
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 2),
+                    foregroundColor: AppColors.theaterInk,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      label,
+                      semanticsLabel: route && label != '线路'
+                          ? '切换线路，当前$label'
+                          : null,
+                      style: TextStyle(fontSize: dense ? 11 : 13),
+                      maxLines: 1,
+                    ),
                   ),
                 ),
               ),
@@ -681,19 +683,17 @@ class _UnifiedPlayerControls extends StatelessWidget {
           children: [
             bar._danmakuSwitch,
             SizedBox(width: narrow ? 0 : 2),
-            Tooltip(
-              message: '弹幕设置',
-              child: IconButton(
-                key: const ValueKey('playerDanmakuSettings'),
-                onPressed: bar.onDanmakuPanel,
-                style: IconButton.styleFrom(
-                  visualDensity: VisualDensity.standard,
-                  minimumSize: const Size(40, 40),
-                  maximumSize: const Size(40, 40),
-                  padding: EdgeInsets.zero,
-                ),
-                icon: const DanmakuControlIcon(DanmakuIconKind.settings),
+            IconButton(
+              key: const ValueKey('playerDanmakuSettings'),
+              tooltip: '弹幕设置',
+              onPressed: bar.onDanmakuPanel,
+              style: IconButton.styleFrom(
+                visualDensity: VisualDensity.standard,
+                minimumSize: const Size(40, 40),
+                maximumSize: const Size(40, 40),
+                padding: EdgeInsets.zero,
               ),
+              icon: const DanmakuControlIcon(DanmakuIconKind.settings),
             ),
             SizedBox(width: gap),
             Expanded(
@@ -1011,30 +1011,33 @@ class _VolumeButtonState extends State<_VolumeButton> {
         ),
       ],
       builder: (context, controller, child) {
-        final button = Tooltip(
-          message: widget.compact
-              ? widget.muted
-                    ? '已静音，点击调节音量'
-                    : '音量 ${widget.volume.round()}%，点击调节'
-              : widget.muted
-              ? '已静音，点击恢复'
-              : '音量 ${widget.volume.round()}%，点击静音',
-          child: IconButton(
-            onPressed: widget.compact
-                ? () =>
-                      controller.isOpen ? controller.close() : controller.open()
-                : widget.onMute,
-            padding: EdgeInsets.zero,
-            constraints: widget.compact
-                ? const BoxConstraints.tightFor(width: 40, height: 40)
-                : null,
-            visualDensity: widget.compact ? VisualDensity.compact : null,
-            icon: Icon(
-              widget.muted || widget.volume <= 0
-                  ? Icons.volume_off_rounded
-                  : Icons.volume_up_rounded,
-              color: AppColors.theaterInk,
-              size: 20,
+        final button = MergeSemantics(
+          child: Tooltip(
+            message: widget.compact
+                ? widget.muted
+                      ? '已静音，点击调节音量'
+                      : '音量 ${widget.volume.round()}%，点击调节'
+                : widget.muted
+                ? '已静音，点击恢复'
+                : '音量 ${widget.volume.round()}%，点击静音',
+            child: IconButton(
+              onPressed: widget.compact
+                  ? () => controller.isOpen
+                        ? controller.close()
+                        : controller.open()
+                  : widget.onMute,
+              padding: EdgeInsets.zero,
+              constraints: widget.compact
+                  ? const BoxConstraints.tightFor(width: 40, height: 40)
+                  : null,
+              visualDensity: widget.compact ? VisualDensity.compact : null,
+              icon: Icon(
+                widget.muted || widget.volume <= 0
+                    ? Icons.volume_off_rounded
+                    : Icons.volume_up_rounded,
+                color: AppColors.theaterInk,
+                size: 20,
+              ),
             ),
           ),
         );
@@ -1343,28 +1346,30 @@ class _ControlIconButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Tooltip(
-      message: tooltip,
-      child: IconButton(
-        onPressed: onPressed,
-        padding: EdgeInsets.zero,
-        constraints: const BoxConstraints.tightFor(width: 40, height: 40),
-        visualDensity: AppLayout.isWindows(context)
-            ? VisualDensity.standard
-            : VisualDensity.compact,
-        icon: busy
-            ? const SizedBox(
-                width: 22,
-                height: 22,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            : Icon(
-                icon,
-                color: onPressed == null
-                    ? AppColors.theaterFaint
-                    : AppColors.theaterInk,
-                size: size,
-              ),
+    return MergeSemantics(
+      child: Tooltip(
+        message: tooltip,
+        child: IconButton(
+          onPressed: onPressed,
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+          visualDensity: AppLayout.isWindows(context)
+              ? VisualDensity.standard
+              : VisualDensity.compact,
+          icon: busy
+              ? const SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Icon(
+                  icon,
+                  color: onPressed == null
+                      ? AppColors.theaterFaint
+                      : AppColors.theaterInk,
+                  size: size,
+                ),
+        ),
       ),
     );
   }

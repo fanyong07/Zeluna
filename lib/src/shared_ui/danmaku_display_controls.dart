@@ -549,9 +549,10 @@ class DanmakuQuickSwitch extends StatelessWidget {
       toggled: enabled,
       enabled: toggle != null,
       onTap: toggle,
-      child: ExcludeSemantics(
-        child: Tooltip(
-          message: enabled ? '关闭弹幕' : '开启弹幕',
+      child: Tooltip(
+        message: enabled ? '关闭弹幕' : '开启弹幕',
+        excludeFromSemantics: true,
+        child: ExcludeSemantics(
           child: InkWell(
             borderRadius: BorderRadius.circular(8),
             onTap: toggle,

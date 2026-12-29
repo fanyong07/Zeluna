@@ -1770,7 +1770,13 @@ class PlayerPanelDismissLayer extends StatelessWidget {
     );
     final animatedPanel = transition == null
         ? panel
-        : FadeTransition(opacity: transition, child: panel);
+        : FadeTransition(
+            opacity: transition,
+            // Sliders attach their value overlays on the first frame. Keep
+            // their semantic parents attached even while opacity is zero.
+            alwaysIncludeSemantics: true,
+            child: panel,
+          );
     final stack = Stack(
       fit: StackFit.expand,
       children: [barrier, animatedPanel],
