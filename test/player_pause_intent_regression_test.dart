@@ -952,6 +952,81 @@ void main() {
     );
 
     testWidgets(
+      'Windows player has one draggable title bar above video and episodes',
+      (tester) async {
+        const channel = MethodChannel('app.anime.anime/window');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'setMiniWindow') return call.arguments;
+          return false;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final fixture = await _mount(tester);
+        final caption = find.byKey(const ValueKey('windowsPlayerTitleBar'));
+        final drag = find.byKey(const ValueKey('windowsDragRegion'));
+        final stage = find.byKey(const ValueKey('desktopTheaterLayout'));
+        final subtitles = find.byKey(const ValueKey('playerSubtitles'));
+        expect(caption, findsOneWidget);
+        expect(tester.getTopLeft(caption), Offset.zero);
+        expect(tester.getSize(caption).width, 1280);
+        expect(tester.getBottomLeft(caption), tester.getTopLeft(stage));
+        expect(subtitles, findsOneWidget);
+        expect(
+          find.descendant(of: caption, matching: subtitles),
+          findsOneWidget,
+        );
+        for (final name in ['返回', '置顶小窗', '播放设置', '最小化', '最大化', '关闭']) {
+          expect(
+            find
+                .descendant(of: caption, matching: find.byTooltip(name))
+                .hitTestable(),
+            findsOneWidget,
+          );
+        }
+        expect(
+          tester.getRect(drag).right,
+          lessThanOrEqualTo(tester.getRect(find.byTooltip('置顶小窗')).left),
+        );
+        await tester.tap(find.byTooltip('影院模式').first);
+        await settle(tester);
+        expect(stage, findsNothing);
+        expect(caption, findsOneWidget);
+        await tester.tap(find.byTooltip('退出影院模式').first);
+        await settle(tester);
+        expect(stage, findsOneWidget);
+        await tester.tap(find.byTooltip('置顶小窗'));
+        for (final size in [
+          const Size(544, 307),
+          const Size(414, 332),
+          const Size(430, 640),
+        ]) {
+          tester.view.physicalSize = size;
+          await settle(tester);
+          expect(find.byTooltip('退出置顶小窗').hitTestable(), findsOneWidget);
+          expect(tester.getSize(drag).width, greaterThan(48));
+          if (size.width > size.height) {
+            expect(find.byTooltip('全屏').hitTestable(), findsOneWidget);
+            expect(
+              tester.getSize(find.byType(TextField)).width,
+              greaterThan(24),
+            );
+          }
+          expect(
+            tester.getTopLeft(find.byType(PlayerGestureSurface)).dy,
+            greaterThanOrEqualTo(tester.getSize(caption).height),
+          );
+        }
+        await tester.tap(find.byTooltip('退出置顶小窗'));
+        tester.view.physicalSize = const Size(1280, 800);
+        await settle(tester);
+        expect(stage, findsOneWidget);
+        expect(fixture.engine.opens, hasLength(1));
+      },
+      variant: const TargetPlatformVariant({TargetPlatform.windows}),
+    );
+
+    testWidgets(
       'manual fullscreen exit survives timeline and settings rebuilds',
       (tester) async {
         const channel = MethodChannel('app.anime.anime/window');
@@ -972,6 +1047,9 @@ void main() {
         );
         await settle(tester);
         expect(calls, [true]);
+        final caption = find.byKey(const ValueKey('windowsPlayerTitleBar'));
+        expect(caption, findsNothing);
+        expect(find.byKey(const ValueKey('playerSubtitles')), findsOneWidget);
         expect(
           tester
               .widget<PlayerBottomBar>(find.byType(PlayerBottomBar))
@@ -984,6 +1062,8 @@ void main() {
         await settle(tester);
         expect(calls, [true, false]);
         expect(find.byTooltip('退出全屏'), findsNothing);
+        expect(caption, findsOneWidget);
+        expect(find.byKey(const ValueKey('playerSubtitles')), findsOneWidget);
       },
       skip: !Platform.isWindows,
       variant: const TargetPlatformVariant({TargetPlatform.windows}),

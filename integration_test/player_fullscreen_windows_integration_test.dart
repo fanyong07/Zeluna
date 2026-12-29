@@ -196,7 +196,7 @@ void main() {
         addTearDown(errorSubscription.cancel);
         await _waitFor(
           tester,
-          () => account.firstFrames > 0,
+          () => playbackEvents.any((event) => event['event'] == 'first_frame'),
           'video first frame',
         );
         await video.controller.waitUntilFirstFrameRendered.timeout(
@@ -263,6 +263,26 @@ void main() {
           return value;
         }
 
+        final caption = find.byKey(const ValueKey('windowsPlayerTitleBar'));
+        void expectIntegrated(Map<String, dynamic> window, String label) {
+          // WS_CAPTION is kept for system resizing, but the Flutter view
+          // starts at the top edge, below only the maximized resize frame.
+          expect(caption, findsOneWidget, reason: label);
+          expect(tester.getTopLeft(caption), Offset.zero, reason: label);
+          expect(window['titleHit'], 2, reason: '$label: HTCAPTION');
+          expect(window['backHit'], 1, reason: '$label: back must be HTCLIENT');
+          expect(
+            window['closeHit'],
+            1,
+            reason: '$label: close must be HTCLIENT',
+          );
+          expect(
+            window['topInset'],
+            window['maximized'] == true ? window['sideInset'] : 0,
+            reason: label,
+          );
+        }
+
         Future<void> expectFullscreen(String label) async {
           await _waitFor(
             tester,
@@ -270,6 +290,8 @@ void main() {
             '$label: player fullscreen UI',
           );
           final window = await observe('inspect', label);
+          expect(caption, findsNothing, reason: label);
+          expect(window['titleHit'], 1, reason: '$label: fullscreen HTCLIENT');
           expect(window['caption'], isFalse, reason: label);
           expect(window['thickFrame'], isFalse, reason: label);
           expect(window['rect'], window['monitor'], reason: label);
@@ -285,6 +307,7 @@ void main() {
             '$label: player windowed UI',
           );
           final after = await observe('inspect', label);
+          expectIntegrated(after, label);
           for (final key in [
             'rect',
             'style',
@@ -327,6 +350,29 @@ void main() {
           final before = await observe('inspect', '$mode:before');
           expect(before['caption'], isTrue);
           expect(before['maximized'], mode == 'maximize');
+          expectIntegrated(before, mode);
+          if (mode == 'normal') {
+            await tester.tap(find.byTooltip('置顶小窗'));
+            await _waitFor(
+              tester,
+              () => find.byTooltip('退出置顶小窗').evaluate().isNotEmpty,
+              'mini player',
+            );
+            final mini = await observe('inspect', 'mini:entered');
+            expectIntegrated(mini, 'mini');
+            expect(
+              (mini['extendedStyle'] as int) & 8,
+              8,
+              reason: 'WS_EX_TOPMOST',
+            );
+            await tester.tap(find.byTooltip('退出置顶小窗'));
+            await _waitFor(
+              tester,
+              () => find.byTooltip('置顶小窗').evaluate().isNotEmpty,
+              'exit mini player',
+            );
+            await expectRestored('mini:restored', before);
+          }
           await clickControl('全屏');
           await expectFullscreen('$mode:button-enter');
           await clickControl('退出全屏');
@@ -342,14 +388,21 @@ void main() {
         }
         await _waitFor(
           tester,
-          () => account.latestPosition > Duration.zero,
-          'real playback progress persisted to isolated account',
+          () => video.controller.player.state.position > Duration.zero,
+          'native player clock advances',
         );
-        expect(
-          account.firstFrames,
-          1,
-          reason: 'first-frame recommendation recorded once for this episode',
-        );
+        if (online) {
+          await _waitFor(
+            tester,
+            () => account.latestPosition > Duration.zero,
+            'real playback progress persisted to isolated account',
+          );
+          expect(account.firstFrames, 1);
+        } else {
+          // A standalone file must never count as watching a catalog episode.
+          expect(account.latestPosition, Duration.zero);
+          expect(account.firstFrames, 0);
+        }
         expect(
           playbackEvents.where(
             (event) => event['event'] == 'line_open_requested',

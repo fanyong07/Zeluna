@@ -71,7 +71,9 @@ class AppChrome extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (AppLayout.isWindows(context)) return _WindowsChrome(chrome: this);
+    if (AppLayout.isWindows(context)) {
+      return WindowsTitleBarScope(child: _WindowsChrome(chrome: this));
+    }
     final width = MediaQuery.sizeOf(context).width;
     final desktop = width >= AppBreakpoints.desktop;
     final showRightRail =

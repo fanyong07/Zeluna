@@ -268,7 +268,7 @@ class _PlayerCanvas extends StatelessWidget {
   });
 
   final PlayerBottomBar bar;
-  final Widget header;
+  final Widget? header;
   final Widget video;
   final _CanvasActions actions;
   final List<DanmakuComment> remoteDanmaku;
@@ -334,7 +334,7 @@ class _PlayerCanvas extends StatelessWidget {
                   defaultTargetPlatform,
                 );
                 final danmakuInsets = EdgeInsets.only(
-                  top: chromeVisible
+                  top: chromeVisible && header != null
                       ? topInset + (portrait ? 46 : 52) + 8
                       : safePadding.top,
                   bottom: chromeVisible
@@ -361,7 +361,7 @@ class _PlayerCanvas extends StatelessWidget {
                   bool revealOnMove = false,
                 }) {
                   final inHotZone =
-                      localPosition.dy <= hotZoneHeight ||
+                      (header != null && localPosition.dy <= hotZoneHeight) ||
                       localPosition.dy >= bottomHotZoneStart;
                   actions.onChromeHotZoneChanged(inHotZone);
                   if (revealOnMove && !inHotZone) {
@@ -396,17 +396,18 @@ class _PlayerCanvas extends StatelessWidget {
                               duration: const Duration(milliseconds: 180),
                               child: Stack(
                                 children: [
-                                  Positioned(
-                                    left: 0,
-                                    right: 0,
-                                    top: 0,
-                                    height: compact ? 88 : 126,
-                                    child: DecoratedBox(
-                                      decoration: BoxDecoration(
-                                        gradient: AppOverlays.playerTopFade,
+                                  if (header != null)
+                                    Positioned(
+                                      left: 0,
+                                      right: 0,
+                                      top: 0,
+                                      height: compact ? 88 : 126,
+                                      child: DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          gradient: AppOverlays.playerTopFade,
+                                        ),
                                       ),
                                     ),
-                                  ),
                                   Positioned(
                                     left: 0,
                                     right: 0,
@@ -457,12 +458,13 @@ class _PlayerCanvas extends StatelessWidget {
                             child: Stack(
                               fit: StackFit.expand,
                               children: [
-                                Positioned(
-                                  left: horizontalInset,
-                                  right: horizontalInset,
-                                  top: topInset,
-                                  child: header,
-                                ),
+                                if (header case final overlayHeader?)
+                                  Positioned(
+                                    left: horizontalInset,
+                                    right: horizontalInset,
+                                    top: topInset,
+                                    child: overlayHeader,
+                                  ),
                                 bar,
                               ],
                             ),

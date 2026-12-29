@@ -488,12 +488,23 @@ bool _isMobilePlayerLayout(BuildContext context) =>
 SafeArea buildPlayerSafeArea({
   required bool fullscreen,
   required Widget child,
+  Widget? windowsTitleBar,
 }) {
   return SafeArea(
     left: !fullscreen,
     top: !fullscreen,
     right: !fullscreen,
     bottom: !fullscreen,
-    child: child,
+    // Fullscreen hides the row but keeps the same owner and video subtree.
+    child: windowsTitleBar == null
+        ? child
+        : WindowsTitleBarScope(
+            child: Column(
+              children: [
+                windowsTitleBar,
+                Expanded(child: child),
+              ],
+            ),
+          ),
   );
 }

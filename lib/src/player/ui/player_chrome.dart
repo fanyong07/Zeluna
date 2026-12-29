@@ -4,6 +4,7 @@ class _PlayerHeader extends StatelessWidget {
   const _PlayerHeader(this.view);
 
   final ({
+    bool integrated,
     AnimeSubject subject,
     AnimeEpisode episode,
     PlaybackLine? line,
@@ -24,10 +25,11 @@ class _PlayerHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
-    final compact = usesCompactPlayerBottomControlsForSize(
-      size,
-      defaultTargetPlatform,
-    );
+    final dense =
+        view.integrated && (size.width < 640 || view.miniWindowActive);
+    final compact =
+        !view.integrated &&
+        usesCompactPlayerBottomControlsForSize(size, defaultTargetPlatform);
     final sleepBadge = ListenableBuilder(
       listenable: view.sleepTimer,
       builder: (context, _) => view.sleepTimer.isActive
@@ -57,16 +59,18 @@ class _PlayerHeader extends StatelessWidget {
                           size: 13,
                           color: AppColors.primary2,
                         ),
-                        const SizedBox(width: 4),
-                        Text(
-                          view.sleepTimer.badgeLabel,
-                          style: const TextStyle(
-                            color: AppColors.theaterInk,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            fontFeatures: [FontFeature.tabularFigures()],
+                        if (!dense) ...[
+                          const SizedBox(width: 4),
+                          Text(
+                            view.sleepTimer.badgeLabel,
+                            style: const TextStyle(
+                              color: AppColors.theaterInk,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
                           ),
-                        ),
+                        ],
                       ],
                     ),
                   ),
@@ -97,11 +101,12 @@ class _PlayerHeader extends StatelessWidget {
       ),
     );
     final portrait = compact && size.height > size.width;
-    final iconStyle = portrait
+    final iconStyle = portrait || dense
         ? IconButton.styleFrom(
             minimumSize: const Size(34, 34),
             fixedSize: const Size(34, 34),
             padding: EdgeInsets.zero,
+            tapTargetSize: dense ? MaterialTapTargetSize.shrinkWrap : null,
             visualDensity: VisualDensity.compact,
           )
         : null;
@@ -119,7 +124,11 @@ class _PlayerHeader extends StatelessWidget {
       icon: Icon(
         icon,
         color: AppColors.theaterInk,
-        size: compact ? compactSize : null,
+        size: view.integrated
+            ? (dense ? 19 : 21)
+            : compact
+            ? compactSize
+            : null,
       ),
     );
     final text = Theme.of(context).textTheme;
@@ -129,8 +138,10 @@ class _PlayerHeader extends StatelessWidget {
       overflow: TextOverflow.ellipsis,
       style: text.titleMedium?.copyWith(
         color: AppColors.theaterInk,
-        fontWeight: compact ? FontWeight.w700 : FontWeight.w900,
-        fontSize: portrait ? 14 : null,
+        fontWeight: compact || view.integrated
+            ? FontWeight.w700
+            : FontWeight.w900,
+        fontSize: portrait || dense ? 14 : null,
       ),
     );
     final episode = Text(
@@ -147,98 +158,112 @@ class _PlayerHeader extends StatelessWidget {
         fontSize: portrait ? 11 : null,
       ),
     );
+    final back = button(
+      Icons.arrow_back_rounded,
+      compact || view.integrated ? '返回' : null,
+      view.onBack,
+      compactSize: 26,
+    );
+    final label = compact
+        ? Column(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [title, const SizedBox(height: 1), episode],
+          )
+        : dense
+        ? title
+        : Row(
+            children: [
+              Flexible(child: title),
+              const SizedBox(width: 12),
+              Flexible(child: episode),
+            ],
+          );
+    final actions = <Widget>[
+      sleepBadge,
+      if (view.onPip != null) pipButton(iconStyle),
+      if (compact) ...[
+        button(Icons.refresh_rounded, '刷新线路', view.onReload),
+        button(Icons.camera_alt_outlined, '截图', view.onScreenshot),
+      ] else
+        button(
+          view.theaterMode ? Icons.close_fullscreen : Icons.crop_16_9_rounded,
+          view.theaterMode ? '退出影院模式' : '影院模式',
+          view.onTheaterMode,
+        ),
+      button(
+        Icons.subtitles_outlined,
+        '字幕',
+        view.onSubtitlePanel,
+        key: const ValueKey('playerSubtitles'),
+      ),
+      button(
+        compact ? Icons.more_vert_rounded : Icons.tune_rounded,
+        '播放设置',
+        view.onSettingsPanel,
+      ),
+      if (!compact)
+        PopupMenuButton<String>(
+          tooltip: '更多播放操作',
+          style: dense ? iconStyle : null,
+          iconSize: dense ? 20 : null,
+          icon: const Icon(
+            Icons.more_horiz_rounded,
+            color: AppColors.theaterInk,
+          ),
+          color: AppColors.theaterPanel,
+          onSelected: (value) async {
+            switch (value) {
+              case 'reload':
+                await view.onReload();
+              case 'screenshot':
+                await view.onScreenshot();
+              case 'cast':
+                await view.onCast();
+            }
+          },
+          itemBuilder: (context) => [
+            for (final item in [
+              ('reload', Icons.refresh, '刷新'),
+              ('screenshot', Icons.camera_alt_outlined, '保存截图'),
+              ('cast', Icons.cast, '投屏 / 外部播放'),
+            ])
+              PopupMenuItem(
+                value: item.$1,
+                child: Row(
+                  children: [
+                    Icon(item.$2, size: 20, color: AppColors.theaterInk),
+                    const SizedBox(width: 12),
+                    Text(
+                      item.$3,
+                      style: const TextStyle(color: AppColors.theaterInk),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+    ];
+    if (view.integrated) {
+      return WindowsCaptionBar(
+        key: const ValueKey('windowsPlayerTitleBar'),
+        dense: dense,
+        leading: back,
+        title: label,
+        actions: actions,
+      );
+    }
     return ConstrainedBox(
       constraints: BoxConstraints(
         minHeight: compact ? (portrait ? 46 : 58) : 52,
       ),
       child: Row(
         children: [
-          button(
-            Icons.arrow_back_rounded,
-            compact ? '返回' : null,
-            view.onBack,
-            compactSize: 26,
-          ),
+          back,
           if (compact) SizedBox(width: portrait ? 2 : 6),
-          Expanded(
-            child: compact
-                ? Column(
-                    mainAxisSize: MainAxisSize.min,
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [title, const SizedBox(height: 1), episode],
-                  )
-                : Row(
-                    children: [
-                      Flexible(child: title),
-                      const SizedBox(width: 12),
-                      Flexible(child: episode),
-                    ],
-                  ),
-          ),
-          sleepBadge,
-          if (view.onPip != null) pipButton(iconStyle),
-          if (compact) ...[
-            button(Icons.refresh_rounded, '刷新线路', view.onReload),
-            button(Icons.camera_alt_outlined, '截图', view.onScreenshot),
-          ] else
-            button(
-              view.theaterMode
-                  ? Icons.close_fullscreen
-                  : Icons.crop_16_9_rounded,
-              view.theaterMode ? '退出影院模式' : '影院模式',
-              view.onTheaterMode,
-            ),
-          button(
-            Icons.subtitles_outlined,
-            '字幕',
-            view.onSubtitlePanel,
-            key: const ValueKey('playerSubtitles'),
-          ),
-          button(
-            compact ? Icons.more_vert_rounded : Icons.tune_rounded,
-            '播放设置',
-            view.onSettingsPanel,
-          ),
-          if (!compact)
-            PopupMenuButton<String>(
-              tooltip: '更多播放操作',
-              icon: const Icon(
-                Icons.more_horiz_rounded,
-                color: AppColors.theaterInk,
-              ),
-              color: AppColors.theaterPanel,
-              onSelected: (value) async {
-                switch (value) {
-                  case 'reload':
-                    await view.onReload();
-                  case 'screenshot':
-                    await view.onScreenshot();
-                  case 'cast':
-                    await view.onCast();
-                }
-              },
-              itemBuilder: (context) => [
-                for (final item in [
-                  ('reload', Icons.refresh, '刷新'),
-                  ('screenshot', Icons.camera_alt_outlined, '保存截图'),
-                  ('cast', Icons.cast, '投屏 / 外部播放'),
-                ])
-                  PopupMenuItem(
-                    value: item.$1,
-                    child: Row(
-                      children: [
-                        Icon(item.$2, size: 20, color: AppColors.theaterInk),
-                        const SizedBox(width: 12),
-                        Text(
-                          item.$3,
-                          style: const TextStyle(color: AppColors.theaterInk),
-                        ),
-                      ],
-                    ),
-                  ),
-              ],
-            ),
+          Expanded(child: label),
+          ...actions,
         ],
       ),
     );
@@ -623,7 +648,7 @@ class _UnifiedPlayerControls extends StatelessWidget {
             bar._fullscreenButton(),
           ],
         );
-        return SizedBox(
+        final controls = SizedBox(
           height: 44,
           child: Row(
             children: [
@@ -642,6 +667,15 @@ class _UnifiedPlayerControls extends StatelessWidget {
             ],
           ),
         );
+        // Snapped and mini windows can be narrower than the smallest
+        // landscape layout. Keep the inline input and every playback action.
+        if (constraints.maxWidth < 548 && AppLayout.isWindows(context)) {
+          return FittedBox(
+            fit: BoxFit.scaleDown,
+            child: SizedBox(width: 548, child: controls),
+          );
+        }
+        return controls;
       },
     );
   }

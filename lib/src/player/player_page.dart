@@ -1276,7 +1276,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         // the timeline, subtitles and comments without recreating the header
         // or changing the account and open generation captured here.
         final controlsSerial = _openLineSerial;
+        final windows = AppLayout.isWindows(context);
+        final integrated = windows && !_fullscreen;
         final header = _PlayerHeader((
+          integrated: integrated,
           subject: widget.request.subject,
           episode: _episode,
           line: _line,
@@ -1419,6 +1422,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                       _handleShortcut(event, state.settings),
                   child: buildPlayerSafeArea(
                     fullscreen: _fullscreen || _pipActive,
+                    windowsTitleBar: windows
+                        ? Visibility(visible: integrated, child: header)
+                        : null,
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
@@ -1452,7 +1458,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                             animation: ticks,
                             builder: (context, _) => _PlayerCanvas(
                               bar: bar,
-                              header: header,
+                              header: integrated ? null : header,
                               video: video,
                               actions: actions,
                               remoteDanmaku: _isExternalLine(_openedLine)

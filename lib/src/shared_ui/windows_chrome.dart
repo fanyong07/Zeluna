@@ -3,20 +3,19 @@ part of 'app_chrome.dart';
 /// The visible route owns the caption. An indexed tab or page covered by
 /// another opaque route has its tickers disabled. An open menu or dialog
 /// leaves the underlying caption intact.
-class _WindowsChrome extends StatefulWidget {
-  const _WindowsChrome({required this.chrome});
+class WindowsTitleBarScope extends StatefulWidget {
+  const WindowsTitleBarScope({super.key, required this.child});
 
-  final AppChrome chrome;
+  final Widget child;
 
   @override
-  State<_WindowsChrome> createState() => _WindowsChromeState();
+  State<WindowsTitleBarScope> createState() => _WindowsTitleBarScopeState();
 }
 
-class _WindowsChromeState extends State<_WindowsChrome> {
+class _WindowsTitleBarScopeState extends State<WindowsTitleBarScope> {
   static int _visibleCount = 0;
   static bool _syncPending = false;
   bool _visible = false;
-  final _drawer = GlobalKey<ScaffoldState>();
 
   @override
   void didChangeDependencies() {
@@ -41,6 +40,22 @@ class _WindowsChromeState extends State<_WindowsChrome> {
     _updateVisibility(false);
     super.dispose();
   }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
+class _WindowsChrome extends StatefulWidget {
+  const _WindowsChrome({required this.chrome});
+
+  final AppChrome chrome;
+
+  @override
+  State<_WindowsChrome> createState() => _WindowsChromeState();
+}
+
+class _WindowsChromeState extends State<_WindowsChrome> {
+  final _drawer = GlobalKey<ScaffoldState>();
 
   void _back() {
     if (_drawer.currentState?.isDrawerOpen ?? false) {
@@ -237,32 +252,18 @@ class _WindowsBar extends StatelessWidget {
     final fieldStart = (middle - fieldWidth / 2)
         .clamp(left, math.max(left, end - fieldWidth))
         .toDouble();
-    final scale = MediaQuery.devicePixelRatioOf(context);
     final dragEnd =
         end +
         (small ? 52 : 25) -
         (!chrome.showSearch && action != null ? 100 : 0);
-    if (TickerMode.valuesOf(context).enabled) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!context.mounted ||
-            !TickerMode.valuesOf(context).enabled ||
-            ModalRoute.of(context)?.isCurrent == false) {
-          return;
-        }
-        unawaited(
-          desktopWindow.setCaptionAreas(
-            Int32List.fromList([
-              (width * scale).round(),
-              (height * scale).floor(),
-              (left * scale).ceil(),
-              ((chrome.showSearch ? fieldStart : dragEnd) * scale).floor(),
-              ((fieldStart + fieldWidth) * scale).ceil(),
-              chrome.showSearch ? (dragEnd * scale).floor() : 0,
-            ]),
-          ),
-        );
-      });
-    }
+    _registerCaptionAreas(
+      context,
+      height: height,
+      left: left,
+      right: chrome.showSearch ? fieldStart : dragEnd,
+      secondLeft: fieldStart + fieldWidth,
+      secondRight: chrome.showSearch ? dragEnd : 0,
+    );
     return Material(
       color: scheme.surfaceContainerLowest,
       child: SizedBox(
@@ -270,13 +271,7 @@ class _WindowsBar extends StatelessWidget {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            GestureDetector(
-              key: const ValueKey('windowsDragRegion'),
-              behavior: HitTestBehavior.opaque,
-              onPanStart: (_) => desktopWindow.startDragging(),
-              onDoubleTap: desktopWindow.toggleMaximize,
-              onSecondaryTap: desktopWindow.showSystemMenu,
-            ),
+            const _WindowsDragRegion(),
             Positioned(
               left: small ? 6 : 14,
               top: (height - 40) / 2,
@@ -390,28 +385,7 @@ class _WindowsBar extends StatelessWidget {
                       height: 16,
                       color: scheme.outlineVariant,
                     ),
-                  _WindowButton(
-                    width: controls,
-                    tooltip: '最小化',
-                    glyph: '\uE921',
-                    onPressed: desktopWindow.minimize,
-                  ),
-                  ValueListenableBuilder<bool>(
-                    valueListenable: desktopWindow.maximized,
-                    builder: (_, maximized, _) => _WindowButton(
-                      width: controls,
-                      tooltip: maximized ? '还原' : '最大化',
-                      glyph: maximized ? '\uE923' : '\uE922',
-                      onPressed: desktopWindow.toggleMaximize,
-                    ),
-                  ),
-                  _WindowButton(
-                    width: controls,
-                    tooltip: '关闭',
-                    glyph: '\uE8BB',
-                    onPressed: desktopWindow.close,
-                    close: true,
-                  ),
+                  _WindowButtons(width: controls),
                 ],
               ),
             ),
@@ -420,6 +394,154 @@ class _WindowsBar extends StatelessWidget {
       ),
     );
   }
+}
+
+void _registerCaptionAreas(
+  BuildContext context, {
+  required double height,
+  required double left,
+  required double right,
+  double secondLeft = 0,
+  double secondRight = 0,
+}) {
+  if (!TickerMode.valuesOf(context).enabled ||
+      ModalRoute.isCurrentOf(context) == false) {
+    return;
+  }
+  final scale = MediaQuery.devicePixelRatioOf(context);
+  final width = MediaQuery.sizeOf(context).width;
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (!context.mounted ||
+        !TickerMode.valuesOf(context).enabled ||
+        ModalRoute.isCurrentOf(context) == false) {
+      return;
+    }
+    unawaited(
+      desktopWindow.setCaptionAreas(
+        Int32List.fromList([
+          (width * scale).round(),
+          (height * scale).floor(),
+          (left * scale).ceil(),
+          (right * scale).floor(),
+          (secondLeft * scale).ceil(),
+          (secondRight * scale).floor(),
+        ]),
+      ),
+    );
+  });
+}
+
+class _WindowsDragRegion extends StatelessWidget {
+  const _WindowsDragRegion({this.child});
+  final Widget? child;
+
+  @override
+  Widget build(BuildContext context) => GestureDetector(
+    key: const ValueKey('windowsDragRegion'),
+    behavior: HitTestBehavior.opaque,
+    onPanStart: (_) => desktopWindow.startDragging(),
+    onDoubleTap: desktopWindow.toggleMaximize,
+    onSecondaryTap: desktopWindow.showSystemMenu,
+    child: child,
+  );
+}
+
+/// A single title row for content without the browsing sidebar or search.
+/// Use the laid-out title width so optional actions never become drag targets.
+class WindowsCaptionBar extends StatelessWidget {
+  const WindowsCaptionBar({
+    super.key,
+    required this.leading,
+    required this.title,
+    required this.actions,
+    this.dense = false,
+  });
+
+  final Widget leading;
+  final Widget title;
+  final List<Widget> actions;
+  final bool dense;
+
+  @override
+  Widget build(BuildContext context) {
+    final height = dense ? 40.0 : 52.0;
+    final start = dense ? 44.0 : 56.0;
+    return SizedBox(
+      height: height,
+      child: Row(
+        children: [
+          SizedBox(
+            width: start,
+            child: Center(child: leading),
+          ),
+          Expanded(
+            child: SizedBox.expand(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  _registerCaptionAreas(
+                    context,
+                    height: height,
+                    left: start,
+                    right: start + constraints.maxWidth,
+                  );
+                  return _WindowsDragRegion(
+                    child: IgnorePointer(
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: title,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+          ...actions,
+          Container(
+            margin: EdgeInsets.symmetric(horizontal: dense ? 4 : 10),
+            width: 1,
+            height: 16,
+            color: Theme.of(context).colorScheme.outlineVariant,
+          ),
+          _WindowButtons(width: dense ? 36 : 46),
+        ],
+      ),
+    );
+  }
+}
+
+class _WindowButtons extends StatelessWidget {
+  const _WindowButtons({required this.width});
+  final double width;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      _WindowButton(
+        width: width,
+        tooltip: '最小化',
+        glyph: '\uE921',
+        onPressed: desktopWindow.minimize,
+      ),
+      ValueListenableBuilder<bool>(
+        valueListenable: desktopWindow.maximized,
+        builder: (_, maximized, _) => _WindowButton(
+          width: width,
+          tooltip: maximized ? '还原' : '最大化',
+          glyph: maximized ? '\uE923' : '\uE922',
+          onPressed: desktopWindow.toggleMaximize,
+        ),
+      ),
+      _WindowButton(
+        width: width,
+        tooltip: '关闭',
+        glyph: '\uE8BB',
+        onPressed: desktopWindow.close,
+        close: true,
+      ),
+    ],
+  );
 }
 
 class _WindowButton extends StatelessWidget {

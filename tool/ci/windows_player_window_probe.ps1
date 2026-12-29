@@ -33,6 +33,8 @@ public static class ZelunaPlayerWindowProbe {
   [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr h,int n);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h,uint m,IntPtr w,IntPtr l,uint flags,uint timeout,out IntPtr result);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr h,uint f);
@@ -57,6 +59,15 @@ public static class ZelunaPlayerWindowProbe {
   }
 
   private static int[] Values(RECT r) { return new int[]{r.Left,r.Top,r.Right,r.Bottom}; }
+  private static int TitleHit(IntPtr window, RECT view, int offset) {
+    double scale=GetDpiForWindow(window)/96.0;
+    int x=(offset<0 ? view.Right : view.Left)+(int)Math.Round(offset*scale);
+    int y=view.Top+(int)Math.Round(20*scale);
+    var point=new IntPtr((x&65535)|(y<<16));
+    IntPtr result;
+    if(SendMessageTimeout(window,0x84,IntPtr.Zero,point,2,2000,out result)==IntPtr.Zero) throw new InvalidOperationException("Title hit test timed out.");
+    return result.ToInt32();
+  }
   public static string Observe(int pid, string action) {
     if (action != "inspect" && action != "normal" && action != "maximize" &&
         action != "key-f" && action != "key-escape") throw new ArgumentException("Unsupported action.");
@@ -92,14 +103,17 @@ public static class ZelunaPlayerWindowProbe {
       if (!PostMessage(view,0x101,new IntPtr(key),new IntPtr(up))) throw new InvalidOperationException("Key up dispatch failed.");
     }
     if(action!="inspect")Thread.Sleep(200);
-    RECT rect;
+    RECT rect, viewRect;
     var placement=new WINDOWPLACEMENT();placement.Length=Marshal.SizeOf(placement);
     if(!GetWindowRect(window,out rect) || !GetWindowPlacement(window,ref placement)) throw new InvalidOperationException("Window snapshot failed.");
+    if(!GetWindowRect(FlutterView(window),out viewRect)) throw new InvalidOperationException("Flutter surface unavailable.");
     long style=GetWindowLongPtr(window,-16).ToInt64();
     return new JavaScriptSerializer().Serialize(new Dictionary<string,object>{
       {"processId",pid},{"action",action},{"window",window.ToInt64()},
       {"targetForeground",GetForegroundWindow()==window},
       {"rect",Values(rect)},{"monitor",Values(monitor.Monitor)},
+      {"topInset",viewRect.Top-rect.Top},{"sideInset",viewRect.Left-rect.Left},
+      {"backHit",TitleHit(window,viewRect,22)},{"titleHit",TitleHit(window,viewRect,80)},{"closeHit",TitleHit(window,viewRect,-20)},
       {"style",style},{"extendedStyle",GetWindowLongPtr(window,-20).ToInt64()},
       {"caption",(style & 0x00C00000L)!=0},{"thickFrame",(style & 0x00040000L)!=0},
       {"maximized",IsZoomed(window)},{"showCommand",placement.ShowCmd},{"normalRect",Values(placement.Normal)}

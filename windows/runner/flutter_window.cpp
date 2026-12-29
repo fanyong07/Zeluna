@@ -329,10 +329,13 @@ bool FlutterWindow::SetMiniWindow(bool enabled) {
     const int width = ::MulDiv(560, dpi, 96);
     const int height = ::MulDiv(315, dpi, 96);
     const int margin = ::MulDiv(24, dpi, 96);
+    // WM_GETMINMAXINFO runs synchronously while applying the mini bounds.
+    mini_window_ = true;
     if (!::SetWindowPos(window, HWND_TOPMOST,
                         monitor.rcWork.right - width - margin,
                         monitor.rcWork.bottom - height - margin, width, height,
                         SWP_FRAMECHANGED | SWP_SHOWWINDOW)) {
+      mini_window_ = false;
       ::SetWindowPlacement(window, &mini_original_placement_);
       return false;
     }
@@ -491,7 +494,7 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
-  if (integrated_title_bar_ && !mini_window_) {
+  if (integrated_title_bar_) {
     if (message == WM_NCCALCSIZE && wparam != 0 &&
         (::GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CAPTION)) {
       // Retain the system-calculated side and bottom insets at every DPI.
@@ -505,13 +508,13 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     if (message == WM_NCHITTEST) {
       return CaptionHitTest(hwnd, lparam, caption_areas_);
     }
-    // window_manager consumes this message, so apply the browsing-only
-    // minimum here, before the plugin. The 560 x 315 mini window is unaffected.
+    // window_manager consumes this message. Keep a draggable caption even
+    // when resizing the 560 x 315 mini player.
     if (message == WM_GETMINMAXINFO && !fullscreen_state_saved_) {
       const int dpi = FlutterDesktopGetDpiForHWND(hwnd);
       auto& size = reinterpret_cast<MINMAXINFO*>(lparam)->ptMinTrackSize;
       size.x = ::MulDiv(430, dpi, 96);
-      size.y = ::MulDiv(340, dpi, 96);
+      size.y = ::MulDiv(mini_window_ ? 240 : 340, dpi, 96);
       return 0;
     }
   }
@@ -529,7 +532,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   switch (message) {
     case WM_NCACTIVATE:
-      if (integrated_title_bar_ && !mini_window_) {
+      if (integrated_title_bar_) {
         return ::DefWindowProc(hwnd, message, wparam, -1);
       }
       break;
