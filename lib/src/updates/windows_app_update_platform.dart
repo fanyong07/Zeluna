@@ -12,7 +12,11 @@ import 'windows_update_lock_stub.dart'
     if (dart.library.ffi) 'windows_update_lock.dart';
 
 typedef WindowsAppUpdateProcessLauncher =
-    Future<void> Function(String executable, List<String> arguments);
+    Future<void> Function(
+      String executable,
+      List<String> arguments, {
+      String? workingDirectory,
+    });
 typedef WindowsAppUpdateExit = Future<void> Function();
 
 class WindowsAppUpdatePlatform implements AppUpdatePlatform {
@@ -31,11 +35,13 @@ class WindowsAppUpdatePlatform implements AppUpdatePlatform {
 
   static Future<void> _startProcess(
     String executable,
-    List<String> arguments,
-  ) async {
+    List<String> arguments, {
+    String? workingDirectory,
+  }) async {
     await Process.start(
       executable,
       arguments,
+      workingDirectory: workingDirectory,
       runInShell: false,
       mode: ProcessStartMode.detached,
     );
@@ -96,15 +102,15 @@ class WindowsAppUpdatePlatform implements AppUpdatePlatform {
     await withUpdateLock(expected, () async {
       await verify(expected, release);
       if (release.artifactKind == UpdateArtifactKind.windowsExe) {
-        // Keep the installer UI, but seed it with the directory of the
-        // running executable so custom install paths are preserved.
+        // A shortcut often starts Zeluna in its own installation directory.
+        // Pass it as a target only: inheriting it would lock it during swap.
         final target = File(Platform.resolvedExecutable).parent.absolute.path;
         await (_launcher ?? _startProcess)(expected, [
           '/target',
           target,
           '/wait-pid',
           '$pid',
-        ]);
+        ], workingDirectory: File(expected).parent.path);
         // The installer waits for this process before swapping files.  Exit
         // only after Process.start has completed, so a failed launch leaves
         // the current app and downloaded package intact for retry.

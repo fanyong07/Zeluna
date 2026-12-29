@@ -33,7 +33,12 @@ internal static class InstallerProgram
         var testMode = args.Length > 0 && args[0].StartsWith("/test-", StringComparison.OrdinalIgnoreCase);
         try
         {
-            using (var mutex = new Mutex(false, @"Local\Zeluna.Setup.v1"))
+            var mutexName = @"Local\Zeluna.Setup.v1";
+#if INSTALLER_TEST
+            // Isolated fixture installs never contend with an open setup UI.
+            if (testMode) mutexName = @"Local\Zeluna.Setup.Tests.v1";
+#endif
+            using (var mutex = new Mutex(false, mutexName))
             {
                 try { if (!mutex.WaitOne(0)) throw new InstallerException("另一个安装器正在运行。"); }
                 catch (AbandonedMutexException) { }
@@ -63,11 +68,7 @@ internal static class InstallerProgram
         }
         if (args.Length >= 2 && args[0].Equals("/target", StringComparison.OrdinalIgnoreCase))
         {
-            if (args.Length != 2 && args.Length != 4 ||
-                (args.Length == 4 && !args[2].Equals("/wait-pid", StringComparison.OrdinalIgnoreCase)))
-                throw new InstallerException("安装器参数不正确。");
-            int? waitPid = null;
-            if (args.Length == 4) waitPid = ParseWaitPid(args[3]);
+            var waitPid = ParseInstallWaitPid(args);
             var target = NormalizeTarget(args[1]);
             if (waitPid.HasValue) ValidateWaitPid(waitPid.Value, target);
             Application.EnableVisualStyles();
@@ -83,19 +84,14 @@ internal static class InstallerProgram
         }
 
 #if INSTALLER_TEST
-        if (args.Length == 2 && args[0].Equals("/test-invalid-wait", StringComparison.OrdinalIgnoreCase))
-        {
-            try { ParseWaitPid(args[1]); return 1; }
-            catch (InstallerException) { return 0; }
-        }
         if (args.Length == 2 && args[0] == "/test-failure")
         {
             Install(NormalizeTarget(args[1]), true, null, false);
             return 0;
         }
-        if (args.Length == 2 && args[0].Equals("/test-install", StringComparison.OrdinalIgnoreCase))
+        if (args.Length >= 2 && args[0].Equals("/test-install", StringComparison.OrdinalIgnoreCase))
         {
-            Install(NormalizeTarget(args[1]), false, null, false);
+            Install(NormalizeTarget(args[1]), false, ParseInstallWaitPid(args), false);
             return 0;
         }
         if (args.Length == 2 && args[0].Equals("/test-rollback", StringComparison.OrdinalIgnoreCase))
@@ -111,10 +107,13 @@ internal static class InstallerProgram
         throw new InstallerException("不支持的安装器参数。");
     }
 
-    private static int ParseWaitPid(string value)
+    private static int? ParseInstallWaitPid(string[] args)
     {
+        if (args.Length == 2) return null;
+        if (args.Length != 4 || !args[2].Equals("/wait-pid", StringComparison.OrdinalIgnoreCase))
+            throw new InstallerException("安装器参数不正确。");
         int pid;
-        if (!Int32.TryParse(value, out pid) || pid <= 0)
+        if (!Int32.TryParse(args[3], out pid) || pid <= 0)
             throw new InstallerException("等待的进程号无效。");
         return pid;
     }
@@ -412,6 +411,10 @@ internal static class InstallerProgram
     // with its original program, so rollback preserves the old version and SHA.
     private static void Swap(string target, string next, string backup, bool simulateFailure)
     {
+        // Older clients may pass down the install directory as the working
+        // directory. Windows keeps it locked even after that client exits.
+        // All swap paths are absolute by now, including for manual rollback.
+        Directory.SetCurrentDirectory(Environment.SystemDirectory);
         EnsureApplicationClosed(target);
         if (!Directory.Exists(target)) { Directory.Move(next, target); return; }
         // A user may choose a directory that was created in advance. Treat an
@@ -813,6 +816,8 @@ internal static class InstallerProgram
             try
             {
                 var target = NormalizeTarget(_target.Text);
+                // Keep a relative selection stable on retry after Swap changes directory.
+                _target.Text = target;
                 var createDesktop = _desktopShortcut.Checked;
                 var launch = _launch.Checked;
                 BeginOperation("正在校验安装包…", () =>
@@ -838,6 +843,7 @@ internal static class InstallerProgram
             try
             {
                 var target = NormalizeTarget(_target.Text);
+                _target.Text = target;
                 if (MessageBox.Show(this, "将恢复上一版本程序文件，用户数据不会删除。继续吗？", ProductName, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                 BeginOperation("正在回滚程序文件…", () => Rollback(target), "已回滚到上一版本。", "回滚失败");
             }
@@ -877,7 +883,12 @@ internal static class InstallerProgram
                         _desktopShortcut.Enabled = true;
                         _launch.Enabled = true;
                         RefreshRollbackState();
-                        var message = task.Exception == null ? "发生未知错误。" : task.Exception.GetBaseException().Message;
+                        var error = task.Exception == null ? null : task.Exception.GetBaseException();
+                        var message = error == null ? "发生未知错误。" : error.Message;
+                        // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION from another process.
+                        if (error is IOException && (error.HResult == unchecked((int)0x80070020) ||
+                                                     error.HResult == unchecked((int)0x80070021)))
+                            message = "安装目录或其中的文件仍被占用。请退出 Zeluna，关闭正在使用该目录的程序或终端，然后重试。";
                         MessageBox.Show(this, message, ProductName + " " + failure, MessageBoxButtons.OK, MessageBoxIcon.Error);
                     }
                     else

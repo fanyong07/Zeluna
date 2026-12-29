@@ -185,11 +185,11 @@ void main() {
   );
 
   test(
-    'confirmed EXE retries online and launches only verified bytes in the current install directory',
+    'verified EXE starts in the update cache and targets the current installation',
     () async {
       var checks = 0;
       var offline = false;
-      final calls = <(String, List<String>)>[];
+      final calls = <(String, List<String>, String?)>[];
       final store = _Store();
       final controller = AppUpdateController(
         supported: true,
@@ -201,7 +201,7 @@ void main() {
         ),
         platform: _Platform(
           dir,
-          launcher: (path, args) async {
+          launcher: (path, args, {workingDirectory}) async {
             if (Platform.isWindows) {
               await expectLater(
                 File(path).writeAsBytes([0]),
@@ -212,7 +212,7 @@ void main() {
                 throwsA(isA<FileSystemException>()),
               );
             }
-            calls.add((path, args));
+            calls.add((path, args, workingDirectory));
           },
         ),
         downloader: IoAppUpdateDownloader(
@@ -238,13 +238,15 @@ void main() {
       expect(checks, 3);
       expect(calls.single.$1, file.path);
       expect(calls.single.$2, hasLength(4));
+      expect(calls.single.$3, file.parent.absolute.path);
+      expect(calls.single.$3, isNot(calls.single.$2[1]));
       expect(calls.single.$2.first, '/target');
       expect(
         calls.single.$2[1],
         File(Platform.resolvedExecutable).parent.absolute.path,
       );
       expect(calls.single.$2[2], '/wait-pid');
-      expect(int.tryParse(calls.single.$2[3]), greaterThan(0));
+      expect(calls.single.$2[3], '$pid');
       await file.writeAsBytes([77, 90, 0, 0]);
       await controller.install();
       expect(checks, 4);
@@ -276,7 +278,7 @@ void main() {
         repository: repository(installer: true, onCheck: () => checks++),
         platform: _Platform(
           dir,
-          launcher: (_, _) async {
+          launcher: (_, _, {workingDirectory}) async {
             launches++;
           },
         ),
@@ -302,8 +304,9 @@ void main() {
     var calls = 0;
     final platform = _Platform(
       dir,
-      launcher: (exe, args) async {
+      launcher: (exe, args, {workingDirectory}) async {
         calls++;
+        expect(workingDirectory, isNull);
         expect(File(exe).uri.pathSegments.last, 'explorer.exe');
         expect(args, ['/select,', file.path]);
       },
