@@ -1,13 +1,507 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:anime/src/core/local_store.dart';
+import 'package:anime/src/accounts/local_account_repository.dart';
+import 'package:anime/src/library/library_controller.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/sync/cloud_sync_transport.dart';
 import 'package:anime/src/sync/sync_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hive_ce_flutter/hive_flutter.dart';
 
 void main() {
+  test(
+    'zero-progress follow in a mixed batch stays in place on acknowledgement',
+    () async {
+      final storage = _MemorySyncStorage()
+        ..values[_stateKey('a')] = _state(migrated: true);
+      final local = _LocalLibraryStore();
+      final transport = _FakeSyncTransport();
+      late LibraryController library;
+      final owner = _controller(
+        storage: storage,
+        transport: transport,
+        applyLibraryRecords: (rows) => library.applyRemoteRecords(rows),
+      );
+      library = owner.createLibrary(storage: local, publishSnapshot: (_) {});
+      addTearDown(owner.dispose);
+      addTearDown(library.dispose);
+      await library.loadForAccount(accountId: 'a', contextVersion: 1);
+      _load(owner, 'a', 1);
+      await owner.settle();
+      await library.importWatching([
+        for (var id = 1; id <= 3; id++)
+          (
+            AnimeSubject.fromJson({'id': id, 'title': 'Work $id'}),
+            id == 2 ? 0 : 1,
+          ),
+      ], 1);
+      await owner.settle();
+      expect(library.snapshot.following.map((e) => e.subject.id), [3, 2, 1]);
+      expect(local.writes, 1);
+    },
+  );
+
+  test(
+    'offline lower reimport recovers accepted count without replacing mutation',
+    () async {
+      final storage = _MemorySyncStorage()
+        ..values[_stateKey('a')] = _state(migrated: true);
+      final local = _LocalLibraryStore()..failures = 2;
+      final offline = _FakeSyncTransport()..unavailable = true;
+      Future<(SyncController, LibraryController)> boot() async {
+        final owner = _controller(storage: storage, transport: offline);
+        final library = owner.createLibrary(
+          storage: local,
+          publishSnapshot: (_) {},
+        );
+        addTearDown(owner.dispose);
+        addTearDown(library.dispose);
+        await library.loadForAccount(accountId: 'a', contextVersion: 1);
+        _load(owner, 'a', 1);
+        await owner.settle();
+        return (owner, library);
+      }
+
+      final (first, library) = await boot();
+      await expectLater(
+        library.importWatching([(_entry.subject, 8)], 1),
+        throwsA(isA<AccountException>()),
+      );
+      await first.settle();
+      first.dispose();
+      library.dispose();
+      final pending = jsonEncode(_queue(storage, 'a'));
+      final (next, restarted) = await boot();
+      await restarted.importWatching([(_entry.subject, 3)], 1);
+      await next.settle();
+      expect(restarted.snapshot.following.single.episode?.number, 8);
+      expect(jsonEncode(_queue(storage, 'a')), pending);
+      await restarted.loadForAccount(accountId: 'a', contextVersion: 1);
+      expect(restarted.snapshot.following.single.episode?.number, 8);
+    },
+  );
+
+  for (final clear in [true, false]) {
+    test(
+      'Hive reopens the accepted journal when the library is closed (clear=$clear)',
+      () async {
+        final root = await Directory.systemTemp.createTemp('zeluna-journal-');
+        Hive.init(root.path);
+        addTearDown(() async {
+          await Hive.close();
+          if (await root.exists()) await root.delete(recursive: true);
+        });
+        final transport = _FakeSyncTransport()..unavailable = true;
+        Future<(SyncController, LibraryController)> start() async {
+          final settings = await Hive.openBox<dynamic>('settings');
+          final data = await Hive.openBox<dynamic>('library');
+          if (settings.isEmpty) {
+            await settings.put(_stateKey('a'), _state(migrated: true));
+            for (final account in ['a', 'b']) {
+              await data.put('account.$account.history', [
+                _entry.copyWith(updatedAt: DateTime.utc(2020)).toJson(),
+              ]);
+            }
+          }
+          late LibraryController library;
+          final sync = SyncController(
+            storage: HiveStore(settings),
+            cloudTransport: transport,
+            isContextCurrent: (v) => v == 1,
+            readLocalSnapshot: () => const SyncLocalSnapshot(),
+            applyRecord: (_) async {},
+            applyLibraryRecords: (records) =>
+                library.applyRemoteRecords(records),
+          );
+          library = sync.createLibrary(
+            storage: HiveStore(data),
+            publishSnapshot: (_) {},
+          );
+          addTearDown(sync.dispose);
+          addTearDown(library.dispose);
+          await library.loadForAccount(accountId: 'a', contextVersion: 1);
+          _load(sync, 'a', 1);
+          await sync.settle();
+          return (sync, library);
+        }
+
+        List pending() =>
+            Hive.box<dynamic>('settings').get(_stateKey('a'))['queue'] as List;
+
+        final (owner, library) = await start();
+        await Hive.box<dynamic>('library').close();
+        final operation = clear
+            ? library.clear('history')
+            : library.importWatching([(_entry.subject, 1)], 1);
+        await expectLater(
+          operation,
+          throwsA(
+            isA<AccountException>().having(
+              (e) => e.message,
+              'queued',
+              contains('已加入同步队列'),
+            ),
+          ),
+        );
+        await owner.settle();
+        final ids = [for (final row in pending()) row['mutationId']];
+        expect(ids, hasLength(clear ? 1 : 2));
+        owner.dispose();
+        library.dispose();
+        await Hive.close();
+
+        transport.unavailable = false;
+        final (restored, reopened) = await start();
+        expect(pending(), isEmpty);
+        expect(transport.pushed.expand((m) => m).map((m) => m.mutationId), ids);
+        if (clear) {
+          expect(reopened.snapshot.history, isEmpty);
+        } else {
+          expect(reopened.snapshot.following.single.episode?.number, 1);
+          expect(reopened.snapshot.history.single.positionSeconds, 0);
+          expect(
+            reopened.snapshot.history.single.updatedAt,
+            DateTime.utc(2020),
+          );
+        }
+        restored.dispose();
+        reopened.dispose();
+        await Hive.close();
+
+        final data = await Hive.openBox<dynamic>('library');
+        final rows = data.get('account.a.history') as List;
+        expect(rows, hasLength(clear ? 0 : 1));
+        if (!clear) {
+          final entry = LibraryEntry.fromJson(
+            (rows.single as Map).cast<String, dynamic>(),
+          );
+          expect(entry.positionSeconds, 0);
+          expect(entry.watchStage, EpisodeWatchStage.completed);
+        }
+        expect(data.get('account.b.history').single['positionSeconds'], 120);
+        expect(data.get('account.b.following'), isNull);
+      },
+    );
+  }
+  for (final clearing in [true, false]) {
+    test(
+      'journal accepted before both local writes fail, replay after restart (clear=$clearing)',
+      () async {
+        final storage = _MemorySyncStorage()
+          ..values[_stateKey('a')] = _state(migrated: true);
+        final local = _LocalLibraryStore()
+          ..values['account.a.history'] = [
+            _entry.copyWith(updatedAt: DateTime.utc(2020)).toJson(),
+          ];
+        final transport = _FakeSyncTransport()..unavailable = true;
+        final owner = _controller(storage: storage, transport: transport);
+        final library = owner.createLibrary(
+          storage: local,
+          publishSnapshot: (_) {},
+        );
+        addTearDown(owner.dispose);
+        addTearDown(library.dispose);
+        await library.loadForAccount(accountId: 'a', contextVersion: 1);
+        _load(owner, 'a', 1);
+        await owner.settle();
+        local.failures = 2;
+        final task = clearing
+            ? library.clear('history')
+            : library.importWatching([(_entry.subject, 4)], 1);
+        await expectLater(
+          task,
+          throwsA(
+            isA<AccountException>().having(
+              (e) => e.message,
+              'status',
+              contains('已加入同步队列'),
+            ),
+          ),
+        );
+        await owner.settle();
+        expect(local.writes, 2);
+        expect(library.snapshot.history, hasLength(1));
+        expect(library.snapshot.following, isEmpty);
+        final pending = _queue(storage, 'a').single;
+        expect(pending['deleted'], clearing);
+        expect(pending['type'], clearing ? 'history' : 'following');
+        owner.dispose();
+        library.dispose();
+
+        final online = _FakeSyncTransport();
+        late LibraryController restored;
+        final next = _controller(
+          storage: storage,
+          transport: online,
+          applyLibraryRecords: (records) =>
+              restored.applyRemoteRecords(records),
+        );
+        restored = next.createLibrary(storage: local, publishSnapshot: (_) {});
+        addTearDown(next.dispose);
+        addTearDown(restored.dispose);
+        await restored.loadForAccount(accountId: 'a', contextVersion: 1);
+        _load(next, 'a', 1);
+        await next.settle();
+        expect(_queue(storage, 'a'), isEmpty);
+        expect(online.pushed.single.single.mutationId, pending['mutationId']);
+        await restored.loadForAccount(accountId: 'a', contextVersion: 2);
+        expect(restored.snapshot.history, hasLength(clearing ? 0 : 1));
+        if (!clearing) {
+          expect(restored.snapshot.following.single.episode?.number, 4);
+        }
+      },
+    );
+  }
+
+  test(
+    'switching during a pending clear never sends the old operation to the new owner',
+    () async {
+      final storage = _PositionStorage(0)
+        ..values[_stateKey('a')] = _state(migrated: true)
+        ..values[_stateKey('b')] = _state(migrated: true);
+      final local = _LocalLibraryStore();
+      for (final id in ['a', 'b']) {
+        local.values['account.$id.history'] = [_entry.toJson()];
+      }
+      var version = 1;
+      final offline = _FakeSyncTransport()..unavailable = true;
+      final sync = _controller(
+        storage: storage,
+        transport: offline,
+        activeVersion: () => version,
+      );
+      final library = sync.createLibrary(
+        storage: local,
+        publishSnapshot: (_) {},
+      );
+      addTearDown(sync.dispose);
+      addTearDown(library.dispose);
+      await library.loadForAccount(accountId: 'a', contextVersion: 1);
+      _load(sync, 'a', 1);
+      await sync.settle();
+      late Future<LibrarySnapshot> switching;
+      storage.onWrite = () {
+        storage.onWrite = null;
+        switching = library.loadForAccount(
+          accountId: 'b',
+          contextVersion: ++version,
+        );
+        _load(sync, 'b', version);
+      };
+      await expectLater(
+        library.clear('history'),
+        throwsA(isA<AccountException>()),
+      );
+      await switching;
+      await sync.settle();
+      expect(library.snapshot.history, hasLength(1));
+      expect(_queue(storage, 'b'), isEmpty);
+      expect(_queue(storage, 'a').single['deleted'], isTrue);
+      expect(local.writes, 0);
+    },
+  );
+
+  test(
+    'offline import journals one batch, isolates a switch and replays only follows after restart',
+    () async {
+      final storage = _PositionStorage(0)
+        ..values[_stateKey('account-a')] = _state(migrated: true);
+      final local = _LocalLibraryStore();
+      final offline = _FakeSyncTransport()..unavailable = true;
+      var version = 1;
+      final sync = _controller(
+        storage: storage,
+        transport: offline,
+        activeVersion: () => version,
+      );
+      final library = sync.createLibrary(
+        storage: local,
+        publishSnapshot: (_) {},
+      );
+      addTearDown(sync.dispose);
+      addTearDown(library.dispose);
+      final rows = [
+        for (var i = 1; i <= 160; i++)
+          (AnimeSubject.fromJson({'id': i, 'title': 'Item $i'}), 5),
+      ];
+      await library.loadForAccount(accountId: 'account-a', contextVersion: 1);
+      _load(sync, 'account-a', 1);
+      await sync.settle();
+      expect(await library.importWatching(rows, 1), (160, 160));
+      await sync.settle();
+      expect(storage.attempts, hasLength(1));
+      expect(_queue(storage, 'account-a'), hasLength(160));
+      expect(local.values.keys, ['account.account-a.following']);
+      await library.loadForAccount(
+        accountId: 'account-b',
+        contextVersion: ++version,
+      );
+      _load(sync, 'account-b', version);
+      await sync.settle();
+      await expectLater(
+        library.importWatching(rows, 1),
+        throwsA(isA<AccountException>()),
+      );
+      expect(library.snapshot.following, isEmpty);
+      expect(local.values.containsKey('account.account-b.following'), isFalse);
+      sync.dispose();
+      library.dispose();
+
+      final online = _FakeSyncTransport();
+      late LibraryController restored;
+      final next = _controller(
+        storage: storage,
+        transport: online,
+        applyLibraryRecords: (records) => restored.applyRemoteRecords(records),
+      );
+      restored = next.createLibrary(storage: local, publishSnapshot: (_) {});
+      addTearDown(next.dispose);
+      addTearDown(restored.dispose);
+      await restored.loadForAccount(accountId: 'account-a', contextVersion: 1);
+      _load(next, 'account-a', 1);
+      await next.settle();
+      expect(_queue(storage, 'account-a'), isEmpty);
+      final uploaded = online.pushed.expand((m) => m).toList();
+      expect(uploaded, hasLength(160));
+      expect(
+        uploaded.every(
+          (m) =>
+              m.type == CloudSyncRecordType.following &&
+              m.episodeContext == null,
+        ),
+        isTrue,
+      );
+      expect(restored.snapshot.history, isEmpty);
+      expect(
+        restored.snapshot.following.every(
+          (e) =>
+              e.episode?.number == 5 &&
+              e.watchStage == EpisodeWatchStage.imported,
+        ),
+        isTrue,
+      );
+      expect(await restored.importWatching(rows, 1), (0, 0));
+      expect(
+        local.writes,
+        1,
+        reason: 'an exact echo and a repeated import perform no local write',
+      );
+    },
+  );
+
+  test(
+    'a failed signed-in journal cannot silently accept an import or a clear',
+    () async {
+      final storage = _MemorySyncStorage()
+        ..values[_stateKey('a')] = _state(migrated: true);
+      final local = _LocalLibraryStore()
+        ..values['account.a.history'] = [_entry.toJson()];
+      final sync = _controller(
+        storage: storage,
+        transport: _FakeSyncTransport()..unavailable = true,
+      );
+      final library = sync.createLibrary(
+        storage: local,
+        publishSnapshot: (_) {},
+      );
+      addTearDown(sync.dispose);
+      addTearDown(library.dispose);
+      await library.loadForAccount(accountId: 'a', contextVersion: 1);
+      _load(sync, 'a', 1);
+      await sync.settle();
+      storage.failWrites = true;
+      await expectLater(
+        library.clear('history'),
+        throwsA(isA<AccountException>()),
+      );
+      await expectLater(
+        library.importWatching([(_entry.subject, 2)], 1),
+        throwsA(isA<AccountException>()),
+      );
+      expect(library.snapshot.following, isEmpty);
+      expect(library.snapshot.history, hasLength(1));
+      expect(_queue(storage, 'a'), isEmpty);
+      storage.failWrites = false;
+      local.failures = 1;
+      expect(await library.importWatching([(_entry.subject, 2)], 1), (1, 1));
+      expect(local.writes, 2);
+      final first = library.snapshot.history;
+      await library.addHistory(_entry.subject, _entry.episode);
+      await expectLater(
+        library.clear('history', expectedHistory: first),
+        throwsA(isA<AccountException>()),
+      );
+      expect(library.snapshot.history, hasLength(1));
+      await library.clear('history', expectedHistory: library.snapshot.history);
+      expect(library.snapshot.history, isEmpty);
+      expect(library.snapshot.following, hasLength(1));
+      final queue = _queue(storage, 'a');
+      expect(queue.map((m) => m['type']), ['following', 'history']);
+      expect(queue.map((m) => m['deleted']), [false, true]);
+    },
+  );
+
+  test(
+    'receipts for two qualified seasons sharing one wire id are both applied',
+    () async {
+      final queue = [
+        for (final season in [1, 2])
+          CloudSyncMutation.playbackPosition(
+            mutationId: 'sync:v1:$_deviceId:00000000000$season',
+            entry: _entry.copyWith(
+              episode: _entry.episode!.withSeasonMetadata(
+                season: season,
+                local: 1,
+              ),
+              positionSeconds: 30 * season,
+            ),
+          ),
+      ];
+      final storage = _MemorySyncStorage()
+        ..values['sync.device.v1'] = _deviceId
+        ..values[_stateKey('account-a')] = _state(
+          migrated: true,
+          counter: 2,
+          queue: queue,
+        );
+      final transport = _FakeSyncTransport()
+        ..pushResults.add(
+          CloudSyncPushResult(
+            acknowledged: [
+              for (final (index, item) in queue.indexed)
+                CloudSyncRecord.fromJson({
+                  'type': item.type.wireName,
+                  'record_id': item.recordId,
+                  'payload': {...item.payload, 'positionSeconds': 100 + index},
+                  'deleted': false,
+                  'client_mutation_id': item.mutationId,
+                  'episode_context': item.episodeContext,
+                  'server_revision': index + 1,
+                }),
+            ],
+            nextRevision: 2,
+          ),
+        );
+      final applied = <CloudSyncRecord>[];
+      final controller = _controller(
+        storage: storage,
+        transport: transport,
+        applyRecord: (record) async => applied.add(record),
+      );
+      addTearDown(controller.dispose);
+      _load(controller, 'account-a', 1);
+      await controller.settle();
+      expect(_queue(storage, 'account-a'), isEmpty);
+      expect(applied.map((record) => record.payload['positionSeconds']), [
+        100,
+        101,
+      ]);
+    },
+  );
+
   for (final (saved, faults) in [(false, 1), (true, 1), (true, 2)]) {
     test(
       'position journal is bounded after local save=$saved, failures=$faults',
@@ -76,11 +570,8 @@ void main() {
       addTearDown(controller.dispose);
       _load(controller, 'account-a', 1);
       await controller.settle();
-      storage.onWrite = () => controller.loadForAccount(
-        accountId: null,
-        contextVersion: ++version,
-        services: const ExternalServiceSettings(),
-      );
+      storage.onWrite = () =>
+          controller.loadForAccount(accountId: null, contextVersion: ++version);
       await expectLater(
         controller.enqueuePlaybackPosition(
           accountId: 'account-a',
@@ -791,7 +1282,7 @@ void main() {
   );
 
   test(
-    'toggling optional history upload does not cancel cloud initialization',
+    'cloud initialization pulls even when no local changes are pending',
     () async {
       final storage = _MemorySyncStorage()
         ..values['sync.device.v1'] = _deviceId
@@ -800,10 +1291,6 @@ void main() {
       final controller = _controller(storage: storage, transport: transport);
       addTearDown(controller.dispose);
       _load(controller, 'account-a', 1);
-      controller.applyServices(
-        const ExternalServiceSettings(publicCollectionSyncEnabled: false),
-        contextVersion: 1,
-      );
       await controller.settle();
       expect(controller.status.phase, SyncPhase.synced);
       expect(transport.pullCalls, 1);
@@ -1346,11 +1833,7 @@ void main() {
     final controller = _controller(storage: storage, transport: transport);
     addTearDown(controller.dispose);
 
-    controller.loadForAccount(
-      accountId: null,
-      contextVersion: 1,
-      services: const ExternalServiceSettings(),
-    );
+    controller.loadForAccount(accountId: null, contextVersion: 1);
     await controller.settle();
 
     expect(controller.status.phase, SyncPhase.localOnly);
@@ -1703,7 +2186,6 @@ SyncController _controller({
   Future<void> Function(Iterable<CloudSyncRecord>)? applyLibraryRecords,
   Duration retryDelay = const Duration(days: 1),
 }) => SyncController(
-  uploadHistory: (_, _, _) async => false,
   isContextCurrent: (version) => version == (activeVersion?.call() ?? 1),
   cloudTransport: transport,
   storage: storage,
@@ -1719,8 +2201,24 @@ void _load(SyncController controller, String accountId, int contextVersion) {
   controller.loadForAccount(
     accountId: accountId,
     contextVersion: contextVersion,
-    services: const ExternalServiceSettings(),
   );
+}
+
+class _LocalLibraryStore implements BatchStore {
+  final values = <String, Object?>{};
+  int writes = 0;
+  int failures = 0;
+  @override
+  Object? get(String key) => values[key];
+  @override
+  Future<void> putAll(Map<String, Object?> changes) async {
+    writes++;
+    if (failures > 0) {
+      failures--;
+      throw StateError('synthetic disk failure');
+    }
+    values.addAll(changes);
+  }
 }
 
 class _MemorySyncStorage implements ValueStore {

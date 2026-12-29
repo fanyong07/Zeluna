@@ -142,6 +142,12 @@ class RulePluginRepository {
         state.hasApprovedPermissions(rule);
   }
 
+  /// A batch may use only rules that survive normalization without a prompt.
+  bool canActivateRule(RulePlugin rule, RulePluginState state) =>
+      rule.canResolveNatively &&
+      canEnableRule(rule, state) &&
+      _canExecuteOnCurrentPlatform(rule);
+
   RulePluginState normalizeState(RulePluginState state) {
     final collection = _collection;
     final installed = collection.canonicalizeIds(state.installedIds);
@@ -161,9 +167,7 @@ class RulePluginRepository {
       final rule = collection.byId(id);
       if (rule != null &&
           installed.contains(rule.id) &&
-          rule.canResolveNatively &&
-          canEnableRule(rule, approvedState) &&
-          _canExecuteOnCurrentPlatform(rule)) {
+          canActivateRule(rule, approvedState)) {
         enabled.add(rule.id);
       }
     }

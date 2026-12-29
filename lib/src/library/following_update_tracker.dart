@@ -143,14 +143,37 @@ FollowingUpdateStatus computeFollowingUpdateStatus({
   } else if (ordinal != null) {
     watched = inProgress ? ordinal - 1 : ordinal;
   }
+  final prefix = followingEntry.watchStage == EpisodeWatchStage.imported
+      ? followingEntry.episode?.number ?? 0
+      : 0;
+  final local = inProgress ? (number - 1).clamp(0, 9999) : number;
+  if (prefix > 0) {
+    // A watched count covers a prefix. Count only explicit watches outside
+    // that prefix and never add the same episode twice.
+    final covered = <int>{};
+    if (exact && airedKeys != null) {
+      void include(String? key, EpisodeCheckpoint point) {
+        final index = airedKeys[key];
+        if (point.watched && index != null && index > prefix) {
+          covered.add(index);
+        }
+      }
+
+      include(activeKey, source.checkpoint);
+      source.previousEpisodes.forEach(include);
+    }
+    final imported = prefix + covered.length;
+    if (imported > watched) watched = imported;
+    if (!exact && ordinal == null && local > watched) watched = local;
+  }
   return FollowingUpdateStatus(
-    airedCount: active == null || exact || ordinal != null
+    airedCount: active == null || exact || ordinal != null || prefix > 0
         ? airedKeys?.length
         : null,
-    watchedCount: exact || ordinal != null ? watched : null,
+    watchedCount: exact || ordinal != null || prefix > 0 ? watched : null,
     latestAiredEpisode:
         latestAiredEpisodeOverride ?? followingEntry.subject.totalEpisodes,
-    watchedEpisode: inProgress ? (number - 1).clamp(0, 9999) : number,
+    watchedEpisode: prefix > local ? prefix : local,
     watchingEpisode: inProgress ? source.episode?.displayNumber : null,
   );
 }

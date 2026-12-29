@@ -11,17 +11,25 @@ import '../core/identity/account_scope.dart';
 import '../core/identity/stable_identity.dart';
 import '../core/local_store.dart';
 import '../core/serial_queue.dart';
+import '../data/media_download_backend.dart';
 import '../data/media_download_line_selector.dart';
 import '../data/media_download_result.dart';
 import '../data/media_download_service.dart';
 import '../data/media_download_task.dart';
 import '../domain/anime_models.dart';
+import '../rules/rule_playback_cancellation.dart';
 
 typedef DownloadLineResolver =
     Future<List<PlaybackLine>> Function(
       AnimeSubject subject,
       AnimeEpisode episode,
     );
+typedef _CancellableDownloadLineResolver =
+    Future<List<PlaybackLine>> Function(
+      AnimeSubject subject,
+      AnimeEpisode episode, {
+      RulePlaybackCancellationToken? cancellationToken,
+    });
 typedef DownloadSnapshotPublisher = void Function(DownloadSnapshot snapshot);
 
 final class DownloadSnapshot {
@@ -64,6 +72,9 @@ final class DownloadController {
     required DownloadLineResolver resolveLines,
     required DownloadSnapshotPublisher publishSnapshot,
     DateTime Function()? now,
+    this.networkCheck,
+    this.networkChanges,
+    this.wifiOnly,
     this.progressPersistInterval = const Duration(seconds: 1),
     this.quiesceTimeout = const Duration(seconds: 3),
     this.maxConcurrentDownloads = 2,
@@ -82,6 +93,9 @@ final class DownloadController {
   final DownloadLineResolver _resolveLines;
   final DownloadSnapshotPublisher _publishSnapshot;
   final DateTime Function() _now;
+  final Future<bool?> Function()? networkCheck;
+  final Stream<void>? networkChanges;
+  final bool Function()? wifiOnly;
   final Duration progressPersistInterval;
   final Duration quiesceTimeout;
   final int maxConcurrentDownloads;
@@ -97,7 +111,9 @@ final class DownloadController {
   );
   var _activeSlots = 0;
   final _runs = <(_DownloadScope, String), _DownloadRun>{};
-  final _waiting = <MediaDownloadTask>{};
+  // The one-time permission follows only this queued task instance and run.
+  // It is neither stored with the file nor inherited on a later resume.
+  final _waiting = <MediaDownloadTask, bool>{};
   final _resumeLines = <String, PlaybackLine>{};
   // A tile may still hold the previous task for one frame after publication.
   // Weak keys let that exact tile reuse its result without retaining old lists.
@@ -127,6 +143,9 @@ final class DownloadController {
     final hadPendingProgress = _cancelPersistTimer();
 
     final scope = _scope.begin(accountId, contextVersion);
+    for (final run in _runs.values.toList(growable: false)) {
+      run.lookup?.cancel();
+    }
     _resetVerification();
     _resumeLines.clear();
     _list = _DownloadList();
@@ -244,8 +263,9 @@ final class DownloadController {
 
   Future<String> queueOffline(
     AnimeSubject subject,
-    AnimeEpisode? episode,
-  ) async {
+    AnimeEpisode? episode, {
+    bool allowMobile = false,
+  }) async {
     final scope = _scope.capture();
     if (episode == null) return '当前条目没有可下载的集数';
     if (!supportsDownloads) {
@@ -272,12 +292,11 @@ final class DownloadController {
         _scope.ensureCurrent(scope);
         return '该集已经下载完成';
       }
-      _scope.ensureCurrent(scope);
-      await _resumeDownload(scope, existing.id);
-      return '已重新开始下载';
+      final resumed = await _resumeDownload(scope, existing, allowMobile);
+      return resumed ? '已重新开始下载' : '下载任务已变化，请查看下载管理';
     }
 
-    await queueOfflineBatch(subject, [episode]);
+    await queueOfflineBatch(subject, [episode], allowMobile: allowMobile);
     return '已加入下载队列';
   }
 
@@ -285,12 +304,18 @@ final class DownloadController {
   /// resumable tasks keep their original files and use the guarded resume path.
   Future<int> queueOfflineBatch(
     AnimeSubject subject,
-    List<AnimeEpisode> episodes,
-  ) async {
+    List<AnimeEpisode> episodes, {
+    bool allowMobile = false,
+  }) async {
     final scope = _scope.capture();
     if (!supportsDownloads || episodes.isEmpty) return 0;
     final additions = <MediaDownloadTask>[];
-    final resume = <String>[];
+    // A queued edit can start after the user has already cancelled a row.
+    // Only carry the exact resumable rows from the original request.
+    final resumable = snapshot.tasks
+        .where((task) => !task.isActive && !task.hasLocalDownload)
+        .toSet();
+    final resume = <MediaDownloadTask>[];
     await _edit(scope, () {
       final key = subject.identityKey;
       final existing = {
@@ -305,9 +330,7 @@ final class DownloadController {
         if (!seen.add(identity)) continue;
         final previous = existing[identity];
         if (previous != null) {
-          if (!previous.isActive && !previous.hasLocalDownload) {
-            resume.add(previous.id);
-          }
+          if (resumable.contains(previous)) resume.add(previous);
           continue;
         }
         additions.add(
@@ -327,16 +350,14 @@ final class DownloadController {
     });
     _scope.ensureCurrent(scope);
     if (additions.isNotEmpty) {
-      _waiting.addAll(additions);
+      for (final task in additions) {
+        _waiting[task] = allowMobile;
+      }
       _fillSlots();
     }
     var count = additions.length;
-    for (final id in resume) {
-      _scope.ensureCurrent(scope);
-      final task = _task(id);
-      if (task == null || task.isActive || task.hasLocalDownload) continue;
-      await _resumeDownload(scope, id);
-      count++;
+    for (final previous in resume) {
+      if (await _resumeDownload(scope, previous, allowMobile)) count++;
     }
     return count;
   }
@@ -344,8 +365,9 @@ final class DownloadController {
   Future<void> pauseDownload(String taskId) =>
       _pauseDownload(_scope.capture(), taskId);
 
-  Future<void> resumeDownload(String taskId) =>
-      _resumeDownload(_scope.capture(), taskId);
+  Future<void> resumeDownload(String taskId, {bool allowMobile = false}) async {
+    await _resumeDownload(_scope.capture(), _task(taskId), allowMobile);
+  }
 
   Future<void> cancelDownload(String taskId) =>
       _cancelDownload(_scope.capture(), taskId);
@@ -387,21 +409,21 @@ final class DownloadController {
       0,
       (total, path) => total + (bytesByPath[path] ?? 0),
     );
-    final protected = _protectedStoragePaths().toSet();
-    final orphanedPaths = entries
-        .map((entry) => entry.path)
-        .where((path) => _canClean(path, protected))
-        .toList(growable: false);
+    final protected = DownloadStorageOwners(_protectedStoragePaths());
+    final orphanedPaths = <String>[];
     final expiry = _now().subtract(const Duration(days: 7));
-    final expiredTemporaryPaths = entries
-        .where(
-          (entry) =>
-              _canClean(entry.path, protected) &&
-              entry.modifiedAt.isBefore(expiry) &&
-              _isTemporaryStoragePath(entry.path),
-        )
-        .map((entry) => entry.path)
-        .toList(growable: false);
+    final expiredTemporaryPaths = <String>[];
+    // A running backend may create a partial before reporting its first path.
+    if (_activeSlots == 0) {
+      for (final entry in entries) {
+        if (protected.protects(entry.path)) continue;
+        orphanedPaths.add(entry.path);
+        if (entry.modifiedAt.isBefore(expiry) &&
+            _isTemporaryStoragePath(entry.path)) {
+          expiredTemporaryPaths.add(entry.path);
+        }
+      }
+    }
     return DownloadStorageSnapshot(
       totalBytes: totalBytes,
       accountBytes: accountBytes,
@@ -424,7 +446,10 @@ final class DownloadController {
     _scope.ensureCurrent(scope);
     for (final entry in entries) {
       if (!selected.contains(entry.path)) continue;
-      if (!_canClean(entry.path, _protectedStoragePaths())) continue;
+      if (_activeSlots != 0 ||
+          downloadStorageOverlaps(entry.path, _protectedStoragePaths())) {
+        continue;
+      }
       await _service.deleteFiles([entry.path]);
       _scope.ensureCurrent(scope);
     }
@@ -442,16 +467,6 @@ final class DownloadController {
       owner: except == null ? null : _storageKey(accountId),
       skipTaskId: except?.id,
     );
-  }
-
-  bool _canClean(String path, Iterable<String> protected) {
-    // A running backend may create a partial before reporting its first path.
-    if (_activeSlots != 0) return false;
-    final key = downloadStorageKey(path);
-    if (protected.contains(key)) return false;
-    const backup = '.zeluna-replace';
-    return !key.endsWith(backup) ||
-        !protected.contains(key.substring(0, key.length - backup.length));
   }
 
   List<AccountOwnedDownload> ownedDownloads() => List.unmodifiable(
@@ -475,6 +490,7 @@ final class DownloadController {
         .toList(growable: false);
     for (final run in matches) {
       _service.cancel(run.transferId);
+      run.stop();
     }
   }
 
@@ -548,30 +564,32 @@ final class DownloadController {
     );
   }
 
-  Future<void> _resumeDownload(_DownloadScope scope, String taskId) async {
+  Future<bool> _resumeDownload(
+    _DownloadScope scope,
+    MediaDownloadTask? task,
+    bool allowMobile,
+  ) async {
     _scope.ensureCurrent(scope);
-    if (!supportsDownloads) return;
-    var task = _task(taskId);
-    if (task == null || task.isActive) return;
-
+    if (!supportsDownloads || task == null || task.isActive) return false;
+    final taskId = task.id;
+    if (!identical(_task(taskId), task)) return false;
     final finishingRun = _run(scope, taskId);
     if (finishingRun != null) {
       await finishingRun.future;
       _scope.ensureCurrent(scope);
-      task = _task(taskId);
-      if (task == null || task.isActive) return;
+      if (!identical(_task(taskId), task)) return false;
     }
 
     if (task.verificationPending) {
-      if (task.hasLocalDownload) return;
+      if (task.hasLocalDownload) return false;
       task = await verifyForPlayback(task);
       _scope.ensureCurrent(scope);
-      if (task == null || task.isActive) return;
+      if (task == null || task.isActive) return false;
     }
     if (task.isPlayable) {
       final exists = await _service.fileExists(task.localPath);
       _scope.ensureCurrent(scope);
-      if (exists || !identical(_task(taskId), task)) return;
+      if (exists || !identical(_task(taskId), task)) return false;
     }
     final previous = task;
     MediaDownloadTask? retired;
@@ -597,13 +615,15 @@ final class DownloadController {
       ];
     });
     _scope.ensureCurrent(scope);
-    if (!identical(_task(taskId), queued)) return;
+    if (!identical(_task(taskId), queued)) return false;
     if (retired != null) {
       await _deleteUnownedFiles([retired.temporaryPath, retired.localPath]);
+      _scope.ensureCurrent(scope);
+      if (!identical(_task(taskId), queued)) return false;
     }
-    _scope.ensureCurrent(scope);
-    _waiting.add(queued);
+    _waiting[queued] = allowMobile;
     _fillSlots();
+    return true;
   }
 
   Future<void> _cancelDownload(_DownloadScope scope, String taskId) async {
@@ -673,10 +693,10 @@ final class DownloadController {
   // slot need a control, a future, or a file identity.
   void _fillSlots() {
     while (_waiting.isNotEmpty && _activeSlots < maxConcurrentDownloads) {
-      final task = _waiting.first;
-      _waiting.remove(task);
+      final task = _waiting.keys.first;
+      final allowMobile = _waiting.remove(task)!;
       if (!identical(_task(task.id), task)) continue;
-      final run = _DownloadRun(_scope.capture(), task.id);
+      final run = _DownloadRun(_scope.capture(), task.id, allowMobile);
       _runs[(run.scope, task.id)] = run;
       _activeSlots++;
       run.future = Future.microtask(() => _runDownload(run));
@@ -685,6 +705,19 @@ final class DownloadController {
 
   Future<void> _runDownload(_DownloadRun run) async {
     try {
+      if (_activeTask(run) == null || run.stopSignal.isCompleted) return;
+      if (networkCheck != null) {
+        run.network = MediaDownloadControl(
+          networkAllowed: () => _networkAllowed(run),
+          networkChanges: networkChanges,
+          // A late reply could otherwise start a fallback search while
+          // Android is still checking permission for the new route.
+          onNetworkChange: () {
+            final lookup = run.lookup;
+            if (lookup != null && wifiOnly?.call() != false) lookup.cancel();
+          },
+        );
+      }
       await _performDownload(run);
     } catch (_) {
       await _phase(
@@ -693,6 +726,7 @@ final class DownloadController {
         '下载失败，可稍后重试',
       ).onError((_, _) {});
     } finally {
+      run.network?.finish();
       _activeSlots--;
       final key = (run.scope, run.taskId);
       if (identical(_runs[key], run)) _runs.remove(key);
@@ -712,6 +746,45 @@ final class DownloadController {
       task.copyWith(status: status, updatedAt: _now(), message: message),
     );
     await _persistNow(run.scope);
+  }
+
+  Future<bool> _networkAllowed(_DownloadRun run) async {
+    if (_activeTask(run) == null) return false;
+    final check = networkCheck;
+    if (check == null || wifiOnly?.call() == false) return true;
+    try {
+      final wifi = await check().timeout(const Duration(seconds: 3));
+      return _activeTask(run) != null &&
+          (wifi == true || (wifi == false && run.allowMobile));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> _canStart(_DownloadRun run) async {
+    final control = run.network!;
+    do {
+      await control.checkNetwork();
+    } while (control.checkingNetwork);
+    if (_activeTask(run) == null) return false;
+    if (!control.isFinished) return true;
+    await _phase(run, MediaDownloadTaskStatus.paused, control.pauseMessage);
+    return false;
+  }
+
+  Future<List<PlaybackLine>> _startLookup(
+    _DownloadRun run,
+    MediaDownloadTask task,
+  ) {
+    final resolve = _resolveLines;
+    // Keep two-argument inventory providers usable. Production discovery
+    // accepts a token for this subscriber, independent of other viewers.
+    if (resolve is! _CancellableDownloadLineResolver) {
+      return resolve(task.subject, task.episode);
+    }
+    final token = RulePlaybackCancellationToken();
+    run.lookup = token;
+    return resolve(task.subject, task.episode, cancellationToken: token);
   }
 
   Future<void> _performDownload(_DownloadRun run) async {
@@ -740,11 +813,41 @@ final class DownloadController {
       if (task == null) return;
     }
 
+    final network = run.network;
     List<PlaybackLine> lines;
-    try {
-      lines = await _resolveLines(task.subject, task.episode);
-    } catch (_) {
-      return _phase(run, MediaDownloadTaskStatus.failed, '查找下载线路失败，请稍后重试');
+    while (true) {
+      if (network != null) {
+        // A callback may invalidate a successful check before we resume.
+        do {
+          if (!await _canStart(run)) return;
+        } while (network.checkingNetwork || network.isFinished);
+      }
+      if (_activeTask(run) == null || run.stopSignal.isCompleted) return;
+      try {
+        final lookup = _startLookup(run, task);
+        if (network == null) {
+          lines = await lookup;
+        } else {
+          final result = await network.untilStopped(lookup);
+          if (result is! List<PlaybackLine>) {
+            return _phase(
+              run,
+              MediaDownloadTaskStatus.paused,
+              network.pauseMessage,
+            );
+          }
+          lines = result;
+        }
+        if (run.lookup?.isCancelled != true) break;
+      } catch (_) {
+        if (run.lookup?.isCancelled == true) continue;
+        if (network != null && !await _canStart(run)) return;
+        return _phase(run, MediaDownloadTaskStatus.failed, '查找下载线路失败，请稍后重试');
+      } finally {
+        final token = run.lookup;
+        run.lookup = null;
+        token?.cancel();
+      }
     }
 
     final previous = _activeTask(run);
@@ -781,6 +884,7 @@ final class DownloadController {
             '${latest.providerName ?? '当前线路'}失败，正在尝试下一条',
           );
         }
+        if (networkCheck != null && !await _canStart(run)) return;
         final failed = _activeTask(run);
         if (failed == null) return;
         if (!failed.hasUnboundCheckpoint) {
@@ -792,6 +896,7 @@ final class DownloadController {
         if (lastResult.success || lastResult.paused || lastResult.cancelled) {
           return;
         }
+        if (networkCheck != null && !await _canStart(run)) return;
         if (attempt >= retryAttemptsPerLine ||
             lastResult.outcome == MediaDownloadOutcome.unsupported) {
           break;
@@ -831,6 +936,7 @@ final class DownloadController {
     _DownloadRun run,
     PlaybackLine line,
   ) async {
+    if (networkCheck != null && !await _canStart(run)) return _staleResult;
     var task = _activeTask(run);
     if (task == null || line.url == null) return _staleResult;
     // Providers may reuse and mutate a header map. Bind the bytes and the
@@ -860,6 +966,7 @@ final class DownloadController {
     );
     _replaceTask(run.scope, task);
     await _persistNow(run.scope);
+    if (networkCheck != null && !await _canStart(run)) return _staleResult;
     task = _activeTask(run);
     if (task == null) return _staleResult;
     // Eligibility can change during a write, while another candidate is
@@ -907,6 +1014,7 @@ final class DownloadController {
     try {
       result = await _service.download(
         taskId: run.transferId,
+        runControl: run.network,
         unboundCheckpoint: unbound != null,
         url: task.url!,
         title: '${task.subject.title}_EP${task.episode.number}',
@@ -997,7 +1105,9 @@ final class DownloadController {
         result.bytes == 0;
     if (!result.success &&
         !result.cancelled &&
-        (unopened || !accepted(result.temporaryPath))) {
+        (result.checkpointUnchanged ||
+            unopened ||
+            !accepted(result.temporaryPath))) {
       await _phase(run, nextStatus, result.message);
       return result;
     }
@@ -1054,11 +1164,10 @@ final class DownloadController {
   // An inherited partial may also belong to a different account or task.
   // Never hand a shared file to a backend that can truncate it on resume.
   bool _usesSharedFiles(MediaDownloadTask task) {
-    final paths = [
-      task.temporaryPath,
-      task.localPath,
-    ].whereType<String>().map(downloadStorageKey).toSet();
-    return _protectedStoragePaths(except: task).any(paths.contains);
+    final retained = _protectedStoragePaths(except: task);
+    return [task.temporaryPath, task.localPath].whereType<String>().any(
+      (path) => downloadStorageOverlaps(path, retained),
+    );
   }
 
   MediaDownloadTask _withoutFiles(MediaDownloadTask task) => task.copyWith(
@@ -1090,7 +1199,7 @@ final class DownloadController {
     final owned = _protectedStoragePaths();
     await _service.deleteFiles(
       paths.whereType<String>().toSet().where(
-        (path) => !owned.contains(downloadStorageKey(path)),
+        (path) => !downloadStorageOverlaps(path, owned),
       ),
     );
   }
@@ -1343,7 +1452,11 @@ final class _DownloadList {
 }
 
 final class _DownloadRun {
-  _DownloadRun(this.scope, this.taskId);
+  _DownloadRun(this.scope, this.taskId, this.allowMobile);
+
+  final bool allowMobile;
+  MediaDownloadControl? network;
+  RulePlaybackCancellationToken? lookup;
 
   final _DownloadScope scope;
   final String taskId;
@@ -1357,6 +1470,8 @@ final class _DownloadRun {
   late final Future<void> future;
 
   void stop() {
+    network?.pause();
+    lookup?.cancel();
     if (!stopSignal.isCompleted) stopSignal.complete();
   }
 }

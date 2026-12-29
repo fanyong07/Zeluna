@@ -265,6 +265,26 @@ String _friendlyPlaybackError(Object error) {
   return text.length > 90 ? '${text.substring(0, 90)}...' : text;
 }
 
+bool _multipleSeasons(List<AnimeEpisode> episodes) {
+  final first = episodes.firstOrNull?.seasonNumber ?? 0;
+  return episodes.any((item) => (item.seasonNumber ?? 0) != first);
+}
+
+String _episodeLabel(
+  AnimeEpisode episode,
+  bool multiple, {
+  bool compact = false,
+}) {
+  final season = multiple ? episode.seasonNumber : null;
+  if (compact) {
+    final number = episode.displayNumber.toString().padLeft(2, '0');
+    return season != null && season > 0 ? 'S$season·$number' : number;
+  }
+  return season != null && season > 0
+      ? '第$season季 · ${episode.displayTitle}'
+      : episode.displayTitle;
+}
+
 class _EpisodePanel extends StatelessWidget {
   const _EpisodePanel({
     required this.subject,
@@ -281,6 +301,7 @@ class _EpisodePanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final multiple = _multipleSeasons(episodes);
     return ListView.separated(
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
       itemCount: episodes.length + 1,
@@ -299,11 +320,14 @@ class _EpisodePanel extends StatelessWidget {
         }
         final episode = episodes[index - 1];
         final release = schedule[episode];
-        final active = episode.id == selected.id;
+        final key = episode.scopedKey(subjectKey: subject.identityKey);
+        final active =
+            key == selected.scopedKey(subjectKey: subject.identityKey);
         return Semantics(
+          key: ValueKey(('panelEpisode', key)),
           selected: active,
           button: true,
-          label: episode.displayTitle,
+          label: _episodeLabel(episode, multiple),
           child: Material(
             color: active ? AppColors.theaterPanelHigh : Colors.transparent,
             shape: RoundedRectangleBorder(
@@ -342,8 +366,8 @@ class _EpisodePanel extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            episode.title.trim().isEmpty
-                                ? episode.displayTitle
+                            multiple || episode.title.trim().isEmpty
+                                ? _episodeLabel(episode, multiple)
                                 : episode.title,
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
@@ -396,7 +420,7 @@ Uri? _networkPlaybackAddress(String value) {
       : null;
 }
 
-enum _PlaybackSourceMode { lines, local, network, search }
+enum _PlaybackSourceMode { lines, local, network }
 
 class PlaybackSourcePanel extends StatefulWidget {
   const PlaybackSourcePanel({
@@ -411,6 +435,8 @@ class PlaybackSourcePanel extends StatefulWidget {
     required this.onPickLocal,
     required this.onOpenNetwork,
     required this.onSearch,
+    this.ruleCoverage,
+    this.onContinue,
     this.onCopyDiagnostics,
     this.onReportAd,
   });
@@ -426,6 +452,8 @@ class PlaybackSourcePanel extends StatefulWidget {
   final Future<void> Function(String url, Map<String, String> headers)
   onOpenNetwork;
   final Future<void> Function() onSearch;
+  final PlaybackRuleCoverage? ruleCoverage;
+  final ValueChanged<PlaybackRuleCoverage>? onContinue;
   final Future<void> Function()? onCopyDiagnostics;
   final ValueChanged<PlaybackLine>? onReportAd;
 
@@ -449,23 +477,58 @@ class _LinePanelState extends State<PlaybackSourcePanel> {
 
   @override
   Widget build(BuildContext context) {
+    final coverage = _mode == _PlaybackSourceMode.lines && !widget.scanning
+        ? widget.ruleCoverage
+        : null;
     return Column(
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
           child: _modeBar(context),
         ),
-        if (widget.onCopyDiagnostics != null)
+        if (coverage != null || widget.onCopyDiagnostics != null)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10),
-            child: Align(
-              alignment: Alignment.centerRight,
-              child: TextButton.icon(
-                onPressed: widget.onCopyDiagnostics,
-                icon: const Icon(Icons.copy_rounded, size: 16),
-                label: const Text('复制播放诊断'),
-              ),
+            child: Row(
+              children: [
+                if (coverage != null) ...[
+                  Expanded(
+                    child: Text(
+                      '规则来源已查 ${coverage.checked} 个，剩余 ${coverage.remaining} 个',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: AppColors.theaterMuted,
+                      ),
+                    ),
+                  ),
+                  if (coverage.remaining > 0 && widget.onContinue != null)
+                    TextButton(
+                      onPressed: _working
+                          ? null
+                          : () => widget.onContinue!(coverage),
+                      child: const Text('继续查找'),
+                    ),
+                ] else
+                  const Spacer(),
+                if (widget.onCopyDiagnostics != null)
+                  if (coverage != null)
+                    IconButton(
+                      onPressed: widget.onCopyDiagnostics,
+                      icon: const Icon(Icons.copy_rounded, size: 18),
+                      tooltip: '复制播放诊断',
+                    )
+                  else
+                    TextButton.icon(
+                      onPressed: widget.onCopyDiagnostics,
+                      icon: const Icon(Icons.copy_rounded, size: 16),
+                      label: const Text('复制播放诊断'),
+                    ),
+              ],
             ),
+          ),
+        if (_mode == _PlaybackSourceMode.lines && _error != null)
+          Text(
+            _error!,
+            style: TextStyle(color: Theme.of(context).colorScheme.error),
           ),
         Expanded(child: _modeBody(context)),
       ],
@@ -527,14 +590,39 @@ class _LinePanelState extends State<PlaybackSourcePanel> {
         borderRadius: BorderRadius.circular(8),
       ),
       child: SizedBox(
-        height: compact ? 40 : 48,
+        height: 48,
         child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             tab(_PlaybackSourceMode.lines, Icons.alt_route_rounded, '线路'),
             tab(_PlaybackSourceMode.local, Icons.folder_rounded, '本地'),
             tab(_PlaybackSourceMode.network, Icons.link_rounded, '直链'),
-            tab(_PlaybackSourceMode.search, Icons.search_rounded, '搜索'),
+            _searchButton(),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _searchButton() {
+    final busy = widget.scanning || _working;
+    return Expanded(
+      child: Padding(
+        padding: const EdgeInsets.all(2),
+        child: TextButton.icon(
+          key: const ValueKey('playbackSourceMode:搜索'),
+          onPressed: busy
+              ? null
+              : () {
+                  setState(() => _mode = _PlaybackSourceMode.lines);
+                  _perform(widget.onSearch);
+                },
+          style: TextButton.styleFrom(padding: EdgeInsets.zero),
+          icon: const Icon(Icons.search_rounded, size: 17),
+          label: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(widget.scanning ? '搜索中' : '重新查找'),
+          ),
         ),
       ),
     );
@@ -552,16 +640,6 @@ class _LinePanelState extends State<PlaybackSourcePanel> {
         onPressed: () => _perform(widget.onPickLocal),
       ),
       _PlaybackSourceMode.network => _networkSource(context),
-      _PlaybackSourceMode.search => _sourceAction(
-        context,
-        icon: Icons.manage_search_rounded,
-        title: '重新搜索播放线路',
-        message: widget.scanning
-            ? '正在检查可用来源：${widget.completedRules}/${widget.totalRules}'
-            : '重新查找本集可用的播放线路，并确认能否正常打开。',
-        buttonLabel: widget.scanning ? '正在搜索' : '搜索全部线路',
-        onPressed: widget.scanning ? null : () => _perform(widget.onSearch),
-      ),
     };
   }
 
@@ -690,9 +768,6 @@ class _LinePanelState extends State<PlaybackSourcePanel> {
     });
     try {
       await action();
-      if (mounted && _mode == mode && mode == _PlaybackSourceMode.search) {
-        _mode = _PlaybackSourceMode.lines;
-      }
     } catch (error) {
       if (mounted && _mode == mode) _error = _friendlyPlaybackError(error);
     } finally {
@@ -773,11 +848,8 @@ class _LinePanelBodyState extends State<_LinePanelBody> {
       onSelected: panel.onSelected,
       onReportAd: panel.onReportAd,
     );
-    final routeCount = cards.where((line) => line.hasRouteUrl).length;
-    final playableCount = selectablePlaybackLines(
-      cards,
-      panel.failedRequests,
-    ).length;
+    final routeCount = rows.routeCount;
+    final playableCount = rows.readyCount;
     final unresolvedCount = cards.length - routeCount;
     final sourceSummary = summarizePlaybackSourceDiagnostics(displayLines);
     final progress = panel.totalRules <= 0
@@ -794,7 +866,7 @@ class _LinePanelBodyState extends State<_LinePanelBody> {
 
     final activeCards = <PlaybackLine>[];
     final passivePlaceholders = <PlaybackLine>[];
-    for (final card in cards) {
+    for (final card in rows.items) {
       final group = isPassiveInventoryPlaceholder(card)
           ? passivePlaceholders
           : activeCards;
@@ -803,9 +875,9 @@ class _LinePanelBodyState extends State<_LinePanelBody> {
 
     Widget group(List<PlaybackLine> items) => SliverPadding(
       padding: const EdgeInsets.symmetric(horizontal: 12),
-      sliver: SliverList.builder(
-        itemCount: items.length,
-        itemBuilder: (_, index) => _buildCardRow(rows, items, index),
+      sliver: rows.sliver(
+        items,
+        (_, index) => _buildCardRow(rows, items, index),
       ),
     );
     return CustomScrollView(
@@ -819,12 +891,13 @@ class _LinePanelBodyState extends State<_LinePanelBody> {
                 if (panel.scanning || displayLines.isNotEmpty) ...[
                   _PanelInlineStatus(
                     loading: panel.scanning,
+                    playable: playableCount > 0,
                     text: panel.scanning
-                        ? '正在查找全部线路$progress · 已找到 $routeCount 条'
+                        ? '正在查找线路$progress · 已找到 $routeCount 条'
                         : '共 $routeCount 条线路，$playableCount 条可以播放'
                               '${unresolvedCount > 0 ? ' · $unresolvedCount 项待解析或暂无线路' : ''}',
                   ),
-                  if (unresolvedCount > 0) ...[
+                  if (unresolvedCount > 0 && panel.ruleCoverage == null) ...[
                     const SizedBox(height: 6),
                     Text(
                       '来源状态：共 ${sourceSummary.totalSources} 个来源，已检查 ${sourceSummary.queriedSources} 个',
@@ -840,7 +913,7 @@ class _LinePanelBodyState extends State<_LinePanelBody> {
                 else if (displayLines.isEmpty)
                   const _PanelEmpty(
                     title: '当前没有可播放线路',
-                    message: '仍在查找中，目前还没有确认可播的线路。',
+                    message: '也可重新查找，或播放本地视频、直链。',
                   ),
               ],
             ),
@@ -1334,7 +1407,12 @@ class _PanelEmpty extends StatelessWidget {
 }
 
 class _PanelInlineStatus extends StatelessWidget {
-  const _PanelInlineStatus({required this.text, this.loading = true});
+  const _PanelInlineStatus({
+    required this.text,
+    required this.loading,
+    required this.playable,
+  });
+  final bool playable;
 
   final String text;
   final bool loading;
@@ -1353,11 +1431,17 @@ class _PanelInlineStatus extends StatelessWidget {
           children: [
             if (loading)
               _panelSpinner(16)
-            else
+            else if (playable)
               const Icon(
                 Icons.verified_rounded,
                 size: 18,
                 color: AppStatusColors.available,
+              )
+            else
+              const Icon(
+                Icons.info_outline_rounded,
+                size: 18,
+                color: AppColors.theaterMuted,
               ),
             const SizedBox(width: 10),
             Expanded(
@@ -1377,6 +1461,14 @@ class _PanelInlineStatus extends StatelessWidget {
   }
 }
 
+// Provider-supplied labels can contain URLs. Do not dump route fields in diagnostics.
+class _RouteKey extends ValueKey<Object> {
+  _RouteKey(PlaybackLine line) : super(playbackRouteKey(line));
+
+  @override
+  String toString() => '[Playback route]';
+}
+
 /// All layouts bind selection, retry state and actions to the rendered
 /// request. Preserve the old public keys for unambiguous provider ids.
 final class _PlaybackRows {
@@ -1388,16 +1480,74 @@ final class _PlaybackRows {
     required this.onReportAd,
   }) {
     final seen = <String>{};
+    final other = <PlaybackLine>[];
+    // Keep the existing order within each group. A failed low-latency
+    // request and a chapter page should never displace a playable option.
     for (final line in lines) {
       if (!seen.add(line.id)) _ambiguous.add(line.id);
+      final media = line.hasRouteUrl && !line.isChapterResolution;
+      if (media) routeCount++;
+      if (media &&
+          line.available &&
+          !playbackRowNeedsCheck(line) &&
+          !playbackRequestFailed(line, failedRequests)) {
+        items.add(line);
+      } else {
+        other.add(line);
+      }
     }
+    readyCount = items.length;
+    items.addAll(other);
   }
 
+  final items = <PlaybackLine>[];
+  int routeCount = 0;
+  late final int readyCount;
   final PlaybackLine? selected;
   final Set<PlaybackRequestKey> failedRequests;
   final ValueChanged<PlaybackLine> onSelected;
   final ValueChanged<PlaybackLine>? onReportAd;
   final _ambiguous = <String>{};
+
+  // A slot may be reused for another episode, URL or request headers while
+  // the finger is down. Move the original gesture only with its exact request.
+  Widget sliver(List<PlaybackLine> items, IndexedWidgetBuilder builder) {
+    final indexByKey = <Key, int>{};
+    final keys = <Key>[];
+    for (final line in items) {
+      final route = _RouteKey(line);
+      final key = indexByKey.containsKey(route) ? UniqueKey() : route;
+      indexByKey[key] = keys.length;
+      keys.add(key);
+    }
+    return SliverList.builder(
+      itemCount: items.length,
+      findChildIndexCallback: (key) => indexByKey[key],
+      itemBuilder: (context, index) =>
+          KeyedSubtree(key: keys[index], child: builder(context, index)),
+    );
+  }
+
+  Widget compactList({bool portrait = false}) => CustomScrollView(
+    primary: false,
+    slivers: [
+      SliverPadding(
+        padding: portrait
+            ? EdgeInsets.zero
+            : const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        sliver: sliver(
+          items,
+          (_, index) => Column(
+            children: [
+              tile(items[index], portrait: portrait),
+              if (index + 1 < items.length)
+                const Divider(height: 1, color: AppColors.theaterBorder),
+            ],
+          ),
+        ),
+      ),
+    ],
+  );
 
   PlaybackLineTile tile(
     PlaybackLine line, {
@@ -1408,7 +1558,7 @@ final class _PlaybackRows {
     final compact = index == null;
     return PlaybackLineTile(
       key: _ambiguous.contains(line.id)
-          ? ObjectKey(line)
+          ? _RouteKey(line)
           : ValueKey(portrait ? 'portrait-route-${line.id}' : line.id),
       line: line,
       index: index,

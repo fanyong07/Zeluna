@@ -27,6 +27,7 @@ class DownloadStopped implements Exception {
 extension DownloadTransfer on MediaDownloadControl {
   void checkActive() {
     if (reason case final stopped?) throw DownloadStopped(stopped);
+    if (isFinished) throw const DownloadStopped(MediaDownloadStopReason.pause);
   }
 
   Future<DownloadReply> sendDownload(
@@ -38,6 +39,14 @@ extension DownloadTransfer on MediaDownloadControl {
     DownloadVersion? previous,
   }) async {
     checkActive();
+    if (networkAllowed != null) {
+      // A new change may have arrived between gate completion and this
+      // continuation. Never yield again between the last check and send.
+      do {
+        await checkNetwork();
+        checkActive();
+      } while (checkingNetwork);
+    }
     final request = http.Request('GET', uri);
     request.headers
       ..addAll(headers)
@@ -213,8 +222,24 @@ final class DownloadReply {
   Future<void> close() =>
       _closing ??= _reader?.cancel() ?? response.stream.listen(null).cancel();
 
+  // Changes normally stop a transfer via the Android subscription. Recheck
+  // on long bodies as well for older Android and live setting changes.
+  final _networkAge = Stopwatch()..start();
+  int _bytesSinceCheck = 0;
+
   Future<List<int>?> take() async {
     control.checkActive();
+    if (control.networkAllowed != null &&
+        (control.checkingNetwork ||
+            _networkAge.elapsedMilliseconds >= 1000 ||
+            _bytesSinceCheck >= 256 * 1024)) {
+      do {
+        await control.checkNetwork();
+        control.checkActive();
+      } while (control.checkingNetwork);
+      _networkAge.reset();
+      _bytesSinceCheck = 0;
+    }
     if (_first case final bytes?) {
       _first = null;
       return bytes;
@@ -224,7 +249,13 @@ final class DownloadReply {
     );
     final next = await control.untilStopped(reader.moveNext());
     if (next is MediaDownloadStopReason) throw DownloadStopped(next);
-    return next == true ? reader.current : null;
+    if (next != true) return null;
+    while (control.checkingNetwork) {
+      await control.checkNetwork();
+    }
+    control.checkActive();
+    _bytesSinceCheck += reader.current.length;
+    return reader.current;
   }
 
   static const _signature = '#EXTM3U';

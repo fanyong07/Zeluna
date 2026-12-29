@@ -27,6 +27,7 @@ class FakeCloudAccountService implements CloudAccountService {
 
   @override
   Future<LocalAccount> register({
+    CloudSessionHandoff? handoff,
     required String email,
     required String nickname,
     required String password,
@@ -47,7 +48,7 @@ class FakeCloudAccountService implements CloudAccountService {
     );
     _accounts[normalized] = account;
     _passwords[normalized] = password;
-    _current = account;
+    await _activate(account, handoff);
     return account;
   }
 
@@ -55,6 +56,7 @@ class FakeCloudAccountService implements CloudAccountService {
   Future<LocalAccount> login({
     required String email,
     required String password,
+    CloudSessionHandoff? handoff,
   }) async {
     final normalized = email.trim().toLowerCase();
     final account = _accounts[normalized];
@@ -69,9 +71,18 @@ class FakeCloudAccountService implements CloudAccountService {
         canCancel: deletionDueAt.isAfter(DateTime.now().toUtc()),
       );
     }
-    _current = account.copyWith(lastLoginAt: DateTime.now().toUtc());
-    _accounts[normalized] = _current!;
-    return _current!;
+    final next = account.copyWith(lastLoginAt: DateTime.now().toUtc());
+    await _activate(next, handoff);
+    _accounts[normalized] = next;
+    return next;
+  }
+
+  Future<void> _activate(LocalAccount account, CloudSessionHandoff? handoff) {
+    Future<void> commit() async {
+      _current = account;
+    }
+
+    return handoff == null ? commit() : handoff(account, commit);
   }
 
   @override

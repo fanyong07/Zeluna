@@ -322,7 +322,12 @@ List<String> _distinctTitles(Iterable<String> values) {
 
 // Keep the winning row and its numbering together across concurrent searches
 // and the Animeko parser isolate. The search keyword cannot prove the part.
-typedef _ChapterPage = ({Uri url, bool movie, BroadcastNumbering? broadcast});
+typedef _ChapterPage = ({
+  Uri url,
+  bool movie,
+  bool localNumbering,
+  BroadcastNumbering? broadcast,
+});
 // A malformed winning URI still ranks as a miss, as before.
 typedef _RankedPage = _RankedResult<_ChapterPage?>;
 
@@ -348,6 +353,7 @@ _RankedPage? _rankBestHit<T>(
     final title = titleOf(hit);
     if (title.length > 512) continue;
     final key = _normalizeTitle(title);
+    if (key.isNotEmpty) query.results.listed = true;
     final score = query.score(title, key);
     if (score <= (best?.score ?? 0)) continue;
     if (query.type == SubjectContentType.movie
@@ -356,6 +362,7 @@ _RankedPage? _rankBestHit<T>(
               (score < 100 && query.hasSplitAliasConflict(title))) {
       continue;
     }
+    query.results.matched = true;
     final raw = linkOf(hit);
     final url = base == null ? raw : _pageHref(raw, base);
     if (url == null || url.isEmpty) continue;
@@ -366,6 +373,7 @@ _RankedPage? _rankBestHit<T>(
           : (
               url: uri,
               movie: query.type == SubjectContentType.movie,
+              localNumbering: query.confirmsSeason(title),
               broadcast: query.type == SubjectContentType.anime
                   ? broadcastNumbering(query.subject, title)
                   : null,
@@ -404,10 +412,24 @@ final _animeSeason = RegExp(
 final _aliasBoundary = RegExp(r'[/／|｜、]');
 final _alternateTitle = RegExp(r'[（(【\[《「]([^()（）【】\[\]《》「」]+)[）)】\]》」]$');
 
+// A valid but unrelated list must not penalize the provider. Conversely,
+// an empty parser result or a match with a broken link is not a known miss.
+final class _ListingMatches {
+  bool listed = false;
+  bool matched = false;
+  bool get missing => listed && !matched;
+
+  void observe(bool hasEntries, bool hasMatch) {
+    listed |= hasEntries;
+    matched |= hasMatch;
+  }
+}
+
 class _TitleQuery {
   _TitleQuery(this.subject, [this.episodeSeason]);
 
   final int? episodeSeason;
+  final results = _ListingMatches();
 
   final AnimeSubject subject;
   late final type = subjectContentTypeOf(subject);
@@ -421,6 +443,25 @@ class _TitleQuery {
 
   int? _season(String title) =>
       seasonNumberInLabel(title, animeTitle: type == SubjectContentType.anime);
+
+  // Only the selected result can prove local numbering. An unrelated
+  // alias cannot lend a season suffix to a bare title. Split broadcasts
+  // have their own range check even when the season number is known.
+  bool confirmsSeason(String title) {
+    if (type == SubjectContentType.movie ||
+        (episodeSeason ?? 0) < 1 ||
+        _parts.isNotEmpty) {
+      return false;
+    }
+    var matched = false;
+    for (final alias in title.split(_aliasBoundary)) {
+      final season = _season(alias.trim());
+      if (season == null) continue;
+      if (season != episodeSeason) return false;
+      if (_titleScore(_normalizeTitle(alias)) > 0) matched = true;
+    }
+    return matched;
+  }
 
   bool hasSeasonConflict(String title) {
     final requested = (episodeSeason ?? 0) > 0 ? episodeSeason : namedSeason;

@@ -13,6 +13,7 @@ import '../core/identity/stable_identity.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
+import '../domain/episode_matching.dart';
 import '../domain/subject_content_type.dart';
 import '../rules/rule_playback_cancellation.dart';
 
@@ -736,7 +737,7 @@ bool _validPath(Uri uri) => !uri.pathSegments.any(
 
 final _tmdbSourceId = RegExp(r'^tmdb:(?:movie|tv|series):(\d+)$');
 final _seasonSuffix = RegExp(
-  r'(?:[\s._-]+(?:season[\s._-]*|s)(\d+)|\s*第\s*(\d+)\s*[季期])$',
+  r'(?:[\s._-]+(?:season[\s._-]*|s)(\d+)|\s*第\s*([一二三四五六七八九十两兩\d]+)\s*[季期]|\s*シーズン\s*(\d+))$',
   caseSensitive: false,
 );
 
@@ -744,19 +745,19 @@ final class _LibraryMatch {
   _LibraryMatch(AnimeSubject subject, AnimeEpisode episode)
     : movie = subjectContentTypeOf(subject) == SubjectContentType.movie,
       single = subject.totalEpisodes == 1,
+      mainEpisode = isMainEpisode(episode),
       tmdbId = _tmdbSourceId.firstMatch(subject.source.toLowerCase())?.group(1),
       year = int.tryParse(subject.year) {
     final aliases = {subject.title.trim(), subject.originalTitle.trim()}
       ..remove('');
-    final explicitSeason = aliases
+    final suffixes = aliases
+        .map(normalizeOrdinalDigits)
         .map(_seasonSuffix.firstMatch)
-        .nonNulls
-        .firstOrNull;
+        .nonNulls;
     season =
         episode.seasonNumber ??
-        int.tryParse(
-          explicitSeason?.group(1) ?? explicitSeason?.group(2) ?? '',
-        ) ??
+        playbackEpisodeSeason(subject, episode) ??
+        suffixes.map(_suffixSeason).nonNulls.firstOrNull ??
         1;
     number = episode.seasonEpisodeNumber ?? episode.number;
     // Bangumi often catalogs a season as its own subject. Search the show
@@ -764,16 +765,16 @@ final class _LibraryMatch {
     queries = {
       ...aliases,
       if (!movie)
-        for (final alias in aliases)
-          if (_seasonSuffix.firstMatch(alias) case final suffix?
-              when int.tryParse(suffix.group(1) ?? suffix.group(2)!) == season)
-            alias.substring(0, suffix.start).trim(),
+        for (final suffix in suffixes)
+          if (_suffixSeason(suffix) == season)
+            suffix.input.substring(0, suffix.start).trim(),
     }..remove('');
     names = queries.map(_titleKey).where((name) => name.isNotEmpty).toSet();
   }
 
   final bool movie;
   final bool single;
+  final bool mainEpisode;
   final String? tmdbId;
   final int? year;
   late final int season;
@@ -783,8 +784,9 @@ final class _LibraryMatch {
 }
 
 final _titlePunctuation = RegExp(r'[^\p{L}\p{N}]', unicode: true);
-String _titleKey(String value) =>
-    value.toLowerCase().replaceAll(_titlePunctuation, '');
+String _titleKey(String value) => normalizeOrdinalDigits(
+  value,
+).toLowerCase().replaceAll(_titlePunctuation, '');
 
 Future<Uri?> _findApiVideo(
   http.Client client,
@@ -882,12 +884,7 @@ Future<Uri?> _findApiVideo(
       .replace(queryParameters: {'static': 'true'});
 }
 
-final _alistSeason = RegExp(
-  r'(?:^|[^a-z])s(?:eason)?\s*0*(\d+)',
-  caseSensitive: false,
-);
 final _alistEpisode = RegExp(r'(?:^|[^a-z])e\s*0*(\d+)', caseSensitive: false);
-final _alistChineseSeason = RegExp(r'第\s*0*(\d+)\s*季');
 final _alistChineseEpisode = RegExp(r'第\s*0*(\d+)\s*集');
 
 String _alistItemPath(Map<String, dynamic> item, String name) {
@@ -1009,29 +1006,24 @@ int? _alistMatchScore(_LibraryMatch match, String name, String path) {
     return null;
   }
 
-  int? number(RegExp en, RegExp zh, String text) => int.tryParse(
-    (en.firstMatch(text) ?? zh.firstMatch(text))?.group(1) ?? '',
-  );
-  final parsed = _extractDavEpisodeNumber(stem);
-  final season =
-      parsed?.season ??
-      number(_alistSeason, _alistChineseSeason, '$name $path') ??
-      path.split('/').map(_folderSeason).nonNulls.firstOrNull;
-  final episode =
-      number(_alistEpisode, _alistChineseEpisode, stem) ??
-      parsed?.episode ??
-      number(_alistEpisode, _alistChineseEpisode, path);
-
-  if (match.movie) {
-    if (episode != null) return null;
-  } else {
-    if (season != null && season != match.season) return null;
-    // Unnumbered files can only stand for a known one-episode title.
-    if ((episode ?? (match.single ? 1 : null)) != match.number) return null;
-  }
   var score = 0;
-  if (!match.movie && episode == match.number) score += 16;
-  if (!match.movie && season == match.season) score += 8;
+  if (match.movie) {
+    if (_alistEpisode.hasMatch(path) ||
+        _alistChineseEpisode.hasMatch(path) ||
+        _extractDavEpisodeNumber(stem) != null) {
+      return null;
+    }
+  } else {
+    final file = _matchingSeriesFile(
+      match,
+      path.split('/').where((s) => s.isNotEmpty).toList(),
+      stem,
+      allowSingle: match.single,
+    );
+    if (file == null) return null;
+    if (file.episode == match.number) score += 16;
+    if (file.season == match.season) score += 8;
+  }
   final text = '$name $path'.toLowerCase();
   if (text.contains('s${match.season.toString().padLeft(2, '0')}')) score += 4;
   if (text.contains('e${match.number.toString().padLeft(2, '0')}')) score += 4;
@@ -1214,7 +1206,7 @@ Future<_DavFiles> _readDavIndex(
 typedef _DavFiles = ({List<Uri> paths, List<String?> keys});
 
 final _davEpisode = RegExp(
-  r'^(.+?)[\s._-]+S(\d+)E(\d+)(?:[\s._-].*)?$',
+  r'^(.+?)[\s._-]*S(\d+)E(\d+)(?:[\s._\-\[【(].*)?$',
   caseSensitive: false,
 );
 const _davNumber =
@@ -1223,7 +1215,7 @@ const _davNumber =
     r'|-\s*0*(\d{1,3})(?=$|[\s._\-\[\(【])'
     r'|\[0*(\d{1,3})\]';
 final _davNamedEpisode = RegExp(
-  r'^(.+?)[\s._\-\[\(【]+(?:'
+  r'^(.+?)(?:[\s._\-\[\(【]+|(?=第|\[|-))(?:'
   '$_davNumber)',
   caseSensitive: false,
 );
@@ -1235,7 +1227,7 @@ final _davStandaloneEpisode = RegExp(
 );
 final _seasonEpisode = RegExp(r'S(\d+)E(\d+)', caseSensitive: false);
 final _davSeasonFolder = RegExp(
-  r'^(?:(?:season[\s._-]*|s)0*(\d+)|第\s*([一二三四五六七八九十两\d]+)\s*[季部期])$',
+  r'^(?:(?:season[\s._-]*|s)0*(\d+)|第\s*([一二三四五六七八九十两兩\d]+)\s*[季部期])$',
   caseSensitive: false,
 );
 final _davMovie = RegExp(
@@ -1246,53 +1238,39 @@ final _davTrailingTags = RegExp(
   r'(?:[\s._-]+(?:2160p|1080p|720p|4k|uhd|web-?dl|bluray|bdrip|remux|hevc|x265|x264|hdr\d*|aac|flac).*|\s*(?:\[[^\]]*\]|【[^】]*】|\((?:18|19|20)\d{2}\)))+$',
   caseSensitive: false,
 );
+final _fileEpisodePrefix = RegExp(r'^[\s._-]+');
+final _fileResolution = RegExp(
+  r'[.．-](?=\d{3,4}[pi]|[248]k)',
+  caseSensitive: false,
+);
 final _davTrailer = RegExp(
-  r'(?:^sample$|[\s._\-\[\(【]sample(?:$|[\s._\-\]\)】])|(?:^|[\s._\-\[\(【])(?:trailer|teaser|pv\d*|预告|預告|花絮|特辑|特輯)(?:$|[\s._\-\]\)】]))',
+  r'(?:^sample$|[\s._\-\[\(【]sample(?:$|[\s._\-\]\)】])|(?:^|[\s._\-\[\(【])(?:trailer|teaser|pv\d*|(?:预告|預告|花絮|特辑|特輯)(?:片|版)?)(?:$|[\s._\-\]\)】]))',
   caseSensitive: false,
 );
 
 int? _folderSeason(String segment) {
-  final folder = _davSeasonFolder.firstMatch(segment.trim());
+  final folder = _davSeasonFolder.firstMatch(
+    normalizeOrdinalDigits(segment.trim()),
+  );
   return folder == null
       ? null
       : _parseSeasonNumberText(folder.group(1) ?? folder.group(2)!);
 }
 
-int? _parseSeasonNumberText(String raw) {
-  final trimmed = raw.trim();
-  final digits = int.tryParse(trimmed);
-  if (digits != null) return digits;
-  const map = {
-    '一': 1,
-    '二': 2,
-    '两': 2,
-    '三': 3,
-    '四': 4,
-    '五': 5,
-    '六': 6,
-    '七': 7,
-    '八': 8,
-    '九': 9,
-    '十': 10,
-  };
-  if (map.containsKey(trimmed)) return map[trimmed];
-  if (trimmed.contains('十')) {
-    final parts = trimmed.split('十');
-    final tens = parts[0].isEmpty ? 1 : map[parts[0]];
-    final ones = parts[1].isEmpty ? 0 : map[parts[1]];
-    if (tens != null && ones != null) return tens * 10 + ones;
-  }
-  return null;
-}
+int? _parseSeasonNumberText(String raw) =>
+    int.tryParse(raw) ?? seasonNumberInLabel('第$raw季');
+
+int? _suffixSeason(RegExpMatch suffix) =>
+    _parseSeasonNumberText(suffix[1] ?? suffix[2] ?? suffix[3]!);
 
 ({String title, int? season}) _cleanDavShowName(String raw) {
-  var cleaned = raw.replaceFirst(_davLeadingTags, '').trim();
+  var cleaned = normalizeOrdinalDigits(
+    raw,
+  ).replaceFirst(_davLeadingTags, '').trim();
   cleaned = cleaned.replaceFirst(_davTrailingTags, '').trim();
   final suffix = _seasonSuffix.firstMatch(cleaned);
   if (suffix != null) {
-    final season = _parseSeasonNumberText(
-      suffix.group(1) ?? suffix.group(2) ?? '',
-    );
+    final season = _suffixSeason(suffix);
     final base = cleaned.substring(0, suffix.start).trim();
     if (base.isNotEmpty) return (title: base, season: season);
   }
@@ -1327,15 +1305,70 @@ int? _capturedNumber(RegExpMatch? match, {int start = 1}) {
   return (season: null, episode: number);
 }
 
+// Both file libraries may contain several shows with the same title prefix.
+// A named file must identify the show itself. A folder can identify an
+// unlabelled file, but must not override a conflicting title or season.
+({int? season, int? episode})? _matchingSeriesFile(
+  _LibraryMatch match,
+  List<String> segments,
+  String stem, {
+  bool allowSingle = false,
+}) {
+  final normalized = normalizeOrdinalDigits(stem);
+  final stripped = normalized.replaceFirst(_davLeadingTags, '').trim();
+  final parent = segments.length >= 2 ? segments[segments.length - 2] : '';
+  final folderSeason = _folderSeason(parent);
+  if (folderSeason != null && folderSeason != match.season) return null;
+  final folder = folderSeason != null && segments.length >= 3
+      ? segments[segments.length - 3]
+      : parent;
+  final directory = _cleanDavShowName(folder);
+  final namedSeason = match.names.contains(_titleKey(directory.title))
+      ? directory.season
+      : null;
+  if (namedSeason != null && namedSeason != match.season) return null;
+
+  final episode = _davEpisode.firstMatch(stripped);
+  final named = episode == null ? _davNamedEpisode.firstMatch(stripped) : null;
+  final prefix = episode?[1] ?? named?[1];
+  final parsed = prefix == null ? _extractDavEpisodeNumber(normalized) : null;
+  final number = episode != null
+      ? int.tryParse(episode[3]!)
+      : named != null
+      ? _capturedNumber(named, start: 2)
+      : parsed?.episode;
+  if ((number ?? (allowSingle ? 1 : null)) != match.number) return null;
+
+  final raw = prefix ?? (number == null ? stripped : folder);
+  final show = raw == folder ? directory : _cleanDavShowName(raw);
+  if (!match.names.contains(_titleKey(show.title)) &&
+      !match.names.contains(_titleKey(raw))) {
+    return null;
+  }
+  final explicitSeason = episode == null
+      ? parsed?.season
+      : int.tryParse(episode[2]!);
+  if (show.season != null && show.season != match.season) return null;
+  final season = explicitSeason ?? show.season ?? folderSeason ?? namedSeason;
+  if ((season ?? 1) != match.season) return null;
+
+  if (number != null) {
+    // Only inspect the chapter suffix. A .1080p suffix is a resolution,
+    // whereas .5, -E04 or a second [EP03] is not a single normal episode.
+    var label = stripped
+        .substring(prefix?.length ?? 0)
+        .replaceFirst(_fileEpisodePrefix, '')
+        .replaceAll(_fileResolution, ' ');
+    if (match.mainEpisode && !isMainEpisodeLabel(label)) return null;
+    if (label.isNotEmpty && int.tryParse(label[0]) != null) label = 'E$label';
+    final marked = episodeLabelNumber(label);
+    if (marked != null && marked != number) return null;
+  }
+  return (season: season, episode: number);
+}
+
 Uri? _findDavFile(_DavFiles entries, _LibraryMatch match) {
   bool matches(String title) => match.names.contains(_titleKey(title));
-  bool sameSeries(String raw, int? number, {int? season, int? fallbackSeason}) {
-    if (number != match.number) return false;
-    final show = _cleanDavShowName(raw);
-    return (season ?? show.season ?? fallbackSeason ?? 1) == match.season &&
-        (matches(show.title) || matches(raw));
-  }
-
   Uri? unqualifiedMovie;
   final moviesByYear = <int, Uri>{};
   for (final (index, entry) in entries.paths.indexed) {
@@ -1347,12 +1380,10 @@ Uri? _findDavFile(_DavFiles entries, _LibraryMatch match) {
     if (dot <= 0) continue;
     final stem = name.substring(0, dot);
     if (_davTrailer.hasMatch(stem)) continue;
-    final stripped = stem.replaceFirst(_davLeadingTags, '').trim();
-    final episode = _davEpisode.firstMatch(stripped);
-    final parent = segments.length >= 2 ? segments[segments.length - 2] : '';
-
     if (match.movie) {
-      if (episode != null) continue;
+      final stripped = stem.replaceFirst(_davLeadingTags, '').trim();
+      if (_davEpisode.hasMatch(stripped)) continue;
+      final parent = segments.length >= 2 ? segments[segments.length - 2] : '';
       final candidates = [stripped, parent];
       final dated = candidates
           .map(_davMovie.firstMatch)
@@ -1371,35 +1402,7 @@ Uri? _findDavFile(_DavFiles entries, _LibraryMatch match) {
       continue;
     }
 
-    if (episode != null &&
-        int.tryParse(episode[2]!) == match.season &&
-        int.tryParse(episode[3]!) == match.number &&
-        matches(_cleanDavShowName(episode[1]!).title)) {
-      return entry;
-    }
-    final folderSeason = segments.length >= 3 ? _folderSeason(parent) : null;
-    final named = _davNamedEpisode.firstMatch(stripped);
-    if (named != null &&
-        sameSeries(
-          named[1]!,
-          _capturedNumber(named, start: 2),
-          fallbackSeason: folderSeason,
-        )) {
-      return entry;
-    }
-    if (parent.isEmpty) continue;
-    final folder = folderSeason == null
-        ? parent
-        : segments[segments.length - 3];
-    final parsed = _extractDavEpisodeNumber(stem);
-    if (parsed != null &&
-        sameSeries(
-          folder,
-          parsed.episode,
-          season: parsed.season ?? folderSeason,
-        )) {
-      return entry;
-    }
+    if (_matchingSeriesFile(match, segments, stem) != null) return entry;
   }
 
   return unqualifiedMovie ??

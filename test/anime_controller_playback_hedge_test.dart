@@ -3,10 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:anime/src/catalog/catalog_detail.dart';
+import 'package:anime/src/catalog/catalog_page.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/bangumi_credential_store.dart';
 import 'package:anime/src/data/bangumi_metadata_repository.dart';
 import 'package:anime/src/data/credential_backend.dart';
+import 'package:anime/src/data/external_service_repository.dart';
 import 'package:anime/src/data/playback_source_repository.dart';
 import 'package:anime/src/data/tmdb_credential_store.dart';
 import 'package:anime/src/domain/anime_models.dart';
@@ -15,8 +17,10 @@ import 'package:anime/src/rules/rule_models.dart';
 import 'package:anime/src/rules/rule_playback_resolver.dart';
 import 'package:anime/src/sources/source_catalog_models.dart';
 import 'package:anime/src/sources/source_catalog_repository.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -528,6 +532,140 @@ void main() {
       isNull,
     );
   });
+
+  for (final hasRow in [false, true]) {
+    testWidgets(
+      hasRow
+          ? 'TMDB season counts cannot replace a real season 2 episode'
+          : 'TMDB season counts cannot turn an empty series into playable episodes',
+      (tester) async {
+        final series = _subject.copyWith(
+          source: 'tmdb:series:${_subject.id}',
+          totalEpisodes: 0,
+        );
+        final detailId = 'tmdb:tv:${series.id}';
+        final tmdb = ExternalServiceRepository(
+          tmdbAccessTokenProvider: () async =>
+              'fake_metadata_for_offline_regression_test',
+          client: MockClient((request) async {
+            expect(request.url.path, '/3/tv/${series.id}');
+            return http.Response(
+              jsonEncode({
+                'id': series.id,
+                'name': 'Series',
+                'overview': 'Metadata loaded',
+                'number_of_episodes': 3,
+                'seasons': [
+                  {'season_number': 1, 'episode_count': 2},
+                  {'season_number': 2, 'episode_count': 1},
+                ],
+              }),
+              200,
+            );
+          }),
+        );
+        final harness = (await tester.runAsync(
+          () => _PlaybackHarness.create(
+            ruleId: 'series-metadata',
+            contentType: RuleContentType.series,
+            playbackResponse: (_) => http.Response('{}', 404),
+            detailId: detailId,
+            detailResponse: http.Response(
+              jsonEncode({
+                'stable_id': detailId,
+                'title': 'Series',
+                'total_episodes': 0,
+                'episodes': [
+                  if (hasRow)
+                    {
+                      'source_episode_id': '$detailId:s2e1',
+                      'number': 39,
+                      'season_number': 2,
+                      'episode_number': 1,
+                      'title': 'Actual episode',
+                    },
+                ],
+                'detail_complete': true,
+              }),
+              200,
+            ),
+            tmdb: tmdb,
+          ),
+        ))!;
+        addTearDown(harness.dispose);
+        AnimeDetailBundle? current() => harness.container
+            .read(animeControllerProvider)
+            .value
+            ?.selectedSubjects
+            .values
+            .singleOrNull;
+        late final AnimeDetailBundle base;
+        await tester.runAsync(() async {
+          base = await harness.controller.detail(series);
+          expect(base.episodes, hasLength(hasRow ? 1 : 0));
+          await _waitUntil(
+            () => current()?.subject.summary == 'Metadata loaded',
+          );
+        });
+
+        final launches = <PlaySessionRequest>[];
+        final router = GoRouter(
+          routes: [
+            GoRoute(
+              path: '/',
+              builder: (_, _) => DetailPage(subject: series),
+            ),
+            GoRoute(
+              path: '/player',
+              builder: (_, state) {
+                launches.add(state.extra! as PlaySessionRequest);
+                return const Scaffold();
+              },
+            ),
+          ],
+        );
+        addTearDown(router.dispose);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: harness.container,
+            child: MaterialApp.router(routerConfig: router),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('立即播放'), findsOneWidget);
+        await tester.tap(find.text('立即播放'));
+        await tester.pumpAndSettle();
+        if (hasRow) {
+          final request = launches.single;
+          expect(request.episodes.single, same(base.episodes.single));
+          expect(request.episode, same(base.episodes.single));
+          expect(request.episode.number, 39);
+          expect(request.episode.seasonNumber, 2);
+          expect(request.episode.seasonEpisodeNumber, 1);
+          expect(request.episode.title, 'Actual episode');
+        } else {
+          if (router.canPop()) {
+            router.pop();
+            await tester.pumpAndSettle();
+          }
+          await tester.tap(find.text('下载'));
+          await tester.pumpAndSettle();
+          expect(
+            launches.map(
+              (request) => request.episodes.map(
+                (e) => (e.seasonNumber, e.seasonEpisodeNumber, e.id),
+              ),
+            ),
+            isEmpty,
+          );
+          expect(find.text('这部作品还没有可下载的集数'), findsOneWidget);
+          expect(current()!.episodes, isEmpty);
+          expect(harness.quickPlaybackRequests, 0);
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
 }
 
 class _PlaybackHarness {
@@ -554,6 +692,8 @@ class _PlaybackHarness {
     playbackResponse,
     required String ruleId,
     RuleContentType contentType = RuleContentType.anime,
+    String? detailId,
+    ExternalServiceRepository? tmdb,
     http.Response? detailResponse,
     Map<String, ({Duration latency, String startupProfile})> probeResults =
         const {},
@@ -566,7 +706,10 @@ class _PlaybackHarness {
     Hive.init(root.path);
     final settings = await Hive.openBox<dynamic>('anime.settings.v2');
     final rule = _rule(ruleId, contentType);
-    await settings.put('services', _services.toJson());
+    final services = tmdb == null
+        ? _services
+        : _services.copyWith(mediaMetadataEnabled: true, tmdbEnabled: true);
+    await settings.put('services', services.toJson());
     await settings.put(
       'rulePlugins',
       RulePluginState(
@@ -587,7 +730,8 @@ class _PlaybackHarness {
         return playbackResponse(request);
       }
       if (request.url.pathSegments.contains('subject') &&
-          request.url.pathSegments.last == 'bangumi:${_subject.id}') {
+          request.url.pathSegments.last ==
+              (detailId ?? 'bangumi:${_subject.id}')) {
         if (detailResponse != null) return detailResponse;
         // Prefetch starts only after the catalogue supplies an actual row.
         return http.Response(
@@ -637,6 +781,8 @@ class _PlaybackHarness {
           _PlaybackDetailMetadataRepository(),
         ),
         rulePlaybackResolverProvider.overrideWithValue(resolver),
+        if (tmdb != null)
+          externalServiceRepositoryProvider.overrideWithValue(tmdb),
         zelunaBackendHttpClientProvider.overrideWithValue(client),
       ],
     );

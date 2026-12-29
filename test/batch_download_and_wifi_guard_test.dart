@@ -96,10 +96,18 @@ void main() {
           await tester.pumpAndSettle();
         }
         expect(controller.calls, [2, 5, 8]);
+        expect(controller.mobilePermits, List.filled(3, metered));
         expect(find.text('已加入 3 集到下载队列'), findsOneWidget);
       },
     );
   }
+  testWidgets(
+    'Windows wired downloads never need an Android network channel',
+    (tester) async {
+      expect(await isUnmeteredNetwork(), isTrue);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
   testWidgets('management switch writes the shared setting', (tester) async {
     final controller = _Downloads();
     await tester.pumpWidget(
@@ -115,44 +123,45 @@ void main() {
     await tester.pump();
     expect(tester.widget<SwitchListTile>(key).value, isFalse);
   });
-  testWidgets(
-    'Android bridge reads metering and falls back for older installs',
-    (tester) async {
-      const ch = MethodChannel('app.anime.anime/network-status');
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(ch, (call) async {
-        expect(call.method, 'isUnmetered');
-        return false;
-      });
-      expect(await isUnmeteredNetwork(channel: ch), isFalse);
-      addTearDown(() => messenger.setMockMethodCallHandler(ch, null));
-      messenger.setMockMethodCallHandler(
-        ch,
-        (_) async => throw MissingPluginException(),
-      );
-      expect(await isUnmeteredNetwork(channel: ch), isTrue);
-      messenger.setMockMethodCallHandler(
-        ch,
-        (_) async => throw PlatformException(code: 'unavailable'),
-      );
-      expect(await isUnmeteredNetwork(channel: ch), isTrue);
-    },
-  );
+  testWidgets('Android bridge reads metering and blocks unknown networks', (
+    tester,
+  ) async {
+    const ch = MethodChannel('app.anime.anime/network-status');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(ch, (call) async {
+      expect(call.method, 'downloadNetwork');
+      return false;
+    });
+    expect(await isUnmeteredNetwork(channel: ch), isFalse);
+    addTearDown(() => messenger.setMockMethodCallHandler(ch, null));
+    messenger.setMockMethodCallHandler(
+      ch,
+      (_) async => throw MissingPluginException(),
+    );
+    expect(await isUnmeteredNetwork(channel: ch), isNull);
+    messenger.setMockMethodCallHandler(
+      ch,
+      (_) async => throw PlatformException(code: 'unavailable'),
+    );
+    expect(await isUnmeteredNetwork(channel: ch), isNull);
+  });
 }
 
 class _Downloads extends AnimeController {
   _Downloads({this.pending = false});
   final bool pending;
   final calls = <int>[];
+  final mobilePermits = <bool>[];
   @override
   Future<int> queueOfflineBatch(
     AnimeSubject subject,
     List<AnimeEpisode> episodes, {
     required int expectedAccountContextVersion,
+    bool allowMobile = false,
   }) async {
     expect(isAccountContextCurrent(expectedAccountContextVersion), isTrue);
     for (final episode in episodes) {
-      await queueOffline(subject, episode);
+      await queueOffline(subject, episode, allowMobile: allowMobile);
     }
     return episodes.length;
   }
@@ -190,8 +199,10 @@ class _Downloads extends AnimeController {
   @override
   Future<String> queueOffline(
     AnimeSubject subject,
-    AnimeEpisode? episode,
-  ) async {
+    AnimeEpisode? episode, {
+    bool allowMobile = false,
+  }) async {
+    mobilePermits.add(allowMobile);
     calls.add(episode!.number);
     return '已加入下载队列';
   }

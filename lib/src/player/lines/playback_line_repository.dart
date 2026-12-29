@@ -100,6 +100,7 @@ final class PlaybackLineRepository {
   var _lookupInProgress = false;
   var _scanInProgress = false;
   var _scanComplete = false;
+  PlaybackRuleCoverage? _ruleCoverage;
   var _scanCompletedRules = 0;
   var _scanTotalRules = 0;
   var _disposed = false;
@@ -108,6 +109,7 @@ final class PlaybackLineRepository {
   bool get lookupInProgress => _lookupInProgress;
   bool get scanInProgress => _scanInProgress;
   bool get scanComplete => _scanComplete;
+  PlaybackRuleCoverage? get ruleCoverage => _ruleCoverage;
   int get scanCompletedRules => _scanCompletedRules;
   int get scanTotalRules => _scanTotalRules;
   bool get backupInProgress => _backupCancellationToken != null;
@@ -116,11 +118,15 @@ final class PlaybackLineRepository {
   RulePlaybackCancellationToken? get activeCancellationToken =>
       _lookupCancellationToken;
 
-  void replaceLines(Iterable<PlaybackLine> lines) {
+  void replaceLines(Iterable<PlaybackLine> lines) =>
+      _replaceForEpisode(lines, _activeEpisodeId);
+
+  void _replaceForEpisode(Iterable<PlaybackLine> lines, int episodeId) {
     if (_disposed) return;
-    // Review the whole generation once, before any player filters out
-    // unready rows or narrows the list to reserves or a preferred supplier.
-    final rows = List<PlaybackLine>.unmodifiable(lines);
+    // Review every row of this episode before applying readiness or ranking.
+    final rows = List<PlaybackLine>.unmodifiable(
+      lines.where((line) => line.episodeId == episodeId),
+    );
     final view = _review?.call(rows) ?? rows;
     _lines = identical(view, rows) ? rows : List.unmodifiable(view);
   }
@@ -131,7 +137,7 @@ final class PlaybackLineRepository {
     required bool lookupInProgress,
   }) {
     if (_disposed) return;
-    replaceLines(initialLines);
+    _replaceForEpisode(initialLines, episodeId);
     _resetLookup(episodeId, loading: lookupInProgress)?.ignore();
   }
 
@@ -151,6 +157,7 @@ final class PlaybackLineRepository {
     _lookupInProgress = loading;
     _scanInProgress = false;
     _scanComplete = complete;
+    _ruleCoverage = null;
     _scanCompletedRules = 0;
     _scanTotalRules = 0;
     cancelSingleBackupLookup();
@@ -183,7 +190,7 @@ final class PlaybackLineRepository {
       final discovered = await _loadQuickLines(subject, episode, token);
       if (!_ownsLookup(token)) return null;
       final verified = await selectFirstReadyPlaybackRoute(
-        discovered,
+        linesMatchingEpisode(discovered, episode.id),
         parent: token,
         verify: _verifyLine,
       );
@@ -213,10 +220,13 @@ final class PlaybackLineRepository {
     required void Function(PlaybackLineInventoryUpdate update) onUpdate,
     required void Function(Object error, StackTrace stackTrace) onError,
     required void Function() onDone,
+    ExpandedPlaybackLineLoader? continueWith,
   }) {
     if (_disposed ||
         _activeEpisodeId != episode.id ||
-        _scanComplete ||
+        (continueWith == null
+            ? _scanComplete
+            : (_ruleCoverage?.remaining ?? 0) == 0) ||
         _scanInProgress ||
         _lookupSubscription != null) {
       return false;
@@ -230,7 +240,8 @@ final class PlaybackLineRepository {
     _scanTotalRules = 0;
     if (!hasActivePlayableLine) _lookupInProgress = true;
 
-    final subscription = _loadExpandedLines(subject, episode, token).listen(
+    final load = continueWith ?? _loadExpandedLines;
+    final subscription = load(subject, episode, token).listen(
       (update) {
         if (!_ownsLookup(token)) return;
         var merged = mergePlaybackLineSnapshot(
@@ -245,13 +256,15 @@ final class PlaybackLineRepository {
               update.phase == PlaybackLineLookupPhase.verification
               ? update.resolvedProviderId
               : null,
-          authoritative: update.isComplete,
+          // A continuation owns only the new providers, never previous batches.
+          authoritative: update.isComplete && continueWith == null,
         );
         merged = preserveLoadedLine(merged);
         replaceLines(merged);
         final inventory = _inventory();
         _scanInProgress = !update.isComplete;
         _scanComplete = update.isComplete && !update.timedOut;
+        if (update.isComplete) _ruleCoverage = update.ruleCoverage;
         _scanCompletedRules = update.completedRules;
         _scanTotalRules = update.totalRules;
         _lookupInProgress =
@@ -290,7 +303,10 @@ final class PlaybackLineRepository {
     required PlaybackLine currentLine,
     required PreserveLoadedPlaybackLine preserveLoadedLine,
   }) async {
-    if (_disposed || backupInProgress || _activeEpisodeId != episode.id) {
+    if (_disposed ||
+        backupInProgress ||
+        _activeEpisodeId != episode.id ||
+        currentLine.episodeId != episode.id) {
       return null;
     }
     final token = _backupCancellationToken = RulePlaybackCancellationToken();

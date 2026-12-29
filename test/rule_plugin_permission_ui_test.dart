@@ -13,6 +13,96 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('bulk actions cannot claim an unapproved rule is enabled', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1180, 1100);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final owner = _PermissionUiAnimeController();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [animeControllerProvider.overrideWith(() => owner)],
+        child: const MaterialApp(home: RuleManagementPage()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final all = find.ancestor(
+      of: find.text('全部启用'),
+      matching: find.byWidgetPredicate((widget) => widget is OutlinedButton),
+    );
+    expect(tester.widget<OutlinedButton>(all).onPressed, isNull);
+    final group = find.byKey(const ValueKey('ruleGroupToggle:anime'));
+    expect(tester.widget<FilledButton>(group).onPressed, isNull);
+    expect(find.textContaining('1 个需单独授权'), findsOneWidget);
+    await tester.tap(find.byTooltip('展开番剧规则'));
+    await tester.pumpAndSettle();
+    final toggle = find.byKey(ValueKey('ruleToggle:${_rule.id}'));
+    expect(find.text('待授权'), findsOneWidget);
+    expect(find.text('原生解析'), findsOneWidget);
+    expect(find.textContaining('开启前请先确认'), findsOneWidget);
+    expect(tester.widget<Switch>(toggle).onChanged, isNotNull);
+    expect(tester.widget<Switch>(toggle).value, isFalse);
+  });
+
+  final futureRule = _rule.copyWith(
+    permissionManifest: _rule.permissionManifest!.copyWith(
+      minimumCoreVersion: '99.0.0',
+    ),
+  );
+  testWidgets('a rule preview explains core incompatibility before install', (
+    tester,
+  ) async {
+    final owner = await _openImport(
+      tester,
+      '从剪贴板导入',
+      clipboard: jsonEncode({
+        'rules': [futureRule.toJson()],
+      }),
+    );
+    expect(find.textContaining('版本不兼容'), findsOneWidget);
+    expect(owner.attempts, isEmpty);
+  });
+
+  for (final (approved, width) in const [(false, 400.0), (true, 1180.0)]) {
+    testWidgets(
+      'core incompatibility takes precedence over approval=$approved',
+      (tester) async {
+        tester.view.physicalSize = Size(width, 1100);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final owner = _PermissionUiAnimeController()
+          ..initialPlugins = RulePluginState(
+            installedIds: {futureRule.id},
+            customRules: [futureRule],
+            approvedPermissionDigests: {
+              if (approved)
+                futureRule.id: futureRule.effectiveManifest.permissionDigest,
+            },
+          );
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [animeControllerProvider.overrideWith(() => owner)],
+            child: const MaterialApp(home: RuleManagementPage()),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('需单独授权'), findsNothing);
+        await tester.tap(find.byTooltip('展开番剧规则'));
+        await tester.pumpAndSettle();
+        final toggle = tester.widget<Switch>(
+          find.byKey(ValueKey('ruleToggle:${futureRule.id}')),
+        );
+        expect(toggle.value, isFalse);
+        expect(toggle.onChanged, isNull);
+        expect(find.text('版本不兼容'), findsOneWidget);
+        expect(find.textContaining('请更新 Zeluna'), findsOneWidget);
+        expect(find.text('待授权'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
   testWidgets(
     'a stored invalid subscription reports its error on the repository page',
     (tester) async {
@@ -36,6 +126,37 @@ void main() {
     },
   );
 
+  for (final started in [false, true]) {
+    testWidgets(
+      'retiring a subscription drops its review and errors, started=$started',
+      (tester) async {
+        tester.view.physicalSize = const Size(1180, 900);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final owner = _ReviewController();
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [animeControllerProvider.overrideWith(() => owner)],
+            child: const MaterialApp(home: RuleRepositoryPage()),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final review = tester
+            .widget<ActionChip>(find.byType(ActionChip).first)
+            .onPressed!;
+        if (started) review();
+        owner.removeSubscription();
+        await tester.pumpAndSettle();
+        expect(find.byTooltip('预览订阅并确认权限'), findsNothing);
+        if (!started) review();
+        await tester.pumpAndSettle();
+        expect(find.text('请输入完整的 http/https JSON 文件地址。'), findsNothing);
+        expect(owner.attempts, isEmpty);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
   testWidgets(
     'automatic groups scan each source once per snapshot and keep ordered toggles',
     (tester) async {
@@ -56,6 +177,7 @@ void main() {
       final group = find.byKey(key);
       expect(tester.widget<Switch>(group).value, isFalse);
       expect(find.textContaining('共 4 条线路'), findsOneWidget);
+      expect(find.textContaining('同名来源已启用 1/2'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('automaticRulePackage:3')),
         findsNothing,
@@ -73,11 +195,19 @@ void main() {
       await tester.pumpAndSettle();
       expect(first.reads, cold);
       expect(cold, first.sources.length);
+      final staleToggle = tester.widget<Switch>(group).onChanged!;
       final replacement = _CountingCatalog(allEnabled: true);
       owner.replace(replacement);
       await tester.pumpAndSettle();
       expect(tester.widget<Switch>(group).value, isTrue);
+      expect(find.textContaining('同名来源已启用 2/2'), findsOneWidget);
       expect(replacement.reads, replacement.sources.length);
+      staleToggle(false);
+      await tester.pump();
+      expect(owner.writes, ['0,2=true', '1=false']);
+      await tester.tap(group);
+      await tester.pump();
+      expect(owner.writes.last, '0,2=false');
     },
   );
 
@@ -135,6 +265,80 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'approval sends the displayed revision and rejects stale dialogs',
+    (tester) async {
+      tester.view.physicalSize = const Size(1000, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final owner = _ApprovalController();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [animeControllerProvider.overrideWith(() => owner)],
+          child: const MaterialApp(home: RuleManagementPage()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('展开番剧规则'));
+      await tester.pumpAndSettle();
+      Future<void> confirmAfter(void Function() change) async {
+        await tester.tap(
+          find.byKey(const ValueKey('ruleToggle:custom:permission-ui')),
+        );
+        await tester.pumpAndSettle();
+        change();
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('批准并启用'));
+        await tester.pumpAndSettle();
+      }
+
+      owner.viewCurrent = false;
+      await tester.tap(
+        find.byKey(const ValueKey('ruleToggle:custom:permission-ui')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('批准并启用'), findsNothing);
+      expect(owner.attempts, isEmpty);
+      owner.viewCurrent = true;
+      await confirmAfter(owner.refresh);
+      expect(owner.attempts, [
+        (_rule.id, _rule.effectiveManifest.permissionDigest, 1),
+      ]);
+      expect(find.text('规则已变更，请重新确认权限'), findsOneWidget);
+      await confirmAfter(() => owner.version++);
+      expect(owner.attempts, hasLength(1));
+      expect(find.text('账号已切换，请重新确认规则权限'), findsOneWidget);
+    },
+  );
+
+  for (final retire in ['switch', 'close']) {
+    testWidgets('two-step refresh stops after account or page $retire', (
+      tester,
+    ) async {
+      final owner = _ApprovalController();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [animeControllerProvider.overrideWith(() => owner)],
+          child: const MaterialApp(home: RuleManagementPage()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('刷新'));
+      await tester.pump();
+      expect(owner.startedRefresh, isTrue);
+      if (retire == 'switch') {
+        owner.version++;
+      } else {
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+      owner.managedRefresh.complete(true);
+      await tester.pumpAndSettle();
+      expect(owner.repositoryRefreshes, 0);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('untrusted rule shows its complete permissions before enabling', (
     tester,
@@ -267,14 +471,62 @@ void main() {
     expect(find.byType(AlertDialog), findsNothing);
   });
 
+  testWidgets('saving a site does not require a parser or enable search', (
+    tester,
+  ) async {
+    final controller = await _openImport(tester, '手动添加站点');
+    await tester.enterText(find.byType(TextField).first, '离线站点');
+    await tester.enterText(
+      find.byType(TextField).at(1),
+      'https://site.example/',
+    );
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    final saved = controller.manual.single;
+    expect(saved['searchUrl'], isEmpty);
+    expect(saved['searchable'], isFalse);
+    expect(saved['quickSearch'], isFalse);
+    expect(find.text('已保存站点「离线站点」，未启用自动查线'), findsOneWidget);
+  });
+
+  testWidgets('invalid site and rejected import never claim success', (
+    tester,
+  ) async {
+    final controller = await _openImport(tester, '手动添加站点');
+    await tester.enterText(find.byType(TextField).first, '离线站点');
+    for (final address in [
+      '无效地址',
+      'about:blank',
+      'https://site.invalid:70000/',
+      'https://bad host.invalid/',
+    ]) {
+      await tester.enterText(find.byType(TextField).at(1), address);
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(find.text('请填写可打开的 http 或 https 站点主页'), findsOneWidget);
+      expect(controller.manual, isEmpty);
+    }
+    controller.acceptManual = false;
+    await tester.enterText(
+      find.byType(TextField).at(1),
+      'https://site.example/',
+    );
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(controller.manual, hasLength(1));
+    expect(find.text('未保存站点，请检查名称和地址'), findsOneWidget);
+    expect(find.byType(AlertDialog), findsOneWidget);
+    expect(find.textContaining('已保存站点'), findsNothing);
+  });
+
   testWidgets(
     'manual save validates the form and commits the selected type exactly once',
     (tester) async {
-      final controller = await _openImport(tester, '新建规则');
+      final controller = await _openImport(tester, '手动添加站点');
       await tester.tap(find.text('保存'));
       await tester.pumpAndSettle();
       expect(controller.manual, isEmpty);
-      expect(find.text('请填写名称、主页和搜索地址'), findsOneWidget);
+      expect(find.text('请填写站点名称和主页'), findsOneWidget);
       await _fillManual(tester);
       await tester.tap(find.byType(DropdownButtonFormField<RuleContentType>));
       await tester.pumpAndSettle();
@@ -285,6 +537,10 @@ void main() {
       await tester.tap(find.text('保存'));
       await tester.pump();
       expect(controller.manual, hasLength(1));
+      expect(
+        tester.widget<TextField>(find.byType(TextField).first).enabled,
+        isFalse,
+      );
       final rule = controller.manual.single;
       expect(rule['name'], r'测试 "A" \B');
       expect(rule['baseUrl'], 'https://site.example/');
@@ -296,14 +552,14 @@ void main() {
       controller.pending!.complete();
       await tester.pumpAndSettle();
       expect(find.byType(AlertDialog), findsNothing);
-      expect(find.text(r'已新建规则：测试 "A" \B'), findsOneWidget);
+      expect(find.text(r'已保存站点「测试 "A" \B」，未启用自动查线'), findsOneWidget);
     },
   );
 
   testWidgets(
     'manual save failure preserves input for retry and rechecks account scope',
     (tester) async {
-      final controller = await _openImport(tester, '新建规则');
+      final controller = await _openImport(tester, '手动添加站点');
       await _fillManual(tester);
       controller.pending = Completer<void>();
       await tester.tap(find.text('保存'));
@@ -329,7 +585,11 @@ void main() {
   );
 }
 
-Future<_ImportController> _openImport(WidgetTester tester, String label) async {
+Future<_ImportController> _openImport(
+  WidgetTester tester,
+  String label, {
+  String clipboard = _batchJson,
+}) async {
   tester.view.physicalSize = const Size(1040, 900);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
@@ -337,7 +597,7 @@ Future<_ImportController> _openImport(WidgetTester tester, String label) async {
   tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
     SystemChannels.platform,
     (call) async =>
-        call.method == 'Clipboard.getData' ? {'text': _batchJson} : null,
+        call.method == 'Clipboard.getData' ? {'text': clipboard} : null,
   );
   addTearDown(
     () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -369,6 +629,15 @@ Future<void> _fillManual(WidgetTester tester) async {
 }
 
 class _ReviewController extends _ImportController {
+  void removeSubscription() {
+    final snapshot = state.requireValue;
+    state = AsyncData(
+      snapshot.copyWith(
+        rulePlugins: snapshot.rulePlugins.copyWith(repositories: const []),
+      ),
+    );
+  }
+
   @override
   Future<AnimeState> build() async {
     final snapshot = await super.build();
@@ -388,7 +657,66 @@ class _ReviewController extends _ImportController {
   }
 }
 
+class _ApprovalController extends _PermissionUiAnimeController {
+  var version = 1;
+  var viewCurrent = true;
+
+  @override
+  bool get isAccountViewCurrent => viewCurrent;
+
+  final managedRefresh = Completer<bool>();
+  var startedRefresh = false;
+  var repositoryRefreshes = 0;
+
+  @override
+  Future<bool> refreshManagedCommunityRules() {
+    startedRefresh = true;
+    return managedRefresh.future;
+  }
+
+  @override
+  Future<RuleRepositoryRefreshResult> refreshRuleRepositories() async {
+    repositoryRefreshes++;
+    return const RuleRepositoryRefreshResult(
+      repositoryCount: 0,
+      refreshedCount: 0,
+      failedCount: 0,
+      ruleCount: 0,
+    );
+  }
+
+  final attempts = <(String, String, int)>[];
+
+  @override
+  int get accountContextVersion => version;
+
+  @override
+  bool isAccountContextCurrent(int expected) => expected == version;
+
+  void refresh() {
+    final current = state.requireValue;
+    state = AsyncData(
+      current.copyWith(
+        rulePlugins: current.rulePlugins.copyWith(
+          customRules: [_rule.copyWith(version: '3.0')],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Future<bool> approveRulePluginPermissionsAndEnable(
+    String id, {
+    required String expectedDigest,
+    required int expectedAccountContextVersion,
+  }) async {
+    attempts.add((id, expectedDigest, expectedAccountContextVersion));
+    return false;
+  }
+}
+
 class _ImportController extends _PermissionUiAnimeController {
+  bool acceptManual = true;
   final manual = <Map<String, dynamic>>[];
   final attempts = <List<String>>[];
   Completer<void>? pending;
@@ -408,7 +736,7 @@ class _ImportController extends _PermissionUiAnimeController {
     return RuleImportResult(
       repositoryName: bundle['name'],
       ruleCount: 1,
-      installedCount: 1,
+      installedCount: acceptManual ? 1 : 0,
       enabledCount: 0,
     );
   }
@@ -487,6 +815,7 @@ class _PackageController extends _PermissionUiAnimeController {
 }
 
 class _PermissionUiAnimeController extends AnimeController {
+  RulePluginState? initialPlugins;
   var confirmations = 0;
   var healthCancelCalls = 0;
   List<RulePlugin> confirmedRules = [];
@@ -542,10 +871,9 @@ class _PermissionUiAnimeController extends AnimeController {
       categories: [],
       tags: [],
     ),
-    rulePlugins: RulePluginState(
-      installedIds: {_rule.id},
-      customRules: [_rule],
-    ),
+    rulePlugins:
+        initialPlugins ??
+        RulePluginState(installedIds: {_rule.id}, customRules: [_rule]),
   );
 }
 

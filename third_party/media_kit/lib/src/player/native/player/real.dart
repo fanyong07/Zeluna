@@ -28,7 +28,10 @@ import 'package:media_kit/src/models/track.dart';
 import 'package:media_kit/src/models/video_params.dart';
 import 'package:media_kit/src/player/native/core/fallback_bitrate_handler.dart';
 import 'package:media_kit/src/player/native/core/initializer.dart';
+import 'package:media_kit/src/player/native/core/native_handle.dart';
 import 'package:media_kit/src/player/native/core/native_library.dart';
+import 'package:media_kit/src/player/native/core/native_requests.dart';
+import 'package:media_kit/src/player/native/utils/native_nodes.dart';
 import 'package:media_kit/src/player/native/utils/android_asset_loader.dart';
 import 'package:media_kit/src/player/native/utils/android_helper.dart';
 import 'package:media_kit/src/player/native/utils/isolates.dart';
@@ -76,45 +79,260 @@ class NativePlayer extends PlatformPlayer {
   /// {@macro native_player}
   NativePlayer({required super.configuration})
       : mpv = generated.MPV(DynamicLibrary.open(NativeLibrary.path)) {
-    future = _create()
-      ..then((_) {
-        try {
-          configuration.ready?.call();
-        } catch (_) {}
-      });
+    _start();
+  }
+
+  Timer? _idleTimer;
+
+  void _start() {
+    void failed() {
+      if (completer.isCompleted) return;
+      _idleTimer = null;
+      // Release startup waiters without completing an unobserved Future
+      // with an error. The waiting getter checks quarantine on resumption.
+      _requests.quarantine();
+      completer.complete();
+      if (!errorController.isClosed) {
+        errorController.add(isCapacityExceeded
+            ? _capacityError
+            : 'Native player initialization failed');
+      }
+    }
+
+    future = _create().then<void>((_) {
+      // Only start the idle clock once creation, including queueing for the
+      // shared lock, has finished. No command owns this readiness signal.
+      _idleTimer = Timer(NativeRequests.deadline, failed);
+      try {
+        configuration.ready?.call();
+      } catch (_) {}
+    }, onError: (Object error) {
+      if (error is NativeHandleUnavailable) _reservations.remove(_ticket);
+      failed();
+    });
+  }
+
+  @visibleForTesting
+  NativePlayer.forTesting({
+    required super.configuration,
+    required this.mpv,
+    required this.ctx,
+    Allocator allocator = calloc,
+    Future<bool> Function()? probe,
+    bool initialize = false,
+  }) {
+    _allocator = allocator;
+    _testProbe = probe;
+    if (initialize) {
+      _start();
+    } else {
+      completer.complete();
+    }
+  }
+
+  @visibleForTesting
+  Future<void> dispatchEventForTesting(Pointer<generated.mpv_event> event) =>
+      _handler(event);
+
+  @visibleForTesting
+  int get pendingRequestCount => _requests.count;
+
+  Future<bool> Function()? _testProbe;
+
+  Allocator _allocator = calloc;
+  late final _requests = NativeRequests(
+    (id) => mpv.mpv_abort_async_command(ctx, id),
+    onTimeout: _stopAbandonedPlayback,
+    allocator: _allocator,
+  );
+
+  // A worker can keep the handle alive long after its UI has gone. Select no
+  // file without waiting for the worker or issuing another synchronous call.
+  // libmpv copies this property on submission. ID zero has no request waiter.
+  void _stopAbandonedPlayback() {
+    // Raw loadfile commands can run while the public playlist is empty.
+    if (ctx == nullptr || !completer.isCompleted) return;
+    try {
+      final result = using(
+        (arena) => mpv.mpv_set_property_async(
+          ctx,
+          0,
+          'playlist-pos'.toNativeUtf8(allocator: arena).cast(),
+          generated.mpv_format.MPV_FORMAT_INT64,
+          (arena<Int64>()..value = -1).cast(),
+        ),
+        _allocator,
+      );
+      _logError(result, 'abandon playback');
+    } catch (_) {
+      // A dead backend must not mask the original timeout or retain the lock.
+    }
+  }
+
+  /// A missing native reply prevents further use of this handle only.
+  bool get isQuarantined => _requests.isQuarantined;
+
+  // Isolate-local opaque identities cannot retain a player, controller or page.
+  static final _reservations = <Object>{};
+  static const _capacityError = 'Native player capacity reached';
+  final _ticket = Object();
+  bool _capacityExceeded = false;
+
+  /// No handle was allocated because other players still occupy all slots.
+  bool get isCapacityExceeded => _capacityExceeded;
+
+  final _nativeDestroyed = Completer<void>();
+
+  /// Last-resort fence for external owners (e.g. a JNI Surface) when an
+  /// explicit detach failed. No access to the player is allowed in callback.
+  /// A failed release must neither stop other owners nor retry a deleted ref.
+  void afterNativeDestroy(Future<void> Function() callback) {
+    _nativeDestroyed.future.then((_) => callback()).ignore();
+  }
+
+  void _ensureUsable({bool requireHandle = true}) {
+    if (disposed) throw AssertionError('[Player] has been disposed');
+    if (isQuarantined) {
+      throw StateError(
+          isCapacityExceeded ? _capacityError : 'Native player quarantined');
+    }
+    if (requireHandle && ctx == nullptr) {
+      throw StateError('Native player not initialized');
+    }
+  }
+
+  @override
+  Future<void> get waitForPlayerInitialization async {
+    _ensureUsable(requireHandle: false);
+    await super.waitForPlayerInitialization;
+    _ensureUsable();
+  }
+
+  @override
+  Future<void> get waitForVideoControllerInitializationIfAttached {
+    if (!isVideoControllerAttached || videoControllerCompleter.isCompleted) {
+      return super.waitForVideoControllerInitializationIfAttached;
+    }
+    // Attachment can still borrow the handle. Retain it until the actual
+    // controller completion even when the command waiting on it times out.
+    return _requests
+        .worker(() => super.waitForVideoControllerInitializationIfAttached);
+  }
+
+  // The video plugin looks up the texture by player.handle during release.
+  // Only the active callback can retrieve the ID, even after a long await.
+  static final _releaseScope = Object();
+  final _releaseTokens = <Object>{};
+  final _lateReleases = <Future<void>>[];
+  bool _releaseFailed = false;
+
+  @override
+  Future<void> releaseResource(Future<void> Function() callback) async {
+    final token = Object();
+    _releaseTokens.add(token);
+    // The Windows video output can still own the render context until its
+    // callback confirms release. Generic callbacks carry no ownership tag.
+    final checkOutput = Platform.isWindows && isVideoControllerAttached;
+    Future<void> invoke() async {
+      try {
+        await runZoned(callback, zoneValues: {_releaseScope: token});
+      } catch (_) {
+        if (!checkOutput) rethrow;
+        _requests.quarantine();
+        _releaseFailed = true;
+      } finally {
+        _releaseTokens.remove(token);
+      }
+    }
+
+    final done = invoke();
+    if (!checkOutput) return done;
+    return done.timeout(NativeRequests.deadline, onTimeout: () {
+      // Let other callbacks run, but only an actual reply ends the borrow.
+      _requests.quarantine();
+      _lateReleases.add(done);
+    });
+  }
+
+  Future<void> _awaitOutput() async {
+    if (_lateReleases.isNotEmpty) {
+      await Future.wait(_lateReleases);
+      _lateReleases.clear();
+    }
+    if (!_releaseFailed) await Future<void>.delayed(const Duration(seconds: 5));
+  }
+
+  Future<void> _retireNative() async {
+    try {
+      // Detach event delivery even when an output failed to confirm release.
+      // A previous event handler can still own borrowed native pointers.
+      await Future.wait([Initializer(mpv).dispose(ctx), _awaitOutput()]);
+      if (_releaseFailed) return;
+      mpv.mpv_terminate_destroy(ctx);
+      ctx = nullptr;
+      _reservations.remove(_ticket);
+      _nativeDestroyed.complete();
+    } catch (_) {
+      _requests.quarantine();
+    }
   }
 
   /// Disposes the [Player] instance & releases the resources.
   @override
-  Future<void> dispose({bool synchronized = true}) {
-    Future<void> function() async {
+  Future<void> dispose({bool synchronized = true}) async {
+    Future<void> releaseResources() async {
+      await NativeReferenceHolder.instance.remove(ctx);
+      try {
+        await super.dispose();
+      } finally {
+        release.clear();
+        onLoadHooks.clear();
+        onUnloadHooks.clear();
+        observed.clear();
+        current = const <Media>[];
+      }
+      if (ctx == nullptr) {
+        _nativeDestroyed.complete();
+        return;
+      }
+      unawaited(_retireNative());
+    }
+
+    var ownsRetirement = false;
+    Future<void> markDisposed() async {
       if (disposed) {
         throw AssertionError('[Player] has been disposed');
       }
-      await waitForPlayerInitialization;
-      await waitForVideoControllerInitializationIfAttached;
-
-      await NativeReferenceHolder.instance.remove(ctx);
-      await stop(notify: false, synchronized: false);
-
-      disposed = true;
-
-      await super.dispose();
-
-      // Do not await a handler under the player command lock: a hook may
-      // itself be waiting for this lock. The existing grace period alone is
-      // not proof that callbacks have stopped using native event pointers.
-      final drained = Initializer(mpv).dispose(ctx);
-      Future.delayed(const Duration(seconds: 5), () async {
-        await drained;
-        mpv.mpv_terminate_destroy(ctx);
-      });
+      try {
+        if (!isQuarantined) {
+          await waitForPlayerInitialization;
+          await waitForVideoControllerInitializationIfAttached;
+          await stop(notify: false, synchronized: false);
+        }
+      } finally {
+        disposed = true;
+        ownsRetirement = true;
+      }
     }
 
-    if (synchronized) {
-      return lock.synchronized(function);
-    } else {
-      return function();
+    try {
+      // A rejected start never borrowed a handle. Its streams and callbacks
+      // must not queue behind an unrelated player's pending command.
+      if (synchronized && !isCapacityExceeded) {
+        await lock.synchronized(markDisposed);
+      } else {
+        await markDisposed();
+      }
+    } finally {
+      // A paused stream or slow texture teardown must not block another
+      // player's commands. Once disposed, this handle admits only replies.
+      if (ownsRetirement) {
+        if (_requests.count == 0) {
+          await releaseResources();
+        } else {
+          _requests.whenDrained(() => unawaited(releaseResources()));
+        }
+      }
     }
   }
 
@@ -161,9 +379,6 @@ class NativePlayer extends PlatformPlayer {
         index = -1;
       }
 
-      // Keep these [Media] objects in memory.
-      current = playlist;
-
       // External List<Media>:
       // ---------------------------------------------
       state = state.copyWith(playlist: Playlist(playlist, index: index));
@@ -178,6 +393,9 @@ class NativePlayer extends PlatformPlayer {
         synchronized: false,
       );
 
+      // Until stop completes, any delayed load hook still belongs to the
+      // previous playlist, even if both opens use the same address.
+      current = playlist;
       // Enter paused state.
       await _setPropertyFlag('pause', true);
 
@@ -202,19 +420,22 @@ class NativePlayer extends PlatformPlayer {
         }
         final list = buffer.toString();
 
-        await file.write_(list);
+        Future<void> removePlaylist() async {
+          await file.delete_();
+        }
 
-        await _command(
-          [
-            'loadlist',
-            file.path,
-            'append',
-          ],
-        );
-
-        Future.delayed(const Duration(seconds: 5), () {
-          file.delete_();
-        });
+        try {
+          await file.write_(list);
+          await _command(['loadlist', file.path, 'append']);
+        } finally {
+          if (isQuarantined) {
+            // loadlist can still be reading the temporary file.
+            afterNativeDestroy(removePlaylist);
+          } else {
+            Future<void>.delayed(const Duration(seconds: 5), removePlaylist)
+                .ignore();
+          }
+        }
       }
 
       // If [play] is `true`, then exit paused state.
@@ -265,6 +486,7 @@ class NativePlayer extends PlatformPlayer {
       for (final command in commands) {
         await _command(command);
       }
+      current = const <Media>[];
 
       // Reset the remaining attributes.
       state = PlayerState().copyWith(
@@ -356,6 +578,30 @@ class NativePlayer extends PlatformPlayer {
     }
   }
 
+  Future<void> _resume({bool notify = true}) async {
+    if (state.completed) {
+      // A different first entry will load with its own file-local options.
+      // Do not apply that entry's offset to the file which just ended.
+      if (state.playlist.index == 0) {
+        final first = current.isEmpty ? null : current.first;
+        // Zeluna uses a start without an end for one-time episode resume.
+        final start = first?.end == null ? null : first?.start;
+        await seek(start ?? Duration.zero, synchronized: false);
+      }
+      // Seeking from EOF can already unpause libmpv. Explicitly resume
+      // instead of toggling it back into pause at the first frame.
+      await _setPropertyInt64('playlist-pos', 0);
+    }
+    await _setPropertyFlag('pause', false);
+    if (notify) {
+      state = state.copyWith(playing: true);
+      if (!playingController.isClosed) {
+        playingController.add(true);
+      }
+    }
+    isPlayingStateChangeAllowed = state.playing;
+  }
+
   /// Starts playing the [Player].
   @override
   Future<void> play({bool synchronized = true}) {
@@ -366,19 +612,7 @@ class NativePlayer extends PlatformPlayer {
       await waitForPlayerInitialization;
       await waitForVideoControllerInitializationIfAttached;
 
-      state = state.copyWith(playing: true);
-      if (!playingController.isClosed) {
-        playingController.add(true);
-      }
-
-      isPlayingStateChangeAllowed = true;
-
-      // This condition is specifically for the case when the internal playlist is ended (with [PlaylistLoopMode.none]), and we want to play the playlist again if play/pause is pressed.
-      if (state.completed) {
-        await seek(Duration.zero, synchronized: false);
-        await _setPropertyInt64('playlist-pos', 0);
-      }
-      await _setPropertyFlag('pause', false);
+      await _resume();
     }
 
     if (synchronized) {
@@ -428,8 +662,11 @@ class NativePlayer extends PlatformPlayer {
       await waitForPlayerInitialization;
       await waitForVideoControllerInitializationIfAttached;
 
+      if (state.completed) {
+        await _resume(notify: notify);
+        return;
+      }
       if (notify) {
-        // Do not change the [state.playing] value if [playOrPause] was called from [play] or [pause]; where the [state.playing] value is already changed.
         state = state.copyWith(
           playing: !state.playing,
         );
@@ -441,11 +678,6 @@ class NativePlayer extends PlatformPlayer {
       isPlayingStateChangeAllowed = state.playing;
       isBufferingStateChangeAllowed = false;
 
-      // This condition is specifically for the case when the internal playlist is ended (with [PlaylistLoopMode.none]), and we want to play the playlist again if play/pause is pressed.
-      if (state.completed) {
-        await seek(Duration.zero, synchronized: false);
-        await _setPropertyInt64('playlist-pos', 0);
-      }
       await _command(['cycle', 'pause']);
     }
 
@@ -909,39 +1141,49 @@ class NativePlayer extends PlatformPlayer {
         return;
       }
 
-      isShuffleEnabled = shuffle;
-
       // The playlist-(un)shuffle command causes the playlist-playing-pos event to be fired (with still unchanged playlist).
       // This flag is used to prevent an incorrect update to the public state/stream values.
       isPlaylistStateChangeAllowed = false;
-
-      await _command(
-        [
-          shuffle ? 'playlist-shuffle' : 'playlist-unshuffle',
-        ],
-      );
-
-      final getPlaylistResult = await compute(
-        _getPlaylist,
-        _GetPlaylistData(
-          ctx.address,
-          NativeLibrary.path,
-        ),
-      );
-      final index = getPlaylistResult.index;
-      final medias = getPlaylistResult.playlist.map(Media.new).toList();
-      final playlist = Playlist(medias, index: index);
-      state = state.copyWith(playlist: playlist, shuffle: isShuffleEnabled);
-      if (!playlistController.isClosed) {
-        playlistController.add(playlist);
+      try {
+        // Preserve the Media itself. Two entries can have the same path but
+        // different owners, headers or playback ranges.
+        final before = await _playlistSnapshot();
+        final items = <int, Media>{};
+        for (var i = 0; i < before.playlist.length; i++) {
+          final entry = before.playlist[i];
+          if (i >= current.length ||
+              !_matchesMedia(current[i], entry.path) ||
+              items.containsKey(entry.id)) {
+            throw StateError('Native playlist identity unavailable');
+          }
+          items[entry.id] = current[i];
+        }
+        _shuffling = items;
+        await _command([shuffle ? 'playlist-shuffle' : 'playlist-unshuffle'],
+            strict: true);
+        final after = await _playlistSnapshot();
+        final medias = <Media>[];
+        for (final entry in after.playlist) {
+          final item = items[entry.id];
+          if (item == null || !_matchesMedia(item, entry.path)) {
+            throw StateError('Native playlist changed during shuffle');
+          }
+          medias.add(item);
+        }
+        isShuffleEnabled = shuffle;
+        current = medias;
+        final playlist = Playlist(medias, index: after.index);
+        state = state.copyWith(playlist: playlist, shuffle: isShuffleEnabled);
+        if (!playlistController.isClosed) {
+          playlistController.add(playlist);
+        }
+        if (!shuffleController.isClosed) {
+          shuffleController.add(isShuffleEnabled);
+        }
+      } finally {
+        _shuffling = null;
+        isPlaylistStateChangeAllowed = true;
       }
-      if (!shuffleController.isClosed) {
-        shuffleController.add(isShuffleEnabled);
-      }
-
-      current = medias;
-
-      isPlaylistStateChangeAllowed = true;
     }
 
     if (synchronized) {
@@ -1187,15 +1429,17 @@ class NativePlayer extends PlatformPlayer {
 
   /// Only real decoded-frame evidence crosses the worker boundary here.
   Future<bool> hasDecodedVideoFrame({bool synchronized = true}) =>
-      _capture(_hasDecodedVideoFrame, synchronized: synchronized);
+      _capture(_hasDecodedVideoFrame,
+          synchronized: synchronized, worker: _testProbe);
 
-  // Hold the same lock through the worker for all three forms. Stop/dispose
-  // must not invalidate the command context during a capture.
+  // The lock serializes ordinary commands. A stalled worker loses the lock
+  // after its deadline but keeps the handle alive until exiting.
   Future<T> _capture<T>(
     T Function(_ScreenshotData) read, {
     String? format,
     bool includeLibassSubtitles = false,
     bool synchronized = true,
+    Future<T> Function()? worker,
   }) {
     Future<T> function() async {
       if (disposed) {
@@ -1203,11 +1447,13 @@ class NativePlayer extends PlatformPlayer {
       }
       await waitForPlayerInitialization;
       await waitForVideoControllerInitializationIfAttached;
-      return compute(
-        read,
-        _ScreenshotData(
-            ctx.address, NativeLibrary.path, format, includeLibassSubtitles),
-      );
+      _ensureUsable();
+      return _requests.worker(worker ??
+          () => compute(
+                read,
+                _ScreenshotData(ctx.address, NativeLibrary.path, format,
+                    includeLibassSubtitles),
+              ));
     }
 
     return synchronized ? lock.synchronized(function) : function();
@@ -1219,6 +1465,10 @@ class NativePlayer extends PlatformPlayer {
   ///
   @override
   Future<int> get handle async {
+    if (ctx != nullptr &&
+        _releaseTokens.contains(Zone.current[_releaseScope])) {
+      return ctx.address;
+    }
     await waitForPlayerInitialization;
     return ctx.address;
   }
@@ -1247,6 +1497,7 @@ class NativePlayer extends PlatformPlayer {
       }
     }
 
+    _ensureUsable();
     final name = property.toNativeUtf8();
     final data = value.toNativeUtf8();
     mpv.mpv_set_property_string(
@@ -1281,6 +1532,7 @@ class NativePlayer extends PlatformPlayer {
       }
     }
 
+    _ensureUsable();
     return _propertyString(property) ?? '';
   }
 
@@ -1322,6 +1574,7 @@ class NativePlayer extends PlatformPlayer {
       await waitForVideoControllerInitializationIfAttached;
     }
 
+    _ensureUsable();
     if (observed.containsKey(property)) {
       throw ArgumentError.value(
         property,
@@ -1361,6 +1614,7 @@ class NativePlayer extends PlatformPlayer {
       await waitForVideoControllerInitializationIfAttached;
     }
 
+    _ensureUsable();
     if (!observed.containsKey(property)) {
       throw ArgumentError.value(
         property,
@@ -1392,28 +1646,80 @@ class NativePlayer extends PlatformPlayer {
       await waitForVideoControllerInitializationIfAttached;
     }
 
-    await _command(command);
+    await _command(command, strict: true);
   }
 
   Future<void> _handler(Pointer<generated.mpv_event> event) async {
-    if (event.ref.event_id ==
-        generated.mpv_event_id.MPV_EVENT_PROPERTY_CHANGE) {
+    if (event == nullptr || _nativeDestroyed.isCompleted) return;
+    final kind = event.ref.event_id;
+    if (kind == generated.mpv_event_id.MPV_EVENT_SET_PROPERTY_REPLY ||
+        kind == generated.mpv_event_id.MPV_EVENT_COMMAND_REPLY) {
+      if (kind == generated.mpv_event_id.MPV_EVENT_SET_PROPERTY_REPLY &&
+          event.ref.reply_userdata == 0 &&
+          isQuarantined) {
+        if (event.ref.error >= 0) {
+          state = state.copyWith(playing: false, buffering: false);
+        } else {
+          _logError(event.ref.error, 'abandon playback');
+        }
+        return;
+      }
+      _requests.reply(event.ref.reply_userdata, event.ref.error,
+          command: kind == generated.mpv_event_id.MPV_EVENT_COMMAND_REPLY);
+      return;
+    }
+    // A retiring handle must still acknowledge hooks so commands can finish.
+    if (kind == generated.mpv_event_id.MPV_EVENT_HOOK) {
+      if (event.ref.data == nullptr) return;
+      final hook = event.ref.data.cast<generated.mpv_event_hook>();
+      try {
+        if (!disposed && !isQuarantined && completer.isCompleted) {
+          await _handleHook(nativeText(hook.ref.name));
+        }
+      } finally {
+        mpv.mpv_hook_continue(ctx, hook.ref.id);
+      }
+      return;
+    }
+    if (disposed || isQuarantined) return;
+    String? propertyName;
+    if (kind == generated.mpv_event_id.MPV_EVENT_PROPERTY_CHANGE) {
+      if (event.ref.data == nullptr) return;
       final prop = event.ref.data.cast<generated.mpv_event_property>();
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'idle-active' &&
+      propertyName = nativeText(prop.ref.name);
+      if (propertyName == null) return;
+      final format = prop.ref.format;
+      final data = prop.ref.data;
+      if (format != generated.mpv_format.MPV_FORMAT_NONE && data == nullptr) {
+        return;
+      }
+      if (format == generated.mpv_format.MPV_FORMAT_FLAG) {
+        final flag = data.cast<Int32>().value;
+        if (flag != 0 && flag != 1) return;
+      }
+      if (format == generated.mpv_format.MPV_FORMAT_DOUBLE &&
+          !data.cast<Double>().value.isFinite) {
+        return;
+      }
+      if (propertyName == 'idle-active' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_FLAG) {
         await future;
         // The [Player] has entered the idle state; initialization is complete.
         if (!completer.isCompleted) {
+          // Cancel in the event itself, before any ready waiter resumes.
+          _idleTimer?.cancel();
+          _idleTimer = null;
           completer.complete();
         }
       }
       // Following properties are unrelated to the playback lifecycle. Thus, these can be accessed before initialization is complete.
       // e.g. audio-device & audio-device-list seem to be emitted before idle-active.
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'audio-device' &&
+      if (propertyName == 'audio-device' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_NODE) {
         final value = prop.ref.data.cast<generated.mpv_node>();
         if (value.ref.format == generated.mpv_format.MPV_FORMAT_STRING) {
-          final name = value.ref.u.string.cast<Utf8>().toDartString();
+          final name = nativeText(value.ref.u.string);
+          if (name == null) return;
           final audioDevice = AudioDevice(name, '');
           state = state.copyWith(audioDevice: audioDevice);
           if (!audioDeviceController.isClosed) {
@@ -1421,60 +1727,24 @@ class NativePlayer extends PlatformPlayer {
           }
         }
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'audio-device-list' &&
+      if (propertyName == 'audio-device-list' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_NODE) {
         final value = prop.ref.data.cast<generated.mpv_node>();
         final audioDevices = <AudioDevice>[];
-        if (value.ref.format == generated.mpv_format.MPV_FORMAT_NODE_ARRAY) {
-          final list = value.ref.u.list.ref;
+        final list = nodeList(value.ref, map: false);
+        if (list != null) {
           for (int i = 0; i < list.num; i++) {
-            if (list.values[i].format ==
-                generated.mpv_format.MPV_FORMAT_NODE_MAP) {
-              String name = '', description = '';
-              final device = list.values[i].u.list.ref;
-              for (int j = 0; j < device.num; j++) {
-                if (device.values[j].format ==
-                    generated.mpv_format.MPV_FORMAT_STRING) {
-                  final property = device.keys[j].cast<Utf8>().toDartString();
-                  final value =
-                      device.values[j].u.string.cast<Utf8>().toDartString();
-                  switch (property) {
-                    case 'name':
-                      name = value;
-                      break;
-                    case 'description':
-                      description = value;
-                      break;
-                  }
-                }
-              }
-              audioDevices.add(AudioDevice(name, description));
-            }
+            final device = scalarFields(list.values[i]);
+            final name = device?.field<String>('name');
+            if (name == null) continue;
+            audioDevices.add(
+                AudioDevice(name, device?.field<String>('description') ?? ''));
           }
           state = state.copyWith(audioDevices: audioDevices);
           if (!audioDevicesController.isClosed) {
             audioDevicesController.add(audioDevices);
           }
         }
-      }
-    }
-    if (event.ref.event_id ==
-        generated.mpv_event_id.MPV_EVENT_SET_PROPERTY_REPLY) {
-      final completer = _setPropertyRequests.remove(event.ref.reply_userdata);
-      if (completer == null) {
-        print(
-            'Warning: Received MPV_EVENT_SET_PROPERTY_REPLY with unregistered ID ${event.ref.reply_userdata}');
-      } else {
-        completer.complete(event.ref.error);
-      }
-    }
-    if (event.ref.event_id == generated.mpv_event_id.MPV_EVENT_COMMAND_REPLY) {
-      final completer = _commandRequests.remove(event.ref.reply_userdata);
-      if (completer == null) {
-        print(
-            'Warning: Received MPV_EVENT_COMMAND_REPLY with unregistered ID ${event.ref.reply_userdata}');
-      } else {
-        completer.complete(event.ref.error);
       }
     }
 
@@ -1527,9 +1797,9 @@ class NativePlayer extends PlatformPlayer {
     if (event.ref.event_id ==
         generated.mpv_event_id.MPV_EVENT_PROPERTY_CHANGE) {
       final prop = event.ref.data.cast<generated.mpv_event_property>();
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'pause' &&
+      if (propertyName == 'pause' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_FLAG) {
-        final playing = prop.ref.data.cast<Int8>().value == 0;
+        final playing = prop.ref.data.cast<Int32>().value == 0;
         if (isPlayingStateChangeAllowed) {
           state = state.copyWith(playing: playing);
           if (!playingController.isClosed) {
@@ -1537,10 +1807,10 @@ class NativePlayer extends PlatformPlayer {
           }
         }
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'core-idle' &&
+      if (propertyName == 'core-idle' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_FLAG) {
         // Check for [isBufferingStateChangeAllowed] because `pause` causes `core-idle` to be fired.
-        final buffering = prop.ref.data.cast<Int8>().value == 1;
+        final buffering = prop.ref.data.cast<Int32>().value == 1;
         if (buffering) {
           if (isBufferingStateChangeAllowed) {
             state = state.copyWith(buffering: true);
@@ -1556,15 +1826,15 @@ class NativePlayer extends PlatformPlayer {
         }
         isBufferingStateChangeAllowed = true;
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'paused-for-cache' &&
+      if (propertyName == 'paused-for-cache' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_FLAG) {
-        final buffering = prop.ref.data.cast<Int8>().value == 1;
+        final buffering = prop.ref.data.cast<Int32>().value == 1;
         state = state.copyWith(buffering: buffering);
         if (!bufferingController.isClosed) {
           bufferingController.add(buffering);
         }
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'demuxer-cache-time' &&
+      if (propertyName == 'demuxer-cache-time' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_DOUBLE) {
         final buffer = Duration(
           microseconds: prop.ref.data.cast<Double>().value * 1e6 ~/ 1,
@@ -1574,8 +1844,7 @@ class NativePlayer extends PlatformPlayer {
           bufferController.add(buffer);
         }
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() ==
-              'cache-buffering-state' &&
+      if (propertyName == 'cache-buffering-state' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_DOUBLE) {
         final bufferingPercentage = prop.ref.data.cast<Double>().value;
 
@@ -1584,7 +1853,7 @@ class NativePlayer extends PlatformPlayer {
           bufferingPercentageController.add(bufferingPercentage);
         }
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'time-pos' &&
+      if (propertyName == 'time-pos' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_DOUBLE) {
         final position = Duration(
           microseconds: prop.ref.data.cast<Double>().value * 1e6 ~/ 1,
@@ -1594,7 +1863,7 @@ class NativePlayer extends PlatformPlayer {
           positionController.add(position);
         }
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'duration' &&
+      if (propertyName == 'duration' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_DOUBLE) {
         final duration = Duration(
           microseconds: prop.ref.data.cast<Double>().value * 1e6 ~/ 1,
@@ -1607,31 +1876,26 @@ class NativePlayer extends PlatformPlayer {
             state.playlist.index < state.playlist.medias.length) {
           final uri = state.playlist.medias[state.playlist.index].uri;
           if (FallbackBitrateHandler.supported(uri)) {
-            if (!audioBitrateCache.containsKey(Media.normalizeURI(uri))) {
-              audioBitrateCache[uri] =
-                  await FallbackBitrateHandler.calculateBitrate(
-                uri,
-                duration,
-              );
-            }
-            final bitrate = audioBitrateCache[uri];
-            if (bitrate != null) {
-              state = state.copyWith(audioBitrate: bitrate);
-              if (!audioBitrateController.isClosed) {
-                audioBitrateController.add(bitrate);
-              }
+            final bitrate = audioBitrateCache[uri] ??
+                _rememberBitrate(
+                  uri,
+                  await FallbackBitrateHandler.calculateBitrate(uri, duration),
+                );
+            state = state.copyWith(audioBitrate: bitrate);
+            if (!audioBitrateController.isClosed) {
+              audioBitrateController.add(bitrate);
             }
           }
         }
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'playlist-playing-pos' &&
+      if (propertyName == 'playlist-playing-pos' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_INT64 &&
           prop.ref.data != nullptr &&
           isPlaylistStateChangeAllowed) {
         final index = prop.ref.data.cast<Int64>().value;
         final medias = current;
 
-        if (index >= 0) {
+        if (index >= 0 && index < medias.length) {
           final playlist = Playlist(medias, index: index);
           state = state.copyWith(playlist: playlist);
           if (!playlistController.isClosed) {
@@ -1639,7 +1903,7 @@ class NativePlayer extends PlatformPlayer {
           }
         }
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'volume' &&
+      if (propertyName == 'volume' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_DOUBLE) {
         final volume = prop.ref.data.cast<Double>().value;
         state = state.copyWith(volume: volume);
@@ -1647,73 +1911,32 @@ class NativePlayer extends PlatformPlayer {
           volumeController.add(volume);
         }
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'audio-params' &&
+      if (propertyName == 'audio-params' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_NODE) {
-        final data = prop.ref.data.cast<generated.mpv_node>();
-        final list = data.ref.u.list.ref;
-        final params = <String, dynamic>{};
-        for (int i = 0; i < list.num; i++) {
-          final key = list.keys[i].cast<Utf8>().toDartString();
-
-          switch (key) {
-            case 'format':
-              {
-                params[key] =
-                    list.values[i].u.string.cast<Utf8>().toDartString();
-                break;
-              }
-            case 'samplerate':
-              {
-                params[key] = list.values[i].u.int64;
-                break;
-              }
-            case 'channels':
-              {
-                params[key] =
-                    list.values[i].u.string.cast<Utf8>().toDartString();
-                break;
-              }
-            case 'channel-count':
-              {
-                params[key] = list.values[i].u.int64;
-                break;
-              }
-            case 'hr-channels':
-              {
-                params[key] =
-                    list.values[i].u.string.cast<Utf8>().toDartString();
-                break;
-              }
-            default:
-              {
-                break;
-              }
-          }
-        }
+        final params =
+            scalarFields(prop.ref.data.cast<generated.mpv_node>().ref);
+        if (params == null) return;
         state = state.copyWith(
           audioParams: AudioParams(
-            format: params['format'],
-            sampleRate: params['samplerate'],
-            channels: params['channels'],
-            channelCount: params['channel-count'],
-            hrChannels: params['hr-channels'],
+            format: params.field<String>('format'),
+            sampleRate: params.field<int>('samplerate'),
+            channels: params.field<String>('channels'),
+            channelCount: params.field<int>('channel-count'),
+            hrChannels: params.field<String>('hr-channels'),
           ),
         );
         if (!audioParamsController.isClosed) {
           audioParamsController.add(state.audioParams);
         }
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'audio-bitrate' &&
+      if (propertyName == 'audio-bitrate' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_DOUBLE) {
         if (state.playlist.index < state.playlist.medias.length &&
             state.playlist.index >= 0) {
           final data = prop.ref.data.cast<Double>().value;
           final uri = state.playlist.medias[state.playlist.index].uri;
           if (!FallbackBitrateHandler.supported(uri)) {
-            if (!audioBitrateCache.containsKey(Media.normalizeURI(uri))) {
-              audioBitrateCache[Media.normalizeURI(uri)] = data;
-            }
-            final bitrate = audioBitrateCache[Media.normalizeURI(uri)];
+            final bitrate = _rememberBitrate(uri, data);
             if (!audioBitrateController.isClosed &&
                 bitrate != state.audioBitrate) {
               audioBitrateController.add(bitrate);
@@ -1727,195 +1950,111 @@ class NativePlayer extends PlatformPlayer {
           }
         }
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'track-list' &&
+      if (propertyName == 'track-list' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_NODE) {
         final value = prop.ref.data.cast<generated.mpv_node>();
-        if (value.ref.format == generated.mpv_format.MPV_FORMAT_NODE_ARRAY) {
+        final tracks = nodeList(value.ref, map: false);
+        if (tracks != null) {
           final video = [VideoTrack.auto(), VideoTrack.no()];
           final audio = [AudioTrack.auto(), AudioTrack.no()];
           final subtitle = [SubtitleTrack.auto(), SubtitleTrack.no()];
 
-          final tracks = value.ref.u.list.ref;
-
           for (int i = 0; i < tracks.num; i++) {
-            if (tracks.values[i].format ==
-                generated.mpv_format.MPV_FORMAT_NODE_MAP) {
-              final map = tracks.values[i].u.list.ref;
-              String id = '';
-              String type = '';
-              String? title;
-              String? language;
-              bool? image;
-              bool? albumart;
-              bool? isDefault;
-              String? codec;
-              String? decoder;
-              int? w;
-              int? h;
-              int? channelscount;
-              String? channels;
-              int? samplerate;
-              double? fps;
-              int? bitrate;
-              int? rotate;
-              double? par;
-              int? audiochannels;
-              for (int j = 0; j < map.num; j++) {
-                final property = map.keys[j].cast<Utf8>().toDartString();
-                if (map.values[j].format ==
-                    generated.mpv_format.MPV_FORMAT_INT64) {
-                  switch (property) {
-                    case 'id':
-                      id = map.values[j].u.int64.toString();
-                      break;
-                    case 'demux-w':
-                      w = map.values[j].u.int64;
-                      break;
-                    case 'demux-h':
-                      h = map.values[j].u.int64;
-                      break;
-                    case 'demux-channel-count':
-                      channelscount = map.values[j].u.int64;
-                      break;
-                    case 'demux-samplerate':
-                      samplerate = map.values[j].u.int64;
-                      break;
-                    case 'demux-bitrate':
-                      bitrate = map.values[j].u.int64;
-                      break;
-                    case 'demux-rotate':
-                      rotate = map.values[j].u.int64;
-                      break;
-                    case 'audio-channels':
-                      audiochannels = map.values[j].u.int64;
-                      break;
-                  }
-                }
-                if (map.values[j].format ==
-                    generated.mpv_format.MPV_FORMAT_FLAG) {
-                  switch (property) {
-                    case 'image':
-                      image = map.values[j].u.flag > 0;
-                      break;
-                    case 'albumart':
-                      albumart = map.values[j].u.flag > 0;
-                      break;
-                    case 'default':
-                      isDefault = map.values[j].u.flag > 0;
-                      break;
-                  }
-                }
-                if (map.values[j].format ==
-                    generated.mpv_format.MPV_FORMAT_DOUBLE) {
-                  switch (property) {
-                    case 'demux-fps':
-                      fps = map.values[j].u.double_;
-                      break;
-                    case 'demux-par':
-                      par = map.values[j].u.double_;
-                      break;
-                  }
-                }
-                if (map.values[j].format ==
-                    generated.mpv_format.MPV_FORMAT_STRING) {
-                  final value =
-                      map.values[j].u.string.cast<Utf8>().toDartString();
-                  switch (property) {
-                    case 'type':
-                      type = value;
-                      break;
-                    case 'title':
-                      title = value;
-                      break;
-                    case 'lang':
-                      language = value;
-                      break;
-                    case 'codec':
-                      codec = value;
-                      break;
-                    case 'decoder-desc':
-                      decoder = value;
-                      break;
-                    case 'demux-channels':
-                      channels = value;
-                      break;
-                  }
-                }
-              }
-              switch (type) {
-                case 'video':
-                  video.add(
-                    VideoTrack(
-                      id,
-                      title,
-                      language,
-                      image: image,
-                      albumart: albumart,
-                      isDefault: isDefault,
-                      codec: codec,
-                      decoder: decoder,
-                      w: w,
-                      h: h,
-                      channelscount: channelscount,
-                      channels: channels,
-                      samplerate: samplerate,
-                      fps: fps,
-                      bitrate: bitrate,
-                      rotate: rotate,
-                      par: par,
-                      audiochannels: audiochannels,
-                    ),
-                  );
-                  break;
-                case 'audio':
-                  audio.add(
-                    AudioTrack(
-                      id,
-                      title,
-                      language,
-                      image: image,
-                      albumart: albumart,
-                      isDefault: isDefault,
-                      codec: codec,
-                      decoder: decoder,
-                      w: w,
-                      h: h,
-                      channelscount: channelscount,
-                      channels: channels,
-                      samplerate: samplerate,
-                      fps: fps,
-                      bitrate: bitrate,
-                      rotate: rotate,
-                      par: par,
-                      audiochannels: audiochannels,
-                    ),
-                  );
-                  break;
-                case 'sub':
-                  subtitle.add(
-                    SubtitleTrack(
-                      id,
-                      title,
-                      language,
-                      image: image,
-                      albumart: albumart,
-                      isDefault: isDefault,
-                      codec: codec,
-                      decoder: decoder,
-                      w: w,
-                      h: h,
-                      channelscount: channelscount,
-                      channels: channels,
-                      samplerate: samplerate,
-                      fps: fps,
-                      bitrate: bitrate,
-                      rotate: rotate,
-                      par: par,
-                      audiochannels: audiochannels,
-                    ),
-                  );
-                  break;
-              }
+            final fields = scalarFields(tracks.values[i]);
+            if (fields == null) continue;
+            final id = fields.field<int>('id')?.toString();
+            if (id == null) continue;
+            final type = fields.field<String>('type');
+            final title = fields.field<String>('title');
+            final language = fields.field<String>('lang');
+            final image = fields.field<bool>('image');
+            final albumart = fields.field<bool>('albumart');
+            final isDefault = fields.field<bool>('default');
+            final codec = fields.field<String>('codec');
+            final decoder = fields.field<String>('decoder-desc');
+            final w = fields.field<int>('demux-w');
+            final h = fields.field<int>('demux-h');
+            final channelscount = fields.field<int>('demux-channel-count');
+            final channels = fields.field<String>('demux-channels');
+            final samplerate = fields.field<int>('demux-samplerate');
+            final fps = fields.field<num>('demux-fps')?.toDouble();
+            final bitrate = fields.field<int>('demux-bitrate');
+            final rotate = fields.field<int>('demux-rotate');
+            final par = fields.field<num>('demux-par')?.toDouble();
+            final audiochannels = fields.field<int>('audio-channels');
+            switch (type) {
+              case 'video':
+                video.add(
+                  VideoTrack(
+                    id,
+                    title,
+                    language,
+                    image: image,
+                    albumart: albumart,
+                    isDefault: isDefault,
+                    codec: codec,
+                    decoder: decoder,
+                    w: w,
+                    h: h,
+                    channelscount: channelscount,
+                    channels: channels,
+                    samplerate: samplerate,
+                    fps: fps,
+                    bitrate: bitrate,
+                    rotate: rotate,
+                    par: par,
+                    audiochannels: audiochannels,
+                  ),
+                );
+                break;
+              case 'audio':
+                audio.add(
+                  AudioTrack(
+                    id,
+                    title,
+                    language,
+                    image: image,
+                    albumart: albumart,
+                    isDefault: isDefault,
+                    codec: codec,
+                    decoder: decoder,
+                    w: w,
+                    h: h,
+                    channelscount: channelscount,
+                    channels: channels,
+                    samplerate: samplerate,
+                    fps: fps,
+                    bitrate: bitrate,
+                    rotate: rotate,
+                    par: par,
+                    audiochannels: audiochannels,
+                  ),
+                );
+                break;
+              case 'sub':
+                subtitle.add(
+                  SubtitleTrack(
+                    id,
+                    title,
+                    language,
+                    image: image,
+                    albumart: albumart,
+                    isDefault: isDefault,
+                    codec: codec,
+                    decoder: decoder,
+                    w: w,
+                    h: h,
+                    channelscount: channelscount,
+                    channels: channels,
+                    samplerate: samplerate,
+                    fps: fps,
+                    bitrate: bitrate,
+                    rotate: rotate,
+                    par: par,
+                    audiochannels: audiochannels,
+                  ),
+                );
+                break;
             }
           }
 
@@ -1931,11 +2070,12 @@ class NativePlayer extends PlatformPlayer {
           }
         }
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'sub-text' &&
+      if (propertyName == 'sub-text' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_NODE) {
         final value = prop.ref.data.cast<generated.mpv_node>();
         if (value.ref.format == generated.mpv_format.MPV_FORMAT_STRING) {
-          final text = value.ref.u.string.cast<Utf8>().toDartString();
+          final text = nativeText(value.ref.u.string);
+          if (text == null) return;
           state = state.copyWith(
             subtitle: [
               text,
@@ -1947,11 +2087,12 @@ class NativePlayer extends PlatformPlayer {
           }
         }
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'secondary-sub-text' &&
+      if (propertyName == 'secondary-sub-text' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_NODE) {
         final value = prop.ref.data.cast<generated.mpv_node>();
         if (value.ref.format == generated.mpv_format.MPV_FORMAT_STRING) {
-          final text = value.ref.u.string.cast<Utf8>().toDartString();
+          final text = nativeText(value.ref.u.string);
+          if (text == null) return;
           state = state.copyWith(
             subtitle: [
               state.subtitle[0],
@@ -1963,9 +2104,9 @@ class NativePlayer extends PlatformPlayer {
           }
         }
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'eof-reached' &&
+      if (propertyName == 'eof-reached' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_FLAG) {
-        final value = prop.ref.data.cast<Bool>().value;
+        final value = prop.ref.data.cast<Int32>().value == 1;
         if (value) {
           if (isPlayingStateChangeAllowed) {
             state = state.copyWith(
@@ -1996,46 +2137,31 @@ class NativePlayer extends PlatformPlayer {
           }
         }
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'video-params' &&
+      if (propertyName == 'video-params' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_NODE) {
         final node = prop.ref.data.cast<generated.mpv_node>().ref;
-        final data = <String, dynamic>{};
-        for (int i = 0; i < node.u.list.ref.num; i++) {
-          final key = node.u.list.ref.keys[i].cast<Utf8>().toDartString();
-          final value = node.u.list.ref.values[i];
-          switch (value.format) {
-            case generated.mpv_format.MPV_FORMAT_INT64:
-              data[key] = value.u.int64;
-              break;
-            case generated.mpv_format.MPV_FORMAT_DOUBLE:
-              data[key] = value.u.double_;
-              break;
-            case generated.mpv_format.MPV_FORMAT_STRING:
-              data[key] = value.u.string.cast<Utf8>().toDartString();
-              break;
-          }
-        }
-
+        final data = scalarFields(node);
+        if (data == null) return;
         final params = VideoParams(
-          pixelformat: data['pixelformat'],
-          hwPixelformat: data['hw-pixelformat'],
-          w: data['w'],
-          h: data['h'],
-          dw: data['dw'],
-          dh: data['dh'],
-          aspect: data['aspect'],
-          par: data['par'],
-          colormatrix: data['colormatrix'],
-          colorlevels: data['colorlevels'],
-          primaries: data['primaries'],
-          gamma: data['gamma'],
-          sigPeak: data['sig-peak'],
-          light: data['light'],
-          chromaLocation: data['chroma-location'],
-          rotate: data['rotate'],
-          stereoIn: data['stereo-in'],
-          averageBpp: data['average-bpp'],
-          alpha: data['alpha'],
+          pixelformat: data.field<String>('pixelformat'),
+          hwPixelformat: data.field<String>('hw-pixelformat'),
+          w: data.field<int>('w'),
+          h: data.field<int>('h'),
+          dw: data.field<int>('dw'),
+          dh: data.field<int>('dh'),
+          aspect: data.field<num>('aspect')?.toDouble(),
+          par: data.field<num>('par')?.toDouble(),
+          colormatrix: data.field<String>('colormatrix'),
+          colorlevels: data.field<String>('colorlevels'),
+          primaries: data.field<String>('primaries'),
+          gamma: data.field<String>('gamma'),
+          sigPeak: data.field<num>('sig-peak')?.toDouble(),
+          light: data.field<String>('light'),
+          chromaLocation: data.field<String>('chroma-location'),
+          rotate: data.field<int>('rotate'),
+          stereoIn: data.field<String>('stereo-in'),
+          averageBpp: data.field<int>('average-bpp'),
+          alpha: data.field<String>('alpha'),
         );
 
         state = state.copyWith(
@@ -2071,9 +2197,9 @@ class NativePlayer extends PlatformPlayer {
           }
         }
       }
-      if (observed.containsKey(prop.ref.name.cast<Utf8>().toDartString())) {
+      if (observed.containsKey(propertyName)) {
         if (prop.ref.format == generated.mpv_format.MPV_FORMAT_NONE) {
-          final fn = observed[prop.ref.name.cast<Utf8>().toDartString()];
+          final fn = observed[propertyName];
           if (fn != null) {
             final data = mpv.mpv_get_property_string(ctx, prop.ref.name);
             if (data != nullptr) {
@@ -2090,11 +2216,13 @@ class NativePlayer extends PlatformPlayer {
       }
     }
     if (event.ref.event_id == generated.mpv_event_id.MPV_EVENT_LOG_MESSAGE) {
+      if (event.ref.data == nullptr) return;
       final eventLogMessage =
           event.ref.data.cast<generated.mpv_event_log_message>().ref;
-      final prefix = eventLogMessage.prefix.cast<Utf8>().toDartString().trim();
-      final level = eventLogMessage.level.cast<Utf8>().toDartString().trim();
-      final text = eventLogMessage.text.cast<Utf8>().toDartString().trim();
+      final prefix = nativeText(eventLogMessage.prefix)?.trim();
+      final level = nativeText(eventLogMessage.level)?.trim();
+      final text = nativeText(eventLogMessage.text)?.trim();
+      if (prefix == null || level == null || text == null) return;
       if (!logController.isClosed) {
         logController.add(
           PlayerLog(
@@ -2144,197 +2272,132 @@ class NativePlayer extends PlatformPlayer {
         // --------------------------------------------------
       }
     }
-    if (event.ref.event_id == generated.mpv_event_id.MPV_EVENT_HOOK) {
-      final prop = event.ref.data.cast<generated.mpv_event_hook>();
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'on_load') {
-        // --------------------------------------------------
-        for (final hook in onLoadHooks) {
-          try {
-            await hook.call();
-          } catch (exception, stacktrace) {
-            print(exception);
-            print(stacktrace);
-          }
-        }
-        // --------------------------------------------------
-        // Handle HTTP headers specified in the [Media].
-        try {
-          final uri = _propertyString('path');
-          // Get the headers for current [Media] by looking up [uri] in the [HashMap].
-          final headers =
-              uri == null || uri.isEmpty ? null : Media(uri).httpHeaders;
-          if (headers != null) {
-            final property = 'http-header-fields'.toNativeUtf8();
-            // Allocate & fill the [mpv_node] with the headers.
-            final value = calloc<generated.mpv_node>();
-            value.ref.format = generated.mpv_format.MPV_FORMAT_NODE_ARRAY;
-            value.ref.u.list = calloc<generated.mpv_node_list>();
-            value.ref.u.list.ref.num = headers.length;
-            value.ref.u.list.ref.values = calloc<generated.mpv_node>(
-              headers.length,
-            );
-            final entries = headers.entries.toList();
-            for (int i = 0; i < entries.length; i++) {
-              final k = entries[i].key;
-              final v = entries[i].value;
-              final data = '$k: $v'.toNativeUtf8();
-              value.ref.u.list.ref.values[i].format =
-                  generated.mpv_format.MPV_FORMAT_STRING;
-              value.ref.u.list.ref.values[i].u.string = data.cast();
-            }
-            mpv.mpv_set_property(
-              ctx,
-              property.cast(),
-              generated.mpv_format.MPV_FORMAT_NODE,
-              value.cast(),
-            );
-            // Free the allocated memory.
-            calloc.free(property);
-            for (int i = 0; i < value.ref.u.list.ref.num; i++) {
-              calloc.free(value.ref.u.list.ref.values[i].u.string);
-            }
-            calloc.free(value.ref.u.list.ref.values);
-            calloc.free(value.ref.u.list);
-            calloc.free(value);
-          }
-        } catch (exception, stacktrace) {
-          print(exception);
-          print(stacktrace);
-        }
-        // Handle start & end position specified in the [Media].
-        try {
-          final name = 'playlist-pos'.toNativeUtf8();
-          final value = calloc<Int64>();
-          value.value = -1;
+  }
 
-          mpv.mpv_get_property(
-            ctx,
-            name.cast(),
-            generated.mpv_format.MPV_FORMAT_INT64,
-            value.cast(),
-          );
+  Map<int, Media>? _shuffling;
 
-          final index = value.value;
+  Future<_GetPlaylistResult> _playlistSnapshot() {
+    _ensureUsable();
+    return _requests.worker(() => compute(
+          _getPlaylist,
+          _GetPlaylistData(ctx.address, NativeLibrary.path),
+        ));
+  }
 
-          calloc.free(name.cast());
-          calloc.free(value.cast());
-
-          if (index >= 0) {
-            final start = current[index].start;
-            final end = current[index].end;
-
-            if (start != null) {
-              try {
-                final property = 'start'.toNativeUtf8();
-                final value = (start.inMilliseconds / 1000)
-                    .toStringAsFixed(3)
-                    .toNativeUtf8();
-                mpv.mpv_set_property_string(
-                  ctx,
-                  property.cast(),
-                  value.cast(),
-                );
-                calloc.free(property);
-                calloc.free(value);
-              } catch (exception, stacktrace) {
-                print(exception);
-                print(stacktrace);
-              }
-            }
-
-            if (end != null) {
-              try {
-                final property = 'end'.toNativeUtf8();
-                final value = (end.inMilliseconds / 1000)
-                    .toStringAsFixed(3)
-                    .toNativeUtf8();
-                mpv.mpv_set_property_string(
-                  ctx,
-                  property.cast(),
-                  value.cast(),
-                );
-                calloc.free(property);
-                calloc.free(value);
-              } catch (exception, stacktrace) {
-                print(exception);
-                print(stacktrace);
-              }
-            }
-          }
-        } catch (_) {}
-        // --------------------------------------------------
-        mpv.mpv_hook_continue(
-          ctx,
-          prop.ref.id,
-        );
+  // Resolve both the playlist position and the exact native path. Never
+  // construct a new Media from the URI, which carries no session identity.
+  Media? _loadingMedia() {
+    if (current.isEmpty) return null;
+    return using((arena) {
+      final index = arena<Int64>();
+      final result = mpv.mpv_get_property(
+        ctx,
+        'playlist-pos'.toNativeUtf8(allocator: arena).cast(),
+        generated.mpv_format.MPV_FORMAT_INT64,
+        index.cast(),
+      );
+      if (result < 0 || index.value < 0 || index.value >= current.length) {
+        return null;
       }
-      if (prop.ref.name.cast<Utf8>().toDartString() == 'on_unload') {
-        // --------------------------------------------------
-        for (final hook in onUnloadHooks) {
-          try {
-            await hook.call();
-          } catch (exception, stacktrace) {
-            print(exception);
-            print(stacktrace);
-          }
+      final shuffle = _shuffling;
+      final item = shuffle == null
+          ? current[index.value]
+          : shuffle[int.tryParse(
+              _propertyString('playlist/${index.value}/id') ?? '')];
+      final path = _propertyString('path');
+      if (item == null || path == null || path.isEmpty) return null;
+      return _matchesMedia(item, path) ? item : null;
+    }, _allocator);
+  }
+
+  bool _matchesMedia(Media item, String path) =>
+      path == item.uri || path == _sanitizeUri(item.uri);
+
+  // File-local options expire when libmpv unloads that file. Writing a NONE
+  // node to the global header option previously left the old headers intact.
+  void _applyFileOptions(Media item) {
+    using((arena) {
+      Pointer<Int8> text(String value) =>
+          value.toNativeUtf8(allocator: arena).cast();
+      final headers = item.httpHeaders;
+      if (headers != null && headers.isNotEmpty) {
+        final value = arena<generated.mpv_node>();
+        final list = arena<generated.mpv_node_list>();
+        value.ref.format = generated.mpv_format.MPV_FORMAT_NODE_ARRAY;
+        value.ref.u.list = list;
+        list.ref.num = headers.length;
+        list.ref.values = arena<generated.mpv_node>(headers.length);
+        var i = 0;
+        for (final header in headers.entries) {
+          final entry = list.ref.values[i++];
+          entry.format = generated.mpv_format.MPV_FORMAT_STRING;
+          entry.u.string = text('${header.key}: ${header.value}');
         }
-        // --------------------------------------------------
-        // Set http-header-fields as [generated.mpv_format.MPV_FORMAT_NONE] [generated.mpv_node].
-        try {
-          final property = 'http-header-fields'.toNativeUtf8();
-          final value = calloc<generated.mpv_node>();
-          value.ref.format = generated.mpv_format.MPV_FORMAT_NONE;
+        _logError(
           mpv.mpv_set_property(
             ctx,
-            property.cast(),
+            text('file-local-options/http-header-fields'),
             generated.mpv_format.MPV_FORMAT_NODE,
             value.cast(),
-          );
-          calloc.free(property);
-          calloc.free(value);
-        } catch (exception, stacktrace) {
-          print(exception);
-          print(stacktrace);
-        }
-        // Set start & end position as [generated.mpv_format.MPV_FORMAT_NONE] [generated.mpv_node].
-        try {
-          final property = 'start'.toNativeUtf8();
-          final value = 'none'.toNativeUtf8();
-          mpv.mpv_set_property_string(
-            ctx,
-            property.cast(),
-            value.cast(),
-          );
-          calloc.free(property);
-          calloc.free(value);
-        } catch (exception, stacktrace) {
-          print(exception);
-          print(stacktrace);
-        }
-        try {
-          final property = 'end'.toNativeUtf8();
-          final value = 'none'.toNativeUtf8();
-          mpv.mpv_set_property_string(
-            ctx,
-            property.cast(),
-            value.cast(),
-          );
-          calloc.free(property);
-          calloc.free(value);
-        } catch (exception, stacktrace) {
-          print(exception);
-          print(stacktrace);
-        }
-        // --------------------------------------------------
-        mpv.mpv_hook_continue(
-          ctx,
-          prop.ref.id,
+          ),
+          'set media headers',
         );
+      }
+
+      void position(String key, Duration? time) {
+        if (time == null) return;
+        _logError(
+          mpv.mpv_set_property_string(
+            ctx,
+            text('file-local-options/$key'),
+            text((time.inMilliseconds / 1000).toStringAsFixed(3)),
+          ),
+          'set media $key',
+        );
+      }
+
+      position('start', item.start);
+      position('end', item.end);
+    }, _allocator);
+  }
+
+  Future<void> _handleHook(String? name) async {
+    if (name != 'on_load' && name != 'on_unload') return;
+    final opening = name == 'on_load';
+    final hooks =
+        (opening ? onLoadHooks : onUnloadHooks).toList(growable: false);
+    try {
+      final item = opening ? _loadingMedia() : null;
+      for (final hook in hooks) {
+        try {
+          await hook();
+        } catch (_) {
+          // Optional callbacks must not prevent mpv_hook_continue.
+        }
+        if (disposed || isQuarantined) return;
+      }
+      if (item == null) return;
+      if (hooks.isNotEmpty && !identical(item, _loadingMedia())) return;
+      _applyFileOptions(item);
+    } catch (_) {
+      // Never print a media URL or header in a hook error.
+      if (!errorController.isClosed) {
+        errorController.add('Native media options unavailable');
       }
     }
   }
 
   Future<void> _create() {
+    // Reserve synchronously before another start can queue for the same slot.
+    final limit = configuration.nativeHandleLimit;
+    if (limit != null) {
+      if (_reservations.length >= limit) {
+        _capacityExceeded = true;
+        _requests.quarantine();
+        return Future.error(StateError(_capacityError));
+      }
+      _reservations.add(_ticket);
+    }
     return lock.synchronized(() async {
       // The options which must be set before [MPV.mpv_initialize].
       final options = <String, String>{
@@ -2497,14 +2560,16 @@ class NativePlayer extends PlatformPlayer {
       }.forEach(
         (property, format) {
           final reply = property.hashCode;
-          final name = property.toNativeUtf8();
-          mpv.mpv_observe_property(
-            ctx,
-            reply,
-            name.cast(),
-            format,
-          );
-          calloc.free(name);
+          final name = property.toNativeUtf8(allocator: calloc);
+          try {
+            final result =
+                mpv.mpv_observe_property(ctx, reply, name.cast(), format);
+            if (property == 'idle-active' && result < 0) {
+              throw StateError('Native player idle observer rejected');
+            }
+          } finally {
+            calloc.free(name);
+          }
         },
       );
 
@@ -2539,7 +2604,8 @@ class NativePlayer extends PlatformPlayer {
   /// Adds an error to the [Player.stream.error].
   void _logError(int code, String? text) {
     if (code < 0 && !logController.isClosed) {
-      final message = mpv.mpv_error_string(code).cast<Utf8>().toDartString();
+      final message =
+          nativeText(mpv.mpv_error_string(code)) ?? 'mpv error $code';
       logController.add(
         PlayerLog(
           prefix: 'media_kit',
@@ -2550,108 +2616,84 @@ class NativePlayer extends PlatformPlayer {
     }
   }
 
-  int _asyncRequestNumber = 0;
-  final Map<int, Completer<int>> _setPropertyRequests = {};
-  final Map<int, Completer<int>> _commandRequests = {};
+  Future<void> _setProperty(
+    String name,
+    int format,
+    Pointer<Void> Function(Arena) encode,
+  ) async {
+    _ensureUsable();
+    final result = await _requests.run(
+      command: false,
+      asynchronous: configuration.async,
+      send: (arena, id) {
+        final key = name.toNativeUtf8(allocator: arena).cast<Int8>();
+        final data = encode(arena);
+        return configuration.async
+            ? mpv.mpv_set_property_async(ctx, id, key, format, data)
+            : mpv.mpv_set_property(ctx, key, format, data);
+      },
+    );
+    _logError(result, '_setProperty($name, $format)');
+    // Initialization includes optional settings that vary by libmpv build.
+    if (result < 0 &&
+        completer.isCompleted &&
+        (name == 'pause' || name == 'playlist-pos')) {
+      throw StateError('Native $name failed ($result)');
+    }
+  }
 
-  Future<void> _setProperty(String name, int format, Pointer<Void> data) async {
-    final requestNumber = _asyncRequestNumber++;
-    final completer = _setPropertyRequests[requestNumber] = Completer<int>();
-    final namePtr = name.toNativeUtf8();
-    if (configuration.async) {
-      final immediate = mpv.mpv_set_property_async(
-        ctx,
-        requestNumber,
-        namePtr.cast(),
-        format,
-        data,
+  Future<void> _setPropertyFlag(String name, bool value) => _setProperty(
+        name,
+        generated.mpv_format.MPV_FORMAT_FLAG,
+        (arena) => (arena<Int32>()..value = value ? 1 : 0).cast(),
       );
-      final text = '_setProperty($name, $format)';
-      if (immediate < 0) {
-        // Sending failed.
-        _logError(immediate, text);
-        return;
-      }
-      _logError(await completer.future, text);
-    } else {
-      mpv.mpv_set_property(
-        ctx,
-        namePtr.cast(),
-        format,
-        data,
+
+  Future<void> _setPropertyDouble(String name, double value) => _setProperty(
+        name,
+        generated.mpv_format.MPV_FORMAT_DOUBLE,
+        (arena) => (arena<Double>()..value = value).cast(),
       );
+
+  Future<void> _setPropertyInt64(String name, int value) => _setProperty(
+        name,
+        generated.mpv_format.MPV_FORMAT_INT64,
+        (arena) => (arena<Int64>()..value = value).cast(),
+      );
+
+  Future<void> _setPropertyString(String name, String value) => _setProperty(
+        name,
+        generated.mpv_format.MPV_FORMAT_STRING,
+        (arena) => (arena<Pointer<Utf8>>()
+              ..value = value.toNativeUtf8(allocator: arena))
+            .cast(),
+      );
+
+  Future<void> _command(List<String> args, {bool strict = false}) async {
+    _ensureUsable();
+    if (args.isEmpty) throw ArgumentError('Empty native command');
+    final operation = args.first;
+    final result = await _requests.run(
+      command: true,
+      asynchronous: configuration.async,
+      send: (arena, id) {
+        final argv = arena<Pointer<Int8>>(args.length + 1);
+        for (var i = 0; i < args.length; i++) {
+          argv[i] = args[i].toNativeUtf8(allocator: arena).cast();
+        }
+        argv[args.length] = nullptr;
+        return configuration.async
+            ? mpv.mpv_command_async(ctx, id, argv)
+            : mpv.mpv_command(ctx, argv);
+      },
+    );
+    // Arguments can include signed media URLs. Only log the operation.
+    _logError(result, '_command($operation)');
+    if (result < 0 &&
+        (strict ||
+            const {'stop', 'loadfile', 'loadlist', 'seek'}
+                .contains(operation))) {
+      throw StateError('Native $operation failed ($result)');
     }
-    calloc.free(namePtr);
-  }
-
-  Future<void> _setPropertyFlag(String name, bool value) async {
-    final ptr = calloc<Bool>(1)..value = value;
-    await _setProperty(
-      name,
-      generated.mpv_format.MPV_FORMAT_FLAG,
-      ptr.cast(),
-    );
-    calloc.free(ptr);
-  }
-
-  Future<void> _setPropertyDouble(String name, double value) async {
-    final ptr = calloc<Double>(1)..value = value;
-    await _setProperty(
-      name,
-      generated.mpv_format.MPV_FORMAT_DOUBLE,
-      ptr.cast(),
-    );
-    calloc.free(ptr);
-  }
-
-  Future<void> _setPropertyInt64(String name, int value) async {
-    final ptr = calloc<Int64>(1)..value = value;
-    await _setProperty(
-      name,
-      generated.mpv_format.MPV_FORMAT_INT64,
-      ptr.cast(),
-    );
-    calloc.free(ptr);
-  }
-
-  Future<void> _setPropertyString(String name, String value) async {
-    final string = value.toNativeUtf8();
-    // API requires char**.
-    final ptr = calloc<Pointer<Void>>(1);
-    ptr.value = Pointer.fromAddress(string.address);
-    await _setProperty(
-      name,
-      generated.mpv_format.MPV_FORMAT_STRING,
-      ptr.cast(),
-    );
-    calloc.free(ptr);
-    calloc.free(string);
-  }
-
-  Future<void> _command(List<String> args) async {
-    final pointers = args.map<Pointer<Utf8>>((e) => e.toNativeUtf8()).toList();
-    final arr = calloc<Pointer<Utf8>>(128);
-    for (int i = 0; i < args.length; i++) {
-      (arr + i).value = pointers[i];
-    }
-
-    if (configuration.async) {
-      final requestNumber = _asyncRequestNumber++;
-      final completer = _commandRequests[requestNumber] = Completer<int>();
-      final immediate = mpv.mpv_command_async(ctx, requestNumber, arr.cast());
-      final text = '_command(${args.join(', ')})';
-      if (immediate < 0) {
-        // Sending failed.
-        _logError(immediate, text);
-        return;
-      }
-      _logError(await completer.future, text);
-    } else {
-      mpv.mpv_command(ctx, arr.cast());
-    }
-
-    calloc.free(arr);
-    pointers.forEach(calloc.free);
   }
 
   String _sanitizeUri(String uri) {
@@ -2723,9 +2765,18 @@ class NativePlayer extends PlatformPlayer {
   /// Synchronization & mutual exclusion between methods of this class.
   static final Lock lock = Lock();
 
-  /// [HashMap] for retrieving previously fetched audio-bitrate(s).
-  static final HashMap<String, double> audioBitrateCache =
-      HashMap<String, double>();
+  /// Keep the first reading per normalized Media.uri, independently of
+  /// Media's live metadata. Insertion order lets us drop old addresses.
+  static final Map<String, double> audioBitrateCache = {};
+
+  static double _rememberBitrate(String uri, double value) {
+    final cached = audioBitrateCache[uri];
+    if (cached != null) return cached;
+    if (audioBitrateCache.length >= 128) {
+      audioBitrateCache.remove(audioBitrateCache.keys.first);
+    }
+    return audioBitrateCache[uri] = value;
+  }
 
   /// Whether the [NativePlayer] is initialized for unit-testing.
   @visibleForTesting
@@ -2787,7 +2838,7 @@ class _GetPlaylistData {
 
 class _GetPlaylistResult {
   final int index;
-  final List<String> playlist;
+  final List<({int id, String path})> playlist;
 
   const _GetPlaylistResult(
     this.index,
@@ -2801,50 +2852,37 @@ _GetPlaylistResult _getPlaylist(_GetPlaylistData data) {
   final ctx = Pointer<generated.mpv_handle>.fromAddress(data.ctx);
   // ---------
 
-  final name = 'playlist'.toNativeUtf8();
+  final name = 'playlist'.toNativeUtf8(allocator: calloc);
   final value = calloc<generated.mpv_node>();
-
-  mpv.mpv_get_property(
-    ctx,
-    name.cast(),
-    generated.mpv_format.MPV_FORMAT_NODE,
-    value.cast(),
-  );
-
-  int index = -1;
-  List<String> playlist = [];
-
-  final list = value.ref.u.list.ref;
-
-  for (int i = 0; i < list.num; i++) {
-    if (list.values[i].format == generated.mpv_format.MPV_FORMAT_NODE_MAP) {
-      final map = list.values[i].u.list.ref;
-      for (int j = 0; j < map.num; j++) {
-        final property = map.keys[j].cast<Utf8>().toDartString();
-        if (map.values[j].format == generated.mpv_format.MPV_FORMAT_FLAG) {
-          if (property == 'playing') {
-            final value = map.values[j].u.flag;
-            if (value == 1) {
-              index = i;
-            }
-          }
-        }
-        if (map.values[j].format == generated.mpv_format.MPV_FORMAT_STRING) {
-          if (property == 'filename') {
-            final value = map.values[j].u.string.cast<Utf8>().toDartString();
-            playlist.add(value);
-          }
-        }
+  var succeeded = false;
+  try {
+    succeeded = mpv.mpv_get_property(
+          ctx,
+          name.cast(),
+          generated.mpv_format.MPV_FORMAT_NODE,
+          value.cast(),
+        ) >=
+        0;
+    final list = succeeded ? nodeList(value.ref, map: false) : null;
+    if (list == null) throw StateError('Native playlist unavailable');
+    int index = -1;
+    final playlist = <({int id, String path})>[];
+    for (int i = 0; i < list.num; i++) {
+      final fields = scalarFields(list.values[i]);
+      final id = fields?.field<int>('id');
+      final filename = fields?.field<String>('filename');
+      if (id == null || filename == null) {
+        throw StateError('Invalid native playlist entry');
       }
+      if (fields?.field<bool>('playing') == true) index = i;
+      playlist.add((id: id, path: filename));
     }
+    return _GetPlaylistResult(index, playlist);
+  } finally {
+    if (succeeded) mpv.mpv_free_node_contents(value);
+    calloc.free(name);
+    calloc.free(value);
   }
-
-  mpv.mpv_free_node_contents(value.cast());
-
-  calloc.free(name.cast());
-  calloc.free(value.cast());
-
-  return _GetPlaylistResult(index, playlist);
 }
 
 // --------------------------------------------------

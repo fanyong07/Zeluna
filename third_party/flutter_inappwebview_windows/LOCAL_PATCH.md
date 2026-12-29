@@ -28,6 +28,9 @@ during DLL process detach after CoreMessaging has already shut down.
 
 Functional changes are limited to:
 
+- `lib/src/in_app_webview/headless_in_app_webview.dart` releases the Dart
+  controller and instance channels if creation or disposal fails. A rejected
+  creation cannot rely on native disposal to detach its callbacks.
 - `headless_in_app_webview_manager.{h,cpp}`: add a message-only Win32 window,
   queue headless WebView IDs, and erase them after the method callback returns.
 - `headless_webview_channel_delegate.cpp`: acknowledge `dispose` before

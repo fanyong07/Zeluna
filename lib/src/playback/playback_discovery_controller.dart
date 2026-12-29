@@ -18,6 +18,7 @@ import '../rules/rule_playback_resolver.dart';
 import '../settings/settings_controller.dart';
 import '../sources/media_library_adapter.dart';
 import 'catalog_short_clip.dart';
+import 'live_action_routes.dart';
 import 'local_route_ranker.dart';
 import 'playback_request_identity.dart';
 import 'reviewed_playback_requests.dart';
@@ -93,7 +94,11 @@ final class _LookupRace {
     this.preferredProviderId,
     RulePlaybackCancellationToken? caller,
   }) {
-    owner._track(token, caller);
+    owner._track(
+      token,
+      caller,
+      episodeKey: owner._episodePrefetchKey(scope, subject, episode),
+    );
     token.register(
       () => cancelled.complete((
         kind: _LookupStep.cancelled,
@@ -148,7 +153,6 @@ final class _LookupRace {
             subject,
             episode,
             expandAll: expandAll,
-            forceRefresh: forceRefresh,
             cancellationToken: token,
           )
           .timeout(
@@ -250,7 +254,7 @@ final class _LookupRace {
     Future<List<PlaybackLine>> work,
   ) async {
     try {
-      return (kind: kind, lines: await work);
+      return (kind: kind, lines: linesMatchingEpisode(await work, episode.id));
     } catch (_) {
       return (kind: kind, lines: const <PlaybackLine>[]);
     }
@@ -657,7 +661,8 @@ Stream<PlaybackLine> probePlaybackLinesProgressively(
   final jobs = _PlaybackJobs<PlaybackLine?>(cancellationToken);
   Future<PlaybackLine?> run(PlaybackLine line) async {
     try {
-      return await verify(line);
+      final result = await verify(line);
+      return result.episodeId == line.episodeId ? result : null;
     } catch (error) {
       return reportFailures
           ? _failedPlaybackProbe(line, timedOut: error is TimeoutException)
@@ -689,7 +694,7 @@ PlaybackLine _failedPlaybackProbe(
   outcome: ClientProbeOutcome.retryable,
   sourceErrorCategory: timedOut ? 'probe_timeout' : 'probe_error',
   diagnosticStatus: PlaybackDiscoveryStatus.routeUnavailable,
-  message: timedOut ? '本次线路验证超时，可重新搜索全部线路。' : '本次线路验证失败，可重新搜索全部线路。',
+  message: timedOut ? '本次线路验证超时，可重新查找线路。' : '本次线路验证失败，可重新查找线路。',
 );
 
 Future<List<PlaybackLine>> probeSinglePlaybackBackupSequentially(
@@ -864,8 +869,7 @@ final class PlaybackDiscoveryController {
           Map<Object, PlaybackLine> failed,
         })
       >();
-  final Set<RulePlaybackCancellationToken> _activeLookupTokens =
-      <RulePlaybackCancellationToken>{};
+  final _activeLookupTokens = <RulePlaybackCancellationToken, String?>{};
 
   ExternalServiceSettings _services = const ExternalServiceSettings();
   RulePluginState _ruleState = const RulePluginState();
@@ -985,6 +989,9 @@ final class PlaybackDiscoveryController {
     if (!_scope.isCurrent(scope) || cancellationToken?.isCancelled == true) {
       return line;
     }
+    if (verified.episodeId != line.episodeId) {
+      return _failedPlaybackProbe(line, timedOut: false);
+    }
     // Terminal rejections omit their URL. A resolved chapter changes URL,
     // headers and sometimes query location. Remember only the submitted
     // request key for these results, never all rows with a similar id.
@@ -1008,6 +1015,13 @@ final class PlaybackDiscoveryController {
   }) async {
     final scope = _scope.capture();
     if (cancellationToken?.isCancelled ?? false) return const [];
+    final previousBundle = forceRefresh && expandAll
+        ? _episodeWarmupCache.read(_episodePrefetchKey(scope, subject, episode))
+        : null;
+    if (forceRefresh) {
+      _retireEpisode(scope, subject, episode);
+      if (!_scope.isCurrent(scope)) return const [];
+    }
     final preferred = LocalRouteRanker.instance.preferredProvider(
       preferredProviderId,
     );
@@ -1041,7 +1055,11 @@ final class PlaybackDiscoveryController {
       // One lifetime for both sources. A retired lookup must release the
       // library subscription even while it is waiting for its first item.
       final owner = RulePlaybackCancellationToken();
-      _track(owner, token);
+      _track(
+        owner,
+        token,
+        episodeKey: _episodePrefetchKey(scope, subject, episode),
+      );
       bool current() => !owner.isCancelled && _scope.isCurrent(scope);
       final source = adapter.lookup(
         subject,
@@ -1099,7 +1117,21 @@ final class PlaybackDiscoveryController {
     }
 
     if (expandAll || lookupIntent != PlaybackLookupIntent.interactive) {
-      return discover(cancellationToken);
+      final result = await discover(cancellationToken);
+      if (previousBundle != null &&
+          cancellationToken?.isCancelled != true &&
+          _scope.isCurrent(scope)) {
+        // A full refresh may replenish a prior warmup from its own verified
+        // results. Never restore the old URLs or their superseded aliases.
+        _cacheEpisodeWarmup(
+          scope,
+          subject,
+          episode,
+          ReviewedRequests.view(result, subject.identityKey),
+          preferredProviderId: preferred ?? previousBundle.preferredProviderId,
+        );
+      }
+      return result;
     }
     final base = '${_episodePrefetchKey(scope, subject, episode)}|';
     final checking = _pendingAnimationCheck(base);
@@ -1117,7 +1149,6 @@ final class PlaybackDiscoveryController {
               checking.qualified(line),
         );
     final key = join ? base : '$base${preferred ?? ''}';
-    if (forceRefresh) _quickLookups.remove(key)?.cancel();
     if (!_scope.isCurrent(scope)) return const [];
     final rows = await _quickLookups.share(key, cancellationToken, (job) async {
       quickJob = job;
@@ -1190,13 +1221,15 @@ final class PlaybackDiscoveryController {
   /// Offline jobs persist routes. Only search the public/rule inventory here.
   Future<List<PlaybackLine>> downloadLinesForEpisode(
     AnimeSubject subject,
-    AnimeEpisode episode,
-  ) => _LookupRace(
+    AnimeEpisode episode, {
+    RulePlaybackCancellationToken? cancellationToken,
+  }) => _LookupRace(
     this,
     _scope.capture(),
     subject,
     episode,
     expandAll: true,
+    caller: cancellationToken,
   ).run();
 
   Future<List<PlaybackLine>> _rankInteractiveCandidates(
@@ -1447,8 +1480,21 @@ final class PlaybackDiscoveryController {
       episodeKey,
       minValidity: minValidity,
     );
+    // Detail warmup runs before the remembered route is supplied. A local
+    // hit from that search must not pre-empt a different saved choice.
+    final respectChoice =
+        prefetched != null &&
+        prefetched.preferredProviderId == null &&
+        (preferredProviderId?.isNotEmpty ?? false) &&
+        usesLiveActionRoutes(subject);
     final cached = <PlaybackLine>[
-      if (prefetched != null) ...prefetched.allLines,
+      if (prefetched != null)
+        for (final line in prefetched.allLines)
+          if (!respectChoice ||
+              !line.managedLiveAction ||
+              line.providerId == preferredProviderId ||
+              !_ruleState.isEnabled(line.providerId))
+            line,
     ];
     final lookupKey = _backendPlaybackLookupKey(
       scope,
@@ -1674,7 +1720,14 @@ final class PlaybackDiscoveryController {
     AnimeSubject subject,
     AnimeEpisode episode, {
     RulePlaybackCancellationToken? cancellationToken,
-  }) => _inventoryStream(_scope.epoch, subject, episode, cancellationToken);
+    PlaybackRuleCoverage? continueFrom,
+  }) => _inventoryStream(
+    _scope.epoch,
+    subject,
+    episode,
+    cancellationToken,
+    continueFrom,
+  );
 
   // Every listener owns a scan, and all listeners share the account epoch
   // that requested the stream. Keep network work lazy until subscription.
@@ -1683,6 +1736,7 @@ final class PlaybackDiscoveryController {
     AnimeSubject subject,
     AnimeEpisode episode,
     RulePlaybackCancellationToken? cancellationToken,
+    PlaybackRuleCoverage? continueFrom,
   ) => Stream.multi((events) {
     final scope = _scope.capture();
     final token = RulePlaybackCancellationToken();
@@ -2011,7 +2065,11 @@ final class PlaybackDiscoveryController {
     // listener needs an earlier signal, and both paths await the same work.
     late final releasing = Future.wait(subscriptions.map((s) => s.cancel()));
     void Function()? detach;
-    _track(token, cancellationToken);
+    _track(
+      token,
+      cancellationToken,
+      episodeKey: _episodePrefetchKey(scope, subject, episode),
+    );
     token.register(events.close);
     events.onCancel = () async {
       token.cancel();
@@ -2030,7 +2088,8 @@ final class PlaybackDiscoveryController {
       }
     };
     final ruleState = _ruleState;
-    final both = _mayHaveRuleProviders(ruleState);
+    final hasRules = _mayHaveRuleProviders(ruleState);
+    final both = continueFrom == null && hasRules;
     var remaining = both ? 2 : 1;
     PlaybackLineLookupUpdate? latestBackendUpdate;
     PlaybackLineLookupUpdate? latestRuleUpdate;
@@ -2041,7 +2100,8 @@ final class PlaybackDiscoveryController {
         PlaybackLineLookupUpdate(
           lines: mergePlaybackLines(<PlaybackLine>[
             ...?latestBackendUpdate?.lines,
-            ...?latestRuleUpdate?.lines,
+            if (latestRuleUpdate != null)
+              ...linesMatchingEpisode(latestRuleUpdate!.lines, episode.id),
           ]),
           completedRules:
               (latestBackendUpdate?.completedRules ?? 0) +
@@ -2062,6 +2122,7 @@ final class PlaybackDiscoveryController {
               (latestRuleUpdate?.timedOut ?? false),
           withdrawn: change?.withdrawn ?? const [],
           resolvedProviderId: change?.resolvedProviderId,
+          ruleCoverage: change == null ? latestRuleUpdate?.ruleCoverage : null,
         );
 
     void fail(Object error, StackTrace trace) {
@@ -2094,23 +2155,33 @@ final class PlaybackDiscoveryController {
     }
 
     try {
-      listen(backendUpdates(), backend: true);
-      if (!both) return;
-      final repository = _ruleRepository(ruleState);
-      listen(
-        skipQuick && repository is RulePlaybackSourceRepository
-            ? repository.lineUpdatesForEpisode(
-                subject,
-                episode,
-                cancellationToken: token,
-                startup: previous.rules,
-              )
-            : repository.lineUpdatesForEpisode(
-                subject,
-                episode,
-                cancellationToken: token,
-              ),
-      );
+      if (continueFrom == null) {
+        listen(backendUpdates(), backend: true);
+        if (!hasRules) return;
+      }
+      final repository = hasRules ? _ruleRepository(ruleState) : null;
+      if (repository is RulePlaybackSourceRepository) {
+        listen(
+          repository.lineUpdatesForEpisode(
+            subject,
+            episode,
+            cancellationToken: token,
+            startup: skipQuick ? previous.rules : null,
+            inventoryScope: inventoryScope,
+            continueFrom: continueFrom,
+          ),
+        );
+      } else if (continueFrom == null && repository != null) {
+        listen(
+          repository.lineUpdatesForEpisode(
+            subject,
+            episode,
+            cancellationToken: token,
+          ),
+        );
+      } else {
+        events.closeSync();
+      }
     } catch (error, trace) {
       fail(error, trace);
     }
@@ -2172,8 +2243,7 @@ final class PlaybackDiscoveryController {
     }
     final key = _prefetchJobKey(scope, subject, episode, episodeCache: true);
     if (forceRefresh) {
-      _episodeWarmupCache.remove(_episodePrefetchKey(scope, subject, episode));
-      _prefetches.remove(key)?.cancel();
+      _retireEpisode(scope, subject, episode, prefetchOnly: true);
       if (!_scope.isCurrent(scope)) return;
     }
     await _prefetches.share(
@@ -2252,6 +2322,30 @@ final class PlaybackDiscoveryController {
             cancellationToken: cancellationToken,
           );
     if (!_scope.isCurrent(scope) || cancellationToken.isCancelled) return;
+    // Detail discovery also checks local rules. Hand an already verified
+    // managed video result to this episode without putting it in the server
+    // cache, starting another lookup or bypassing a library preference.
+    if (!cacheEpisode &&
+        usesLiveActionRoutes(subject) &&
+        _mediaLibrary?.mayHaveLibraries != true &&
+        prefetchedWarmupBundleForEpisode(subject, episode) == null) {
+      final verified = ReviewedRequests.view(lines, subject.identityKey).where(
+        (line) =>
+            line.managedLiveAction &&
+            line.clientVerified &&
+            !line.isLive &&
+            _ruleState.isEnabled(line.providerId),
+      );
+      if (verified.isNotEmpty) {
+        _cacheEpisodeWarmup(
+          scope,
+          subject,
+          episode,
+          verified,
+          preferredProviderId: preferred,
+        );
+      }
+    }
     var candidates = cacheEpisode
         ? lines.toList(growable: true)
         : lines
@@ -2377,7 +2471,6 @@ final class PlaybackDiscoveryController {
     AnimeSubject subject,
     AnimeEpisode episode, {
     bool expandAll = false,
-    bool forceRefresh = false,
     PlaybackScanProgress? progress,
     bool readCache = true,
     RulePlaybackCancellationToken? cancellationToken,
@@ -2399,18 +2492,7 @@ final class PlaybackDiscoveryController {
     final operationKey = progress == null
         ? lookupKey
         : '$lookupKey#${progress.revision}:${progress.earlyProbe}';
-    if (forceRefresh) {
-      _backendCache.remove(lookupKey);
-      // Retire all old poll revisions before cancellation can call us back.
-      final stale = _backendLookups.keys
-          .where((key) => key == lookupKey || key.startsWith('$lookupKey#'))
-          .toList();
-      final retired = stale.map(_backendLookups.remove).toList();
-      for (final operation in retired.nonNulls) {
-        operation.cancel();
-      }
-      if (!_scope.isCurrent(scope)) return const [];
-    } else if (readCache && !_backendLookups.containsKey(operationKey)) {
+    if (readCache && !_backendLookups.containsKey(operationKey)) {
       final cached = _backendCache.read(lookupKey);
       if (cached != null) {
         return _cachedVetoes(scope, subject, episode)?.project(cached) ??
@@ -2454,6 +2536,7 @@ final class PlaybackDiscoveryController {
       } catch (_) {
         // A failed backend must not hide results from the local rules.
       }
+      lines = linesMatchingEpisode(lines, episode.id);
       if (_scope.isCurrent(scope) && !token.isCancelled) {
         _cacheBackendPlaybackLines(
           scope,
@@ -2815,14 +2898,65 @@ final class PlaybackDiscoveryController {
   // first detaches the other two, even during synchronous cancellation.
   void _track(
     RulePlaybackCancellationToken token,
-    RulePlaybackCancellationToken? caller,
-  ) {
-    _activeLookupTokens.add(token);
+    RulePlaybackCancellationToken? caller, {
+    String? episodeKey,
+  }) {
+    _activeLookupTokens[token] = episodeKey;
     final unlink = caller?.register(token.cancel);
     token.register(() {
       _activeLookupTokens.remove(token);
       unlink?.call();
     });
+  }
+
+  // All provider preferences publish to the same cache. Detach old
+  // writers before cancellation callbacks can start a new lookup. A scheduled
+  // warmup must not cancel a foreground viewer's independent lookup.
+  void _retireEpisode(
+    _PlaybackDiscoveryScope scope,
+    AnimeSubject subject,
+    AnimeEpisode episode, {
+    bool prefetchOnly = false,
+  }) {
+    final id = _episodePrefetchKey(scope, subject, episode);
+    final snapshots = {
+      for (final full in [false, true])
+        ?_backendPlaybackLookupKey(
+          scope,
+          _services,
+          subject,
+          episode,
+          expandAll: full,
+        ),
+    };
+    for (final key in snapshots) {
+      _backendCache.remove(key);
+    }
+    _episodeWarmupCache.remove(id);
+    final tokens = [
+      if (!prefetchOnly)
+        for (final entry in _activeLookupTokens.entries)
+          if (entry.value == id) entry.key,
+    ];
+    final operations = [
+      _prefetches.remove(
+        _prefetchJobKey(scope, subject, episode, episodeCache: true),
+      ),
+      if (!prefetchOnly) ...[
+        _prefetches.remove(_prefetchJobKey(scope, subject, episode)),
+        for (final key in _quickLookups.keys.toList())
+          if (key.startsWith('$id|')) _quickLookups.remove(key),
+        for (final key in _backendLookups.keys.toList())
+          if (snapshots.any((k) => key == k || key.startsWith('$k#')))
+            _backendLookups.remove(key),
+      ],
+    ];
+    for (final token in tokens) {
+      token.cancel();
+    }
+    for (final job in operations.nonNulls) {
+      job.cancel();
+    }
   }
 
   void _retireAccount() {
@@ -2845,7 +2979,7 @@ final class PlaybackDiscoveryController {
     if (incrementEpoch) _scope.invalidate();
     // Detach the entire old generation before notifying anyone. A synchronous
     // cancellation callback can start new work in the freshly cleared caches.
-    final tokens = _activeLookupTokens.toList();
+    final tokens = _activeLookupTokens.keys.toList();
     final operations = [
       ..._prefetches.values,
       ..._quickLookups.values,
@@ -2973,11 +3107,6 @@ Iterable<PlaybackLine> _usableVersions(
   }
   return reviews == null ? merged.values : merged.values.map(reviews.apply);
 }
-
-List<PlaybackLine> replacePlaybackLine(
-  Iterable<PlaybackLine> lines,
-  PlaybackLine replacement,
-) => upsertPlaybackLine(lines, replacement);
 
 typedef _BackendRows = ({List<PlaybackLine> lines, PlaybackScanProgress? scan});
 typedef _QuickRows = ({

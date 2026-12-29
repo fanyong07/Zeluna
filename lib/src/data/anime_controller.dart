@@ -16,9 +16,11 @@ import '../core/identity/local_identity_migration.dart';
 import '../core/local_store.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
+import '../core/serial_queue.dart';
 import '../domain/anime_models.dart';
 import '../domain/subject_content_type.dart';
 import '../downloads/download_controller.dart';
+import '../downloads/download_network.dart';
 import '../library/library_controller.dart';
 import '../playback/local_route_ranker.dart';
 import '../playback/playback_discovery_controller.dart';
@@ -269,8 +271,17 @@ final externalServiceRepositoryProvider = Provider<ExternalServiceRepository>((
 });
 
 final danmakuRepositoryProvider = Provider<DanmakuRepository>((ref) {
-  final tokenStore = ref.read(cloudAccountTokenStoreProvider);
-  final repository = DanmakuRepository(officialTokenProvider: tokenStore.read);
+  final repository = DanmakuRepository(
+    officialTokenProvider: () async {
+      if (!ref.mounted || !ref.exists(animeControllerProvider)) return null;
+      final owner = ref
+          .read(animeControllerProvider.notifier)
+          ._accountController;
+      if (owner == null) return null;
+      final token = await owner.officialDanmakuToken();
+      return ref.mounted ? token : null;
+    },
+  );
   ref.onDispose(repository.close);
   return repository;
 });
@@ -408,6 +419,11 @@ class AnimeState {
   }
 }
 
+/// No account snapshot may be reused after a partially loaded activation.
+final class AccountViewUnavailable implements Exception {
+  const AccountViewUnavailable();
+}
+
 class AnimeController extends AsyncNotifier<AnimeState> {
   static const _settingsBox = 'anime.settings.v2';
   static const _libraryBox = 'anime.library.v2';
@@ -429,6 +445,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   AnimeHomeFeed? _lastCatalogFeed;
   final _refreshShelves = <SubjectContentType, Object>{};
   final _activePlayers = <Object, int>{};
+  final _screenChanges = SerialQueue();
   ({int version, CatalogSnapshot? charts})? _pendingHomeRefresh;
 
   T _ready<T extends Object>(T? controller, String name) =>
@@ -449,6 +466,18 @@ class AnimeController extends AsyncNotifier<AnimeState> {
 
   LocalAccount? get _activeAccount => _accountController?.activeAccount;
   int get accountContextVersion => _accountController?.contextVersion ?? 0;
+  bool get isAccountViewCurrent => _accountController?.isViewCurrent ?? true;
+
+  // Riverpod may retain the previous value alongside an error. Never merge a
+  // partial account, a late background result or an old page into that value.
+  int _snapshotVersion = 0;
+  AnimeState? get _currentSnapshot =>
+      ref.mounted &&
+          _snapshotVersion == accountContextVersion &&
+          !state.hasError
+      ? state.value
+      : null;
+
   bool allowsRecentRoute(
     AnimeSubject subject,
     AnimeEpisode episode,
@@ -496,6 +525,11 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       bangumiCredentialStore: ref.read(bangumiCredentialStoreProvider),
       tmdbCredentialStore: ref.read(tmdbCredentialStoreProvider),
       activateScope: _applyAccountScope,
+      onActivationFailure: (stack) {
+        if (ref.mounted) {
+          state = AsyncError(const AccountViewUnavailable(), stack);
+        }
+      },
       quiesceDownloads: _quiesceDownloadsForAccountChange,
       readOwnedDownloads: _readAccountOwnedDownloads,
       cancelDownload: (accountId, taskId) {
@@ -517,9 +551,11 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     _settingsController = SettingsController(
       storage: settingsStore,
       publishSnapshot: _publishSettingsSnapshot,
-      applyKeepScreenOn: (enabled) async {
-        await WakelockPlus.toggle(enable: enabled).onError((_, _) {});
-      },
+      applyKeepScreenOn: (enabled) => _screenChanges.run(() async {
+        await WakelockPlus.toggle(
+          enable: enabled && _activePlayers.isNotEmpty,
+        ).onError((_, _) {});
+      }),
       onExternalServicesChanged: _handleExternalServicesChanged,
       syncPlayback: (accountId, contextVersion, settings) =>
           _syncController?.enqueuePlaybackSettings(
@@ -553,52 +589,36 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     _downloadController = DownloadController(
       storage: libraryStore,
       service: ref.read(mediaDownloadServiceProvider),
-      resolveLines: (subject, episode) =>
-          playbackDiscovery.downloadLinesForEpisode(subject, episode),
+      networkCheck: checksDownloadNetwork
+          ? ref.read(unmeteredNetworkCheckerProvider)
+          : null,
+      networkChanges: checksDownloadNetwork ? downloadNetworkChanges : null,
+      wifiOnly: () => _settingsDomain.snapshot.misc.wifiOnlyCache,
+      resolveLines:
+          (
+            subject,
+            episode, {
+            RulePlaybackCancellationToken? cancellationToken,
+          }) => playbackDiscovery.downloadLinesForEpisode(
+            subject,
+            episode,
+            cancellationToken: cancellationToken,
+          ),
       publishSnapshot: _publishDownloadSnapshot,
     );
-    _libraryController = LibraryController(
-      storage: libraryStore,
-      publishSnapshot: _publishLibrarySnapshot,
-      writeHistoryClear: (context, entries) => _syncDomain.enqueueHistoryClear(
-        accountId: context.accountId,
-        contextVersion: context.contextVersion,
-        entries: entries,
-      ),
-      syncHistory: (context, subject, episode) async {
-        await _syncDomain.syncHistory(
-          accountId: context.accountId,
-          contextVersion: context.contextVersion,
-          subject: subject,
-          episode: episode,
-        );
-      },
-      writeCloudMutation: (context, type, entry, {required deleted}) =>
-          _syncDomain.enqueueLibrary(
-            accountId: context.accountId,
-            contextVersion: context.contextVersion,
-            type: type,
-            entry: entry,
-            deleted: deleted,
-          ),
-      writePlaybackMutation: (context, entry) =>
-          _syncDomain.enqueuePlaybackPosition(
-            locallySaved: true,
-            accountId: context.accountId,
-            contextVersion: context.contextVersion,
-            entry: entry,
-          ),
-    );
-    final syncRepository = ref.read(externalServiceRepositoryProvider);
     _syncController = SyncController(
-      uploadHistory: syncRepository.syncLocalHistory,
       isContextCurrent: _accounts.isContextCurrent,
       cloudTransport: cloudTransport,
       storage: settingsStore,
       readLocalSnapshot: _readSyncLocalSnapshot,
       applyRecord: _applyCloudSyncRecord,
-      applyLibraryRecords: _libraryDomain.applyRemoteRecords,
+      applyLibraryRecords: (records) =>
+          _libraryDomain.applyRemoteRecords(records),
       publishStatus: _publishSyncStatus,
+    );
+    _libraryController = _syncDomain.createLibrary(
+      storage: libraryStore,
+      publishSnapshot: _publishLibrarySnapshot,
     );
     final playbackResolver = ref.read(rulePlaybackResolverProvider);
     _playbackDiscoveryController = PlaybackDiscoveryController(
@@ -684,8 +704,6 @@ class AnimeController extends AsyncNotifier<AnimeState> {
           playbackDiscovery.prefetchPlayback(subject, episodes);
         }
       },
-      fallbackSeries: _fallbackExternalSeries,
-      fallbackMovies: _fallbackExternalMovies,
     );
     final activation = AccountScopeActivation(
       account: accountBootstrap.activeAccount,
@@ -695,7 +713,10 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     var bootstrapCancelled = false;
     ref.onDispose(() {
       bootstrapCancelled = true;
-      _activePlayers.clear();
+      if (_activePlayers.isNotEmpty) {
+        _activePlayers.clear();
+        _refreshPlaybackScreen();
+      }
       _pendingHomeRefresh = null;
       _sourceController?.dispose();
       _downloadController?.dispose();
@@ -707,6 +728,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     });
     final initialState = await _loadAccount(activation);
     if (ref.mounted) {
+      _snapshotVersion = activation.contextVersion;
       final lifecycle = AppLifecycleListener(
         onResume: () {
           unawaited(_prepareDay());
@@ -845,7 +867,11 @@ class AnimeController extends AsyncNotifier<AnimeState> {
               : subject.categories,
           tags: subject.tags.isEmpty ? rich.subject.tags : subject.tags,
         ),
-        episodes: bundle.episodes.isNotEmpty ? bundle.episodes : rich.episodes,
+        // Only Bangumi enrichment supplies provider episode identities.
+        // Never let descriptive metadata stand in for catalogue rows.
+        episodes: subject.source == 'bangumi' && bundle.episodes.isEmpty
+            ? rich.episodes
+            : bundle.episodes,
         characters: rich.characters,
         staff: rich.staff,
         recommendations: rich.recommendations,
@@ -1033,25 +1059,13 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     episode,
     cancellationToken: cancellationToken,
   );
-  Future<List<SubtitleCandidate>> subtitlesForEpisode(
-    AnimeSubject subject,
-    AnimeEpisode episode,
-  ) async {
-    final version = accountContextVersion;
-    final services = state.value?.services ?? const ExternalServiceSettings();
-    final candidates = await ref
-        .read(externalServiceRepositoryProvider)
-        .searchSubtitles(subject, episode, services);
-    return version == accountContextVersion
-        ? candidates
-        : const <SubtitleCandidate>[];
-  }
 
   Future<DanmakuTimeline> danmakuTimelineForEpisode(
     AnimeSubject subject,
     AnimeEpisode episode, {
     bool forceRefresh = false,
   }) async {
+    if (!isAccountViewCurrent) return const DanmakuTimeline();
     final version = accountContextVersion;
     final services = state.value?.services ?? const ExternalServiceSettings();
     final timeline = await ref
@@ -1079,15 +1093,26 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     required AnimeEpisode episode,
     required Duration position,
     required String text,
-  }) => _danmakuCloud.publish(
-    subject: subject,
-    episode: episode,
-    position: position,
-    text: text,
-  );
+  }) async {
+    _requireAccountView();
+    return _danmakuCloud.publish(
+      subject: subject,
+      episode: episode,
+      position: position,
+      text: text,
+    );
+  }
 
-  Future<void> deleteDanmaku(DanmakuComment comment) =>
-      _danmakuCloud.delete(comment);
+  Future<void> deleteDanmaku(DanmakuComment comment) async {
+    _requireAccountView();
+    await _danmakuCloud.delete(comment);
+  }
+
+  void _requireAccountView() {
+    if (!isAccountViewCurrent) {
+      throw const AccountException('账号正在切换，请稍后重试');
+    }
+  }
 
   Future<void> registerAccount({
     required String email,
@@ -1124,6 +1149,8 @@ class AnimeController extends AsyncNotifier<AnimeState> {
 
   Future<void> signOutAccount() => _accounts.signOut();
 
+  Future<void> retryAccountActivation() => _accounts.retryActivation();
+
   Future<void> changeAccountPassword({
     required String currentPassword,
     required String newPassword,
@@ -1151,8 +1178,13 @@ class AnimeController extends AsyncNotifier<AnimeState> {
 
   Future<void> retryPendingAccountCleanup() => _accounts.retryPendingCleanup();
 
+  Future<void> _editSettings(Future<void> Function() change) async {
+    _requireAccountView();
+    await change();
+  }
+
   Future<void> updateSettings(PlaybackSettings settings) =>
-      _savePlayback(settings, remote: false);
+      _editSettings(() => _savePlayback(settings, remote: false));
 
   Future<void> _savePlayback(
     PlaybackSettings settings, {
@@ -1177,7 +1209,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       _accounts.updateProfile(profile);
 
   Future<void> updateHomePreferences(HomePreferences preferences) =>
-      _settingsDomain.updateHomePreferences(preferences);
+      _editSettings(() => _settingsDomain.updateHomePreferences(preferences));
 
   Future<void> resetRecommendationPreferences() async {
     if (!_currentCatalog) return;
@@ -1235,7 +1267,9 @@ class AnimeController extends AsyncNotifier<AnimeState> {
         episode,
         expectedContextVersion: expected,
       );
-    } on AccountException {
+    } catch (_) {
+      // The player dispatches this without waiting. A failed first-frame
+      // write can be recovered by its next qualified playback checkpoint.
       return;
     }
     await _recordPlaybackRecommendation(
@@ -1271,16 +1305,16 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   );
 
   Future<void> updateAppearance(AppearanceSettings settings) =>
-      _settingsDomain.updateAppearance(settings);
+      _editSettings(() => _settingsDomain.updateAppearance(settings));
 
   Future<void> updateDanmaku(DanmakuSettings settings) =>
-      _settingsDomain.updateDanmaku(settings);
+      _editSettings(() => _settingsDomain.updateDanmaku(settings));
 
   Future<void> updateMisc(MiscSettings settings) =>
-      _settingsDomain.updateMisc(settings);
+      _editSettings(() => _settingsDomain.updateMisc(settings));
 
   Future<void> updateServices(ExternalServiceSettings settings) =>
-      _settingsDomain.updateServices(settings);
+      _editSettings(() => _settingsDomain.updateServices(settings));
 
   http.Client _playbackBackendClient(ExternalServiceSettings settings) {
     if (!settings.playbackBackendSelfHosted) {
@@ -1322,8 +1356,15 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   Future<void> toggleRulePlugin(String id, bool enabled) =>
       _sourceDomain.toggleRulePlugin(id, enabled);
 
-  Future<void> approveRulePluginPermissionsAndEnable(String id) =>
-      _sourceDomain.approveRulePluginPermissionsAndEnable(id);
+  Future<bool> approveRulePluginPermissionsAndEnable(
+    String id, {
+    required String expectedDigest,
+    required int expectedAccountContextVersion,
+  }) => _sourceDomain.approveRulePluginPermissionsAndEnable(
+    id,
+    expectedDigest: expectedDigest,
+    expectedAccountContextVersion: expectedAccountContextVersion,
+  );
 
   Future<void> setInstalledRulePluginsEnabled(
     Iterable<String> ids,
@@ -1393,6 +1434,13 @@ class AnimeController extends AsyncNotifier<AnimeState> {
         settings: _settings,
       );
 
+  void _refreshPlaybackScreen() {
+    final settings = _settingsController;
+    if (settings != null && settings.isLoaded) {
+      unawaited(settings.applyRuntimeEffects().onError((_, _) {}));
+    }
+  }
+
   /// Continue publishing history and writing checkpoints while the full
   /// player covers home. The last player folds progress into the legacy
   /// list and rebuilds recommendations once for the account that owns it.
@@ -1400,9 +1448,11 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     final owner = Object();
     final version = accountContextVersion;
     _activePlayers[owner] = version;
+    if (_activePlayers.length == 1) _refreshPlaybackScreen();
     return () async {
-      if (_activePlayers.remove(owner) == null ||
-          !ref.mounted ||
+      if (_activePlayers.remove(owner) == null) return;
+      if (_activePlayers.isEmpty) _refreshPlaybackScreen();
+      if (!ref.mounted ||
           !isAccountContextCurrent(version) ||
           _activePlayers.containsValue(version)) {
         return;
@@ -1426,6 +1476,11 @@ class AnimeController extends AsyncNotifier<AnimeState> {
 
   Future<bool> toggleFollowing(AnimeSubject subject) =>
       _libraryDomain.toggleFollowing(subject);
+
+  Future<(int, int)> importWatching(
+    Iterable<(AnimeSubject, int)> rows,
+    int version,
+  ) => _libraryDomain.importWatching(rows, version);
 
   Future<void> synchronizeCloud() => _syncDomain.synchronize();
 
@@ -1458,15 +1513,24 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   Future<MediaDownloadTask?> verifyForPlayback(MediaDownloadTask task) =>
       _downloadDomain.verifyForPlayback(task);
 
-  Future<String> queueOffline(AnimeSubject subject, AnimeEpisode? episode) =>
-      _downloadDomain.queueOffline(subject, episode);
+  Future<String> queueOffline(
+    AnimeSubject subject,
+    AnimeEpisode? episode, {
+    bool allowMobile = false,
+  }) =>
+      _downloadDomain.queueOffline(subject, episode, allowMobile: allowMobile);
 
   Future<int> queueOfflineBatch(
     AnimeSubject subject,
     List<AnimeEpisode> episodes, {
     required int expectedAccountContextVersion,
+    bool allowMobile = false,
   }) => isAccountContextCurrent(expectedAccountContextVersion)
-      ? _downloadDomain.queueOfflineBatch(subject, episodes)
+      ? _downloadDomain.queueOfflineBatch(
+          subject,
+          episodes,
+          allowMobile: allowMobile,
+        )
       : Future.value(0);
 
   bool get supportsOfflineDownloads =>
@@ -1476,8 +1540,8 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   Future<void> pauseDownload(String taskId) =>
       _downloadDomain.pauseDownload(taskId);
 
-  Future<void> resumeDownload(String taskId) =>
-      _downloadDomain.resumeDownload(taskId);
+  Future<void> resumeDownload(String taskId, {bool allowMobile = false}) =>
+      _downloadDomain.resumeDownload(taskId, allowMobile: allowMobile);
 
   Future<void> cancelDownload(String taskId) =>
       _downloadDomain.cancelDownload(taskId);
@@ -1496,9 +1560,14 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   Future<void> addImageFavorite(AnimeSubject subject) =>
       _libraryDomain.addImageFavorite(subject);
 
-  Future<void> clearLibrary(String key) => key == 'offlineTasks'
-      ? _downloadDomain.clearDownloads()
-      : _libraryDomain.clear(key);
+  Future<void> clearLibrary(String key) async {
+    _requireAccountView();
+    if (key == 'offlineTasks') return _downloadDomain.clearDownloads();
+    await _libraryDomain.clear(
+      key,
+      expectedHistory: key == 'history' ? state.value?.history : null,
+    );
+  }
 
   Future<void> submitFeedback({
     required String title,
@@ -1514,7 +1583,6 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     ref.read(rulePlaybackResolverProvider).resetExecutionScope();
     final next = await _loadAccount(activation);
     if (!ref.mounted ||
-        state.value == null ||
         !_accounts.isContextCurrent(activation.contextVersion)) {
       return;
     }
@@ -1522,6 +1590,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     ref.read(torrentSourceAdapterProvider).clearCache();
     ref.read(danmakuRepositoryProvider).invalidate();
     ref.read(sourceRuleBridgeProvider).xbpqHydrator?.clearCache();
+    _snapshotVersion = activation.contextVersion;
     state = AsyncData(next);
     await _startAccount(activation);
   }
@@ -1651,7 +1720,6 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     _syncDomain.loadForAccount(
       accountId: activation.account?.id,
       contextVersion: version,
-      services: _settingsDomain.snapshot.services,
     );
     _sourceDomain.startSubscriptionRefresh();
     unawaited(_downloadDomain.verifyRestoredDownloads());
@@ -1679,13 +1747,13 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       _downloadController?.ownedDownloads() ?? const [];
 
   void _publishAccountSession(LocalAccountSession session) {
-    final current = state.value;
+    final current = _currentSnapshot;
     if (current == null) return;
     state = AsyncData(current.copyWith(accountSession: session));
   }
 
   void _publishAccountProfile(AccountProfileUpdate update) {
-    final current = state.value;
+    final current = _currentSnapshot;
     if (current == null) return;
     state = AsyncData(
       current.copyWith(profile: update.profile, accountSession: update.session),
@@ -1693,7 +1761,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   }
 
   void _publishSettingsSnapshot(SettingsSnapshot snapshot) {
-    final current = state.value;
+    final current = _currentSnapshot;
     if (current == null) return;
     // Publish the new playback inventory together with the settings.
     // The page can rebuild before an asynchronous storage write settles.
@@ -1753,13 +1821,13 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   }
 
   void _publishSyncStatus(SyncStatus status) {
-    final current = state.value;
+    final current = _currentSnapshot;
     if (current == null) return;
     state = AsyncData(current.copyWith(syncStatus: status));
   }
 
   void _publishSourceSnapshot(SourceSnapshot snapshot) {
-    final current = state.value;
+    final current = _currentSnapshot;
     if (current == null) return;
     _playbackDiscoveryController?.applyRuleState(
       snapshot.rulePlugins,
@@ -1774,13 +1842,13 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   }
 
   void _publishDownloadSnapshot(DownloadSnapshot snapshot) {
-    final current = state.value;
+    final current = _currentSnapshot;
     if (current == null) return;
     state = AsyncData(current.copyWith(offlineTasks: snapshot.tasks));
   }
 
   void _publishLibrarySnapshot(LibrarySnapshot snapshot) {
-    final current = state.value;
+    final current = _currentSnapshot;
     if (current == null) return;
     final historyChanged = !identical(current.history, snapshot.history);
     if (historyChanged) {
@@ -1806,7 +1874,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   }
 
   void _publishCatalogSnapshot(CatalogSnapshot snapshot) {
-    final current = state.value;
+    final current = _currentSnapshot;
     if (current == null) return;
     final changed = !identical(snapshot.homeFeed, _lastCatalogFeed);
     _lastCatalogFeed = snapshot.homeFeed;
@@ -1906,8 +1974,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   // Account activation changes the live owner before the restored view
   // is published. Old UI callbacks cannot read or charge the next owner.
   bool get _currentCatalog =>
-      ref.mounted &&
-      state.value != null &&
+      _currentSnapshot != null &&
       _recommendationController?.isLoaded == true &&
       _recommendationDomain.contextVersion == accountContextVersion &&
       state.value!.accountSession.current?.id == _activeAccount?.id;
@@ -1988,7 +2055,8 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     required String? impression,
     bool all = false,
   }) {
-    final current = state.value!;
+    final current = _currentSnapshot;
+    if (current == null) return;
     _day = next;
     final home = impression == 'home' || impression == null;
     if (home) {
@@ -2092,7 +2160,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       return;
     }
     _pendingHomeRefresh = null;
-    final current = state.value;
+    final current = _currentSnapshot;
     if (current != null) {
       state = AsyncData(
         current.copyWith(
@@ -2107,10 +2175,6 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   Future<void> _handleExternalServicesChanged(
     ExternalServicesChange change,
   ) async {
-    _syncDomain.applyServices(
-      change.current,
-      contextVersion: change.contextVersion,
-    );
     if (!change.metadataChanged && !change.playbackBackendChanged) return;
     _day = RecommendationDailyRotationState.initial(_now());
     _openingDay = null;
@@ -2154,368 +2218,3 @@ final class _HiveRecommendationEventStore implements RecommendationEventStore {
   Future<void> deleteAll(Iterable<String> storageKeys) =>
       _box.deleteAll(storageKeys);
 }
-
-const _fallbackExternalSeries = [
-  AnimeSubject(
-    id: 82,
-    title: '权力的游戏',
-    originalTitle: 'Game of Thrones',
-    summary: '九大家族争夺维斯特洛大陆控制权的史诗剧集。',
-    coverUrl:
-        'https://static.tvmaze.com/uploads/images/original_untouched/190/476117.jpg',
-    bannerUrl: 'https://images.metahub.space/background/medium/tt0944947/img',
-    date: '2011-04-17',
-    platform: 'Scripted',
-    language: '英语',
-    region: '美国',
-    status: '已完结',
-    categories: [
-      AnimeCategory(name: '剧情'),
-      AnimeCategory(name: '冒险'),
-      AnimeCategory(name: '奇幻'),
-    ],
-    tags: [AnimeTag(name: 'TVMaze')],
-    totalEpisodes: 73,
-    source: 'tvmaze',
-  ),
-  AnimeSubject(
-    id: 169,
-    title: '绝命毒师',
-    originalTitle: 'Breaking Bad',
-    summary: '一位化学教师在绝境中走向犯罪世界。',
-    coverUrl:
-        'https://static.tvmaze.com/uploads/images/original_untouched/0/2400.jpg',
-    bannerUrl: 'https://images.metahub.space/background/medium/tt0903747/img',
-    date: '2008-01-20',
-    platform: 'Scripted',
-    language: '英语',
-    region: '美国',
-    status: '已完结',
-    categories: [
-      AnimeCategory(name: '剧情'),
-      AnimeCategory(name: '犯罪'),
-      AnimeCategory(name: '惊悚'),
-    ],
-    tags: [AnimeTag(name: 'TVMaze')],
-    totalEpisodes: 62,
-    source: 'tvmaze',
-  ),
-  AnimeSubject(
-    id: 527,
-    title: '行尸走肉',
-    originalTitle: 'The Walking Dead',
-    summary: '幸存者在末日世界中寻找栖身之处，也面对人与人之间更复杂的冲突。',
-    coverUrl:
-        'https://static.tvmaze.com/uploads/images/original_untouched/67/168817.jpg',
-    bannerUrl: 'https://images.metahub.space/background/medium/tt1520211/img',
-    date: '2010-10-31',
-    platform: 'Scripted',
-    language: '英语',
-    region: '美国',
-    status: '已完结',
-    categories: [
-      AnimeCategory(name: '剧情'),
-      AnimeCategory(name: '动作'),
-      AnimeCategory(name: '恐怖'),
-    ],
-    tags: [AnimeTag(name: 'TVMaze')],
-    totalEpisodes: 177,
-    source: 'tvmaze',
-  ),
-  AnimeSubject(
-    id: 57841,
-    title: '黑暗荣耀',
-    originalTitle: '더 글로리',
-    summary: '一名女性围绕校园暴力展开漫长复仇。',
-    coverUrl: 'https://images.metahub.space/poster/medium/tt21344706/img',
-    bannerUrl: 'https://images.metahub.space/background/medium/tt21344706/img',
-    date: '2022-12-30',
-    platform: 'Scripted',
-    language: '韩语',
-    region: '韩国',
-    status: '已完结',
-    categories: [
-      AnimeCategory(name: '剧情'),
-      AnimeCategory(name: '惊悚'),
-    ],
-    tags: [AnimeTag(name: 'TVMaze')],
-    totalEpisodes: 16,
-    source: 'tvmaze',
-  ),
-  AnimeSubject(
-    id: 41007,
-    title: '后翼弃兵',
-    originalTitle: 'The Queen\'s Gambit',
-    summary: '天才棋手在成长、胜负和自我控制之间寻找平衡。',
-    coverUrl: 'https://images.metahub.space/poster/medium/tt10048342/img',
-    bannerUrl: 'https://images.metahub.space/background/medium/tt10048342/img',
-    date: '2020-10-23',
-    platform: 'Scripted',
-    language: '英语',
-    region: '美国',
-    status: '已完结',
-    categories: [AnimeCategory(name: '剧情')],
-    tags: [AnimeTag(name: 'TVMaze')],
-    totalEpisodes: 7,
-    source: 'tvmaze',
-  ),
-  AnimeSubject(
-    id: 2993,
-    title: '怪奇物语',
-    originalTitle: 'Stranger Things',
-    summary: '小镇少年与超自然事件、秘密实验和异世界威胁相遇。',
-    coverUrl: 'https://images.metahub.space/poster/medium/tt4574334/img',
-    bannerUrl: 'https://images.metahub.space/background/medium/tt4574334/img',
-    date: '2016-07-15',
-    platform: 'Scripted',
-    language: '英语',
-    region: '美国',
-    status: '连载中',
-    categories: [
-      AnimeCategory(name: '剧情'),
-      AnimeCategory(name: '科幻'),
-      AnimeCategory(name: '恐怖'),
-    ],
-    tags: [AnimeTag(name: 'TVMaze')],
-    totalEpisodes: 34,
-    source: 'tvmaze',
-  ),
-  AnimeSubject(
-    id: 335,
-    title: '神探夏洛克',
-    originalTitle: 'Sherlock',
-    summary: '福尔摩斯与华生在现代伦敦破解高智商案件。',
-    coverUrl: 'https://images.metahub.space/poster/medium/tt1475582/img',
-    bannerUrl: 'https://images.metahub.space/background/medium/tt1475582/img',
-    date: '2010-07-25',
-    platform: 'Scripted',
-    language: '英语',
-    region: '英国',
-    status: '已完结',
-    categories: [
-      AnimeCategory(name: '剧情'),
-      AnimeCategory(name: '犯罪'),
-      AnimeCategory(name: '悬疑'),
-    ],
-    tags: [AnimeTag(name: 'TVMaze')],
-    totalEpisodes: 13,
-    source: 'tvmaze',
-  ),
-];
-
-const _fallbackExternalMovies = [
-  AnimeSubject(
-    id: 25188,
-    title: '指环王：护戒使者',
-    originalTitle: 'The Lord of the Rings: The Fellowship of the Ring',
-    summary: '一枚戒指引发跨越中土世界的远征。',
-    coverUrl: 'https://images.metahub.space/poster/medium/tt0120737/img',
-    bannerUrl: 'https://images.metahub.space/background/medium/tt0120737/img',
-    date: '2001-12-10',
-    platform: 'Movie',
-    language: '',
-    region: 'Wikidata',
-    status: '电影',
-    categories: [
-      AnimeCategory(name: '电影'),
-      AnimeCategory(name: '奇幻'),
-    ],
-    tags: [
-      AnimeTag(name: 'Wikidata'),
-      AnimeTag(name: 'IMDb'),
-    ],
-    totalEpisodes: 1,
-    source: 'cinemeta:movie:tt0120737',
-  ),
-  AnimeSubject(
-    id: 2875,
-    title: '盗梦空间',
-    originalTitle: 'Inception',
-    summary: '一名盗梦者接受在他人潜意识中植入想法的任务。',
-    coverUrl: 'https://images.metahub.space/poster/medium/tt1375666/img',
-    bannerUrl: 'https://images.metahub.space/background/medium/tt1375666/img',
-    date: '2010-07-08',
-    platform: 'Movie',
-    language: '',
-    region: 'Wikidata',
-    status: '电影',
-    categories: [
-      AnimeCategory(name: '电影'),
-      AnimeCategory(name: '科幻'),
-    ],
-    tags: [
-      AnimeTag(name: 'Wikidata'),
-      AnimeTag(name: 'IMDb'),
-    ],
-    totalEpisodes: 1,
-    source: 'cinemeta:movie:tt1375666',
-  ),
-  AnimeSubject(
-    id: 103474,
-    title: '星际穿越',
-    originalTitle: 'Interstellar',
-    summary: '人类为寻找新的栖息星球，穿越虫洞展开星际航行。',
-    coverUrl: 'https://images.metahub.space/poster/medium/tt0816692/img',
-    bannerUrl: 'https://images.metahub.space/background/medium/tt0816692/img',
-    date: '2014-10-26',
-    platform: 'Movie',
-    language: '英语',
-    region: '美国',
-    status: '电影',
-    categories: [
-      AnimeCategory(name: '电影'),
-      AnimeCategory(name: '科幻'),
-      AnimeCategory(name: '冒险'),
-    ],
-    tags: [
-      AnimeTag(name: 'Wikidata'),
-      AnimeTag(name: 'IMDb'),
-    ],
-    totalEpisodes: 1,
-    source: 'cinemeta:movie:tt0816692',
-  ),
-  AnimeSubject(
-    id: 83495,
-    title: '黑客帝国',
-    originalTitle: 'The Matrix',
-    summary: '程序员发现现实背后的真相，并卷入人类与机器的战争。',
-    coverUrl: 'https://images.metahub.space/poster/medium/tt0133093/img',
-    bannerUrl: 'https://images.metahub.space/background/medium/tt0133093/img',
-    date: '1999-03-31',
-    platform: 'Movie',
-    language: '英语',
-    region: '美国',
-    status: '电影',
-    categories: [
-      AnimeCategory(name: '电影'),
-      AnimeCategory(name: '科幻'),
-      AnimeCategory(name: '动作'),
-    ],
-    tags: [
-      AnimeTag(name: 'Wikidata'),
-      AnimeTag(name: 'IMDb'),
-    ],
-    totalEpisodes: 1,
-    source: 'cinemeta:movie:tt0133093',
-  ),
-  AnimeSubject(
-    id: 163872,
-    title: '蝙蝠侠：黑暗骑士',
-    originalTitle: 'The Dark Knight',
-    summary: '蝙蝠侠面对小丑制造的混乱和道德困境。',
-    coverUrl: 'https://images.metahub.space/poster/medium/tt0468569/img',
-    bannerUrl: 'https://images.metahub.space/background/medium/tt0468569/img',
-    date: '2008-07-14',
-    platform: 'Movie',
-    language: '英语',
-    region: '美国',
-    status: '电影',
-    categories: [
-      AnimeCategory(name: '电影'),
-      AnimeCategory(name: '动作'),
-      AnimeCategory(name: '犯罪'),
-    ],
-    tags: [
-      AnimeTag(name: 'Wikidata'),
-      AnimeTag(name: 'IMDb'),
-    ],
-    totalEpisodes: 1,
-    source: 'cinemeta:movie:tt0468569',
-  ),
-  AnimeSubject(
-    id: 47703,
-    title: '教父',
-    originalTitle: 'The Godfather',
-    summary: '科里昂家族权力交接中的犯罪史诗。',
-    coverUrl: 'https://images.metahub.space/poster/medium/tt0068646/img',
-    bannerUrl: 'https://images.metahub.space/background/medium/tt0068646/img',
-    date: '1972-03-14',
-    platform: 'Movie',
-    language: '英语',
-    region: '美国',
-    status: '电影',
-    categories: [
-      AnimeCategory(name: '电影'),
-      AnimeCategory(name: '犯罪'),
-      AnimeCategory(name: '剧情'),
-    ],
-    tags: [
-      AnimeTag(name: 'Wikidata'),
-      AnimeTag(name: 'IMDb'),
-    ],
-    totalEpisodes: 1,
-    source: 'cinemeta:movie:tt0068646',
-  ),
-  AnimeSubject(
-    id: 181795,
-    title: '千与千寻',
-    originalTitle: '千と千尋の神隠し',
-    summary: '少女误入神灵世界，为救父母开始独自面对陌生规则。',
-    coverUrl: 'https://images.metahub.space/poster/medium/tt0245429/img',
-    bannerUrl: 'https://images.metahub.space/background/medium/tt0245429/img',
-    date: '2001-07-20',
-    platform: 'Movie',
-    language: '日语',
-    region: '日本',
-    status: '电影',
-    categories: [
-      AnimeCategory(name: '电影'),
-      AnimeCategory(name: '奇幻'),
-      AnimeCategory(name: '冒险'),
-    ],
-    tags: [
-      AnimeTag(name: 'Wikidata'),
-      AnimeTag(name: 'Animation'),
-    ],
-    totalEpisodes: 1,
-    source: 'cinemeta:movie:tt0245429',
-  ),
-  AnimeSubject(
-    id: 287158,
-    title: '你的名字。',
-    originalTitle: '君の名は。',
-    summary: '两个少年少女在梦中交换身体，并追寻彼此的命运交点。',
-    coverUrl: 'https://images.metahub.space/poster/medium/tt5311514/img',
-    bannerUrl: 'https://images.metahub.space/background/medium/tt5311514/img',
-    date: '2016-08-26',
-    platform: 'Movie',
-    language: '日语',
-    region: '日本',
-    status: '电影',
-    categories: [
-      AnimeCategory(name: '电影'),
-      AnimeCategory(name: '奇幻'),
-      AnimeCategory(name: '剧情'),
-    ],
-    tags: [
-      AnimeTag(name: 'Wikidata'),
-      AnimeTag(name: 'Animation'),
-    ],
-    totalEpisodes: 1,
-    source: 'cinemeta:movie:tt5311514',
-  ),
-  AnimeSubject(
-    id: 1055672,
-    title: '沙丘',
-    originalTitle: 'Dune',
-    summary: '少年继承沙漠星球的命运，在权力、生态和预言中成长。',
-    coverUrl: 'https://images.metahub.space/poster/medium/tt1160419/img',
-    bannerUrl: 'https://images.metahub.space/background/medium/tt1160419/img',
-    date: '2021-09-03',
-    platform: 'Movie',
-    language: '英语',
-    region: '美国',
-    status: '电影',
-    categories: [
-      AnimeCategory(name: '电影'),
-      AnimeCategory(name: '科幻'),
-      AnimeCategory(name: '冒险'),
-    ],
-    tags: [
-      AnimeTag(name: 'Wikidata'),
-      AnimeTag(name: 'IMDb'),
-    ],
-    totalEpisodes: 1,
-    source: 'cinemeta:movie:tt1160419',
-  ),
-];

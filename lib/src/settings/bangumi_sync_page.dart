@@ -3,13 +3,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../accounts/local_account_repository.dart';
-import '../app/anime_app.dart';
+import '../app/async_anime_gate.dart';
 import '../data/anime_controller.dart';
 import '../data/bangumi_credential_store.dart';
 import '../data/bangumi_metadata_repository.dart';
 import '../domain/anime_models.dart';
 import '../library/bangumi_sync_service.dart';
 import '../shared_ui/app_chrome.dart';
+import '../shared_ui/page_account.dart';
 import '../shared_ui/app_navigation.dart';
 
 final _credentialStatus = FutureProvider.autoDispose
@@ -154,6 +155,7 @@ class _BangumiSettingsState extends ConsumerState<_BangumiSettings> {
 
   @override
   Widget build(BuildContext context) {
+    final page = PageAccount(ref);
     final status = ref.watch(_credentialStatus(widget.account));
     final scheme = Theme.of(context).colorScheme;
     final health = status.value?.health;
@@ -378,13 +380,17 @@ class _BangumiSettingsState extends ConsumerState<_BangumiSettings> {
                     title: const Text('看完自动同步进度到 Bangumi'),
                     subtitle: const Text('绑定令牌后，单集播放达到 85% 或播完时静默同步，不会打断播放。'),
                     value: widget.misc.bangumiAutoSyncProgress,
-                    onChanged: (enabled) => ref
-                        .read(animeControllerProvider.notifier)
-                        .updateMisc(
-                          widget.misc.copyWith(
-                            bangumiAutoSyncProgress: enabled,
-                          ),
-                        ),
+                    onChanged: (enabled) {
+                      final current = page.current;
+                      if (current == null ||
+                          current.accountSession.current?.id !=
+                              widget.account) {
+                        return;
+                      }
+                      page.controller.updateMisc(
+                        current.misc.copyWith(bangumiAutoSyncProgress: enabled),
+                      );
+                    },
                   ),
                 ),
               ],

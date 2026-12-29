@@ -1,3 +1,4 @@
+import 'package:anime/src/accounts/local_account_repository.dart';
 import 'package:anime/src/catalog/catalog_detail.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/bangumi_metadata_repository.dart';
@@ -60,13 +61,33 @@ class _History extends AnimeController {
   @override
   String? rememberedPlaybackProvider(AnimeSubject subject) => preferred;
   @override
-  int get accountContextVersion => 1;
+  int get accountContextVersion => version;
+  int version = 1;
+  int clears = 0;
+  bool failAfterQueue = false;
+  LocalAccount? account;
+  void changeRows() {
+    state = AsyncData(
+      state.requireValue.copyWith(
+        history: [entry.copyWith(positionSeconds: 40)],
+      ),
+    );
+  }
+
   @override
-  bool isAccountContextCurrent(int version) => version == 1;
+  Future<void> clearLibrary(String key) async {
+    expect(key, 'history');
+    clears++;
+    if (failAfterQueue) throw const AccountException('操作已加入同步队列，本机暂未更新。');
+  }
+
+  @override
+  bool isAccountContextCurrent(int version) => version == this.version;
   @override
   Future<AnimeState> build() async => AnimeState(
     homeFeed: BangumiMetadataRepository().fallbackHomeFeed(),
     history: [entry],
+    accountSession: LocalAccountSession(current: account),
   );
   @override
   Future<AnimeDetailBundle> detail(AnimeSubject subject) async {
@@ -154,6 +175,70 @@ Future<PlaySessionRequest?> _tap(
 void main() {
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
 
+  for (final signedIn in [false, true]) {
+    testWidgets(
+      'history clear requires a current confirmation (signedIn=$signedIn)',
+      (tester) async {
+        final owner = _History(
+          LibraryEntry(
+            subject: _film,
+            episode: _episode,
+            updatedAt: DateTime.utc(2026),
+          ),
+          _detail(_film),
+          null,
+        );
+        tester.view.physicalSize = signedIn
+            ? const Size(360, 740)
+            : const Size(1280, 800);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        if (signedIn) {
+          owner.account = LocalAccount.fromJson({
+            'id': 'fixture',
+            'authSource': 'cloud',
+            'nickname': 'do-not-show',
+          });
+        }
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [animeControllerProvider.overrideWith(() => owner)],
+            child: const MaterialApp(home: HistoryPage()),
+          ),
+        );
+        await tester.pumpAndSettle();
+        for (final action in ['取消', '切换', '新记录', '确认']) {
+          await tester.tap(find.byTooltip('清空历史').first);
+          await tester.pumpAndSettle();
+          expect(owner.clears, 0);
+          expect(
+            find.textContaining(signedIn ? '当前账号' : '本机游客'),
+            findsOneWidget,
+          );
+          expect(
+            find.textContaining('其他设备'),
+            signedIn ? findsOneWidget : findsNothing,
+          );
+          expect(
+            find.descendant(
+              of: find.byType(AlertDialog),
+              matching: find.textContaining('do-not-show'),
+            ),
+            findsNothing,
+          );
+          if (action == '新记录') owner.changeRows();
+          if (action == '确认' && signedIn) owner.failAfterQueue = true;
+          if (action == '切换') owner.version++;
+          await tester.tap(find.text(action == '取消' ? '取消' : '确认清空'));
+          await tester.pumpAndSettle();
+          expect(owner.clears, action == '确认' ? 1 : 0);
+          if (owner.failAfterQueue) {
+            expect(find.textContaining('已加入同步队列'), findsOneWidget);
+          }
+        }
+      },
+    );
+  }
   for (final preferred in [_warmLine.providerId, 'remembered-rule']) {
     testWidgets('history preserves the preferred provider $preferred', (
       tester,

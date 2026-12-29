@@ -140,6 +140,11 @@ class RulePlugin {
         groupId == 'video-fallback';
   }
 
+  /// Additional live-action catalogues must never be queried for animated
+  /// movies, which share the movie content type.
+  bool get liveActionOnly =>
+      managedInternal && rawConfig['liveActionOnly'] == true;
+
   /// The primary category is a display label, not the complete capability set.
   /// Only explicitly declared categories extend legacy single-category rules.
   List<RuleContentType> get supportedContentTypes {

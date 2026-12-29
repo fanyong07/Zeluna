@@ -3,15 +3,15 @@ import 'dart:collection';
 
 import 'rule_playback_cancellation.dart';
 
-/// One Android WebView owns the process-wide cookie/storage APIs at a time.
+/// One WebView owns the process-wide cookie/storage APIs at a time.
 /// Waiting work is bounded and its deadline includes time spent in the queue.
 /// An active lease is held until native teardown finishes, even after cancellation.
-final class AndroidWebViewTaskQueue {
-  AndroidWebViewTaskQueue({this.maxWaiting = 8}) : assert(maxWaiting >= 0);
+final class WebViewTaskQueue {
+  WebViewTaskQueue({this.maxWaiting = 8}) : assert(maxWaiting >= 0);
 
   final int maxWaiting;
   final Queue<_WaitingTask> _waiting = Queue<_WaitingTask>();
-  AndroidWebViewTaskLease? _active;
+  WebViewTaskLease? _active;
   bool _quarantined = false;
 
   /// A failed native create/dispose acknowledgement leaves ownership uncertain.
@@ -27,7 +27,7 @@ final class AndroidWebViewTaskQueue {
     }
   }
 
-  Future<AndroidWebViewTaskLease?> acquire({
+  Future<WebViewTaskLease?> acquire({
     required Duration timeout,
     RulePlaybackCancellationToken? cancellationToken,
   }) {
@@ -56,10 +56,32 @@ final class AndroidWebViewTaskQueue {
     return task.result.future;
   }
 
+  /// Stop waiting promptly, but keep ownership until setup and teardown
+  /// finish. Another task must never clear storage under a live WebView.
+  Future<T?> run<T extends Object>({
+    required Duration timeout,
+    required RulePlaybackCancellationToken? cancellationToken,
+    required Future<T?> Function(RulePlaybackCancellationToken) task,
+  }) async {
+    final lease = await acquire(
+      timeout: timeout,
+      cancellationToken: cancellationToken,
+    );
+    if (lease == null) return null;
+    final cancelled = Completer<T?>();
+    final unlink = lease.cancellation.register(() => cancelled.complete(null));
+    final operation = Future<T?>.sync(() => task(lease.cancellation))
+        .whenComplete(() {
+          unlink();
+          lease.release();
+        });
+    return Future.any([operation, cancelled.future]);
+  }
+
   void _dispatch() {
     if (_quarantined || _active != null || _waiting.isEmpty) return;
     final task = _waiting.removeFirst();
-    final lease = AndroidWebViewTaskLease._(() {
+    final lease = WebViewTaskLease._(() {
       task.finishWaiting();
       _active = null;
       _dispatch();
@@ -70,8 +92,8 @@ final class AndroidWebViewTaskQueue {
   }
 }
 
-final class AndroidWebViewTaskLease {
-  AndroidWebViewTaskLease._(this._release);
+final class WebViewTaskLease {
+  WebViewTaskLease._(this._release);
 
   final RulePlaybackCancellationToken cancellation =
       RulePlaybackCancellationToken();
@@ -87,8 +109,8 @@ final class AndroidWebViewTaskLease {
 }
 
 final class _WaitingTask {
-  final result = Completer<AndroidWebViewTaskLease?>();
-  AndroidWebViewTaskLease? lease;
+  final result = Completer<WebViewTaskLease?>();
+  WebViewTaskLease? lease;
   Timer? timer;
   void Function()? unlink;
 

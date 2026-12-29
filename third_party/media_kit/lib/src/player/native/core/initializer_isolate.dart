@@ -8,7 +8,7 @@ import 'dart:async';
 import 'dart:isolate';
 import 'dart:collection';
 
-import 'package:media_kit/ffi/ffi.dart';
+import 'package:media_kit/src/player/native/core/native_handle.dart';
 import 'package:media_kit/generated/libmpv/bindings.dart' as generated;
 import 'package:media_kit/src/player/native/core/native_library.dart';
 import 'package:media_kit/src/values.dart';
@@ -45,16 +45,22 @@ class InitializerIsolate {
     final receiver = ReceivePort();
     late SendPort port;
     late Pointer<generated.mpv_handle> handle;
-    final isolate = await Isolate.spawn(
-      _mainloop,
-      receiver.sendPort,
-    );
+    final Isolate isolate;
+    try {
+      isolate = await Isolate.spawn(_mainloop, receiver.sendPort,
+          onExit: receiver.sendPort);
+    } catch (_) {
+      receiver.close();
+      throw NativeHandleUnavailable();
+    }
     receiver.listen(
       (message) async {
         if (!completer.isCompleted && message is SendPort) {
           port = message;
           port.send(options);
           port.send(libmpv);
+        } else if (!completer.isCompleted && message == false) {
+          completer.completeError(NativeHandleUnavailable());
         } else if (!completer.isCompleted && message is int) {
           handle = Pointer.fromAddress(message);
           // Intialiation complete.
@@ -79,6 +85,10 @@ class InitializerIsolate {
           }
           if (_ports[handle.address] == port) port.send(true);
         } else {
+          if (!completer.isCompleted) {
+            completer.completeError(
+                StateError('Native player worker did not initialize'));
+          }
           receiver.close();
         }
       },
@@ -149,17 +159,16 @@ class InitializerIsolate {
 
     await completer.future;
 
-    handle ??= mpv.mpv_create();
-
-    for (final entry in options.entries) {
-      final name = entry.key.toNativeUtf8();
-      final value = entry.value.toNativeUtf8();
-      mpv.mpv_set_option_string(handle, name.cast(), value.cast());
-      calloc.free(name);
-      calloc.free(value);
+    try {
+      handle = createNativeHandle(mpv, options);
+    } on NativeHandleUnavailable {
+      port.send(false);
+      receiver.close();
+      return;
+    } catch (_) {
+      receiver.close();
+      return;
     }
-
-    mpv.mpv_initialize(handle);
     port.send(handle.address);
 
     while (!disposed) {
@@ -168,7 +177,8 @@ class InitializerIsolate {
       if (disposed) {
         break;
       }
-      if (event.ref.event_id != generated.mpv_event_id.MPV_EVENT_NONE) {
+      if (event != nullptr &&
+          event.ref.event_id != generated.mpv_event_id.MPV_EVENT_NONE) {
         port.send(event.address);
         await completer.future;
       } else {

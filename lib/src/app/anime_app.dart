@@ -1,8 +1,5 @@
-import 'dart:async';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -24,7 +21,10 @@ import '../shared_ui/app_interactions.dart';
 import '../theme/theme_ripple_transition.dart';
 import '../updates/app_update_host.dart';
 import 'app_theme.dart';
-import 'startup_overlay.dart';
+import 'async_anime_gate.dart';
+
+export '../shared_ui/page_account.dart';
+export 'async_anime_gate.dart' show AsyncAnimeGate, ZelunaStartupView;
 
 final routerProvider = Provider<GoRouter>((ref) {
   final rootNavigatorKey = GlobalKey<NavigatorState>(debugLabel: 'root');
@@ -104,7 +104,9 @@ final routerProvider = Provider<GoRouter>((ref) {
     GoRoute(
       path: '/profile/offline',
       parentNavigatorKey: rootNavigatorKey,
-      builder: (context, state) => const DownloadManagementPage(),
+      builder: (context, state) => DownloadManagementPage(
+        initialWorkKey: state.extra is String ? state.extra as String : null,
+      ),
     ),
     GoRoute(
       path: '/profile/following',
@@ -223,6 +225,7 @@ final routerProvider = Provider<GoRouter>((ref) {
           context,
           listen: false,
         ).read(animeControllerProvider.notifier);
+        if (!owner.isAccountViewCurrent) return const MissingPlayerPage();
         final opening = request.forInventory(owner.playbackInventoryScope);
         if (opening == null) return const MissingPlayerPage();
         return PlayerPage(request: opening);
@@ -240,7 +243,10 @@ final routerProvider = Provider<GoRouter>((ref) {
       parentNavigatorKey: rootNavigatorKey,
       redirect: (context, state) {
         final kind = state.pathParameters['kind'];
-        return kind == 'media' || kind == 'anime' ? '/settings' : null;
+        return switch (kind) {
+          'media' || 'anime' || 'sync' => '/settings',
+          _ => null,
+        };
       },
       builder: (context, state) =>
           ServiceSettingsPage(kind: state.pathParameters['kind'] ?? ''),
@@ -259,6 +265,9 @@ class AnimeApp extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final router = ref.watch(routerProvider);
+    final accountUnavailable = ref.watch(
+      animeControllerProvider.select((s) => s.error is AccountViewUnavailable),
+    );
     final appearance =
         ref.watch(
           animeControllerProvider.select((state) => state.value?.appearance),
@@ -275,7 +284,9 @@ class AnimeApp extends ConsumerWidget {
           catalogBase: services?.activeBackendUri,
           child: AppUpdateHost(
             router: router,
-            child: deferFirstPage
+            child: accountUnavailable
+                ? const AccountRecoveryView()
+                : deferFirstPage
                 ? const SizedBox.expand()
                 : child ?? const SizedBox.shrink(),
           ),
@@ -299,133 +310,6 @@ class AnimeApp extends ConsumerWidget {
             ? ThemeMode.dark
             : ThemeMode.light,
         routerConfig: router,
-      ),
-    );
-  }
-}
-
-/// A callback may outlive both the widget and the account that created it.
-/// Re-read the live state before committing an edit, even within one frame.
-final class PageAccount {
-  PageAccount(this._ref)
-    : controller = _ref.read(animeControllerProvider.notifier),
-      _id = _ref
-          .read(animeControllerProvider)
-          .value
-          ?.accountSession
-          .current
-          ?.id {
-    _version = controller.accountContextVersion;
-  }
-
-  final WidgetRef _ref;
-  final AnimeController controller;
-  final String? _id;
-  late final int _version;
-
-  Key get key => ValueKey((controller, _id, _version));
-
-  AnimeState? get current {
-    if (!_ref.context.mounted ||
-        !controller.isAccountContextCurrent(_version) ||
-        !identical(controller, _ref.read(animeControllerProvider.notifier))) {
-      return null;
-    }
-    final state = _ref.read(animeControllerProvider).value;
-    return state?.accountSession.current?.id == _id ? state : null;
-  }
-}
-
-class AsyncAnimeGate extends ConsumerWidget {
-  const AsyncAnimeGate({super.key, this.select, required this.builder});
-
-  final Object? Function(AnimeState state)? select;
-
-  final Widget Function(BuildContext context, AnimeState state) builder;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final project = select;
-    final AsyncValue<AnimeState> async;
-    if (project == null) {
-      async = ref.watch(animeControllerProvider);
-    } else {
-      ref.watch(
-        animeControllerProvider.select((result) {
-          final value = result.value;
-          return (
-            result.isLoading,
-            result.hasError,
-            value == null ? null : project(value),
-          );
-        }),
-      );
-      async = ref.read(animeControllerProvider);
-    }
-    return async.when(
-      data: (state) => _RestoreStartupSystemUi(child: builder(context, state)),
-      loading: () => const ZelunaStartupView(),
-      error: (error, stackTrace) => Scaffold(
-        backgroundColor: Colors.black,
-        body: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 360),
-            child: const Text('内容暂时加载失败，请稍后重试。', textAlign: TextAlign.center),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-bool _startupSystemUiRestored = false;
-
-class _RestoreStartupSystemUi extends StatefulWidget {
-  const _RestoreStartupSystemUi({required this.child});
-
-  final Widget child;
-
-  @override
-  State<_RestoreStartupSystemUi> createState() =>
-      _RestoreStartupSystemUiState();
-}
-
-class _RestoreStartupSystemUiState extends State<_RestoreStartupSystemUi> {
-  @override
-  void initState() {
-    super.initState();
-    if (_startupSystemUiRestored) return;
-    _startupSystemUiRestored = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (kIsWeb ||
-          (defaultTargetPlatform != TargetPlatform.android &&
-              defaultTargetPlatform != TargetPlatform.iOS)) {
-        return;
-      }
-      unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) => widget.child;
-}
-
-class ZelunaStartupView extends StatelessWidget {
-  const ZelunaStartupView({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: startupSystemUi,
-      child: Scaffold(
-        backgroundColor: Colors.black,
-        body: Semantics(
-          label: 'Zeluna 正在启动',
-          container: true,
-          child: const SizedBox.expand(
-            key: ValueKey<String>('zeluna-startup-background'),
-          ),
-        ),
       ),
     );
   }

@@ -27,6 +27,13 @@ const _seriesSubject = AnimeSubject(
   source: 'tmdb:series:42',
 );
 
+final _movieSubject = AnimeSubject.fromJson({
+  'id': 101,
+  'title': '影片',
+  'source': 'tmdb:movie:101',
+  'platform': 'Movie',
+});
+
 void main() {
   test('a valid detail for a different TMDB title must be ignored', () async {
     final repository = ExternalServiceRepository(
@@ -40,23 +47,20 @@ void main() {
   });
 
   test(
-    'TMDB catalog genres keep their original labels and valid order',
+    'TMDB detail genres keep their original labels and valid order',
     () async {
       final repository = ExternalServiceRepository(
         tmdbAccessTokenProvider: () async => _testToken,
         client: MockClient(
-          (request) async => _resultsResponse([
-            if (request.url.path.endsWith('movie'))
-              {
-                'id': 4,
-                'title': '影片',
-                'genre_ids': [99, -1, '28', '000053', 9999, 18, 12, 14, 16],
-              },
-          ]),
+          (_) async => _jsonResponse({
+            'id': _movieSubject.id,
+            'title': '影片',
+            'genre_ids': [99, -1, '28', '000053', 9999, 18, 12, 14, 16],
+          }),
         ),
       );
-      final results = await repository.tmdbSearch('影片');
-      expect(results.single.categories.map((c) => c.name), [
+      final detail = await repository.tmdbDetail(_movieSubject);
+      expect(detail!.subject.categories.map((c) => c.name), [
         '纪录片',
         '动作',
         '惊悚',
@@ -68,153 +72,54 @@ void main() {
   );
 
   test(
-    'public TVMaze reads share a document during loading and retry after error',
+    'invalid TMDB detail and recommendation ratings remain serializable',
     () async {
-      var reads = 0;
       final repository = ExternalServiceRepository(
-        client: MockClient((request) async {
-          await Future<void>.delayed(Duration.zero);
-          if (++reads == 1) return http.Response('bad', 503);
-          return _jsonResponse([
-            {'id': 31, 'name': '纪录片'},
-            {'id': 32, 'name': '剧情片'},
-          ]);
-        }),
+        tmdbAccessTokenProvider: () async => _testToken,
+        client: MockClient(
+          (_) async => _jsonResponse({
+            'id': _seriesSubject.id,
+            'name': '剧集',
+            'vote_average': 'NaN',
+            'recommendations': {
+              'results': [
+                {'id': 1, 'name': '节目', 'vote_average': 'Infinity'},
+                {'id': 2, 'name': '节目二', 'vote_average': 8.2},
+              ],
+            },
+          }),
+        ),
       );
-      Future<List<List<AnimeSubject>>> pages() => Future.wait([
-        repository.tvMazeShows(page: 3, limit: 1),
-        repository.tvMazeShows(page: 3, limit: 2),
-      ]);
-      expect(await pages(), everyElement(isEmpty));
-      final entries = await pages();
-      expect(entries[0].map((e) => e.id), [31]);
-      expect(entries[1].map((e) => e.id), [31, 32]);
-      expect(reads, 2);
-      await repository.tvMazeShows(page: 3);
-      expect(reads, 3);
+      final detail = (await repository.tmdbDetail(_seriesSubject))!;
+      final items = [
+        detail.subject,
+        ...detail.recommendations.map((r) => r.subject),
+      ];
+      expect(items.map((item) => item.ratingScore), [null, null, 8.2]);
+      expect(jsonDecode(jsonEncode(items)), hasLength(3));
     },
   );
 
-  test('invalid ratings never discard valid TMDB or TVMaze records', () async {
-    final repository = ExternalServiceRepository(
-      tmdbAccessTokenProvider: () async => _testToken,
-      client: MockClient((request) async {
-        if (request.url.host == 'api.tvmaze.com') {
-          return _jsonResponse([
-            {
-              'id': 1,
-              'name': '节目',
-              'rating': {'average': 'Infinity'},
-            },
-            {
-              'show': {
-                'id': 2,
-                'name': '节目二',
-                'rating': {'average': 8.2},
-              },
-            },
-          ]);
-        }
-        if (request.url.path.endsWith('/movie')) return _resultsResponse([]);
-        return _resultsResponse([
-          {'id': 3, 'name': '剧集', 'vote_average': 'NaN'},
-        ]);
-      }),
-    );
-    final items = await repository.tmdbSearch('剧集');
-    expect(items.single.ratingScore, isNull);
-    final shows = await repository.tvMazeShows(page: -7);
-    expect(shows.map((item) => item.ratingScore), [null, 8.2]);
-    expect(jsonDecode(jsonEncode([...items, ...shows])), hasLength(3));
-  });
-
   test(
-    'TVMaze retains caller order, limits after title filtering and tolerates failed pages',
+    'ignores malformed HTTP 200 responses without revoking a token',
     () async {
-      final queries = <Uri>[];
+      var rejected = false;
       final repository = ExternalServiceRepository(
-        client: MockClient((request) async {
-          final url = request.url;
-          queries.add(url);
-          final page = int.tryParse(url.queryParameters['page'] ?? '0') ?? 0;
-          if (page == 1) return http.Response('', 503);
-          return _jsonResponse([
-            null,
-            {'name': '   '},
-            {
-              'show': {'id': page + 1, 'name': '节目$page'},
-            },
-            {'id': 90, 'name': '其他'},
-          ]);
-        }),
+        tmdbAccessTokenProvider: () async => _testToken,
+        onTmdbAccessTokenRejected: (_) async {
+          rejected = true;
+        },
+        client: MockClient(
+          (_) async => http.Response('<html>blocked</html>', 200),
+        ),
       );
-      expect(await repository.tvMazeSearch(' '), isEmpty);
-      expect(queries, isEmpty);
-      expect((await repository.tvMazeSearch(' 节目 ')).map((e) => e.id), [1, 90]);
-      expect(queries.single.queryParameters, {'q': '节目'});
-      expect(
-        (await repository.tvMazeShowsFeed(
-          pages: 3,
-          limitPerPage: 1,
-        )).map((e) => e.id),
-        [1, 3],
-      );
-      final scheduled = await repository.tvMazeSchedule(
-        country: 'JP',
-        date: DateTime(2027, 1, 2),
-      );
-      expect(queries.last.queryParameters, {
-        'country': 'JP',
-        'date': '2027-01-02',
-      });
-      expect(scheduled.first.title, '节目0');
+      expect(await repository.tmdbDetail(_seriesSubject), isNull);
+      expect(rejected, isFalse);
     },
   );
 
-  test('validates a TMDB v4 read token with bearer authentication', () async {
-    final repository = ExternalServiceRepository(
-      client: MockClient((request) async {
-        expect(request.method, 'GET');
-        expect(request.url.path, '/3/authentication');
-        expect(request.url.queryParameters['language'], 'zh-CN');
-        expect(request.headers['authorization'], 'Bearer $_testToken');
-        expect(request.headers['accept'], 'application/json');
-        return _jsonResponse({'success': true, 'status_message': 'Success.'});
-      }),
-    );
-
-    final validation = await repository.validateTmdbAccessToken(_testToken);
-
-    expect(validation.isValid, isTrue);
-    expect(validation.message, contains('成功'));
-  });
-
-  test('maps an unauthorized validation response to a safe message', () async {
-    final repository = ExternalServiceRepository(
-      client: MockClient((_) async => http.Response('', 401)),
-    );
-
-    final validation = await repository.validateTmdbAccessToken(_testToken);
-
-    expect(validation.isValid, isFalse);
-    expect(validation.message, contains('无效'));
-  });
-
-  test('does not accept a malformed HTTP 200 validation response', () async {
-    final repository = ExternalServiceRepository(
-      client: MockClient(
-        (_) async => http.Response('<html>blocked</html>', 200),
-      ),
-    );
-
-    final validation = await repository.validateTmdbAccessToken(_testToken);
-
-    expect(validation.isValid, isFalse);
-    expect(validation.message, contains('未接受'));
-  });
-
   test(
-    'search sends Chinese movie and series requests with bearer auth',
+    'movie and series details request Chinese metadata with bearer auth',
     () async {
       final requests = <http.Request>[];
       final repository = ExternalServiceRepository(
@@ -224,53 +129,51 @@ void main() {
           expect(request.headers['authorization'], 'Bearer $_testToken');
           expect(request.headers['accept'], 'application/json');
           expect(request.url.queryParameters['language'], 'zh-CN');
-          expect(request.url.queryParameters['include_adult'], 'false');
-          if (request.url.path == '/3/search/movie') {
-            expect(request.url.queryParameters['region'], 'CN');
-            return _resultsResponse([
-              {
-                'id': 101,
-                'title': '流浪地球',
-                'original_title': '流浪地球',
-                'overview': '人类为拯救家园，带着地球开启漫长旅程。',
-                'poster_path': '/movie-poster.jpg',
-                'backdrop_path': '/movie-backdrop.jpg',
-                'release_date': '2019-02-05',
-                'original_language': 'zh',
-                'genre_ids': [878, 18],
-                'vote_average': 8.1,
-                'vote_count': 8000,
-              },
-            ]);
-          }
-          expect(request.url.path, '/3/search/tv');
-          expect(request.url.queryParameters.containsKey('region'), isFalse);
-          return _resultsResponse([
-            {
-              'id': 202,
-              'name': '漫长的季节',
-              'original_name': '漫长的季节',
-              'overview': '一座小城里，几个人跨越多年追寻真相。',
-              'poster_path': '/series-poster.jpg',
-              'backdrop_path': '/series-backdrop.jpg',
-              'first_air_date': '2023-04-22',
+          expect(request.method, 'GET');
+          expect(
+            request.url.queryParameters['append_to_response'],
+            'credits,recommendations',
+          );
+          if (request.url.path == '/3/movie/101') {
+            return _jsonResponse({
+              'id': 101,
+              'title': '流浪地球',
+              'original_title': '流浪地球',
+              'overview': '人类为拯救家园，带着地球开启漫长旅程。',
+              'poster_path': '/movie-poster.jpg',
+              'backdrop_path': '/movie-backdrop.jpg',
+              'release_date': '2019-02-05',
               'original_language': 'zh',
-              'origin_country': ['CN'],
-              'genre_ids': [18, 80],
-              'vote_average': 9.0,
-              'vote_count': 5000,
-            },
-          ]);
+              'genre_ids': [878, 18],
+              'vote_average': 8.1,
+              'vote_count': 8000,
+            });
+          }
+          expect(request.url.path, '/3/tv/42');
+          return _jsonResponse({
+            'id': _seriesSubject.id,
+            'name': '漫长的季节',
+            'original_name': '漫长的季节',
+            'overview': '一座小城里，几个人跨越多年追寻真相。',
+            'poster_path': '/series-poster.jpg',
+            'backdrop_path': '/series-backdrop.jpg',
+            'first_air_date': '2023-04-22',
+            'original_language': 'zh',
+            'origin_country': ['CN'],
+            'genre_ids': [18, 80],
+            'vote_average': 9.0,
+            'vote_count': 5000,
+          });
         }),
       );
 
-      final results = await repository.tmdbSearch('中文片名');
-
+      final film = (await repository.tmdbDetail(_movieSubject))!;
+      expect(film.episodes, isEmpty);
+      expect(film.subject.totalEpisodes, 1);
+      final movie = film.subject;
+      final series = (await repository.tmdbDetail(_seriesSubject))!.subject;
       expect(requests, hasLength(2));
-      expect(results, hasLength(2));
-      final movie = results.firstWhere(
-        (item) => item.source == 'tmdb:movie:101',
-      );
+      expect(movie.source, 'tmdb:movie:101');
       expect(movie.title, '流浪地球');
       expect(movie.summary, contains('拯救家园'));
       expect(
@@ -285,9 +188,7 @@ void main() {
         movie.categories.map((item) => item.name),
         containsAll(['科幻', '剧情']),
       );
-      final series = results.firstWhere(
-        (item) => item.source == 'tmdb:series:202',
-      );
+      expect(series.source, 'tmdb:series:42');
       expect(series.title, '漫长的季节');
       expect(series.region, '中国大陆');
       expect(series.platform, 'Series');
@@ -300,11 +201,11 @@ void main() {
       tmdbAccessTokenProvider: () async => null,
       client: MockClient((_) async {
         requestCount++;
-        return _resultsResponse(const []);
+        return _jsonResponse({});
       }),
     );
 
-    expect(await repository.tmdbSearch('测试'), isEmpty);
+    expect(await repository.tmdbDetail(_movieSubject), isNull);
     expect(await repository.tmdbDetail(_seriesSubject), isNull);
     expect(requestCount, 0);
   });
@@ -326,11 +227,13 @@ void main() {
       }),
     );
 
-    final search = repository.tmdbSearch('并发鉴权');
+    final movie = repository.tmdbDetail(_movieSubject);
+    final series = repository.tmdbDetail(_seriesSubject);
     await Future<void>.delayed(Duration.zero);
     responseGate.complete();
 
-    expect(await search, isEmpty);
+    expect(await movie, isNull);
+    expect(await series, isNull);
     expect(requestCount, 2);
     expect(rejectionCount, 1);
     expect(await repository.tmdbDetail(_seriesSubject), isNull);
@@ -352,7 +255,7 @@ void main() {
         if (request.headers['authorization'] == 'Bearer $_testToken') {
           return oldResponse.future;
         }
-        return _resultsResponse(const []);
+        return _jsonResponse({});
       }),
     );
 
@@ -378,7 +281,7 @@ void main() {
         requestCount++;
         expect(request.headers['authorization'], 'Bearer $_testToken');
         if (requestCount == 1) return http.Response('', 403);
-        return _resultsResponse(const []);
+        return _jsonResponse({});
       }),
     );
 
@@ -404,12 +307,37 @@ void main() {
     );
 
     expect(await repository.tmdbDetail(_seriesSubject), isNull);
-    expect(await repository.tmdbSearch('冷却中'), isEmpty);
+    expect(await repository.tmdbDetail(_movieSubject), isNull);
     expect(requestCount, 1);
   });
 
+  for (final total in [0, 4096]) {
+    test(
+      'TMDB detail avoids allocating episodes from counts (total=$total)',
+      () async {
+        final repository = ExternalServiceRepository(
+          tmdbAccessTokenProvider: () async => _testToken,
+          client: MockClient(
+            (_) async => _jsonResponse({
+              'id': _seriesSubject.id,
+              'name': '节目',
+              'number_of_episodes': total,
+              if (total == 0)
+                'seasons': [
+                  {'season_number': 2, 'episode_count': 4096},
+                ],
+            }),
+          ),
+        );
+        final detail = (await repository.tmdbDetail(_seriesSubject))!;
+        expect(detail.subject.totalEpisodes, total);
+        expect(detail.episodes.length, 0);
+      },
+    );
+  }
+
   test(
-    'series detail uses one request and synthesizes seasons locally',
+    'series detail keeps metadata without inventing episode identities',
     () async {
       final requests = <http.Request>[];
       final repository = ExternalServiceRepository(
@@ -529,13 +457,10 @@ void main() {
         detail.subject.bannerUrl,
         contains('/w1280/three-body-backdrop.jpg'),
       );
-      expect(detail.episodes, hasLength(3));
-      expect(detail.episodes.map((item) => item.title), [
-        '第1季 第1集',
-        '第1季 第2集',
-        '第2季 第1集',
-      ]);
-      expect(detail.episodes.first.duration, '45 分钟');
+      expect(detail.subject.totalEpisodes, 3);
+      expect(detail.subject.date, '2023-01-15');
+      expect(detail.subject.ratingScore, 8.4);
+      expect(detail.episodes, isEmpty);
       expect(detail.characters.single.name, '汪淼');
       expect(detail.characters.single.cv, '张演员');
       expect(detail.staff.single.role, '导演');
@@ -550,8 +475,4 @@ http.Response _jsonResponse(Object body) {
     200,
     headers: {'content-type': 'application/json; charset=utf-8'},
   );
-}
-
-http.Response _resultsResponse(List<Map<String, dynamic>> results) {
-  return _jsonResponse({'page': 1, 'results': results, 'total_pages': 1});
 }

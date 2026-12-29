@@ -1,7 +1,6 @@
 import 'dart:convert';
 
 import 'package:anime/src/data/danmaku_repository.dart';
-import 'package:anime/src/data/external_service_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -51,8 +50,8 @@ _Row _show(int id, String title, [String? original]) => {
 http.Response _json(Object data) =>
     http.Response.bytes(utf8.encode(jsonEncode(data)), 200);
 
-// Only the two remote services are fake. Match through the actual timeline,
-// preview and subtitle APIs. A wrong CID appears in all three returned values.
+// Match through the player's timeline. Check the actual media requested as
+// well as the selected source and its decoded text.
 class _Catalog {
   _Catalog(this.episodes, {this.search, this.detail, this.searchEnvelope}) {
     final client = MockClient(_respond);
@@ -61,7 +60,6 @@ class _Catalog {
       officialClient: MockClient((_) async => _json({'comments': []})),
     );
     addTearDown(timeline.close);
-    services = ExternalServiceRepository(client: client);
   }
 
   final Map<int, List<Object?>> episodes;
@@ -69,12 +67,9 @@ class _Catalog {
   final _Row? detail;
   final _Row? searchEnvelope;
   late final DanmakuRepository timeline;
-  late final ExternalServiceRepository services;
   final reads = <int>[];
-  final calls = <String>[];
 
   Future<http.Response> _respond(http.Request request) async {
-    calls.add(request.url.path);
     final args = request.url.queryParameters;
     switch (request.url.path) {
       case '/x/web-interface/nav':
@@ -102,20 +97,6 @@ class _Catalog {
           '<i><d p="1,1,25,16777215,0,0,u,7">${args['oid']}</d></i>',
           200,
         );
-      case '/x/player/v2':
-        reads.add(int.parse(args['cid']!));
-        return _json({
-          'data': {
-            'subtitle': {
-              'subtitles': [
-                {
-                  'lan': 'zh-CN',
-                  'subtitle_url': '//example.invalid/${args['cid']}.json',
-                },
-              ],
-            },
-          },
-        });
       default:
         throw StateError(request.url.path);
     }
@@ -128,13 +109,15 @@ class _Catalog {
   }) async {
     final target = subject ?? _series;
     final live = await timeline.timelineForEpisode(target, episode, _settings);
-    final preview = await services.matchDanmaku(target, episode, _settings);
-    final tracks = await services.searchSubtitles(target, episode, _settings);
-    expect((
-      live.comments.singleOrNull?.text,
-      preview.single.available ? preview.single.episodeId : null,
-      tracks.single.available ? tracks.single.fileName : null,
-    ), cid == null ? (null, null, null) : ('$cid', '$cid', '$cid.json'));
+    final source = live.sources.singleWhere((s) => s.provider == 'Bilibili');
+    expect(source.available, cid != null);
+    if (cid == null) {
+      expect(live.comments, isEmpty);
+    } else {
+      expect(source.episodeId, '$cid');
+      expect(source.commentCount, 1);
+      expect(live.comments.single.text, '$cid');
+    }
   }
 }
 
@@ -166,7 +149,7 @@ void main() {
       await catalog.expectMatch(ep, expected);
       expect(
         catalog.reads,
-        expected == null ? isEmpty : [expected, expected, expected],
+        expected == null ? isEmpty : [expected],
         reason: '$name case $checked',
       );
       checked++;
@@ -236,25 +219,27 @@ void main() {
   );
 
   test(
-    'parallel subtitle and danmaku reads share the public page, never the selected episode',
+    'parallel timeline reads coalesce the same episode and isolate other episodes',
     () async {
       final catalog = _Catalog({
         1: [_row('1', 101), _row('2', 102)],
       });
-      final results = await (
-        catalog.services.searchSubtitles(_series, _episode(1), _settings),
-        catalog.services.matchDanmaku(_series, _episode(2), _settings),
-        catalog.services.matchDanmaku(_series, _episode(1), _settings),
-      ).wait;
-      expect(results.$1.single.fileName, '101.json');
-      expect(results.$2.single.episodeId, '102');
-      expect(results.$3.single.episodeId, '101');
-      int count(String path) =>
-          catalog.calls.where((item) => item == path).length;
-      expect(count('/x/web-interface/search/type'), 1);
-      expect(count('/pgc/view/web/season'), 1);
-      await catalog.services.matchDanmaku(_series, _episode(1), _settings);
-      expect(count('/pgc/view/web/season'), 2);
+      await Future.wait([
+        catalog.expectMatch(_episode(1), 101),
+        catalog.expectMatch(_episode(2), 102),
+        catalog.expectMatch(_episode(1), 101),
+      ]);
+      expect(catalog.reads, unorderedEquals([101, 102]));
+      await catalog.expectMatch(_episode(1), 101);
+      expect(catalog.reads, hasLength(2));
+      await catalog.timeline.timelineForEpisode(
+        _series,
+        _episode(1),
+        _settings,
+        forceRefresh: true,
+      );
+      expect(catalog.reads, hasLength(3));
+      expect(catalog.reads.last, 101);
     },
   );
 
@@ -570,7 +555,7 @@ void main() {
   );
 
   test(
-    'rejected or malformed search payloads cannot attach stale tracks',
+    'rejected or malformed search payloads cannot attach stale comments',
     () async {
       for (final reply in [
         {

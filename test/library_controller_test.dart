@@ -13,6 +13,480 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   test(
+    'old imported history and unknown-duration real resume belong to separate timelines',
+    () async {
+      final store = _MemoryLibraryStorage();
+      final legacy = _entry.copyWith(
+        episode: AnimeEpisode.fromJson({'id': -4, 'subjectId': 1, 'number': 4}),
+        watchStage: EpisodeWatchStage.imported,
+      );
+      store.values['account.a.history'] = [legacy.toJson()];
+      final library = _controller(store);
+      addTearDown(library.dispose);
+      await library.loadForAccount(accountId: 'a', contextVersion: 1);
+      expect(await library.importWatching([(_subject, 4)], 1), (1, 0));
+      expect(library.snapshot.history.single.updatedAt, legacy.updatedAt);
+      expect(library.snapshot.history.single.episode?.id, -4);
+      await library.addHistory(_subject, _episode);
+      await library.updatePlaybackProgress(
+        _subject,
+        _episode,
+        position: const Duration(seconds: 43),
+        duration: Duration.zero,
+      );
+      await library.loadForAccount(accountId: 'a', contextVersion: 2);
+      expect(
+        await library.importWatching([
+          (_subject, 7),
+          (_subject, 2),
+          (_subject, 7),
+        ], 2),
+        (0, 1),
+      );
+      expect(library.snapshot.following.single.episode?.number, 7);
+      expect(library.snapshot.history.single.positionSeconds, 43);
+      expect(library.snapshot.history.single.episode?.id, _episode.id);
+      await library.clear('history');
+      await library.loadForAccount(accountId: 'a', contextVersion: 3);
+      expect(library.snapshot.history, isEmpty);
+      expect(await library.importWatching([(_subject, 7)], 3), (0, 0));
+      expect(library.snapshot.history, isEmpty);
+      expect(library.snapshot.following.single.episode?.number, 7);
+    },
+  );
+
+  test(
+    'same episode without duration never loses actual position on import',
+    () async {
+      final store = _MemoryLibraryStorage();
+      final library = _controller(store);
+      addTearDown(library.dispose);
+      await library.loadForAccount(accountId: 'a', contextVersion: 1);
+      await library.addHistory(_subject, _episode);
+      await library.updatePlaybackProgress(
+        _subject,
+        _episode,
+        position: const Duration(seconds: 42),
+        duration: Duration.zero,
+      );
+      expect(await library.importWatching([(_subject, 1)], 1), (1, 1));
+      expect(await library.importWatching([(_subject, 1)], 1), (0, 0));
+      expect(library.snapshot.history.single.positionSeconds, 42);
+    },
+  );
+
+  test(
+    'follow status combines imported prefix with distinct aired checkpoints',
+    () {
+      final second = AnimeEpisode.fromJson({
+        'id': 102,
+        'subjectId': 1,
+        'number': 2,
+      });
+      final fourth = AnimeEpisode.fromJson({
+        'id': 104,
+        'subjectId': 1,
+        'number': 4,
+      });
+      final imported = _entry.copyWith(
+        episode: second,
+        watchStage: EpisodeWatchStage.imported,
+      );
+      final active = _entry.copyWith(
+        episode: fourth,
+        watchStage: EpisodeWatchStage.completed,
+      );
+      final history = active.copyWith(
+        previousEpisodes: {active.checkpointKey(second): active.checkpoint},
+      );
+      final status = computeFollowingUpdateStatus(
+        followingEntry: imported,
+        historyEntry: history,
+        airedKeys: {
+          active.checkpointKey(_episode): 1,
+          active.checkpointKey(second): 2,
+          'gap': 3,
+          active.checkpointKey(fourth): 4,
+        },
+        latestAiredEpisodeOverride: 4,
+      );
+      expect(status.watchedCount, 3);
+      expect(status.unwatchedCount, 1);
+    },
+  );
+
+  test(
+    '160 real works retain their own resume, then oldest expires per account',
+    () async {
+      final store = _MemoryLibraryStorage();
+      final library = _controller(store);
+      addTearDown(library.dispose);
+      await library.loadForAccount(accountId: 'a', contextVersion: 1);
+      Future<void> play(int id) async {
+        final subject = AnimeSubject.fromJson({'title': 'Work $id', 'id': id});
+        final episode = AnimeEpisode.fromJson({
+          'subjectId': id,
+          'id': id + 1000,
+          'number': 1,
+        });
+        await library.addHistory(subject, episode);
+        await library.updatePlaybackProgress(
+          subject,
+          episode,
+          position: Duration(seconds: id + 5),
+          duration: const Duration(minutes: 24),
+        );
+      }
+
+      for (var i = 1; i <= 160; i++) {
+        await play(i);
+      }
+      await library.loadForAccount(accountId: 'b', contextVersion: 2);
+      expect(library.snapshot.history, isEmpty);
+      await library.loadForAccount(accountId: 'a', contextVersion: 3);
+      final rows = library.snapshot.history;
+      expect(rows, hasLength(160));
+      expect(rows.last.positionSeconds, 6);
+      expect(rows.first.positionSeconds, 165);
+      await play(161);
+      expect(library.snapshot.history, hasLength(160));
+      expect(library.snapshot.history.last.subject.id, 2);
+      expect(library.snapshot.history.last.positionSeconds, 7);
+    },
+  );
+
+  test(
+    'a v1 following count survives a plain echo, old history and restart',
+    () async {
+      final store = _MemoryLibraryStorage();
+      final library = _controller(store);
+      addTearDown(library.dispose);
+      await library.loadForAccount(accountId: 'a', contextVersion: 1);
+      await library.addHistory(_subject, _episode);
+      final imported = _entry.copyWith(
+        episode: AnimeEpisode.fromJson({'id': -6, 'number': 6, 'subjectId': 1}),
+        watchStage: EpisodeWatchStage.imported,
+      );
+      await library.applyRemoteRecord(
+        _remote(CloudSyncRecordType.following, imported),
+      );
+      await library.applyRemoteRecord(
+        _remote(CloudSyncRecordType.following, _entry),
+      );
+      await library.loadForAccount(accountId: 'a', contextVersion: 2);
+      final follow = library.snapshot.following.single;
+      expect(follow.watchStage, EpisodeWatchStage.imported);
+      expect(follow.episode?.number, 6);
+      final status = computeFollowingUpdateStatus(
+        followingEntry: follow,
+        historyEntry: library.snapshot.history.single,
+      );
+      expect(status.watchedEpisode, 6);
+      expect(status.unwatchedCount, 6);
+      expect(library.snapshot.history.single.episode!.id, _episode.id);
+      await library.applyRemoteRecord(
+        _remote(CloudSyncRecordType.following, _entry, deleted: true),
+      );
+      expect(library.snapshot.following, isEmpty);
+    },
+  );
+
+  test(
+    '40 simulated hours, 100 episodes, 9600 v1 echoes, 200 full writes',
+    () async {
+      final store = _MemoryLibraryStorage();
+      var elapsed = Duration.zero;
+      final library = LibraryController(
+        storage: store,
+        publishSnapshot: (_) {},
+        now: () => DateTime.utc(2026, 1, 1).add(elapsed),
+      );
+      addTearDown(library.dispose);
+      var version = 1;
+      await library.loadForAccount(accountId: 'a', contextVersion: version);
+      final episodes = <AnimeEpisode>[];
+      for (var i = 0; i < 100; i++) {
+        final local = i % 10 + 1;
+        final episode = AnimeEpisode.fromJson({
+          'subjectId': _subject.id,
+          'title': 'Fixture $i',
+          'id': 100 + local,
+          'number': local,
+          'seasonNumber': i ~/ 10 + 1,
+          'seasonEpisodeNumber': local,
+        });
+        episodes.add(episode);
+        await library.addHistory(_subject, episode);
+        for (var tick = 1; tick <= 96; tick++) {
+          elapsed += const Duration(seconds: 15);
+          await library.updatePlaybackProgress(
+            _subject,
+            episode,
+            expectedContextVersion: version,
+            position: Duration(seconds: tick * 15),
+            duration: const Duration(minutes: 24),
+          );
+          final echo = _remote(
+            CloudSyncRecordType.playbackPosition,
+            library.snapshot.history.single,
+          );
+          await library.applyRemoteRecord(echo);
+        }
+        if (elapsed == const Duration(hours: 24)) {
+          final oldVersion = version;
+          await library.loadForAccount(
+            accountId: 'b',
+            contextVersion: ++version,
+          );
+          await library.updatePlaybackProgress(
+            _subject,
+            episode,
+            expectedContextVersion: oldVersion,
+            position: const Duration(seconds: 120),
+            duration: const Duration(minutes: 24),
+          );
+          expect(library.snapshot.history, isEmpty);
+          await library.loadForAccount(
+            accountId: 'a',
+            contextVersion: ++version,
+          );
+        }
+      }
+      await library.loadForAccount(accountId: 'a', contextVersion: ++version);
+      final latest = library.snapshot.history.single;
+      expect(latest.previousEpisodes, hasLength(99));
+      for (final episode in episodes) {
+        expect(
+          latest.checkpointFor(episode)?.stage,
+          EpisodeWatchStage.completed,
+        );
+      }
+      final fullWrites = store.writeKeys
+          .where((k) => k == 'account.a.history')
+          .length;
+      // First frame + completion only. No full rewrite for each acknowledgement.
+      expect(fullWrites, 200);
+      expect(store.values, hasLength(2));
+    },
+  );
+
+  test(
+    'local legacy playback cannot steal a qualified season resume point',
+    () async {
+      final library = _controller(_MemoryLibraryStorage());
+      addTearDown(library.dispose);
+      await library.loadForAccount(accountId: 'a', contextVersion: 1);
+      final qualified = _episode.withSeasonMetadata(season: 2, local: 1);
+      await library.addHistory(_subject, qualified);
+      await library.updatePlaybackProgress(
+        _subject,
+        qualified,
+        position: const Duration(seconds: 76),
+        duration: const Duration(minutes: 18),
+      );
+      final seasonOnly = _episode.withSeasonMetadata(season: 2);
+      for (final (legacy, seconds) in [(_episode, 39), (seasonOnly, 21)]) {
+        await library.addHistory(_subject, legacy);
+        expect(library.snapshot.history.single.positionSeconds, 0);
+        await library.updatePlaybackProgress(
+          _subject,
+          legacy,
+          position: Duration(seconds: seconds),
+          duration: const Duration(minutes: 18),
+        );
+        await library.loadForAccount(accountId: 'a', contextVersion: 2);
+        final row = library.snapshot.history.single;
+        expect(row.resumePositionFor(qualified).inSeconds, 76);
+        expect(row.resumePositionFor(legacy).inSeconds, seconds);
+        await library.addHistory(_subject, qualified);
+        expect(library.snapshot.history.single.positionSeconds, 76);
+      }
+      final saved = library.snapshot.history.single;
+      expect(saved.resumePositionFor(_episode).inSeconds, 39);
+      expect(saved.resumePositionFor(seasonOnly).inSeconds, 21);
+    },
+  );
+
+  test(
+    'same season and shared id cannot absorb a tick with missing local number',
+    () async {
+      final library = _controller(_MemoryLibraryStorage());
+      addTearDown(library.dispose);
+      await library.loadForAccount(accountId: 'a', contextVersion: 1);
+      final qualified = _episode.withSeasonMetadata(season: 2, local: 1);
+      final partial = AnimeEpisode.fromJson({
+        ..._episode.toJson(),
+        'seasonNumber': 2,
+      });
+      await library.addHistory(_subject, qualified);
+      await library.updatePlaybackProgress(
+        _subject,
+        partial,
+        position: const Duration(seconds: 71),
+        duration: const Duration(minutes: 18),
+      );
+      expect(library.snapshot.history.single.positionSeconds, 0);
+    },
+  );
+
+  test(
+    'equivalent position echoes preserve the compact history checkpoint',
+    () async {
+      final store = _MemoryLibraryStorage();
+      final library = _controller(store);
+      addTearDown(library.dispose);
+      await library.loadForAccount(accountId: 'a', contextVersion: 1);
+      await library.addHistory(_subject, _episode);
+      await library.updatePlaybackProgress(
+        _subject,
+        _episode,
+        position: const Duration(seconds: 60),
+        duration: const Duration(minutes: 18),
+      );
+      final before = library.snapshot;
+      store.writeKeys.clear();
+      final echo = _remote(
+        CloudSyncRecordType.playbackPosition,
+        before.history.single,
+      );
+      await library.applyRemoteRecords([echo, echo]);
+      expect(store.writeKeys, isEmpty);
+      expect(library.snapshot, same(before));
+      await library.loadForAccount(accountId: 'a', contextVersion: 2);
+      expect(library.snapshot.history.single.positionSeconds, 60);
+    },
+  );
+
+  test(
+    'unqualified and partial updates cannot replace the only precise season',
+    () async {
+      final library = _controller(_MemoryLibraryStorage());
+      addTearDown(library.dispose);
+      await library.loadForAccount(accountId: 'a', contextVersion: 1);
+      final exact = _episode.withSeasonMetadata(season: 2, local: 1);
+      await library.addHistory(_subject, exact);
+      await library.updatePlaybackProgress(
+        _subject,
+        exact,
+        position: const Duration(seconds: 76),
+        duration: const Duration(minutes: 18),
+      );
+      final incoming = _entry.copyWith(
+        episode: _episode,
+        positionSeconds: 39,
+        durationSeconds: 1080,
+        updatedAt: DateTime.utc(2027),
+      );
+      for (final coords in [
+        null,
+        {'seasonNumber': 2},
+        {'seasonEpisodeNumber': 1},
+      ]) {
+        await library.applyRemoteRecord(
+          _remote(
+            CloudSyncRecordType.playbackPosition,
+            incoming,
+            coordinates: coords,
+          ),
+        );
+        await library.loadForAccount(accountId: 'a', contextVersion: 2);
+        final saved = library.snapshot.history.single;
+        expect(saved.resumePositionFor(exact).inSeconds, 76);
+        expect(saved.episode?.seasonNumber, 2);
+        expect(saved.episode?.seasonEpisodeNumber, 1);
+      }
+      await library.applyRemoteRecord(
+        _remote(
+          CloudSyncRecordType.playbackPosition,
+          incoming,
+          coordinates: {'seasonNumber': 2, 'seasonEpisodeNumber': 1},
+        ),
+      );
+      expect(
+        library.snapshot.history.single.resumePositionFor(exact).inSeconds,
+        39,
+      );
+    },
+  );
+
+  test(
+    'missing season in a late legacy position cannot overwrite a known season',
+    () async {
+      final library = _controller(_MemoryLibraryStorage());
+      addTearDown(library.dispose);
+      await library.loadForAccount(accountId: 'a', contextVersion: 1);
+      final first = _episode.withSeasonMetadata(season: 1, local: 1);
+      final second = _episode.withSeasonMetadata(season: 2, local: 1);
+      Future<void> save(AnimeEpisode ep, int time) async {
+        await library.addHistory(_subject, ep);
+        await library.updatePlaybackProgress(
+          _subject,
+          ep,
+          position: Duration(seconds: time),
+          duration: const Duration(minutes: 18),
+        );
+      }
+
+      await save(first, 12);
+      await save(second, 42);
+      await library.applyRemoteRecord(
+        _remote(
+          CloudSyncRecordType.playbackPosition,
+          _entry.copyWith(
+            episode: _episode,
+            updatedAt: DateTime.utc(2027),
+            positionSeconds: 104,
+            durationSeconds: 600,
+          ),
+        ),
+      );
+      await library.loadForAccount(accountId: 'a', contextVersion: 2);
+      final row = library.snapshot.history.single;
+      expect(row.resumePositionFor(first).inSeconds, 12);
+      expect(row.resumePositionFor(second).inSeconds, 42);
+    },
+  );
+
+  for (final action in ['retry', 'clear', 'switch']) {
+    test(
+      'failed first-frame storage recovers only its own current episode ($action)',
+      () async {
+        final store = _MemoryLibraryStorage();
+        final library = _controller(store);
+        addTearDown(library.dispose);
+        await library.loadForAccount(accountId: null, contextVersion: 1);
+        store.failNextWrite = true;
+        await expectLater(
+          library.addHistory(_subject, _episode),
+          throwsStateError,
+        );
+        if (action == 'clear') await library.clear('history');
+        if (action == 'switch') {
+          await library.addHistory(
+            _subject,
+            _episode.withSeasonMetadata(season: 2, local: 1),
+          );
+        }
+        await library.updatePlaybackProgress(
+          _subject,
+          _episode,
+          expectedContextVersion: 1,
+          position: const Duration(seconds: 30),
+          duration: const Duration(minutes: 18),
+        );
+        await library.loadForAccount(accountId: null, contextVersion: 2);
+        if (action == 'clear') {
+          expect(library.snapshot.history, isEmpty);
+        } else {
+          final row = library.snapshot.history.single;
+          expect(row.positionSeconds, action == 'retry' ? 30 : 0);
+          expect(row.episode?.seasonNumber, action == 'switch' ? 2 : null);
+        }
+      },
+    );
+  }
+
+  test(
     'short durations use precise progress and true EOF even below one second',
     () async {
       final controller = _controller(_MemoryLibraryStorage());
@@ -93,7 +567,6 @@ void main() {
       final controller = LibraryController(
         storage: storage,
         publishSnapshot: (_) => publications++,
-        syncHistory: (_, _, _) async {},
       );
       addTearDown(controller.dispose);
       await controller.loadForAccount(accountId: 'a', contextVersion: 1);
@@ -175,6 +648,40 @@ void main() {
   );
 
   test(
+    'recycled numbers keep distinct works and their progress on restart',
+    () async {
+      final library = _controller(_MemoryLibraryStorage());
+      addTearDown(library.dispose);
+      await library.loadForAccount(accountId: 'a', contextVersion: 1);
+      final first = _subject.copyWith(stableKey: 'work:first');
+      final other = _subject.copyWith(stableKey: 'work:other');
+      for (final (work, seconds) in [(first, 76), (other, 39)]) {
+        expect(await library.toggleFollowing(work), isTrue);
+        await library.addHistory(work, _episode);
+        await library.updatePlaybackProgress(
+          work,
+          _episode,
+          position: Duration(seconds: seconds),
+          duration: const Duration(minutes: 18),
+        );
+      }
+      await library.loadForAccount(accountId: 'a', contextVersion: 2);
+      expect(
+        {
+          for (final row in library.snapshot.history)
+            row.subject.identityKey: row.positionSeconds,
+        },
+        {'work:first': 76, 'work:other': 39},
+      );
+      expect(await library.toggleFollowing(other), isFalse);
+      expect(
+        library.snapshot.following.single.subject.identityKey,
+        'work:first',
+      );
+    },
+  );
+
+  test(
     'same numerical IDs across catalogues retain separate follows and resumes',
     () async {
       final storage = _MemoryLibraryStorage();
@@ -182,7 +689,6 @@ void main() {
       final library = LibraryController(
         storage: storage,
         publishSnapshot: (_) {},
-        syncHistory: (_, _, _) async {},
         writeCloudMutation: (_, type, row, {required deleted}) async {
           if (deleted) removals.add(row.subject.identityKey);
           return true;
@@ -314,7 +820,6 @@ void main() {
       Future<LibrarySnapshot>? switched;
       guest = LibraryController(
         storage: store,
-        syncHistory: (_, _, _) async {},
         publishSnapshot: (snapshot) {
           if (snapshot.history.firstOrNull?.positionSeconds == 82) {
             switched ??= guest.loadForAccount(
@@ -431,6 +936,9 @@ void main() {
       addTearDown(restarted.dispose);
       await restarted.loadForAccount(accountId: 'a', contextVersion: 1);
       final saved = restarted.snapshot.history.single;
+      store.writeKeys.clear();
+      await restarted.applyRemoteRecord(response);
+      expect(store.writeKeys, isEmpty);
       expect(saved.episode?.seasonNumber, 2);
       expect(saved.watchStage, EpisodeWatchStage.watching);
       expect(saved.resumePositionFor(season(1)), const Duration(seconds: 110));
@@ -460,10 +968,14 @@ void main() {
               {
                 'seasonNumber': n,
                 'seasonEpisodeNumber': 1,
-                'positionSeconds': n == 1 ? 110 : 120,
+                // The older second-season archive cannot replace a newer
+                // point on this device, even with a later common position.
+                'positionSeconds': n == 1 ? 110 : 20,
                 'durationSeconds': 600,
                 'watchStage': 'watching',
-                'updatedAt': saved.updatedAt.toIso8601String(),
+                'updatedAt': saved.updatedAt
+                    .subtract(const Duration(minutes: 1))
+                    .toIso8601String(),
               },
           ],
         },
@@ -500,7 +1012,6 @@ void main() {
       final controller = LibraryController(
         storage: _MemoryLibraryStorage(),
         publishSnapshot: (_) {},
-        syncHistory: (_, _, _) async {},
         writeCloudMutation: (_, _, entry, {required deleted}) async {
           if (deleted) deletions.add(entry.updatedAt);
           return true;
@@ -693,7 +1204,6 @@ void main() {
       final controller = LibraryController(
         storage: storage,
         publishSnapshot: (_) => publications++,
-        syncHistory: (_, _, _) async {},
       );
       addTearDown(controller.dispose);
       await controller.loadForAccount(accountId: 'a', contextVersion: 1);
@@ -990,10 +1500,6 @@ void main() {
     final controller = LibraryController(
       storage: storage,
       publishSnapshot: (_) {},
-      syncHistory: (_, _, episode) async {
-        expect(episode, isNull);
-        expect(storage.entriesFor('account-a', 'history'), hasLength(1));
-      },
       writeCloudMutation: (context, type, entry, {required deleted}) async {
         expect(context.accountId, 'account-a');
         expect(type, CloudSyncRecordType.history);
@@ -1199,7 +1705,13 @@ void main() {
       final controller = LibraryController(
         storage: storage,
         publishSnapshot: (_) {},
-        syncHistory: (context, _, _) async => syncContexts.add(context),
+        writeCloudMutation: (context, type, entry, {required deleted}) async {
+          expect(type, CloudSyncRecordType.history);
+          expect(entry.episode, _episode);
+          expect(deleted, isFalse);
+          syncContexts.add(context);
+          return true;
+        },
         now: () => DateTime.utc(2026, 8, 2, 12),
       );
       addTearDown(controller.dispose);
@@ -1276,7 +1788,6 @@ void main() {
       final controller = LibraryController(
         storage: storage,
         publishSnapshot: (_) {},
-        syncHistory: (_, _, _) async {},
         writeCloudMutation: (context, type, entry, {required deleted}) async {
           expect(
             storage.entriesFor('account-a', 'favorites'),
@@ -1344,6 +1855,7 @@ CloudSyncRecord _remote(
   CloudSyncRecordType type,
   LibraryEntry entry, {
   bool deleted = false,
+  Map<String, int>? coordinates,
 }) {
   const id = 'sync:v1:remote-device:00000001';
   final mutation = type == CloudSyncRecordType.playbackPosition
@@ -1354,6 +1866,7 @@ CloudSyncRecord _remote(
     'record_id': mutation.recordId,
     'payload': mutation.payload,
     'deleted': deleted,
+    'episode_context': ?coordinates,
     'client_mutation_id': id,
     'server_revision': 1,
   });
@@ -1363,7 +1876,6 @@ LibraryController _controller(_MemoryLibraryStorage storage) =>
     LibraryController(
       storage: storage,
       publishSnapshot: (_) {},
-      syncHistory: (_, _, _) async {},
       now: () => DateTime.utc(2026, 8, 2, 12),
     );
 

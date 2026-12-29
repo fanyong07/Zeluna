@@ -331,6 +331,69 @@ void main() {
     },
   );
 
+  for (final failWrite in [true, false]) {
+    test(
+      'a replacement and settings change stay atomic (fail=$failWrite)',
+      () async {
+        final f = _Fixture();
+        final controller = f.controller;
+        addTearDown(controller.dispose);
+        await controller.check();
+        await controller.download();
+        final old = f.store.value['pending'];
+        final next = UpdateRelease(
+          version: '1.3.3',
+          buildNumber: 89,
+          apkUri: Uri.parse('https://example.com/next.apk'),
+          sha256: 'b' * 64,
+          bytes: 1234,
+          notes: '',
+        );
+        f.repository.pending = Future.value(next);
+        await controller.check();
+        expect(controller.previousDownload, _release);
+        expect(controller.hasInstaller, isFalse);
+        expect(controller.release, next);
+        await controller.install();
+        expect(f.platform.installs, 0);
+        expect(f.store.value['pending'], old);
+        controller.showPreviousDownload();
+        expect(controller.hasInstaller, isTrue);
+        expect(controller.release, _release);
+        await controller.check();
+        final gate = Completer<void>();
+        f.store.nextWrite = gate.future;
+        f.downloader.pending = Future.value('/private/app_updates/new.apk');
+        final download = controller.download();
+        await Future<void>.delayed(Duration.zero);
+        expect(f.store.nextWrite, isNull);
+        final preference = controller.setAutomaticChecks(true);
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.busy, isTrue);
+        expect(f.store.value['pending'], old);
+        if (failWrite) {
+          gate.completeError(StateError('write failed'));
+        } else {
+          gate.complete();
+        }
+        await Future.wait([download, preference]);
+        expect(controller.hasInstaller, isTrue);
+        expect(f.store.value['automaticChecks'], isTrue);
+        final pending = f.store.value['pending'];
+        final selected = failWrite ? _release : next;
+        expect(controller.release, selected);
+        expect(pending['release'], selected.toJson());
+        final filename = failWrite ? 'fixture.apk' : 'new.apk';
+        expect(pending['path'], '/private/app_updates/$filename');
+        expect(
+          f.downloader.discarded,
+          failWrite ? ['/private/app_updates/new.apk'] : isEmpty,
+        );
+        expect(f.platform.installs, 0);
+      },
+    );
+  }
+
   test('resuming after a completed upgrade clears pending state', () async {
     final f = _Fixture();
     addTearDown(f.controller.dispose);

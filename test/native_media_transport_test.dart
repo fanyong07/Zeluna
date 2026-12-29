@@ -9,6 +9,66 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  Future<Uri> openProtected(NativeMediaTransport transport, int episode) async {
+    final media = await transport.prepare(
+      'https://media.example.test/episode-$episode.mp4',
+      headers: const {'Authorization': 'Bearer fixture'},
+    );
+    return Uri.parse(media.uri);
+  }
+
+  Future<void> connect(Uri uri) async {
+    expect(uri.host, InternetAddress.loopbackIPv4.address);
+    (await Socket.connect(
+      uri.host,
+      uri.port,
+      timeout: const Duration(seconds: 2),
+    )).destroy();
+  }
+
+  test(
+    'switch without a replacement releases the old capability',
+    () async {
+      final t = NativeMediaTransport();
+      addTearDown(t.dispose);
+      final old = await openProtected(t, 1);
+      await connect(old);
+      await t.stopForSwitch(() async {});
+      await expectLater(connect(old), throwsA(isA<SocketException>()));
+    },
+    skip: !Platform.isWindows && !Platform.isAndroid,
+  );
+
+  test(
+    'a delayed stop cannot retire a newer open',
+    () async {
+      final t = NativeMediaTransport();
+      addTearDown(t.dispose);
+      await openProtected(t, 1);
+      final ack = Completer<void>();
+      final stopping = t.stopForSwitch(() => ack.future);
+      final current = await openProtected(t, 2);
+      ack.complete();
+      await stopping;
+      await connect(current);
+    },
+    skip: !Platform.isWindows && !Platform.isAndroid,
+  );
+
+  test(
+    'a rejected stop still revokes the old capability',
+    () async {
+      final t = NativeMediaTransport();
+      addTearDown(t.dispose);
+      final old = await openProtected(t, 1);
+      await expectLater(
+        t.stopForSwitch(() async => throw StateError('stop')),
+        throwsStateError,
+      );
+      await expectLater(connect(old), throwsA(isA<SocketException>()));
+    },
+    skip: !Platform.isWindows && !Platform.isAndroid,
+  );
   test(
     'native playback uses the verified transport without forwarding credentials to loopback',
     () async {

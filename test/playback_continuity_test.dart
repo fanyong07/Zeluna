@@ -38,12 +38,19 @@ void main() {
       readError: error,
       timelineReset: reset,
     );
+    expect(early(0, 15, 15), isFalse);
+    expect(early(0, 15, 15, error: true), isTrue);
+    expect(early(0, 15, 15, reset: true), isTrue);
+    expect(early(1440, 1440, 1440, error: true), isFalse);
     expect(early(1440, 30, 31), isTrue);
     expect(early(1440, 0, 4), isTrue);
     expect(early(1440, 1409, 1410), isTrue);
     expect(early(30, 7, 7), isTrue);
     expect(early(1440, 1423, 1424, error: true), isTrue);
     expect(early(1440, 5, 1440, reset: true), isTrue);
+    expect(early(1440, 5, 1440), isTrue);
+    expect(early(1440, 1423, 1440, error: true), isTrue);
+    expect(early(30, 7, 30), isTrue);
     expect(early(1440, 1423, 1440), isFalse);
     expect(early(1440, 1439, 1439), isFalse);
     expect(early(1440, 1440, 1440), isFalse);
@@ -471,155 +478,28 @@ void main() {
     });
   });
 
-  group('warmup bundle coverage', () {
-    test('accepts a primary valid strictly beyond the threshold', () {
+  group('warmup transition inventory', () {
+    test('requires the exact episode and positive headroom at transition', () {
       final candidate = bundle(
         primary: line(
           id: 'primary',
-          expiresAt: preparedAt.add(const Duration(minutes: 10, seconds: 1)),
-        ),
-      );
-
-      expect(
-        warmupBundleCoversExpectedTransition(
-          candidate,
-          expectedEpisodeIdentity: 'subject:1|episode:2',
-          now: preparedAt,
-          requiredValidity: const Duration(minutes: 10),
-        ),
-        isTrue,
-      );
-    });
-
-    test('rejects an expired or exactly-at-threshold primary', () {
-      final expired = bundle(
-        primary: line(
-          id: 'expired',
-          expiresAt: preparedAt.add(const Duration(minutes: 1)),
-        ),
-      );
-      final boundary = bundle(
-        primary: line(
-          id: 'boundary',
           expiresAt: preparedAt.add(const Duration(minutes: 10)),
         ),
       );
-
-      expect(
-        warmupBundleCoversExpectedTransition(
-          expired,
-          expectedEpisodeIdentity: 'subject:1|episode:2',
-          now: preparedAt.add(const Duration(minutes: 2)),
-          requiredValidity: Duration.zero,
-        ),
-        isFalse,
-      );
-      expect(
-        warmupBundleCoversExpectedTransition(
-          boundary,
-          expectedEpisodeIdentity: 'subject:1|episode:2',
-          now: preparedAt,
-          requiredValidity: const Duration(minutes: 10),
-        ),
-        isFalse,
-      );
-    });
-
-    test('only requires a verified fallback when requested', () {
-      final primary = line(
-        id: 'primary',
-        expiresAt: preparedAt.add(const Duration(minutes: 20)),
-      );
-      final noFallback = bundle(primary: primary);
-      final staleFallback = bundle(
-        primary: primary,
-        fallbacks: <PlaybackLine>[
-          line(
-            id: 'fallback-boundary',
-            providerId: 'zeluna:fallback',
-            expiresAt: preparedAt.add(const Duration(minutes: 10)),
-          ),
-        ],
-      );
-      final validFallback = bundle(
-        primary: primary,
-        fallbacks: <PlaybackLine>[
-          line(
-            id: 'fallback-valid',
-            providerId: 'zeluna:fallback',
-            expiresAt: preparedAt.add(const Duration(minutes: 10, seconds: 1)),
-            serverVerified: false,
-            clientVerified: true,
-          ),
-        ],
-      );
-
-      for (final candidate in <NextEpisodeWarmupBundle>[
-        noFallback,
-        staleFallback,
-      ]) {
-        expect(
-          warmupBundleCoversExpectedTransition(
+      List<PlaybackLine> inventory(String episode, int seconds) =>
+          buildWarmupTransitionInventory(
             candidate,
-            expectedEpisodeIdentity: 'subject:1|episode:2',
+            expectedEpisodeIdentity: episode,
             now: preparedAt,
-            requiredValidity: const Duration(minutes: 10),
-          ),
-          isTrue,
-        );
-        expect(
-          warmupBundleCoversExpectedTransition(
-            candidate,
-            expectedEpisodeIdentity: 'subject:1|episode:2',
-            now: preparedAt,
-            requiredValidity: const Duration(minutes: 10),
-            requireVerifiedFallback: true,
-          ),
-          isFalse,
-        );
-      }
-      expect(
-        warmupBundleCoversExpectedTransition(
-          validFallback,
-          expectedEpisodeIdentity: 'subject:1|episode:2',
-          now: preparedAt,
-          requiredValidity: const Duration(minutes: 10),
-          requireVerifiedFallback: true,
-        ),
-        isTrue,
-      );
+            minValidity: Duration(seconds: seconds),
+          );
+      const target = 'subject:1|episode:2';
+      expect(inventory(target, 599), [same(candidate.primary)]);
+      expect(inventory(target, 600), isEmpty);
+      expect(inventory(target, 601), isEmpty);
+      expect(inventory('subject:1|episode:3', 0), isEmpty);
+      expect(() => inventory(target, -1), throwsArgumentError);
     });
-
-    test('rejects a negative required validity', () {
-      final candidate = bundle(primary: line(id: 'primary', expiresAt: null));
-
-      expect(
-        () => warmupBundleCoversExpectedTransition(
-          candidate,
-          expectedEpisodeIdentity: 'subject:1|episode:2',
-          now: preparedAt,
-          requiredValidity: const Duration(seconds: -1),
-        ),
-        throwsArgumentError,
-      );
-    });
-
-    test('rejects a bundle for a different episode identity', () {
-      final candidate = bundle(primary: line(id: 'primary', expiresAt: null));
-
-      expect(
-        warmupBundleCoversExpectedTransition(
-          candidate,
-          expectedEpisodeIdentity: 'subject:1|episode:3',
-          now: preparedAt,
-          requiredValidity: Duration.zero,
-        ),
-        isFalse,
-      );
-    });
-  });
-
-  group('warmup transition inventory', () {
     test('keeps the primary and at most one valid fallback immutable', () {
       final primary = line(
         id: 'primary',

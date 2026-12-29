@@ -33,6 +33,12 @@ void main() {
     }
     expect(sameSubjectIdentity(item(13), item(14)), isFalse);
     expect(sameSubjectIdentity(base, item(4, source: 'other')), isFalse);
+    final recycled = base.copyWith(stableKey: 'unrelated');
+    expect(sameSubjectIdentity(base, recycled), isFalse);
+    expect(sameSubjectIdentity(recycled, base), isFalse);
+    final legacy = AnimeSubject.fromJson({'id': 1, 'source': 'local'});
+    expect(sameSubjectIdentity(base, legacy), isTrue);
+    expect(sameSubjectIdentity(legacy, base), isTrue);
     final episode = AnimeEpisode.fromJson({
       'subjectId': 1,
       'number': 2,

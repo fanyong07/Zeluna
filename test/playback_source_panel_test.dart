@@ -327,8 +327,6 @@ void main() {
 
     await tester.tap(find.byKey(const ValueKey('playbackSourceMode:搜索')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('搜索全部线路'));
-    await tester.pumpAndSettle();
     expect(searchCount, 1);
     expect(find.text('风车'), findsOneWidget);
     expect(tester.takeException(), isNull);
@@ -352,6 +350,7 @@ void main() {
         quality: '1080P',
         format: 'HLS',
         url: 'https://cdn.example.com/verified.m3u8',
+        serverVerified: true,
         diagnosticStatus: PlaybackDiscoveryStatus.serverVerified,
         queried: true,
         matched: true,

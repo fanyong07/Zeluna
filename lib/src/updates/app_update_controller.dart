@@ -11,6 +11,8 @@ import 'app_update_repository.dart';
 import 'app_update_store.dart';
 import 'windows_app_update_platform.dart';
 
+typedef _VerifiedInstaller = ({UpdateRelease release, String path});
+
 enum AppUpdatePhase {
   idle,
   checking,
@@ -68,14 +70,23 @@ class AppUpdateController extends ChangeNotifier {
   final DateTime Function() _now;
   AppUpdatePhase phase = AppUpdatePhase.idle;
   InstalledUpdateEnvironment? environment;
-  UpdateRelease? release;
+  // An offer has no verified bytes. Keep the last good package and its
+  // metadata together until the replacement is verified and durably saved.
+  _VerifiedInstaller? _installer;
+  UpdateRelease? _offer;
+  bool _viewingDownload = false;
+  UpdateRelease? get release => hasInstaller ? _installer!.release : _offer;
+  UpdateRelease? get previousDownload =>
+      hasInstaller ? null : _installer?.release;
+  UpdateRelease? get newerOffer => hasInstaller ? _offer : null;
   UpdateProgress? progress;
   String? errorMessage;
-  String? _path;
   bool automaticChecks = false;
+  bool _persistedChecks = false;
   DateTime? lastChecked;
   bool _disposed = false;
   bool _awaitingPermission = false;
+  bool _permissionDenied = false;
   bool _resuming = false;
   bool _operationActive = false;
   int _settingsGeneration = 0;
@@ -95,7 +106,12 @@ class AppUpdateController extends ChangeNotifier {
         AppUpdatePhase.verifying,
         AppUpdatePhase.openingInstaller,
       }.contains(phase);
-  bool get hasInstaller => _path != null && release != null;
+  bool get hasInstaller =>
+      _installer != null && (_offer == null || _viewingDownload);
+  AppUpdatePhase get _downloadedPhase =>
+      _permissionDenied && environment?.canRequestInstallPackages == false
+      ? AppUpdatePhase.permissionRequired
+      : AppUpdatePhase.ready;
   bool get canCancel =>
       phase == AppUpdatePhase.checking || phase == AppUpdatePhase.downloading;
   bool get initializing =>
@@ -118,7 +134,7 @@ class AppUpdateController extends ChangeNotifier {
     try {
       final saved = await _store.read();
       if (_disposed) return;
-      automaticChecks = saved['automaticChecks'] == true;
+      automaticChecks = _persistedChecks = saved['automaticChecks'] == true;
       lastChecked = DateTime.tryParse(saved['lastChecked']?.toString() ?? '');
       environment = await _platform.environment();
       if (_disposed) return;
@@ -143,8 +159,7 @@ class AppUpdateController extends ChangeNotifier {
             _notify();
             await _platform.verify(pending['path'] as String, candidate);
             if (_disposed) return;
-            release = candidate;
-            _path = pending['path'] as String;
+            _installer = (release: candidate, path: pending['path'] as String);
             phase = AppUpdatePhase.ready;
           } else if ((installedPlatform == 'android' ||
                   installedPlatform == 'windows') &&
@@ -160,7 +175,7 @@ class AppUpdateController extends ChangeNotifier {
         } catch (_) {
           // Cache eviction, a stale version or a replaced package clears the
           // pending reference. Never delete an arbitrary persisted path.
-          _path = null;
+          _installer = null;
           phase = AppUpdatePhase.idle;
         }
       }
@@ -197,14 +212,13 @@ class AppUpdateController extends ChangeNotifier {
   Future<void> setAutomaticChecks(bool value) async {
     await initialize();
     if (_disposed || !_initialized || !supported) return;
-    final previous = automaticChecks;
     final own = ++_settingsGeneration;
     automaticChecks = value;
     try {
       await _persist();
     } catch (_) {
       if (!_disposed && own == _settingsGeneration) {
-        automaticChecks = previous;
+        automaticChecks = _persistedChecks;
         errorMessage = '更新设置保存失败，请稍后重试';
       }
     }
@@ -220,7 +234,8 @@ class AppUpdateController extends ChangeNotifier {
         !_initialized ||
         !automaticChecks ||
         busy ||
-        hasInstaller) {
+        _awaitingPermission ||
+        phase == AppUpdatePhase.permissionRequired) {
       return;
     }
     final age = lastChecked == null ? null : _now().difference(lastChecked!);
@@ -232,7 +247,7 @@ class AppUpdateController extends ChangeNotifier {
 
   Future<void> check() async {
     await initialize();
-    if (_disposed || !_initialized || !supported || busy || hasInstaller) {
+    if (_disposed || !_initialized || !supported || busy) {
       return;
     }
     final own = ++_generation;
@@ -245,36 +260,43 @@ class AppUpdateController extends ChangeNotifier {
     _notify();
     try {
       await _persist();
-      environment = await _platform.environment();
+      token.throwIfCancelled();
+      final env = await _platform.environment();
+      if (!_current(own)) return;
+      environment = env;
+      if (env.canRequestInstallPackages) _permissionDenied = false;
+      bool usable(UpdateRelease item) =>
+          _compatible(item) &&
+          item.isNewerThan(env.versionName, env.versionCode);
+      if (_offer != null && !usable(_offer!)) _offer = null;
+      if (_installer != null && !usable(_installer!.release)) {
+        _installer = null;
+        _awaitingPermission = false;
+        await _persist();
+      }
       token.throwIfCancelled();
       final candidate = await _repository.check(token);
       token.throwIfCancelled();
       if (!_current(own)) return;
+      final cached = _installer?.release;
+      _offer = null;
       if (candidate == null ||
-          !candidate.isNewerThan(
-            environment!.versionName,
-            environment!.versionCode,
-          )) {
-        release = null;
-        phase = AppUpdatePhase.upToDate;
+          !candidate.isNewerThan(env.versionName, env.versionCode) ||
+          (cached != null &&
+              !candidate.isNewerThan(cached.version, cached.buildNumber))) {
+        phase = cached == null ? AppUpdatePhase.upToDate : _downloadedPhase;
       } else if (!_compatible(candidate)) {
-        release = null;
         throw const UpdateFailure('incompatible', '新版本暂不适用于此设备，请等待兼容的安装包');
       } else {
-        release = candidate;
+        _offer = candidate;
+        _viewingDownload = false;
+        _awaitingPermission = false;
         phase = AppUpdatePhase.available;
       }
     } on UpdateCancelled {
-      if (_current(own)) {
-        phase = release == null
-            ? AppUpdatePhase.idle
-            : AppUpdatePhase.available;
-      }
+      if (_current(own)) _restoreSelection();
     } catch (error) {
-      if (_current(own)) {
-        phase = AppUpdatePhase.failed;
-        errorMessage = updateErrorMessage(error);
-      }
+      if (_current(own)) _restoreSelection(error);
     } finally {
       if (_current(own)) {
         _cancellation = null;
@@ -284,15 +306,38 @@ class AppUpdateController extends ChangeNotifier {
     }
   }
 
+  void showPreviousDownload() {
+    if (_disposed || busy || previousDownload == null) return;
+    _restoreSelection();
+    _notify();
+  }
+
+  void showNewerOffer() {
+    if (_disposed || busy || newerOffer == null) return;
+    _viewingDownload = false;
+    _awaitingPermission = false;
+    errorMessage = null;
+    phase = AppUpdatePhase.available;
+    _notify();
+  }
+
+  void _restoreSelection([Object? error]) {
+    progress = null;
+    errorMessage = error == null ? null : updateErrorMessage(error);
+    if (_installer != null) {
+      _viewingDownload = true;
+      phase = _downloadedPhase;
+    } else if (error != null) {
+      phase = AppUpdatePhase.failed;
+    } else {
+      phase = _offer == null ? AppUpdatePhase.idle : AppUpdatePhase.available;
+    }
+  }
+
   Future<void> download() async {
     await initialize();
-    final selected = release;
-    if (_disposed ||
-        !_initialized ||
-        !supported ||
-        busy ||
-        selected == null ||
-        hasInstaller) {
+    final selected = hasInstaller ? null : _offer;
+    if (_disposed || !_initialized || !supported || busy || selected == null) {
       return;
     }
     final own = ++_generation;
@@ -335,19 +380,15 @@ class AppUpdateController extends ChangeNotifier {
       _notify();
       await _platform.verify(downloaded, selected);
       if (!_current(own)) return;
-      _path = downloaded;
+      await _persist(replacement: (release: selected, path: downloaded));
+      if (!_current(own)) return;
       phase = AppUpdatePhase.ready;
-      await _persist();
     } on UpdateCancelled {
-      if (_current(own)) phase = AppUpdatePhase.available;
+      if (_current(own)) _restoreSelection();
     } catch (error) {
-      if (_current(own)) {
-        _path = null;
-        phase = AppUpdatePhase.failed;
-        errorMessage = updateErrorMessage(error);
-      }
+      if (_current(own)) _restoreSelection(error);
     } finally {
-      if (downloaded != null && _path != downloaded) {
+      if (downloaded != null && _installer?.path != downloaded) {
         try {
           await _downloader.discard(downloaded);
         } catch (_) {}
@@ -369,15 +410,12 @@ class AppUpdateController extends ChangeNotifier {
 
   Future<void> install() async {
     await initialize();
-    final selected = release;
-    final path = _path;
-    if (_disposed ||
-        !_initialized ||
-        busy ||
-        selected == null ||
-        path == null) {
+    final file = _installer;
+    if (_disposed || !_initialized || busy || file == null || !hasInstaller) {
       return;
     }
+    final selected = file.release;
+    final path = file.path;
     ++_generation;
     _operationActive = true;
     final revalidation = _cancellation = UpdateCancellation();
@@ -399,24 +437,24 @@ class AppUpdateController extends ChangeNotifier {
           throw const UpdateFailure('release_changed', '官方更新信息已变化，请重新检查更新');
         }
         verified = official;
-        release = official;
+        _installer = (release: official, path: path);
       }
       final launched = await _platform.install(path, verified);
       if (_disposed) return;
+      _permissionDenied = !launched;
       phase = launched
           ? AppUpdatePhase.installerOpened
           : AppUpdatePhase.permissionRequired;
     } catch (error) {
       if (!_disposed) {
         if (updateErrorInvalidatesPackage(error)) {
-          if (selected.platform == 'windows') {
-            // Never reuse persisted metadata for a retry or deletion.
-            release = null;
-          } else {
+          // Never reuse persisted Windows metadata for a retry or deletion.
+          if (selected.platform != 'windows') {
             await _discardPrivate(path);
+            if (_disposed) return;
+            _offer ??= selected;
           }
-          if (_disposed) return;
-          _path = null;
+          _installer = null;
           try {
             await _persist();
           } catch (_) {}
@@ -469,18 +507,21 @@ class AppUpdateController extends ChangeNotifier {
       if (!_current(own)) return;
       environment = env;
       if (!release!.isNewerThan(env.versionName, env.versionCode)) {
-        await _discardPrivate(_path!);
+        await _discardPrivate(_installer!.path);
         if (!_current(own)) return;
-        _path = null;
-        release = null;
-        phase = AppUpdatePhase.upToDate;
+        _installer = null;
+        if (_offer?.isNewerThan(env.versionName, env.versionCode) != true) {
+          _offer = null;
+        }
+        phase = _offer == null
+            ? AppUpdatePhase.upToDate
+            : AppUpdatePhase.available;
         await _persist();
       } else if (_awaitingPermission ||
           phase == AppUpdatePhase.permissionRequired) {
         // Returning from Settings never launches an installer without a fresh tap.
-        phase = env.canRequestInstallPackages
-            ? AppUpdatePhase.ready
-            : AppUpdatePhase.permissionRequired;
+        _permissionDenied = !env.canRequestInstallPackages;
+        phase = _downloadedPhase;
       }
       errorMessage = null;
     } catch (error) {
@@ -495,7 +536,7 @@ class AppUpdateController extends ChangeNotifier {
   Future<void> discardDownload() async {
     if (_disposed || busy || !hasInstaller) return;
     final own = ++_generation;
-    final path = _path!;
+    final path = _installer!.path;
     _operationActive = true;
     _awaitingPermission = false;
     _notify();
@@ -504,8 +545,8 @@ class AppUpdateController extends ChangeNotifier {
       if (!_current(own)) return;
       await _downloader.discard(path, directory: directory.path);
       if (!_current(own)) return;
-      _path = null;
-      if (release?.platform == 'windows') release = null;
+      if (release?.platform == 'android') _offer ??= release;
+      _installer = null;
       phase = release == null ? AppUpdatePhase.idle : AppUpdatePhase.available;
       await _persist();
       errorMessage = null;
@@ -531,15 +572,27 @@ class AppUpdateController extends ChangeNotifier {
   }
 
   bool _current(int own) => !_disposed && own == _generation;
-  Future<void> _persist() {
-    final snapshot = <String, dynamic>{
-      'automaticChecks': automaticChecks,
-      'lastChecked': lastChecked?.toIso8601String(),
-      if (hasInstaller)
-        'pending': {'path': _path, 'release': release!.toJson()},
-    };
-    return _writes.run(() => _store.write(snapshot));
-  }
+  // Read and publish the package inside the queue. A concurrent settings
+  // write must never put a failed or already superseded download back.
+  Future<void> _persist({_VerifiedInstaller? replacement}) =>
+      _writes.run(() async {
+        final pending = replacement ?? _installer;
+        final checks = automaticChecks;
+        await _store.write({
+          'automaticChecks': checks,
+          'lastChecked': lastChecked?.toIso8601String(),
+          if (pending != null)
+            'pending': {
+              'path': pending.path,
+              'release': pending.release.toJson(),
+            },
+        });
+        _persistedChecks = checks;
+        if (replacement != null) {
+          _installer = replacement;
+          _offer = null;
+        }
+      });
 
   void _notify() {
     if (!_disposed) notifyListeners();

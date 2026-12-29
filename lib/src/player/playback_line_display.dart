@@ -6,8 +6,6 @@ import '../sources/media_library_adapter.dart';
 
 export '../playback/playback_request_identity.dart' show upsertPlaybackLine;
 
-enum PlaybackLineValidationAction { keep, open, stop }
-
 const playbackLineFailureThreshold = 2;
 const playbackStallDetectionWindow = Duration(seconds: 5);
 const playbackFrozenClockWindow = Duration(seconds: 12);
@@ -108,18 +106,6 @@ bool playbackShouldPrepareSingleBackup({
       playbackBackupProbeMinimumBuffer;
 }
 
-class PlaybackLineValidationDecision {
-  const PlaybackLineValidationDecision({
-    required this.action,
-    required this.targetLine,
-    required this.selectedLine,
-  });
-
-  final PlaybackLineValidationAction action;
-  final PlaybackLine? targetLine;
-  final PlaybackLine? selectedLine;
-}
-
 bool playbackLineNeedsPreDisplayVerification(PlaybackLine line) {
   // A matched private file is tried via the credential-aware native path,
   // not through the public HTTP verifier.
@@ -157,20 +143,6 @@ List<PlaybackLine> initialPlaybackLinesForDisplay(PlaybackLine? line) {
   return List<PlaybackLine>.unmodifiable(<PlaybackLine>[line]);
 }
 
-Future<List<PlaybackLine>> verifyPlaybackLinesBeforeDisplay(
-  Iterable<PlaybackLine> lines, {
-  required Future<PlaybackLine> Function(PlaybackLine line) verify,
-}) async {
-  final verified = await Future.wait(<Future<PlaybackLine>>[
-    for (final line in lines)
-      if (playbackLineNeedsPreDisplayVerification(line))
-        verify(line)
-      else
-        Future<PlaybackLine>.value(line),
-  ]);
-  return List<PlaybackLine>.unmodifiable(verified);
-}
-
 List<PlaybackLine> playablePlaybackLinesInSourceOrder(
   Iterable<PlaybackLine> lines,
 ) {
@@ -186,12 +158,6 @@ Iterable<PlaybackLine> selectablePlaybackLines(
   (line) =>
       line.availableWithUrl && !playbackRequestFailed(line, failedRequests),
 );
-
-List<PlaybackLine> selectablePlaybackLinesForDisplay(
-  Iterable<PlaybackLine> lines, {
-  Set<PlaybackRequestKey> failedRequests = const {},
-}) =>
-    sortPlaybackLinesForDisplay(selectablePlaybackLines(lines, failedRequests));
 
 List<PlaybackLine> withSelectedPlaybackLine(
   List<PlaybackLine> lines,
@@ -452,16 +418,6 @@ List<PlaybackLine> mergePlaybackLineSnapshot({
   );
 }
 
-PlaybackLine preservePlaybackLineProbeMetadata({
-  required PlaybackLine? previous,
-  required PlaybackLine incoming,
-}) {
-  if (previous == null || !samePlaybackRoute(previous, incoming)) {
-    return incoming;
-  }
-  return _mergeProbeMetadata(previous, incoming);
-}
-
 PlaybackLine _mergeProbeMetadata(PlaybackLine previous, PlaybackLine incoming) {
   if (identical(previous, incoming) ||
       incoming is MediaLibraryPlaybackLine ||
@@ -514,6 +470,13 @@ PlaybackLine _mergeProbeMetadata(PlaybackLine previous, PlaybackLine incoming) {
             : ReviewedRequests.observation(previous)),
     captionEvidence: previous.captionEvidence,
     adFallback: previous.adFallback,
+    seriesEpisodeCounts:
+        incoming.managedLiveAction &&
+            previous.managedLiveAction &&
+            incoming.episodeId == previous.episodeId &&
+            incoming.cacheState != 'stale'
+        ? previous.seriesEpisodeCounts
+        : null,
     vodSeconds: incoming.vodSeconds ?? previous.vodSeconds,
     catalogRuntime: incoming.catalogRuntime.isEmpty
         ? previous.catalogRuntime
@@ -723,79 +686,13 @@ bool shouldPreserveLoadedPlaybackLine({
   return !samePlaybackRoute(currentLine, replacementLine);
 }
 
-bool shouldExpandPlaybackLookupAfterQuickLines(Iterable<PlaybackLine> lines) {
-  return playablePlaybackLinesInSourceOrder(lines).isEmpty;
-}
-
-PlaybackLineValidationDecision decidePlaybackLineAfterValidation({
-  required PlaybackLine? currentLine,
-  required String? loadedUrl,
-  required Iterable<PlaybackLine> lines,
-  required Set<PlaybackRequestKey> failedRequests,
-  required bool playbackFailed,
-  required bool autoplay,
-}) {
-  final available = playablePlaybackLinesInSourceOrder(lines).where(
-    (line) =>
-        !playbackRequestFailed(line, failedRequests) &&
-        (currentLine == null || currentLine.episodeId == line.episodeId),
-  );
-  final currentFailed =
-      playbackFailed ||
-      (currentLine != null &&
-          playbackRequestFailed(currentLine, failedRequests));
-  final confirmed = currentFailed || currentLine == null
-      ? null
-      : available
-            .where((line) => samePlaybackRoute(currentLine, line))
-            .firstOrNull;
-  final targetLine = confirmed ?? available.firstOrNull;
-  final currentLineRemoved =
-      currentLine != null && !currentFailed && confirmed == null;
-  final loaded = loadedUrl?.trim();
-  final hasLoadedMedia = loaded != null && loaded.isNotEmpty;
-  final shouldOpen =
-      targetLine != null &&
-      (currentLineRemoved ||
-          (confirmed != null &&
-              hasLoadedMedia &&
-              loaded != confirmed.url?.trim()) ||
-          (autoplay &&
-              (currentFailed ||
-                  currentLine == null ||
-                  !currentLine.available ||
-                  !currentLine.hasRouteUrl)));
-  final shouldStop = currentLineRemoved && targetLine == null;
-  if (shouldOpen) {
-    return PlaybackLineValidationDecision(
-      action: PlaybackLineValidationAction.open,
-      targetLine: targetLine,
-      selectedLine: currentLine,
-    );
-  }
-  if (shouldStop) {
-    return const PlaybackLineValidationDecision(
-      action: PlaybackLineValidationAction.stop,
-      targetLine: null,
-      selectedLine: null,
-    );
-  }
-  final targetMatchesLoadedMedia =
-      confirmed != null && hasLoadedMedia && loaded == confirmed.url?.trim();
-  return PlaybackLineValidationDecision(
-    action: PlaybackLineValidationAction.keep,
-    targetLine: targetLine,
-    selectedLine: targetMatchesLoadedMedia ? targetLine : currentLine,
-  );
-}
-
 List<PlaybackLine> sortPlaybackLinesForDisplay(Iterable<PlaybackLine> lines) {
   final ranker = LocalRouteRanker.instance;
   return PlaybackTier.order(
     lines,
     (line) => PlaybackTier(
       availability: _availabilityRank(line),
-      risk: line.available ? ranker.adRisk(line).index : 0,
+      risk: line.available ? ranker.selectionRisk(line).index : 0,
       network: ranker.networkOrder(line),
       cleanliness: line.available ? ranker.cleanlinessTierOf(line).index : 0,
     ),
@@ -1100,16 +997,6 @@ String playbackSourceStateExplanation(PlaybackLine line) {
   };
 }
 
-String playbackLineMediaLabel(PlaybackLine line) {
-  return [
-    playbackLineSizeLabel(line),
-    playbackLineResolutionLabel(line),
-    playbackLineFormatLabel(line),
-    if (line.bitrate != null && line.bitrate! > 0) _bitrateLabel(line.bitrate!),
-    if ((line.codecs ?? '').trim().isNotEmpty) _codecLabel(line.codecs!),
-  ].where((item) => item.isNotEmpty).join(' · ');
-}
-
 int _availabilityRank(PlaybackLine line) {
   if (line.available) return 0;
   final hasUrl = line.hasRouteUrl;
@@ -1202,30 +1089,4 @@ bool _unknownPlaybackMetadata(String value) {
         '自动',
         'default',
       }.contains(lowered);
-}
-
-String _bitrateLabel(int bitsPerSecond) {
-  if (bitsPerSecond >= 1000 * 1000) {
-    return '${(bitsPerSecond / 1000 / 1000).toStringAsFixed(1)} Mbps';
-  }
-  return '${(bitsPerSecond / 1000).toStringAsFixed(0)} Kbps';
-}
-
-String _codecLabel(String codecs) {
-  final values = codecs
-      .split(',')
-      .map((item) => item.trim().toLowerCase())
-      .where((item) => item.isNotEmpty)
-      .map((item) {
-        if (item.startsWith('avc1') || item.startsWith('avc3')) return 'H.264';
-        if (item.startsWith('hev1') || item.startsWith('hvc1')) return 'H.265';
-        if (item.startsWith('av01')) return 'AV1';
-        if (item.startsWith('vp09') || item.startsWith('vp9')) return 'VP9';
-        if (item.startsWith('mp4a')) return 'AAC';
-        if (item.startsWith('opus')) return 'Opus';
-        return item.toUpperCase();
-      })
-      .toSet()
-      .toList(growable: false);
-  return values.join('/');
 }

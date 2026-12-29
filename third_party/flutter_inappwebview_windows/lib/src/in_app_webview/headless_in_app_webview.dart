@@ -317,8 +317,19 @@ class WindowsHeadlessInAppWebView extends PlatformHeadlessInAppWebView
       return;
     }
     _started = true;
-    _init();
+    try {
+      _init();
+      await _sharedChannel.invokeMethod('run', _creationArguments());
+      _running = true;
+    } catch (_) {
+      // Dart channels are registered before native creation. A rejected run
+      // has no running native view for dispose() to contact.
+      _releaseBindings();
+      rethrow;
+    }
+  }
 
+  Map<String, dynamic> _creationArguments() {
     final initialSettings = params.initialSettings ?? InAppWebViewSettings();
     _inferInitialSettings(initialSettings);
 
@@ -350,14 +361,7 @@ class WindowsHeadlessInAppWebView extends PlatformHeadlessInAppWebView
               'initialSize': params.initialSize.toMap(),
               'webViewEnvironmentId': params.webViewEnvironment?.id,
             });
-    try {
-      await _sharedChannel.invokeMethod('run', args);
-      _running = true;
-    } catch (e) {
-      _running = false;
-      _started = false;
-      throw e;
-    }
+    return args;
   }
 
   void _inferInitialSettings(InAppWebViewSettings settings) {
@@ -428,7 +432,14 @@ class WindowsHeadlessInAppWebView extends PlatformHeadlessInAppWebView
       return;
     }
     Map<String, dynamic> args = <String, dynamic>{};
-    await channel?.invokeMethod('dispose', args);
+    try {
+      await channel?.invokeMethod('dispose', args);
+    } finally {
+      _releaseBindings();
+    }
+  }
+
+  void _releaseBindings() {
     disposeChannel();
     _started = false;
     _running = false;

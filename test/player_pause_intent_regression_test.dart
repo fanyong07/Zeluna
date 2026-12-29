@@ -17,7 +17,10 @@ import 'package:anime/src/data/playback_source_repository.dart';
 import 'package:anime/src/rules/rule_playback_cancellation.dart';
 import 'package:anime/src/player/player_page.dart';
 import 'package:anime/src/player/skip/episode_skip_resolver.dart';
+import 'package:anime/src/player/subtitles/subtitle_document.dart';
+import 'package:anime/src/player/subtitles/subtitle_panel.dart';
 import 'package:anime/src/player/subtitles/subtitle_store.dart';
+import 'package:anime/src/player/video/native_android_surface_controller.dart';
 import 'package:anime/src/player/video/native_video_controller.dart' as owned;
 import 'package:anime/src/player/video/media_transport_failure.dart';
 import 'package:anime/src/shared_ui/app_design.dart';
@@ -40,6 +43,1240 @@ import '../integration_test/support/isolated_player_environment.dart';
 void main() {
   setUp(LocalRouteRanker.instance.resetForTesting);
   tearDown(LocalRouteRanker.instance.resetForTesting);
+  group('Playback ownership', () {
+    PlayerBottomBar bar(WidgetTester tester) =>
+        tester.widget(find.byType(PlayerBottomBar));
+    Future<void> settle(WidgetTester tester) async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump();
+    }
+
+    Future<PlaybackSourcePanel> lines(WidgetTester tester) async {
+      bar(tester).onLinePanel();
+      await settle(tester);
+      return tester.widget(find.byType(PlaybackSourcePanel));
+    }
+
+    const externalUrl = 'https://media.example.test/unrelated.mp4';
+    const episodes = [playerTestEpisode, playerTestSecondEpisode];
+
+    for (final change in ['account', 'rules']) {
+      testWidgets(
+        'automatic recovery preserves viewing ownership after $change',
+        (tester) async {
+          final account = _RotatingAccount(
+            rememberLine: true,
+            quick: const [_primary, _backup],
+          );
+          final f = await _mount(tester, account: account);
+          final e = f.engine;
+          e.progress(const Duration(seconds: 112));
+          await settle(tester);
+          final saved = account.latestPosition;
+          account.refresh(change);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 900));
+          e.fail('interrupted');
+          await settle(tester);
+          expect(e.opens, hasLength(2));
+          e.progress(const Duration(milliseconds: 112300));
+          await settle(tester);
+          e.advanceIfPlaying(const Duration(milliseconds: 500));
+          await settle(tester);
+          e.progress(e.state.duration);
+          await tester.pump();
+          e.finish();
+          await settle(tester);
+          expect(account.firstFrames, 1);
+          expect(
+            account.latestPosition,
+            change == 'account' ? saved : const Duration(minutes: 3),
+          );
+        },
+      );
+    }
+
+    testWidgets(
+      'a blocked segment and unknown duration cannot mark a VOD watched',
+      (tester) async {
+        final account = _SequenceAccount(online: true);
+        final f = await _mount(
+          tester,
+          account: account,
+          episodes: episodes,
+          initialLine: account.lineFor(playerTestEpisode),
+        );
+        f.engine.setDuration(Duration.zero);
+        await settle(tester);
+        f.native.onTransportFailure!(
+          const MediaTransportFailure(
+            MediaTransportFailureKind.http,
+            manifest: false,
+            status: 503,
+            segmentBlocked: true,
+          ),
+        );
+        f.engine.finish();
+        await settle(tester);
+        expect(account.completed, isEmpty);
+        expect(
+          f.engine.opens.map((o) => o.uri),
+          isNot(contains(account.lineFor(playerTestSecondEpisode).url)),
+        );
+      },
+    );
+
+    testWidgets('return stops playback before source cancellation finishes', (
+      tester,
+    ) async {
+      final gate = Completer<void>();
+      final account = _PauseAccount(online: true);
+      account.expanded.onCancel = () => gate.future;
+      final f = await _mount(tester, account: account);
+      await settle(tester);
+      expect(account.expanded.hasListener, isTrue);
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      final playing = f.engine.state.playing;
+      gate.complete();
+      await settle(tester);
+      expect(playing, isFalse);
+    });
+
+    for (final switchEpisode in [false, true]) {
+      testWidgets(
+        'drag belongs to the opening where it started (switch=$switchEpisode)',
+        (tester) async {
+          final f = await _mount(
+            tester,
+            account: _SequenceAccount(online: true),
+            episodes: episodes,
+            viewport: const Size(412, 890),
+          );
+          final e = f.engine;
+          final oldSeek = bar(tester).onSeek;
+          final surface = find.byKey(const ValueKey('playerGestureSurface'));
+          final finger = await tester.startGesture(tester.getCenter(surface));
+          await finger.moveBy(const Offset(32, 0));
+          await tester.pump();
+          await finger.moveBy(const Offset(124, 0));
+          await tester.pump();
+          if (switchEpisode) {
+            e.progress(e.state.duration);
+            await tester.pump();
+            e.finish();
+            await settle(tester);
+            expect(e.opens, hasLength(2));
+            e.startFollowingEpisode();
+            await settle(tester);
+          }
+          await finger.up();
+          await settle(tester);
+          expect(e.seeks, switchEpisode ? isEmpty : isNotEmpty);
+          if (switchEpisode) {
+            await oldSeek(const Duration(seconds: 172));
+            await settle(tester);
+            expect(e.seeks, isEmpty);
+          }
+        },
+        variant: const TargetPlatformVariant({TargetPlatform.android}),
+      );
+    }
+
+    testWidgets(
+      'subtitle ownership: switching and leaving invalidate pending restores',
+      (tester) async {
+        final fixture = await _mount(
+          tester,
+          account: _SequenceAccount(online: true),
+          episodes: episodes,
+        );
+        await tester.tap(find.byTooltip('字幕'));
+        await settle(tester);
+        final c = tester
+            .widget<SupplementalSubtitlePanel>(
+              find.byType(SupplementalSubtitlePanel),
+            )
+            .controller;
+        final current = c.generation;
+        await tester.binding.handlePopRoute();
+        await settle(tester);
+        expect(c.isCurrent(current), isTrue, reason: 'only the panel closed');
+        final late = SubtitleDocument(
+          hash: 'old',
+          fileName: 'old.srt',
+          language: 'ja',
+          cues: const [SubtitleCue(0, 3000, 'old')],
+        );
+        Future<void> rejectLateResult(int generation) async {
+          c.reportSource('late failure', expectedGeneration: generation);
+          expect(c.sourceMessage, isNull);
+          expect(
+            await c.selectDocument(late, expectedGeneration: generation),
+            isFalse,
+          );
+          expect(c.document, isNull);
+          expect(c.store.documentFor(c.episodeKey, 'ja'), isNull);
+        }
+
+        final engine = fixture.engine;
+        final switching = engine.pendingStop = Completer<void>();
+        await bar(tester).onNextEpisode!();
+        await settle(tester);
+        expect(engine.pendingStop, isNull);
+        await rejectLateResult(current);
+        switching.complete();
+        await settle(tester);
+        expect(engine.opens, hasLength(2));
+        final next = c.generation;
+        final leaving = engine.pendingStop = Completer<void>();
+        await tester.binding.handlePopRoute();
+        await settle(tester);
+        expect(c.isCurrent(next), isFalse, reason: 'invalidated on back');
+        expect(engine.disposeCalls, 0);
+        await rejectLateResult(next);
+        final leavingGeneration = c.generation;
+        await tester.pumpWidget(const SizedBox.shrink());
+        leaving.complete();
+        await settle(tester);
+        // Controller disposal is synchronous. _mount checks the asynchronous
+        // player disposal after the platform release has drained.
+        expect(c.isCurrent(leavingGeneration), isFalse);
+        await rejectLateResult(next);
+      },
+    );
+
+    testWidgets(
+      'search after failure waits for Play, then opens the candidate once',
+      (tester) async {
+        final account = _SeasonAccount();
+        final failed = account.quickResult = Completer<List<PlaybackLine>>();
+        final fixture = await _mount(
+          tester,
+          account: account,
+          initialLine: null,
+          reachFirstFrame: false,
+        );
+        failed.completeError(StateError('first lookup failed'));
+        await settle(tester);
+        final panel = await lines(tester);
+        account.quickResult = null;
+        await panel.onSearch();
+        await settle(tester);
+        expect(bar(tester).line?.id, _SeasonAccount.route.id);
+        expect(fixture.engine.opens, isEmpty);
+        await bar(tester).onPlayPause();
+        await settle(tester);
+        expect(fixture.engine.opens.map((o) => o.uri), [
+          _SeasonAccount.route.url,
+        ]);
+        fixture.engine.progress(const Duration(seconds: 12));
+        await settle(tester);
+        expect(account.firstFrames, 1);
+      },
+    );
+
+    testWidgets(
+      'subtitle ownership: a temporary link leaves catalogue preferences alone',
+      (tester) async {
+        final f = await _mount(tester, account: _PauseAccount(online: true));
+        Future<SupplementalSubtitlePanel> subtitles() async {
+          await tester.tap(find.byTooltip('字幕'));
+          await settle(tester);
+          final panel = tester.widget<SupplementalSubtitlePanel>(
+            find.byType(SupplementalSubtitlePanel),
+          );
+          await tester.binding.handlePopRoute();
+          await settle(tester);
+          return panel;
+        }
+
+        final original = (await subtitles()).controller;
+        final key = original.subjectKey;
+        final language = original.language;
+        await (await lines(tester)).onOpenNetwork(externalUrl, const {});
+        await settle(tester);
+        f.engine.startFollowingEpisode();
+        await settle(tester);
+        final external = (await subtitles()).controller;
+        expect(external.subjectKey, isNot(key));
+        final before = external.store.preferences(key);
+        final changed = language == 'ja' ? 'en' : 'ja';
+        await tester.runAsync(() => external.setLanguage(changed));
+        await settle(tester);
+        expect(external.store.preferences(key), before);
+        (await lines(tester)).onSelected(_primary);
+        await settle(tester);
+        final restored = (await subtitles()).controller;
+        expect(restored.subjectKey, key);
+        expect(restored.language, language);
+      },
+    );
+
+    testWidgets(
+      'network playback does not complete or advance the catalogue episode',
+      (tester) async {
+        final account = _SequenceAccount(online: true);
+        final fixture = await _mount(
+          tester,
+          account: account,
+          episodes: episodes,
+        );
+        final engine = fixture.engine;
+        engine.progress(const Duration(seconds: 31));
+        await tester.pump();
+        final panel = await lines(tester);
+        await panel.onOpenNetwork(externalUrl, const {});
+        await settle(tester);
+        expect(engine.opens.last.uri, externalUrl);
+        engine.startFollowingEpisode();
+        await settle(tester);
+        engine.progress(engine.state.duration);
+        await tester.pump();
+        engine.finish();
+        await settle(tester);
+        expect(account.completed, isEmpty);
+        expect(account.latestPosition, const Duration(seconds: 31));
+        expect(engine.opens, hasLength(2));
+        await bar(tester).onNextEpisode!();
+        await settle(tester);
+        expect(
+          engine.opens.last.uri,
+          account.lineFor(playerTestSecondEpisode).url,
+        );
+      },
+    );
+
+    testWidgets('return from a manual link restores the catalogue clock', (
+      tester,
+    ) async {
+      final account = _PauseAccount(online: true);
+      final fixture = await _mount(tester, account: account);
+      final engine = fixture.engine;
+      engine.progress(const Duration(seconds: 31));
+      await tester.pump();
+      await (await lines(tester)).onOpenNetwork(externalUrl, const {});
+      await settle(tester);
+      engine.startFollowingEpisode();
+      await settle(tester);
+      engine.progress(const Duration(seconds: 92));
+      await tester.pump();
+      expect(engine.seeks, isEmpty);
+      final panel = await lines(tester);
+      panel.onSelected(_primary);
+      await settle(tester);
+      expect(engine.opens.last.uri, Media(_primary.url!).uri);
+      engine.progress(const Duration(milliseconds: 200));
+      await settle(tester);
+      expect(engine.seeks, contains(const Duration(seconds: 31)));
+      expect(engine.seeks, isNot(contains(const Duration(seconds: 92))));
+    });
+
+    testWidgets(
+      'a local route with a catalogue id does not earn a recommendation or progress',
+      (tester) async {
+        const local = PlaybackLine(
+          id: 'local:1',
+          episodeId: -9002,
+          providerId: 'local',
+          providerName: '本地文件',
+          title: '本地视频',
+          quality: '原始',
+          format: 'avi',
+          url: 'file:///fixture.avi',
+          available: true,
+        );
+        final account = _SequenceAccount(online: true);
+        final fixture = await _mount(
+          tester,
+          account: account,
+          episodes: episodes,
+          initialLine: local,
+          reachFirstFrame: false,
+        );
+        final engine = fixture.engine;
+        account.enableDanmaku();
+        engine.progress(const Duration(seconds: 15));
+        await settle(tester);
+        expect(fixture.native.hasDecodedFrame, isTrue);
+        expect(account.danmakuRequests, isEmpty);
+        await tester.tap(find.byTooltip('字幕'));
+        await settle(tester);
+        final subtitles = tester
+            .widget<SupplementalSubtitlePanel>(
+              find.byType(SupplementalSubtitlePanel),
+            )
+            .controller;
+        expect(
+          subtitles.episodeKey,
+          isNot(
+            playerTestEpisode.scopedKey(
+              subjectKey: playerTestSubject
+                  .copyWith(source: 'integration')
+                  .identityKey,
+            ),
+          ),
+        );
+        engine.progress(engine.state.duration);
+        await tester.pump();
+        engine.finish();
+        await settle(tester);
+        expect(account.firstFrames, 0);
+        expect(account.latestPosition, Duration.zero);
+        expect(account.completed, isEmpty);
+        expect(engine.opens, hasLength(1));
+      },
+    );
+  });
+
+  group('P0 season', () {
+    // This provider repeats its row id, opaque episode key and signed media
+    // request across seasons. Only the catalogue context can distinguish them.
+    AnimeEpisode episode(int season, int absolute, int local) => AnimeEpisode(
+      id: -9002,
+      subjectId: playerTestSubject.id,
+      number: absolute,
+      title: '',
+      airdate: null,
+      duration: '180',
+      description: '',
+      stableKey: 'season-fixture',
+      seasonNumber: season,
+      seasonEpisodeNumber: local,
+    );
+    final consecutive = [episode(1, 1, 1), episode(2, 2, 1)];
+    final subject = playerTestSubject.copyWith(source: 'integration');
+    String key(AnimeEpisode ep) =>
+        ep.scopedKey(subjectKey: subject.identityKey);
+    Future<void> settle(WidgetTester tester) async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump();
+    }
+
+    for (final portrait in [false, true]) {
+      testWidgets('one selected card with duplicate ids (portrait=$portrait)', (
+        tester,
+      ) async {
+        final episodes = [episode(1, 3, 3), episode(2, 15, 3)];
+        final account = _SeasonAccount();
+        final fixture = await _mount(
+          tester,
+          account: account,
+          subject: subject,
+          episodes: episodes,
+          initialLine: _SeasonAccount.route,
+          viewport: portrait ? const Size(390, 844) : const Size(1280, 800),
+          theme: ThemeData.dark().copyWith(
+            platform: portrait
+                ? TargetPlatform.android
+                : TargetPlatform.windows,
+          ),
+        );
+        Finder card(AnimeEpisode ep) =>
+            find.byKey(ValueKey(('playerEpisode', key(ep))));
+        bool? selected(AnimeEpisode ep) =>
+            tester.widget<Semantics>(card(ep)).properties.selected;
+        await tester.ensureVisible(card(episodes.last));
+        expect(episodes.map(selected), [true, false]);
+        for (final ep in episodes) {
+          final season = ep.seasonNumber;
+          expect(
+            find.descendant(
+              of: card(ep),
+              matching: find.text(portrait ? '第$season季 · 第3集' : 'S$season·03'),
+            ),
+            findsOneWidget,
+          );
+        }
+        await tester.tap(card(episodes.last));
+        await settle(tester);
+        expect(account.queries, episodes);
+        expect(fixture.engine.opens, hasLength(2));
+        expect(episodes.map(selected), [false, true]);
+      });
+    }
+
+    testWidgets('return uses only the decoded route for the selected season', (
+      tester,
+    ) async {
+      final account = _SeasonAccount();
+      final fixture = await _mount(
+        tester,
+        account: account,
+        subject: subject,
+        episodes: consecutive,
+        initialLine: _SeasonAccount.route,
+      );
+      final engine = fixture.engine;
+      await tester.tap(find.byTooltip('下一集').hitTestable());
+      await settle(tester);
+      expect(engine.opens, hasLength(2));
+      expect(account.queries, consecutive);
+      engine.startFollowingEpisode();
+      await settle(tester);
+      engine.progress(const Duration(seconds: 42));
+      await tester.pump();
+      account.quickResult = Completer();
+      await tester.tap(find.byTooltip('上一集').hitTestable());
+      await settle(tester);
+      expect(engine.opens, hasLength(3));
+      expect(engine.opens.map((o) => o.uri).toSet(), {
+        _SeasonAccount.route.url,
+      });
+      expect(account.positions[consecutive.first], const Duration(seconds: 15));
+      expect(account.positions[consecutive.last], const Duration(seconds: 42));
+    });
+
+    testWidgets(
+      'foreign warmup and a late cancelled lookup cannot claim the next season',
+      (tester) async {
+        final account = _SeasonAccount();
+        final fixture = await _mount(
+          tester,
+          account: account,
+          subject: subject,
+          episodes: consecutive,
+          initialLine: _SeasonAccount.route,
+        );
+        final oldKey = key(consecutive.first);
+        account.warmup = NextEpisodeWarmupCache().write(
+          oldKey,
+          episodeIdentity: oldKey,
+          primary: _SeasonAccount.route,
+        );
+        expect(account.warmup, isNotNull);
+        final pending = account.quickResult = Completer<List<PlaybackLine>>();
+        await tester.tap(find.byTooltip('下一集').hitTestable());
+        await settle(tester);
+        expect(account.queries, consecutive);
+        expect(fixture.engine.opens, hasLength(1));
+        final token = account.lastQuery;
+        account.quickResult = null;
+        await tester
+            .widget<PlayerBottomBar>(find.byType(PlayerBottomBar))
+            .onPreviousEpisode!();
+        await settle(tester);
+        expect(token?.isCancelled, isTrue);
+        expect(fixture.engine.opens, hasLength(2));
+        pending.complete([_SeasonAccount.route]);
+        await settle(tester);
+        expect(fixture.engine.opens, hasLength(2));
+        expect(account.queries.last, consecutive.first);
+      },
+    );
+
+    testWidgets(
+      'local subtitle binding stays in its season despite identical media',
+      (tester) async {
+        final account = _SeasonAccount();
+        await _mount(
+          tester,
+          account: account,
+          subject: subject,
+          episodes: consecutive,
+          initialLine: _SeasonAccount.route,
+        );
+        await tester.tap(find.byTooltip('字幕'));
+        await settle(tester);
+        final controller = tester
+            .widget<SupplementalSubtitlePanel>(
+              find.byType(SupplementalSubtitlePanel),
+            )
+            .controller;
+        final legacy = consecutive.first.identityKey(
+          subjectKey: subject.identityKey,
+        );
+        await tester.runAsync(() async {
+          await controller.store.setBilingual(legacy, controller.lineKey, true);
+          await controller.setBilingual(true);
+        });
+        await tester.pump();
+        expect(controller.bilingual, isTrue);
+        final first = controller.episodeKey;
+        await tester
+            .widget<PlayerBottomBar>(find.byType(PlayerBottomBar))
+            .onNextEpisode!();
+        await settle(tester);
+        expect(controller.lineKey, _SeasonAccount.route.id);
+        expect(
+          controller.store.isBilingual(legacy, controller.lineKey),
+          isTrue,
+        );
+        expect(controller.bilingual, isFalse);
+        expect([first, controller.episodeKey], consecutive.map(key));
+        await tester
+            .widget<PlayerBottomBar>(find.byType(PlayerBottomBar))
+            .onPreviousEpisode!();
+        await settle(tester);
+        expect(controller.bilingual, isTrue);
+      },
+    );
+
+    testWidgets(
+      'true EOF changes season once and ignores delayed identical-media EOF',
+      (tester) async {
+        final account = _SeasonAccount();
+        final fixture = await _mount(
+          tester,
+          account: account,
+          subject: subject,
+          episodes: consecutive,
+          initialLine: _SeasonAccount.route,
+        );
+        final engine = fixture.engine;
+        engine.progress(engine.state.duration);
+        await tester.pump();
+        engine.finish();
+        await settle(tester);
+        expect(engine.opens, hasLength(2));
+        expect(account.queries, consecutive);
+        engine.startFollowingEpisode();
+        await tester.pump();
+        engine.emitStaleCompletion();
+        await settle(tester);
+        expect(account.finished, [consecutive.first]);
+        expect(account.positions[consecutive.first], engine.state.duration);
+        expect(engine.opens, hasLength(2));
+      },
+    );
+  });
+
+  group('P0 transitions', () {
+    const third = AnimeEpisode(
+      id: -9004,
+      subjectId: -9001,
+      number: 3,
+      title: 'Third',
+      airdate: null,
+      duration: '180',
+      description: '',
+    );
+    const episodes = [playerTestEpisode, playerTestSecondEpisode, third];
+    Future<void> settle(WidgetTester tester) async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump();
+    }
+
+    testWidgets(
+      'native disposal failure stays local and does not trigger another dispose',
+      (tester) async {
+        final fixture = await _mount(tester);
+        fixture.engine.rejectDispose = true;
+        await tester.pumpWidget(const SizedBox.shrink());
+        await settle(tester);
+        expect(tester.takeException(), isNull);
+        // _mount verifies the final disposal count after pending cleanup.
+      },
+    );
+
+    for (final changeAccount in [false, true]) {
+      testWidgets(
+        'manual route during stop waits and checks the account (changed=$changeAccount)',
+        (tester) async {
+          final account = changeAccount
+              ? _SwitchingAccount()
+              : _SequenceAccount(online: true);
+          final fixture = await _mount(
+            tester,
+            account: account,
+            episodes: episodes,
+          );
+          final engine = fixture.engine;
+          account.episodeRequests.clear();
+          final gate = engine.pendingStop = Completer<void>();
+          PlayerBottomBar bar() => tester.widget(find.byType(PlayerBottomBar));
+          await bar().onNextEpisode!();
+          await tester.pump();
+          bar().onLinePanel();
+          await settle(tester);
+          const url = 'https://media.example.org/manual.mp4';
+          final selecting = tester
+              .widget<PlaybackSourcePanel>(find.byType(PlaybackSourcePanel))
+              .onOpenNetwork(url, const {});
+          await tester.pump();
+          expect(engine.opens, hasLength(1));
+          if (account is _RotatingAccount) {
+            account.refresh('account');
+            await tester.pump();
+          }
+          gate.complete();
+          await selecting;
+          await settle(tester);
+          if (changeAccount) {
+            expect(engine.opens, hasLength(1));
+            return;
+          }
+          expect(engine.opens.last.uri, url);
+          expect(account.episodeRequests, isEmpty);
+          final stops = engine.stopCalls;
+          await bar().onNextEpisode!();
+          await settle(tester);
+          expect(engine.stopCalls, stops + 1);
+          expect(engine.opens.last.uri, account.lineFor(third).url);
+        },
+      );
+    }
+    testWidgets(
+      'a rejected stop waits for explicit play without opening the new media',
+      (tester) async {
+        final account = _SequenceAccount(online: true);
+        final fixture = await _mount(
+          tester,
+          account: account,
+          episodes: episodes,
+          nativeLock: true,
+        );
+        final engine = fixture.engine;
+        final gate = engine.pendingStop = Completer<void>();
+        account.episodeRequests.clear();
+        await tester.tap(find.byTooltip('下一集').hitTestable());
+        await tester.pump();
+        gate.completeError(StateError('stop failed'));
+        await settle(tester);
+        expect(engine.opens, hasLength(1));
+        expect(account.episodeRequests, isEmpty);
+        expect(engine.state.playing, isFalse);
+        expect(find.textContaining('未能停止上一集'), findsWidgets);
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await settle(tester);
+        expect(engine.opens, hasLength(2));
+        expect(
+          engine.opens.last.uri,
+          account.lineFor(playerTestSecondEpisode).url,
+        );
+      },
+    );
+
+    testWidgets('failure of both stop and pause retires the old decoder', (
+      tester,
+    ) async {
+      final fixture = await _mount(
+        tester,
+        account: _SequenceAccount(online: true),
+        episodes: episodes,
+        nativeLock: true,
+      );
+      final engine = fixture.engine;
+      engine.rejectPause = true;
+      final gate = engine.pendingStop = Completer<void>();
+      await tester.tap(find.byTooltip('下一集').hitTestable());
+      await tester.pump();
+      gate.completeError(StateError('stop failed'));
+      await settle(tester);
+      expect(fixture.native.isDisposed, isTrue);
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+      expect(engine.disposeCalls, 1);
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await settle(tester);
+      expect(engine.opens, hasLength(1));
+    });
+
+    for (final resume in [false, true]) {
+      testWidgets(
+        'rejected pause and stop respect a later play request ($resume)',
+        (tester) async {
+          final fixture = await _mount(tester, nativeLock: true);
+          final engine = fixture.engine;
+          engine.rejectPause = true;
+          final gate = engine.pendingStop = Completer<void>();
+          _pauseCommand(tester)();
+          await settle(tester);
+          expect(engine.stopCalls, 1);
+          if (resume) {
+            engine.rejectPause = false;
+            await tester.sendKeyEvent(LogicalKeyboardKey.space);
+            await settle(tester);
+          }
+          gate.completeError(StateError('fallback stop failed'));
+          await settle(tester);
+          expect(fixture.native.isDisposed, !resume);
+          await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+          await tester.pump();
+          expect(engine.disposeCalls, resume ? 0 : 1);
+          if (!resume) {
+            expect(find.textContaining('播放控制失败，请退出播放页'), findsWidgets);
+            expect(find.textContaining('播放器响应超时'), findsNothing);
+          }
+          expect(engine.opens, hasLength(resume ? 2 : 1));
+          if (resume) expect(engine.state.playing, isTrue);
+        },
+      );
+    }
+
+    testWidgets('a rejected pause stops playback and remains resumable', (
+      tester,
+    ) async {
+      final fixture = await _mount(tester, nativeLock: true);
+      final engine = fixture.engine;
+      engine.rejectPause = true;
+      _pauseCommand(tester)();
+      await settle(tester);
+      expect(engine.state.playing, isFalse);
+      expect(engine.stopCalls, 1);
+      expect(engine.opens, hasLength(1));
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await settle(tester);
+      expect(engine.opens, hasLength(2));
+      expect(engine.state.playing, isTrue);
+    });
+
+    testWidgets(
+      'quarantined pause revokes the current local media relay before leaving',
+      (tester) async {
+        final fixture = await _mount(tester, nativeLock: true);
+        final engine = fixture.engine;
+        // Use the controller's real private-library relay. A TCP handshake
+        // checks its lifetime without requesting media or contacting any origin.
+        final relay = await tester.runAsync(() async {
+          final media = await fixture.native.prepareMedia(
+            'https://media.example.test/fixture.mp4',
+            headers: const {},
+            privateLibraryOrigin: Uri.parse('https://media.example.test'),
+          );
+          return Uri.parse(media.uri);
+        });
+        expect(relay?.host, InternetAddress.loopbackIPv4.address);
+        Future<bool> listening() async {
+          try {
+            final socket = await Socket.connect(
+              relay!.host,
+              relay.port,
+              timeout: const Duration(seconds: 3),
+            );
+            socket.destroy();
+            return true;
+          } on SocketException {
+            return false;
+          }
+        }
+
+        expect(await tester.runAsync(listening), isTrue);
+        engine.quarantined = true;
+        _pauseCommand(tester)();
+        await settle(tester);
+        expect(find.textContaining('播放器响应超时'), findsWidgets);
+        expect(engine.stopCalls, 0);
+        expect(engine.disposeCalls, 0);
+        expect(await tester.runAsync(listening), isFalse);
+      },
+    );
+
+    for (final leaving in [false, true]) {
+      testWidgets(
+        'quarantined pause cancels in-flight next lookup (leaving=$leaving)',
+        (tester) async {
+          final account = _RotatingAccount(rememberLine: true);
+          final pending = account.warmupGate = Completer<void>();
+          final fixture = await _mount(
+            tester,
+            account: account,
+            episodes: episodes,
+            nativeLock: true,
+          );
+          final engine = fixture.engine;
+          final pause = _pauseCommand(tester);
+          engine.buffered(engine.state.duration);
+          engine.progress(const Duration(seconds: 30));
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 4));
+          expect(account.warmed, [playerTestSecondEpisode.id]);
+          expect(account.warmupToken?.isCancelled, isFalse);
+          final reply = engine.pendingPause = Completer<void>();
+          pause();
+          await tester.pump();
+          expect(engine.pauseCalls, 1);
+          final stop = engine.pendingStop = Completer<void>();
+          if (leaving) {
+            final scope = tester.widget<PopScope<Object?>>(
+              find
+                  .descendant(
+                    of: find.byType(PlayerPage),
+                    matching: find.byType(PopScope<Object?>),
+                  )
+                  .first,
+            );
+            scope.onPopInvokedWithResult!(false, null);
+            await settle(tester);
+          }
+          final stopsBeforeReply = engine.stopCalls;
+          engine.quarantined = true;
+          reply.completeError(TimeoutException('pause reply overdue'));
+          await settle(tester);
+          if (!leaving) expect(find.textContaining('播放器响应超时'), findsWidgets);
+          final cancelled = account.warmupToken?.isCancelled;
+          pending.complete();
+          await settle(tester);
+          expect(cancelled, isTrue);
+          expect(engine.opens, hasLength(1));
+          expect(engine.stopCalls, stopsBeforeReply);
+          expect(engine.disposeCalls, 0);
+          await tester.pumpWidget(const SizedBox.shrink());
+          stop.complete();
+          await settle(tester);
+          // _mount checks a single disposal after asynchronous cleanup.
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
+
+    testWidgets(
+      'quarantined stop cannot trigger lookup, play or another open',
+      (tester) async {
+        final account = _SequenceAccount(online: true);
+        final fixture = await _mount(
+          tester,
+          account: account,
+          episodes: episodes,
+          nativeLock: true,
+        );
+        final engine = fixture.engine;
+        final gate = engine.pendingStop = Completer<void>();
+        final plays = engine.playCalls;
+        account.episodeRequests.clear();
+        await tester.tap(find.byTooltip('下一集').hitTestable());
+        await tester.pump();
+        engine.quarantined = true;
+        gate.completeError(TimeoutException('stop'));
+        await settle(tester);
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await settle(tester);
+        expect(engine.opens, hasLength(1));
+        expect(engine.playCalls, plays);
+        expect(account.episodeRequests, isEmpty);
+        expect(find.textContaining('播放器响应超时'), findsWidgets);
+      },
+    );
+
+    testWidgets(
+      'manual fullscreen exit survives timeline and settings rebuilds',
+      (tester) async {
+        const channel = MethodChannel('app.anime.anime/window');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        final calls = <bool>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'setFullscreen') {
+            calls.add(call.arguments as bool);
+            return calls.last;
+          }
+          return false;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final fixture = await _mount(
+          tester,
+          account: _PauseAccount(autoFullscreen: true),
+        );
+        await settle(tester);
+        expect(calls, [true]);
+        expect(
+          tester
+              .widget<PlayerBottomBar>(find.byType(PlayerBottomBar))
+              .fullscreen,
+          isTrue,
+        );
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await settle(tester);
+        fixture.engine.setBuffering(true);
+        await settle(tester);
+        expect(calls, [true, false]);
+        expect(find.byTooltip('退出全屏'), findsNothing);
+      },
+      skip: !Platform.isWindows,
+      variant: const TargetPlatformVariant({TargetPlatform.windows}),
+    );
+
+    testWidgets('full cache at 15s cannot prove completion at 180s', (
+      tester,
+    ) async {
+      final account = _SequenceAccount(online: true);
+      final fixture = await _mount(
+        tester,
+        account: account,
+        episodes: episodes,
+      );
+      final engine = fixture.engine;
+      account.episodeRequests.clear();
+      engine.buffered(engine.state.duration);
+      await tester.pump();
+      engine.finish();
+      await settle(tester);
+      expect(account.completed, isEmpty);
+      expect(
+        account.episodeRequests,
+        isNot(contains(playerTestSecondEpisode.id)),
+      );
+    });
+
+    testWidgets('real end advances once despite stale next and late EOF', (
+      tester,
+    ) async {
+      final account = _SequenceAccount(online: true);
+      final fixture = await _mount(
+        tester,
+        account: account,
+        episodes: episodes,
+      );
+      final engine = fixture.engine;
+      account.episodeRequests.clear();
+      final oldNext = tester
+          .widget<PlayerBottomBar>(find.byType(PlayerBottomBar))
+          .onNextEpisode!;
+      engine.progress(engine.state.duration);
+      await tester.pump();
+      engine.finish();
+      await settle(tester);
+      expect(account.completed, [playerTestEpisode.id]);
+      expect(engine.opens, hasLength(2));
+      engine.startFollowingEpisode();
+      await tester.pump();
+      engine.emitStaleCompletion();
+      await oldNext();
+      await settle(tester);
+      expect(account.completed, [playerTestEpisode.id]);
+      expect(engine.opens, hasLength(2));
+      expect(account.episodeRequests, isNot(contains(third.id)));
+    });
+
+    testWidgets(
+      'two taps during stop wait for one stop and open only the last target',
+      (tester) async {
+        final account = _SequenceAccount(online: true);
+        final fixture = await _mount(
+          tester,
+          account: account,
+          episodes: episodes,
+        );
+        final engine = fixture.engine;
+        final gate = engine.pendingStop = Completer<void>();
+        final stops = engine.stopCalls;
+        account.episodeRequests.clear();
+        try {
+          await tester.tap(find.byTooltip('下一集').hitTestable());
+          await tester.pump(const Duration(milliseconds: 140));
+          await tester.tap(find.byTooltip('下一集').hitTestable());
+          await settle(tester);
+          expect(engine.stopCalls, stops + 1);
+          expect(engine.opens, hasLength(1));
+        } finally {
+          gate.complete();
+        }
+        await settle(tester);
+        expect(account.episodeRequests, [third.id]);
+        expect(engine.opens, hasLength(2));
+        expect(engine.opens.last.uri, account.lineFor(third).url);
+      },
+    );
+
+    testWidgets(
+      'pause while stop is pending cancels autoplay until manual play',
+      (tester) async {
+        final account = _SequenceAccount(online: true);
+        final fixture = await _mount(
+          tester,
+          account: account,
+          episodes: episodes,
+        );
+        final engine = fixture.engine;
+        final pause = _pauseCommand(tester);
+        final gate = engine.pendingStop = Completer<void>();
+        await tester.tap(find.byTooltip('下一集').hitTestable());
+        await tester.pump();
+        pause();
+        await tester.pump();
+        gate.complete();
+        await settle(tester);
+        expect(engine.opens, hasLength(1));
+        expect(engine.state.playing, isFalse);
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await settle(tester);
+        expect(engine.opens, hasLength(2));
+        expect(
+          engine.opens.last.uri,
+          account.lineFor(playerTestSecondEpisode).url,
+        );
+      },
+    );
+
+    testWidgets(
+      'leaving joins the current stop and suppresses the pending open',
+      (tester) async {
+        final account = _SequenceAccount(online: true);
+        final fixture = await _mount(
+          tester,
+          account: account,
+          episodes: episodes,
+        );
+        final engine = fixture.engine;
+        final gate = engine.pendingStop = Completer<void>();
+        final stops = engine.stopCalls;
+        account.episodeRequests.clear();
+        await tester.tap(find.byTooltip('下一集').hitTestable());
+        await tester.pump();
+        await tester.binding.handlePopRoute();
+        await settle(tester);
+        await tester.pumpWidget(const SizedBox.shrink());
+        gate.complete();
+        await settle(tester);
+        expect(engine.stopCalls, stops + 1);
+        expect(engine.opens, hasLength(1));
+        // _mount checks one disposal after asynchronous teardown completes.
+        expect(account.episodeRequests, isEmpty);
+      },
+    );
+
+    testWidgets('autoplay waiting for a stop exposes a usable pause action', (
+      tester,
+    ) async {
+      final account = _SequenceAccount(online: true);
+      final fixture = await _mount(
+        tester,
+        account: account,
+        episodes: episodes,
+      );
+      final engine = fixture.engine;
+      account.episodeRequests.clear();
+      final gate = engine.pendingStop = Completer<void>();
+      engine.progress(engine.state.duration);
+      await tester.pump();
+      engine.finish();
+      await settle(tester);
+      expect(engine.pendingStop, isNull);
+      await tester.tap(find.byTooltip('暂停').hitTestable());
+      await tester.pump();
+      gate.complete();
+      await settle(tester);
+      expect(engine.opens, hasLength(1));
+      expect(account.episodeRequests, isEmpty);
+      expect(engine.state.playing, isFalse);
+    });
+
+    testWidgets(
+      'reload during a rapid selection delay cannot start a second lookup',
+      (tester) async {
+        final account = _PauseAccount(online: true);
+        final fixture = await _mount(
+          tester,
+          account: account,
+          episodes: episodes,
+        );
+        account.quickResult = Completer();
+        for (final action in ['下一集', '下一集', '上一集', '上一集']) {
+          await tester.tap(find.byTooltip(action).hitTestable());
+          await tester.pump(const Duration(milliseconds: 75));
+        }
+        account.episodeRequests.clear();
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(account.episodeRequests, isEmpty);
+        await settle(tester);
+        expect(account.episodeRequests, [playerTestEpisode.id]);
+        expect(fixture.engine.opens, hasLength(1));
+      },
+    );
+
+    testWidgets('pause then play during stop never opens before stop settles', (
+      tester,
+    ) async {
+      final account = _SequenceAccount(online: true);
+      final fixture = await _mount(
+        tester,
+        account: account,
+        episodes: episodes,
+      );
+      final engine = fixture.engine;
+      final pause = _pauseCommand(tester);
+      final gate = engine.pendingStop = Completer<void>();
+      account.episodeRequests.clear();
+      await tester.tap(find.byTooltip('下一集').hitTestable());
+      await tester.pump();
+      pause();
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await settle(tester);
+      expect(engine.opens, hasLength(1));
+      expect(account.episodeRequests, isEmpty);
+      gate.complete();
+      await settle(tester);
+      expect(engine.opens, hasLength(2));
+      expect(
+        engine.opens.last.uri,
+        account.lineFor(playerTestSecondEpisode).url,
+      );
+      expect(engine.state.playing, isTrue);
+    });
+
+    testWidgets('natural EOF consumes sleep even when auto-next is enabled', (
+      tester,
+    ) async {
+      final account = _SequenceAccount(online: true);
+      final fixture = await _mount(
+        tester,
+        account: account,
+        episodes: episodes,
+      );
+      await tester.tap(find.byTooltip('播放设置'));
+      await settle(tester);
+      tester
+          .widget<PlaybackSettingsView>(find.byType(PlaybackSettingsView))
+          .sleepTimer!
+          .setEndOfEpisode();
+      await tester.pump();
+      final engine = fixture.engine;
+      account.episodeRequests.clear();
+      engine.progress(engine.state.duration);
+      await tester.pump();
+      engine.finish();
+      await settle(tester);
+      engine.finish();
+      await settle(tester);
+      expect(account.completed, [playerTestEpisode.id]);
+      expect(account.episodeRequests, isEmpty);
+      expect(engine.state.playing, isFalse);
+      expect(find.byKey(const ValueKey('playerSleepTimerBadge')), findsNothing);
+    });
+
+    testWidgets('manual terminal ED consumes sleep before any next episode', (
+      tester,
+    ) async {
+      final account = _PauseAccount(online: true);
+      final fixture = await _mount(
+        tester,
+        account: account,
+        episodes: episodes,
+        skipPayload:
+            '{"found":true,"segments":[{"type":"ed","start":115,"end":178}]}',
+      );
+      await tester.tap(find.byTooltip('播放设置'));
+      await settle(tester);
+      tester
+          .widget<PlaybackSettingsView>(find.byType(PlaybackSettingsView))
+          .sleepTimer!
+          .setEndOfEpisode();
+      tester
+          .widget<PlayerPanelDismissLayer>(find.byType(PlayerPanelDismissLayer))
+          .onDismiss();
+      await settle(tester);
+      final engine = fixture.engine;
+      account.episodeRequests.clear();
+      engine.progress(const Duration(seconds: 115));
+      await settle(tester);
+      await tester.tap(find.byKey(const ValueKey('playerSkipSegmentPill')));
+      await settle(tester);
+      engine.finish();
+      await settle(tester);
+      expect(engine.state.playing, isFalse);
+      expect(
+        account.episodeRequests,
+        isNot(contains(playerTestSecondEpisode.id)),
+      );
+      expect(find.byKey(const ValueKey('playerSleepTimerBadge')), findsNothing);
+    });
+  });
+
   for (final (count, start) in [(12, 1), (500, 275), (12, 12)]) {
     testWidgets(
       'portrait strip browses all $count episodes starting at $start without opening media',
@@ -507,6 +1744,15 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('first track'), findsOneWidget);
+    final controller = tester
+        .widget<SupplementalSubtitlePanel>(
+          find.byType(SupplementalSubtitlePanel),
+        )
+        .controller;
+    expect(
+      controller.episodeKey,
+      playerTestEpisode.identityKey(subjectKey: playerTestSubject.identityKey),
+    );
     publishTrack('2', 'current track');
     await tester.pump();
     await tester.pump();
@@ -549,8 +1795,6 @@ void main() {
       } else {
         if (change == 'tab') {
           await tab('搜索');
-          await tester.tap(find.text('搜索全部线路'));
-          await tester.pump();
         }
         await tab('直链');
         final field = find.byKey(const ValueKey('lineNetworkUrl'));
@@ -2487,6 +3731,308 @@ void main() {
     });
   }
 
+  for (final pending in ['lookup', 'retry']) {
+    testWidgets(
+      'Android background pause takes priority over a pending $pending',
+      (tester) async {
+        final lookup = pending == 'lookup';
+        final account = _PauseAccount(online: lookup);
+        if (lookup) account.quickResult = Completer<List<PlaybackLine>>();
+        final fixture = await _mount(
+          tester,
+          account: account,
+          initialLine: lookup ? null : _primary,
+          reachFirstFrame: !lookup,
+        );
+        final engine = fixture.engine;
+        if (lookup) {
+          expect(account.episodeRequests, isNotEmpty);
+        } else {
+          engine.fail('interrupted before retry');
+          await tester.pump();
+          expect(engine.state.playing, isFalse);
+        }
+        final initialOpens = engine.opens.length;
+        final initialPlays = engine.playingEffects;
+        final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+        try {
+          lifecycle(AppLifecycleState.inactive);
+          lifecycle(AppLifecycleState.hidden);
+          lifecycle(AppLifecycleState.paused);
+          if (lookup) account.quickResult!.complete([_primary]);
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 1));
+        } finally {
+          lifecycle(AppLifecycleState.hidden);
+          lifecycle(AppLifecycleState.inactive);
+          lifecycle(AppLifecycleState.resumed);
+          await tester.pump();
+        }
+        await tester.pump(const Duration(seconds: 30));
+        expect(engine.opens, hasLength(initialOpens));
+        expect(engine.playingEffects, initialPlays);
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await tester.pump();
+        expect(engine.opens, hasLength(initialOpens + 1));
+        expect(engine.opens.last.uri, Media(_primary.url!).uri);
+        expect(engine.state.playing, isTrue);
+      },
+      variant: const TargetPlatformVariant({TargetPlatform.android}),
+    );
+  }
+
+  Future<(_Fixture, _SequenceAccount, List<(int, int)>)> mountAndroidSurface(
+    WidgetTester tester,
+    bool newImage, {
+    Future<void>? imageReady,
+  }) async {
+    const channel = MethodChannel('app.anime.anime/native-video-surface');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    final surfaces = <(int, int)>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      final args = call.arguments as Map;
+      if (call.method == 'create') {
+        surfaces.add((args['open_serial'] as int, args['epoch'] as int));
+        return {'texture_id': surfaces.length, 'wid': 500 + surfaces.length};
+      }
+      if (call.method == 'probe') {
+        if (args['epoch'] != surfaces.first.$2 && imageReady != null) {
+          await imageReady;
+        }
+        final seen = newImage || args['epoch'] == surfaces.first.$2;
+        return {
+          ...args,
+          'width': 1280,
+          'height': 720,
+          'frame_count': seen ? 1 : 0,
+          'reason': seen ? 'texture_frame_consumed' : 'awaiting_image',
+        };
+      }
+      return call.method == 'resize' ? true : null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    lifecycle(AppLifecycleState.resumed);
+    final account = _SequenceAccount(online: true);
+    final fixture = await _mount(
+      tester,
+      account: account,
+      episodes: const [playerTestEpisode, playerTestSecondEpisode],
+      initialLine: account.lineFor(playerTestEpisode),
+      nativeLock: true,
+      reachFirstFrame: false,
+      recoveryClock: tester.binding.clock.now,
+      testOutput: (player) => NativeAndroidSurfaceController.forTesting(
+        player: player,
+        waitForPlayer: () async {},
+        setProperty: (_, _) async {},
+      ),
+    );
+    final engine = fixture.engine;
+    engine.advanceIfPlaying(const Duration(seconds: 10));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    expect(account.firstFrames, 1);
+    return (fixture, account, surfaces);
+  }
+
+  for (final mode in [
+    'stopped',
+    'moving',
+    'pause',
+    'early',
+    'eof',
+    'seekFirst',
+    'seekLast',
+  ]) {
+    testWidgets(
+      'Android frozen final frame retries once and never invents EOF ($mode)',
+      (tester) async {
+        final (fixture, account, _) = await mountAndroidSurface(tester, true);
+        final engine = fixture.engine;
+        final tail = engine.state.duration - const Duration(milliseconds: 61);
+        final position = mode == 'early'
+            ? tail - const Duration(seconds: 8)
+            : tail;
+        engine.progress(position);
+        engine.buffered(position + const Duration(milliseconds: 18));
+        await tester.pump();
+        final hold = Completer<void>();
+        final seeking = mode == 'seekFirst' || mode == 'seekLast';
+        final bar = tester.widget<PlayerBottomBar>(
+          find.byType(PlayerBottomBar),
+        );
+        const chosen = Duration(seconds: 42);
+        Future<void>? manual;
+        final locked = mode == 'pause' || mode == 'eof' || seeking;
+        final blocker = locked
+            ? NativePlayer.lock.synchronized(() => hold.future)
+            : null;
+        try {
+          if (mode == 'seekFirst') manual = bar.onSeek(chosen);
+          for (var i = 1; i <= 9; i++) {
+            if (mode == 'moving') {
+              engine.progress(tail + Duration(milliseconds: i));
+            }
+            await tester.pump(const Duration(seconds: 1));
+            if (i < 6) expect(engine.seeks, isEmpty);
+          }
+          expect(account.latestPosition, lessThan(engine.state.duration));
+          expect(engine.opens, hasLength(1));
+          if (mode == 'pause') {
+            await tester.sendKeyEvent(LogicalKeyboardKey.space);
+          }
+          if (mode == 'eof') engine.finish();
+          if (mode == 'seekLast') manual = bar.onSeek(chosen);
+          await tester.pump();
+        } finally {
+          hold.complete();
+          await blocker;
+          await tester.pump();
+        }
+        if (seeking) {
+          await manual;
+          expect(engine.seeks, [chosen]);
+          expect(engine.opens, hasLength(1));
+          return;
+        }
+        if (mode != 'stopped') {
+          expect(engine.seeks, isEmpty);
+          if (mode == 'pause') expect(engine.state.playing, isFalse);
+          if (mode == 'eof') expect(account.completed, hasLength(1));
+          return;
+        }
+        expect(engine.seeks, hasLength(1));
+        expect(engine.seeks.single, lessThan(tail));
+        expect(
+          engine.seeks.single,
+          greaterThanOrEqualTo(tail - const Duration(seconds: 3)),
+        );
+        engine.progress(tail);
+        for (var i = 0; i < 10; i++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(engine.seeks, hasLength(1));
+        expect(engine.opens, hasLength(1));
+        expect(account.latestPosition, lessThan(engine.state.duration));
+        engine.finish();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump();
+        expect(account.completed, hasLength(1));
+        expect(engine.opens, hasLength(2));
+      },
+      variant: const TargetPlatformVariant({TargetPlatform.android}),
+    );
+  }
+
+  for (final mode in ['missing', 'imageFirst', 'eofFirst']) {
+    testWidgets(
+      'Android resume requires an image on the new surface ($mode)',
+      (tester) async {
+        final newImage = mode != 'missing';
+        final picture = Completer<void>();
+        final (fixture, account, surfaces) = await mountAndroidSurface(
+          tester,
+          newImage,
+          imageReady: mode == 'eofFirst' ? picture.future : null,
+        );
+        final engine = fixture.engine;
+        final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+        lifecycle(AppLifecycleState.inactive);
+        lifecycle(AppLifecycleState.hidden);
+        lifecycle(AppLifecycleState.paused);
+        await tester.pump();
+        final paused = !engine.state.playing;
+        lifecycle(AppLifecycleState.hidden);
+        lifecycle(AppLifecycleState.inactive);
+        lifecycle(AppLifecycleState.resumed);
+        await tester.pump();
+        expect(paused, isTrue);
+        expect(surfaces, hasLength(2));
+        expect(surfaces.last.$1, surfaces.first.$1);
+        expect(surfaces.last.$2, isNot(surfaces.first.$2));
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await tester.pump();
+        final saved = account.latestPosition;
+        expect(saved, const Duration(seconds: 10));
+        engine.advanceIfPlaying(const Duration(seconds: 1));
+        await tester.pump(const Duration(seconds: 1));
+        engine.progress(engine.state.duration);
+        await tester.pump();
+        engine.finish();
+        await tester.pump();
+        if (mode == 'eofFirst') {
+          expect(account.latestPosition, saved);
+          expect(engine.opens, hasLength(1));
+        }
+        picture.complete();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump();
+        expect(account.completed, hasLength(newImage ? 1 : 0));
+        expect(engine.opens, hasLength(newImage ? 2 : 1));
+        if (!newImage) {
+          expect(account.latestPosition, saved);
+          await tester.pump(const Duration(seconds: 7));
+          await tester.pump();
+          expect(account.latestPosition, saved);
+          expect(account.completed, isEmpty);
+          expect(engine.opens, hasLength(1));
+          expect(engine.state.playing, isFalse);
+        }
+      },
+      variant: const TargetPlatformVariant({TargetPlatform.android}),
+    );
+  }
+
+  testWidgets(
+    'Android pauses a pending startup without switching routes on return',
+    (tester) async {
+      var decoded = false;
+      final fixture = await _mount(
+        tester,
+        reachFirstFrame: false,
+        readDecodedFrame: () async => decoded,
+      );
+      final engine = fixture.engine;
+      final widget = tester.widget<Video>(find.byType(Video));
+      expect(widget.wakelock, isFalse);
+      expect(widget.pauseUponEnteringBackgroundMode, isFalse);
+      expect(engine.state.playing, isTrue);
+      final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+      try {
+        lifecycle(AppLifecycleState.inactive);
+        lifecycle(AppLifecycleState.hidden);
+        lifecycle(AppLifecycleState.paused);
+        await tester.pump(const Duration(seconds: 30));
+      } finally {
+        lifecycle(AppLifecycleState.hidden);
+        lifecycle(AppLifecycleState.inactive);
+        lifecycle(AppLifecycleState.resumed);
+        await tester.pump();
+      }
+      await tester.pump(const Duration(seconds: 30));
+      expect(engine.state.playing, isFalse);
+      expect(engine.opens, hasLength(1));
+      expect(fixture.account.firstFrames, 0);
+      expect(find.textContaining('当前线路无法播放'), findsNothing);
+
+      decoded = true;
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.pump();
+      engine.progress(const Duration(seconds: 1));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(engine.state.playing, isTrue);
+      expect(
+        engine.opens.every((e) => e.uri == engine.opens.first.uri),
+        isTrue,
+      );
+      expect(fixture.account.firstFrames, 1);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.android}),
+  );
+
   testWidgets('retired startup cannot keep playing after a terminal failure', (
     tester,
   ) async {
@@ -3218,6 +4764,208 @@ void main() {
     expect(fixture.engine.opens, hasLength(2));
     await _expectReadyPlayback(tester, fixture);
   });
+
+  testWidgets(
+    'Windows texture loss stops audio and rejects late progress and EOF',
+    (tester) async {
+      final fixture = await _mount(tester);
+      final texture = fixture.native.surfaceController.id;
+      texture.value = 19;
+      await tester.pump();
+      expect(fixture.engine.state.playing, isTrue);
+      final saved = fixture.account.latestPosition;
+      texture.value = 0;
+      fixture.engine.progress(fixture.engine.state.duration);
+      fixture.engine.finish();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 2));
+      expect(fixture.engine.state.playing, isFalse);
+      expect(fixture.account.latestPosition, saved);
+      expect(fixture.engine.opens, hasLength(1));
+      expect(find.byType(Video), findsNothing);
+      expect(find.textContaining('视频画面暂时无法显示'), findsWidgets);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+  );
+
+  testWidgets(
+    'Windows texture initialization failure prevents media dispatch',
+    (tester) async {
+      final fixture = await _mount(
+        tester,
+        reachFirstFrame: false,
+        initialTexture: 0,
+      );
+      await tester.pump(const Duration(seconds: 1));
+      expect(fixture.engine.opens, isEmpty);
+      expect(fixture.account.firstFrames, 0);
+      expect(fixture.account.latestPosition, Duration.zero);
+      expect(find.textContaining('视频画面暂时无法显示'), findsWidgets);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+  );
+
+  testWidgets(
+    'Windows texture loss cancels a pending line verification',
+    (tester) async {
+      final account = _PauseAccount(online: true, quick: [_unverifiedBackup]);
+      final fixture = await _mount(tester, account: account);
+      account.verification = Completer<PlaybackLine>();
+      fixture.engine.fail('verify backup before opening it');
+      await tester.pump();
+      expect(account.blockedVerifications, 1);
+      fixture.native.surfaceController.id.value = 0;
+      await tester.pump();
+      final stopped = !fixture.engine.state.playing;
+      final cancelled = account.lastVerificationToken!.isCancelled;
+      account.verification!.complete(_backup);
+      await tester.pump(const Duration(seconds: 1));
+      expect(cancelled, isTrue);
+      expect(stopped, isTrue, reason: 'old audio must stop before the reply');
+      expect(find.textContaining('视频画面暂时无法显示'), findsWidgets);
+      expect(fixture.engine.opens, hasLength(1));
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+  );
+
+  testWidgets(
+    'Windows texture failure during a generation gap stops old audio',
+    (tester) async {
+      final fixture = await _mount(tester);
+      fixture.native.events.invalidate();
+      expect(fixture.engine.state.playing, isTrue);
+      fixture.native.surfaceController.id.value = 0;
+      await tester.pump();
+      expect(fixture.engine.state.playing, isFalse);
+      expect(find.textContaining('视频画面暂时无法显示'), findsWidgets);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+  );
+
+  testWidgets(
+    'Windows texture failure revokes a paused frame after a line error',
+    (tester) async {
+      final fixture = await _mount(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.pump();
+      fixture.engine.fail('late error while paused');
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byType(Video), findsOneWidget);
+      fixture.native.surfaceController.id.value = 0;
+      await tester.pump();
+      expect(find.byType(Video), findsNothing);
+      expect(find.textContaining('视频画面暂时无法显示'), findsWidgets);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+  );
+
+  testWidgets(
+    'Windows texture failure blocks commands and retires a rejected stop',
+    (tester) async {
+      final fixture = await _mount(
+        tester,
+        episodes: const [playerTestEpisode, playerTestSecondEpisode],
+      );
+      final engine = fixture.engine;
+      final plays = engine.playCalls;
+      final seeks = engine.seeks.length;
+      final before = engine.stopCalls;
+      final gate = engine.pendingStop = Completer<void>();
+      fixture.native.surfaceController.id.value = 0;
+      await tester.pump();
+      expect(engine.stopCalls, before + 1);
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      final next = find.byTooltip('下一集').hitTestable();
+      if (next.evaluate().isNotEmpty) await tester.tap(next.first);
+      await tester.pump();
+      gate.completeError(StateError('native stop rejected'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(engine.state.playing, isFalse);
+      expect(engine.opens, hasLength(1));
+      expect(engine.playCalls, plays);
+      expect(engine.seeks, hasLength(seeks));
+      expect(engine.stopCalls, before + 1);
+      expect(fixture.native.isDisposed, isTrue);
+      // Subscription.cancel() may return Dart's shared completed future from
+      // the real zone. Let its callbacks run, then drain the widget queue.
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+      expect(engine.disposeCalls, 1);
+      expect(find.textContaining('视频画面暂时无法显示'), findsWidgets);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+  );
+
+  testWidgets('screenshot from old episode cannot surface on the next', (
+    tester,
+  ) async {
+    final fixture = await _mount(
+      tester,
+      account: _SequenceAccount(online: true),
+      episodes: const [playerTestEpisode, playerTestSecondEpisode],
+    );
+    final pending = fixture.engine.pendingCapture = Completer<Uint8List?>();
+    final menu = tester.widget<PopupMenuButton<String>>(
+      find.byWidgetPredicate(
+        (w) => w is PopupMenuButton<String> && w.tooltip == '更多播放操作',
+      ),
+    );
+    menu.onSelected!('screenshot');
+    await tester.pump();
+    expect(fixture.engine.captureCalls, 1);
+    await tester.tap(find.byTooltip('下一集').hitTestable());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(fixture.engine.opens, hasLength(2));
+    pending.complete(null);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('这个视频暂时不能截图'), findsNothing);
+    menu.onSelected!('screenshot');
+    await tester.pump();
+    expect(fixture.engine.captureCalls, 1);
+  });
+
+  testWidgets(
+    'screenshot menu cannot touch the retired engine after output failure',
+    (tester) async {
+      final fixture = await _mount(tester);
+      final menu = tester.widget<PopupMenuButton<String>>(
+        find.byWidgetPredicate(
+          (w) => w is PopupMenuButton<String> && w.tooltip == '更多播放操作',
+        ),
+      );
+      fixture.native.surfaceController.id.value = 0;
+      await tester.pump();
+      expect(find.textContaining('视频画面暂时无法显示'), findsWidgets);
+      menu.onSelected!('screenshot');
+      await tester.pump();
+      expect(fixture.engine.captureCalls, 0);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+  );
+
+  testWidgets(
+    'Windows texture failure and rejected stop during exit release exactly once',
+    (tester) async {
+      final fixture = await _mount(tester);
+      final gate = fixture.engine.pendingStop = Completer<void>();
+      fixture.native.surfaceController.id.value = 0;
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox.shrink());
+      gate.completeError(StateError('late native stop rejected'));
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+      expect(fixture.engine.disposeCalls, 1);
+      expect(fixture.engine.opens, hasLength(1));
+      expect(tester.takeException(), isNull);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+  );
 
   testWidgets('lost video output cannot hold a destroyed paused picture', (
     tester,
@@ -4323,6 +6071,8 @@ Future<_Fixture> _mount(
   bool nativeLock = false,
   DateTime Function()? recoveryClock,
   bool reachFirstFrame = true,
+  int? initialTexture,
+  VideoController Function(Player)? testOutput,
   owned.NativeMediaPreparer prepareMedia = _prepareFixtureMedia,
   Future<bool> Function()? readDecodedFrame,
   Duration? resumePosition,
@@ -4346,7 +6096,9 @@ Future<_Fixture> _mount(
   final player = Player(
     platformPlayer: nativeLock ? _NativeLockEngine(engine) : engine,
   );
-  final surface = _HeadlessSurface(player);
+  final surface =
+      testOutput?.call(player) ??
+      (_HeadlessSurface(player)..id.value = initialTexture);
   late owned.NativeVideoController native;
 
   const wakelockChannel =
@@ -4394,7 +6146,9 @@ Future<_Fixture> _mount(
                 player: player,
                 surfaceController: surface,
                 readOpenSerial: readSerial,
-                readDecodedFrame: readDecodedFrame ?? () async => true,
+                readDecodedFrame:
+                    readDecodedFrame ??
+                    (testOutput == null ? () async => true : null),
                 prepareMedia: prepareMedia,
               ),
           request: PlaySessionRequest(
@@ -4418,7 +6172,11 @@ Future<_Fixture> _mount(
   expect(
     engine.opens,
     hasLength(
-      initialLine != null && activeAccount.verification == null ? 1 : 0,
+      initialLine != null &&
+              activeAccount.verification == null &&
+              initialTexture != 0
+          ? 1
+          : 0,
     ),
   );
   if (reachFirstFrame) {
@@ -4484,12 +6242,28 @@ class _Fixture {
 class _RecordingEngine extends PlatformPlayer {
   _RecordingEngine() : super(configuration: const PlayerConfiguration());
   Completer<void>? pendingStop;
+  Completer<void>? pendingPause;
   String cacheState = '';
   final opens = <({String uri, bool play})>[];
   bool failNextOpen = false;
   int playCalls = 0;
   int pauseCalls = 0;
+  bool quarantined = false;
+  bool rejectPause = false;
+  bool rejectDispose = false;
+  int stopCalls = 0;
   int disposeCalls = 0;
+
+  int captureCalls = 0;
+  Completer<Uint8List?>? pendingCapture;
+  @override
+  Future<Uint8List?> screenshot({
+    String? format = 'image/jpeg',
+    bool includeLibassSubtitles = false,
+  }) async {
+    captureCalls++;
+    return pendingCapture?.future;
+  }
 
   Future<void> _tail = Future<void>.value();
   Completer<void>? _nextOpenGate;
@@ -4551,6 +6325,10 @@ class _RecordingEngine extends PlatformPlayer {
     progress(const Duration(seconds: 15));
   }
 
+  // Delayed notification from the previous media; the current snapshot
+  // still says it is playing.
+  void emitStaleCompletion() => completedController.add(true);
+
   void finish() {
     state = state.copyWith(completed: true);
     completedController.add(true);
@@ -4596,6 +6374,9 @@ class _RecordingEngine extends PlatformPlayer {
   Future<void> pause() {
     pauseCalls++;
     return _locked(() async {
+      if (pendingPause case final gate?) await gate.future;
+      if (quarantined) throw TimeoutException('pause reply overdue');
+      if (rejectPause) throw StateError('pause failed');
       state = state.copyWith(playing: false);
       playingController.add(false);
     });
@@ -4605,6 +6386,7 @@ class _RecordingEngine extends PlatformPlayer {
   Future<void> playOrPause() => state.playing ? pause() : play();
   @override
   Future<void> stop() async {
+    stopCalls++;
     final gate = pendingStop;
     pendingStop = null;
     if (gate != null) await gate.future;
@@ -4635,6 +6417,7 @@ class _RecordingEngine extends PlatformPlayer {
   Future<void> dispose() async {
     disposeCalls++;
     await super.dispose();
+    if (rejectDispose) throw StateError('fixture dispose failed');
   }
 }
 
@@ -4644,6 +6427,15 @@ class _RecordingEngine extends PlatformPlayer {
 class _NativeLockEngine implements NativePlayer {
   _NativeLockEngine(this.engine);
   final _RecordingEngine engine;
+  @override
+  bool isVideoControllerAttached = false;
+  @override
+  final videoControllerCompleter = Completer<void>();
+
+  @override
+  bool get isQuarantined => engine.quarantined;
+  @override
+  bool get isCapacityExceeded => false;
 
   @override
   PlayerState get state => engine.state;
@@ -4782,6 +6574,8 @@ class _RotatingAccount extends _PauseAccount {
   int _rules = 0;
   int expandedRequests = 0;
   final warmed = <int>[];
+  Completer<void>? warmupGate;
+  RulePlaybackCancellationToken? warmupToken;
 
   @override
   Future<void> prefetchPlaybackForEpisode(
@@ -4792,6 +6586,8 @@ class _RotatingAccount extends _PauseAccount {
     RulePlaybackCancellationToken? cancellationToken,
   }) async {
     warmed.add(episode.id);
+    warmupToken = cancellationToken;
+    await warmupGate?.future;
   }
 
   @override
@@ -4833,6 +6629,17 @@ class _RotatingAccount extends _PauseAccount {
       ),
     );
   }
+}
+
+// Opening the line drawer after the first episode requested a scan must
+// produce a fresh stream, just like a new query against the real repository.
+class _SwitchingAccount extends _RotatingAccount {
+  @override
+  Stream<PlaybackLineLookupUpdate> lineUpdatesForEpisode(
+    AnimeSubject subject,
+    AnimeEpisode episode, {
+    RulePlaybackCancellationToken? cancellationToken,
+  }) => const Stream.empty();
 }
 
 class _PostingAccount extends _RotatingAccount {
@@ -4888,6 +6695,71 @@ class _RefreshAccount extends _PauseAccount {
   }
 }
 
+class _SeasonAccount extends _PauseAccount {
+  _SeasonAccount() : super(online: true, rememberLine: true, outroSeconds: 1);
+  static const route = PlaybackLine(
+    id: 'played',
+    episodeId: -9002,
+    providerId: 'integration:played',
+    providerName: 'First provider',
+    title: 'First',
+    quality: 'Original',
+    format: 'hls',
+    url: 'https://played.example/shared.m3u8',
+    available: true,
+    serverVerified: true,
+  );
+  final queries = <AnimeEpisode>[];
+  final finished = <AnimeEpisode>[];
+  final positions = <AnimeEpisode, Duration>{};
+  RulePlaybackCancellationToken? lastQuery;
+
+  @override
+  NextEpisodeWarmupBundle? prefetchedWarmupBundleForEpisode(
+    AnimeSubject subject,
+    AnimeEpisode episode, {
+    Duration minValidity = const Duration(seconds: 60),
+  }) => warmup;
+
+  @override
+  Future<List<PlaybackLine>> linesForEpisode(
+    AnimeSubject subject,
+    AnimeEpisode episode, {
+    RulePlaybackCancellationToken? cancellationToken,
+  }) async {
+    queries.add(episode);
+    lastQuery = cancellationToken;
+    return quickResult == null ? [route] : await quickResult!.future;
+  }
+
+  @override
+  Stream<PlaybackLineLookupUpdate> lineUpdatesForEpisode(
+    AnimeSubject subject,
+    AnimeEpisode episode, {
+    RulePlaybackCancellationToken? cancellationToken,
+  }) => const Stream.empty();
+
+  @override
+  Future<void> recordRecommendationCompleted(
+    AnimeSubject subject,
+    AnimeEpisode episode, {
+    int? expectedAccountContextVersion,
+  }) async {
+    finished.add(episode);
+  }
+
+  @override
+  Future<void> updatePlaybackProgress(
+    AnimeSubject subject,
+    AnimeEpisode episode, {
+    required Duration position,
+    required Duration duration,
+    int? expectedAccountContextVersion,
+  }) async {
+    positions[episode] = position;
+  }
+}
+
 class _SequenceAccount extends _PauseAccount {
   _SequenceAccount({required super.online}) : super(outroSeconds: 1);
   final completed = <int>[];
@@ -4927,6 +6799,7 @@ class _PauseAccount extends IsolatedPlayerTestAccount {
     this.autoSwitch = true,
     this.autoSkipOp = false,
     this.autoSkipEd = false,
+    this.autoFullscreen = false,
     this.introStartSeconds = 0,
     this.introSeconds = 0,
     this.outroSeconds = 0,
@@ -4973,6 +6846,7 @@ class _PauseAccount extends IsolatedPlayerTestAccount {
   }) async {}
   final bool autoSwitch;
   final bool autoSkipOp, autoSkipEd;
+  final bool autoFullscreen;
   final int introStartSeconds;
   final int introSeconds;
   final int outroSeconds;
@@ -4994,6 +6868,7 @@ class _PauseAccount extends IsolatedPlayerTestAccount {
     settings: PlaybackSettings(
       rememberLine: rememberLine,
       autoNext: outroSeconds > 0,
+      autoFullscreen: autoFullscreen,
       autoSkipOp: autoSkipOp,
       autoSkipEd: autoSkipEd,
       skipIntroStartSeconds: introStartSeconds,

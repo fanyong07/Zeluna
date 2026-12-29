@@ -50,14 +50,29 @@ void main() {
     expect(find.text('推荐偏好已重置'), findsNothing);
   });
 
-  testWidgets('home switches and tab selection compose within a frame', (
+  testWidgets('recommendation edits preserve hidden tab preferences', (
     tester,
   ) async {
     final controller = await form(tester, const HomeSettingsPage());
+    controller.setRecentTab();
     await tester.tap(find.byKey(const ValueKey('setting_switch_个性化推荐')));
-    await tester.tap(find.text(AnimeHomeTab.recent.label));
+    expect(find.byType(Radio<AnimeHomeTab>), findsNothing);
     expect(controller.updated?.defaultTab, AnimeHomeTab.recent);
     expect(controller.updated?.personalizedRecommendations, isFalse);
+  });
+
+  testWidgets('a rendered playback edit expires on account switch', (
+    tester,
+  ) async {
+    final controller = await form(tester, const SettingsPage());
+    final view = tester.widget<PlaybackSettingsView>(
+      find.byType(PlaybackSettingsView),
+    );
+    controller.switchAccount();
+    view.onChanged(view.settings.copyWith(autoNext: !view.settings.autoNext));
+    await tester.pumpAndSettle();
+    expect(controller.playbackWrites, 0);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('appearance edits compose and cannot cross owners', (
@@ -154,6 +169,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('setting_switch_启用自建弹幕库')));
     expect(controller.updated?.customDanmakuEnabled, isTrue);
     expect(controller.updated?.bilibiliDanmakuEnabled, isFalse);
+    expect(controller.updated?.danmakuTimelineSync, isTrue);
   });
 
   testWidgets(
@@ -163,6 +179,35 @@ void main() {
       controller.version++;
       await tester.tap(find.byKey(const ValueKey('setting_switch_启用自建弹幕库')));
       expect(controller.updated, isNull);
+    },
+  );
+
+  testWidgets(
+    'the hub prioritizes playback and links to recommendation controls',
+    (tester) async {
+      await _setViewport(tester);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            animeControllerProvider.overrideWith(_FakeAnimeController.new),
+          ],
+          child: const AnimeApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final router = ProviderScope.containerOf(
+        tester.element(find.byType(AnimeApp)),
+      ).read(routerProvider);
+      router.go('/settings');
+      await tester.pumpAndSettle();
+      expect(find.text('播放设置').hitTestable(), findsOneWidget);
+      expect(find.text('打开媒体'), findsNothing);
+      expect(find.text('下载管理'), findsNothing);
+      await tester.tap(find.text('主页设置'));
+      await tester.pumpAndSettle();
+      expect(find.byType(HomeSettingsPage), findsOneWidget);
+      expect(find.text('重置推荐偏好'), findsOneWidget);
+      expect(tester.takeException(), isNull);
     },
   );
 
@@ -214,11 +259,17 @@ void main() {
     for (final route in const [
       '/settings/services/media',
       '/settings/services/anime',
+      '/settings/services/sync',
+      '/settings/services/sync?legacy=1',
     ]) {
       router.go(route);
       await tester.pumpAndSettle();
+      expect(router.routeInformationProvider.value.uri.path, '/settings');
       expect(find.byType(SettingsHubPage), findsOneWidget);
       expect(find.byType(ServiceSettingsPage), findsNothing);
+      expect(find.text('启用公开收藏同步'), findsNothing);
+      expect(find.text('自动记录播放历史'), findsNothing);
+      expect(find.text('Bangumi 同步'), findsOneWidget);
       expect(find.text('影视资料与 API'), findsNothing);
       expect(find.text('番剧资料与 API'), findsNothing);
     }
@@ -261,6 +312,7 @@ void main() {
     expect(find.textContaining('AppSecret'), findsNothing);
     expect(find.text('启用 Bilibili 弹幕'), findsOneWidget);
     expect(find.text('启用自建弹幕库'), findsOneWidget);
+    expect(find.text('弹幕时间轴同步'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -329,7 +381,9 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('自托管 HTTP（不安全） · http://192.168.1.20'), findsNWidgets(2));
+    expect(find.text('使用在线服务'), findsNothing);
+    expect(find.text('未启用，请检查服务地址和安全设置'), findsOneWidget);
+    expect(find.text('自托管 HTTP（不安全） · http://192.168.1.20'), findsOneWidget);
     expect(find.text('允许不安全 HTTP'), findsOneWidget);
     final toggle = find.byKey(const ValueKey('setting_switch_允许不安全 HTTP'));
     await tester.ensureVisible(toggle);
@@ -501,6 +555,24 @@ class _SelfHostedSettingsController extends AnimeController {
 class _HomeSettingsController extends AnimeController {
   static int resetCalls = 0;
   HomePreferences? updated;
+  var playbackWrites = 0;
+
+  @override
+  Future<void> updateSettings(PlaybackSettings settings) async {
+    playbackWrites++;
+  }
+
+  void setRecentTab() {
+    final current = state.requireValue;
+    state = AsyncData(
+      current.copyWith(
+        homePreferences: current.homePreferences.copyWith(
+          defaultTab: AnimeHomeTab.recent,
+        ),
+      ),
+    );
+  }
+
   final appearanceUpdates = <AppearanceSettings>[];
 
   @override

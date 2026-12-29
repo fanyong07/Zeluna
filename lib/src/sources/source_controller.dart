@@ -357,7 +357,10 @@ final class SourceController {
                     currentCommunitySubscriptionSeedVersion))) {
       final seed = await _fetchSeed(origin, optional: true);
       checkAccount();
-      if (!seed.isEmpty && rulePlugins.communitySeedVersion < seed.version) {
+      if (!seed.isEmpty &&
+          (rulePlugins.communitySeedVersion < seed.version ||
+              rulePlugins.communitySeedVersion == seed.version &&
+                  seed.hasLiveActionAdditions)) {
         rulePlugins = _normalizeRulePlugins(
           _applyCommunitySubscriptionSeed(
             rulePlugins,
@@ -471,20 +474,38 @@ final class SourceController {
   Future<void> toggleRulePlugin(String id, bool enabled) =>
       setInstalledRulePluginsEnabled([id], enabled);
 
-  Future<void> approveRulePluginPermissionsAndEnable(String id) =>
-      _changeRules((state) {
-        if (!state.installedIds.contains(id)) return null;
-        final rule = repositoryFor(state).byId(id);
-        if (rule == null || !rule.canResolveNatively) return null;
-        final manifest = rule.effectiveManifest;
-        return state.copyWith(
+  Future<bool> approveRulePluginPermissionsAndEnable(
+    String id, {
+    required String expectedDigest,
+    required int expectedAccountContextVersion,
+  }) async {
+    if (!_gate.loaded || contextVersion != expectedAccountContextVersion) {
+      return false;
+    }
+    final scope = _gate.capture();
+    return _mutations.run(() async {
+      // A refresh queued ahead of confirmation can replace a rule under
+      // the same id. Only grant the revision actually shown in the dialog.
+      if (!_gate.isCurrent(scope)) return false;
+      final state = _snapshot.rulePlugins;
+      if (!state.installedIds.contains(id)) return false;
+      final rule = repositoryFor(state).byId(id);
+      if (rule == null || !rule.canResolveNatively) return false;
+      final manifest = rule.effectiveManifest;
+      if (manifest.permissionDigest != expectedDigest) return false;
+      await _replaceRulePlugins(
+        scope,
+        state.copyWith(
           enabledIds: {...state.enabledIds, id},
           approvedPermissionDigests: {
             ...state.approvedPermissionDigests,
-            if (manifest.requiresApproval) id: manifest.permissionDigest,
+            if (manifest.requiresApproval) id: expectedDigest,
           },
-        );
-      });
+        ),
+      );
+      return _gate.isCurrent(scope) && _snapshot.rulePlugins.isEnabled(id);
+    });
+  }
 
   Future<void> setInstalledRulePluginsEnabled(
     Iterable<String> ids,
@@ -993,12 +1014,46 @@ final class SourceController {
     bool refreshExisting = false,
     bool migrateLegacy = false,
   }) {
+    // A background poll for a supplement must not reapply the base seed.
+    // An explicit refresh still follows the normal subscription workflow.
+    final appendOnly =
+        !refreshExisting &&
+        seed.hasLiveActionAdditions &&
+        !forceEnableSeeded &&
+        !migrateLegacy &&
+        current.communitySeedVersion == seed.version;
     final upgrade =
+        appendOnly ||
         refreshExisting ||
         forceEnableSeeded ||
         (current.communitySeedVersion > 0 &&
             current.communitySeedVersion < seed.version);
     final original = {for (final rule in current.customRules) rule.id: rule};
+    // A private import can use another name or category for the same API.
+    // Respect it even when it has been disabled or uninstalled.
+    String endpoint(String value) {
+      final uri = Uri.tryParse(value.trim());
+      if (uri == null) return '';
+      var address = uri.removeFragment().toString();
+      // MacCMS replaces only these fields on every search and detail call.
+      // Keep distinct datasets and authenticated endpoints separate.
+      if (uri.hasQuery &&
+          uri.queryParameters.keys.every(const {'ac', 'wd', 'ids'}.contains)) {
+        address = address.split('?').first;
+      }
+      return address.replaceFirst(RegExp(r'/+$'), '');
+    }
+
+    bool duplicatesImport(RulePlugin rule) {
+      if (!rule.liveActionOnly || original.containsKey(rule.id)) return false;
+      final target = endpoint(rule.baseUrl);
+      return original.values.any(
+        (r) =>
+            r.engine == rule.engine &&
+            (endpoint(r.baseUrl) == target || endpoint(r.searchUrl) == target),
+      );
+    }
+
     final custom = {...original};
     final repositories = [...current.repositories];
     final installedIds = {...current.installedIds};
@@ -1021,6 +1076,12 @@ final class SourceController {
         (r) => r.id == recordId || r.url.trim() == url,
       );
       if (index >= 0 && !upgrade) continue;
+      // A supplement carries no authority to refresh the base list or
+      // restore a subscription that the viewer removed.
+      if (appendOnly &&
+          (index < 0 || !bundle.rules.any((r) => r.liveActionOnly))) {
+        continue;
+      }
       bool owns(RulePlugin rule) {
         final owner = rule.effectiveManifest.sourceRepository.trim();
         return owner == url ||
@@ -1036,11 +1097,14 @@ final class SourceController {
       }
       final filtered = {
         for (final r in bundle.rules)
-          if (!isSpecialtyAdultProvider(r.id, r.name, r.name, r.baseUrl))
+          if ((!appendOnly ||
+                  r.liveActionOnly && !original.containsKey(r.id)) &&
+              !duplicatesImport(r) &&
+              !isSpecialtyAdultProvider(r.id, r.name, r.name, r.baseUrl))
             r.id: r,
       };
       // A manual refresh can clear a subscription containing only rejected entries.
-      if (filtered.isEmpty && !refreshExisting) continue;
+      if (filtered.isEmpty && (appendOnly || !refreshExisting)) continue;
       final ids = <String>{};
       for (final rule in filtered.values) {
         final previous = [
@@ -1082,13 +1146,25 @@ final class SourceController {
           custom[rule.id] = next;
         }
       }
-      if (index >= 0 && bundle.isComplete) {
+      if (!appendOnly && index >= 0 && bundle.isComplete) {
         // Keep legacy selections until normalization maps any declared renames.
-        custom.removeWhere((id, rule) => !ids.contains(id) && owns(rule));
+        custom.removeWhere((id, rule) {
+          if (ids.contains(id) || !owns(rule)) return false;
+          // A server without video extensions may temporarily withdraw the
+          // rule. Forget its endpoint, but keep the viewer's opt-out by ID.
+          if (respectUninstalled &&
+              rule.liveActionOnly &&
+              installedIds.contains(id) &&
+              !enabledIds.contains(id)) {
+            uninstalledIds.add(id);
+          }
+          return true;
+        });
       }
       pending[bundle] = (index: index, recordId: recordId, ids: ids);
     }
 
+    if (appendOnly && pending.isEmpty) return current;
     RulePluginRepository merged() {
       final rules = custom.values.toList(growable: false);
       return listEquals(rules, current.customRules)
@@ -1123,6 +1199,28 @@ final class SourceController {
         repository = merged();
       }
     }
+    // A new provider can serve both categories. Never reactivate a whole
+    // subscription or a category the viewer has switched off.
+    bool videoBundleOff(RulePlugin rule) {
+      if (!rule.liveActionOnly) return false;
+      final origin = rule.effectiveManifest.sourceRepository;
+      final prior = current.customRules.where(
+        (r) =>
+            r.managedInternal &&
+            r.effectiveManifest.sourceRepository == origin &&
+            (current.installedIds.contains(r.id) ||
+                current.uninstalledIds.contains(r.id)),
+      );
+      if (prior.isEmpty) return false;
+      final enabled = prior.where((r) => current.isEnabled(r.id));
+      if (enabled.isEmpty) return true;
+      return rule.supportedContentTypes.any(
+        (type) =>
+            prior.any((r) => r.supportsContentType(type)) &&
+            !enabled.any((r) => r.supportsContentType(type)),
+      );
+    }
+
     bool install(RulePlugin rule) {
       final id = rule.id;
       if (uninstalledIds.contains(id) ||
@@ -1136,7 +1234,7 @@ final class SourceController {
           forceEnableSeeded ||
           enabledIds.contains(id) ||
           rule.legacyIds.any(enabledIds.contains) ||
-          (added && !allDisabled);
+          (added && !allDisabled && !videoBundleOff(rule));
       if (rule.canResolveNatively && shouldEnable) {
         final manifest = rule.effectiveManifest;
         if (manifest.requiresApproval) {
@@ -1147,7 +1245,7 @@ final class SourceController {
       return true;
     }
 
-    if (seed.includeOptionalBuiltInRules) {
+    if (!appendOnly && seed.includeOptionalBuiltInRules) {
       for (final rule in const RulePluginRepository().allRules) {
         install(repository.byId(rule.id) ?? rule);
       }
@@ -1162,6 +1260,20 @@ final class SourceController {
         for (final rule in repository.byIds(item.ids).values)
           if (install(rule)) rule.id,
       };
+      if (appendOnly) {
+        if (ids.isEmpty || prior == null) continue;
+        repositories[item.index] = RuleRepositoryRecord(
+          id: prior.id,
+          name: prior.name,
+          url: prior.url,
+          importedAt: prior.importedAt,
+          ruleCount: prior.ruleCount + ids.length,
+          autoRefresh: prior.autoRefresh,
+          managedInternal: prior.managedInternal,
+          legacyIds: prior.legacyIds,
+        );
+        continue;
+      }
       final record = RuleRepositoryRecord(
         id: prior?.id ?? item.recordId,
         name: bundle.name,
@@ -1238,7 +1350,9 @@ final class SourceController {
         if (!current()) return false;
         final state = _snapshot.rulePlugins;
         if (seed.version < state.communitySeedVersion ||
-            (!manual && seed.version == state.communitySeedVersion)) {
+            (!manual &&
+                seed.version == state.communitySeedVersion &&
+                !seed.hasLiveActionAdditions)) {
           return false;
         }
         final updated = _applyCommunitySubscriptionSeed(
@@ -1246,6 +1360,7 @@ final class SourceController {
           seed,
           refreshExisting: manual,
         );
+        if (identical(updated, state)) return manual;
         await _replaceRulePlugins(scope, updated, commitIfCurrent: current);
         return current();
       });

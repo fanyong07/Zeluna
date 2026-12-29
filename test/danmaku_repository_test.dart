@@ -65,6 +65,26 @@ void main() {
       expect([partial.reads, failure.reads, complete.reads], [1, 0, 1]);
     },
   );
+  test(
+    'custom catalogs keep packed and ordinary comments in every envelope',
+    () {
+      const comments = [
+        {'time': 2, 'text': '普通', 'id': 'note'},
+        {'p': '1,1,16777215', 'm': '紧凑', 'cid': 99},
+      ];
+      for (final value in [
+        comments,
+        {'comments': comments},
+        {'data': comments},
+      ]) {
+        final result = parseCustomDanmaku(value);
+        expect(result.map((c) => c.id), ['custom-0', 'note']);
+        expect(result.map((c) => c.text), ['紧凑', '普通']);
+        expect(result.map((c) => c.provider), everyElement('自建弹幕库'));
+      }
+    },
+  );
+
   test('malformed timestamps cannot hide other valid comments', () {
     final result = parseCustomDanmaku([
       {'id': 'a', 'time': 1, 'text': '保留'},

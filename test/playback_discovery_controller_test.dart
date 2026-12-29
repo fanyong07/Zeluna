@@ -10,6 +10,8 @@ import 'package:anime/src/domain/client_media_resolver.dart';
 import 'package:anime/src/domain/reviewed_hls.dart';
 import 'package:anime/src/playback/local_route_ranker.dart';
 import 'package:anime/src/playback/playback_discovery_controller.dart';
+import 'package:anime/src/playback/playback_request_identity.dart'
+    show upsertPlaybackLine;
 import 'package:anime/src/player/lines/playback_line_controller.dart';
 import 'package:anime/src/player/playback_line_display.dart'
     show mergePlaybackLineSnapshot, mergePlaybackLineMediaMetadata;
@@ -23,6 +25,165 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  test(
+    'scheduled refresh cannot cancel an active foreground request',
+    () async {
+      final pending = Completer<List<PlaybackLine>>();
+      final live = _line('live', clientVerified: true);
+      final tokens = <RulePlaybackCancellationToken>[];
+      final controller = _controller(
+        activeVersion: () => 1,
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async {
+            tokens.add(cancellationToken!);
+            return pending.future;
+          },
+        ),
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'guest', contextVersion: 1);
+      final play = controller.linesForEpisode(_subject, _episode);
+      await _waitUntil(() => tokens.isNotEmpty);
+      final warm = controller.prefetchPlaybackForEpisode(
+        _subject,
+        _episode,
+        forceRefresh: true,
+      );
+      final retired = tokens.first.isCancelled;
+      pending.complete([live]);
+      await warm;
+      expect(await play, [live]);
+      expect(retired, isFalse);
+      expect(tokens, hasLength(1));
+    },
+  );
+
+  test(
+    'episode refresh invalidates both quick and expanded snapshots',
+    () async {
+      var calls = 0;
+      final controller = _controller(
+        activeVersion: () => 1,
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            _line(++calls == 1 ? 'old' : 'fresh', clientVerified: true),
+          ],
+        ),
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'guest', contextVersion: 1);
+      expect(
+        (await controller.linesForEpisode(_subject, _episode)).single.id,
+        'old',
+      );
+      final refresh = await controller.linesForEpisodeMode(
+        _subject,
+        _episode,
+        expandAll: true,
+        forceRefresh: true,
+      );
+      expect(refresh.single.id, 'fresh');
+      expect(
+        (await controller.linesForEpisode(_subject, _episode)).single.id,
+        'fresh',
+      );
+    },
+  );
+
+  test(
+    'episode fence applies before raw caching, ranking and download',
+    () async {
+      final good = _line('right', clientVerified: true);
+      final wrong = _line(
+        'wrong',
+        episodeId: _episode.id + 1,
+        clientVerified: true,
+      );
+      final controller = _controller(
+        activeVersion: () => 1,
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            wrong,
+            good,
+          ],
+        ),
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'guest', contextVersion: 1);
+      expect(await controller.linesForEpisode(_subject, _episode), [good]);
+      expect(await controller.linesForEpisode(_subject, _episode), [good]);
+      expect(await controller.downloadLinesForEpisode(_subject, _episode), [
+        good,
+      ]);
+      final scan = await controller
+          .lineUpdatesForEpisode(_subject, _episode)
+          .last;
+      expect(scan.lines, [good]);
+    },
+  );
+
+  test(
+    'episode refresh retires late probes with a different provider preference',
+    () async {
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      var reads = 0;
+      final fresh = _line(
+        'fresh',
+        provider: 'zeluna:new',
+        clientVerified: true,
+      );
+      final controller = _controller(
+        activeVersion: () => 1,
+        backend: _FakePlaybackRepository(
+          load: (_, _, {required expandAll, cancellationToken}) async => [
+            if (++reads == 1)
+              _line(
+                'old',
+                provider: 'zeluna:old',
+                available: false,
+                requiresClientProbe: true,
+              )
+            else
+              fresh,
+          ],
+        ),
+        verify:
+            (
+              line, {
+              enrichMetadata = true,
+              forceRefresh = false,
+              cancellationToken,
+            }) async {
+              if (line.id == 'old') {
+                if (!entered.isCompleted) entered.complete();
+                await release.future;
+              }
+              return _verified(line);
+            },
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'guest', contextVersion: 1);
+      final old = controller.linesForEpisode(
+        _subject,
+        _episode,
+        preferredProviderId: 'zeluna:old',
+      );
+      await entered.future.timeout(const Duration(seconds: 3));
+      final result = await controller.linesForEpisode(
+        _subject,
+        _episode,
+        preferredProviderId: 'zeluna:new',
+        forceRefresh: true,
+      );
+      release.complete();
+      expect(result, [fresh]);
+      expect(await old, isEmpty);
+      expect(await controller.linesForEpisode(_subject, _episode), [fresh]);
+      expect(reads, 2);
+    },
+  );
+
   test(
     'early episode remains discoverable when the catalogue date is late',
     () async {
@@ -4553,6 +4714,84 @@ void main() {
     }
   });
 
+  for (final animated in [false, true]) {
+    testWidgets(
+      'verified managed movie detail lookup is reusable only for live action (animation=$animated)',
+      (tester) async {
+        final film = _subject.copyWith(
+          source: 'tmdb:movie:400602',
+          categories: animated ? const [AnimeCategory(name: '动画')] : const [],
+        );
+        const line = PlaybackLine(
+          id: 'device',
+          episodeId: 400602001,
+          providerId: 'managed',
+          providerName: 'Film',
+          title: '正片',
+          quality: '1080P',
+          format: 'HLS',
+          available: true,
+          clientVerified: true,
+          managedLiveAction: true,
+          url: 'https://film.example.com/watch.m3u8',
+        );
+        var lookups = 0;
+        final controller = _controller(
+          backend: _FakePlaybackRepository.empty(),
+          rule: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async {
+              lookups++;
+              return const [line];
+            },
+          ),
+          activeVersion: () => 1,
+        );
+        addTearDown(controller.dispose);
+        _load(
+          controller,
+          accountId: 'viewer',
+          contextVersion: 1,
+          ruleState: const RulePluginState(
+            enabledIds: {'managed', 'custom:tvbox:remembered'},
+            installedIds: {'managed', 'custom:tvbox:remembered'},
+          ),
+        );
+        controller.prefetchPlayback(film, const [_episode]);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 8));
+        expect(lookups, 1);
+        expect(
+          controller.prefetchedLineForEpisode(film, _episode)?.id,
+          animated ? null : line.id,
+        );
+        expect(
+          controller
+              .prefetchedLineForEpisode(
+                film,
+                _episode,
+                preferredProviderId: 'managed',
+              )
+              ?.id,
+          animated ? null : line.id,
+        );
+        expect(
+          controller.prefetchedLineForEpisode(
+            film,
+            _episode,
+            preferredProviderId: 'custom:tvbox:remembered',
+          ),
+          isNull,
+        );
+        expect(
+          controller.prefetchedLineForEpisode(film, _episodeFor(2)),
+          isNull,
+        );
+        controller.applyRuleState(const RulePluginState(), contextVersion: 1);
+        expect(controller.prefetchedLineForEpisode(film, _episode), isNull);
+      },
+    );
+  }
+
   test(
     'detail prefetch and foreground share the same in-flight candidate probe',
     () async {
@@ -5656,8 +5895,21 @@ void main() {
             });
             await probeEntered.future.timeout(const Duration(seconds: 3));
             releaseProbe.complete();
-            expect((await updates).last.lines, [same(candidate), same(full)]);
+            final inventory = (await updates).last.lines;
+            expect(inventory, [
+              same(candidate),
+              if (distinct != 'episode') same(full),
+            ]);
             expect(full.available, isTrue);
+            if (distinct == 'episode') {
+              // The other episode keeps its own route and original evidence.
+              final other = await controller.linesForEpisodeMode(
+                _subject,
+                _episodeFor(2),
+                expandAll: true,
+              );
+              expect(other, [same(full)]);
+            }
           },
         );
       }
@@ -5679,6 +5931,7 @@ void main() {
           test('$mode $distinct probeSuccess=$probeSucceeds', () async {
             final warmup = mode == 'warmup';
             final hasPeer = distinct != 'same-request';
+            final sameEpisodePeer = hasPeer && distinct != 'episode';
             // A single already-available route still awaits its real probe;
             // with a peer, only B is initially playable, so warmup cannot exit.
             final initiallyVerified = !hasPeer && !probeSucceeds;
@@ -5769,17 +6022,17 @@ void main() {
             releaseProbe.complete();
             final expected = [
               if (!warmup || probeSucceeds) same(probed),
-              if (hasPeer) same(peer),
+              if (sameEpisodePeer) same(peer),
             ];
             final result = await first.timeout(const Duration(seconds: 3));
             expect(result, expected);
             expect(result.where((line) => line.available), [
               if (probeSucceeds) same(probed),
-              if (hasPeer) same(peer),
+              if (sameEpisodePeer) same(peer),
             ]);
-            // Read the same public lookup again: cached payload must retain B.
-            // A warmup with no reusable line keeps its existing eviction policy.
-            final evicted = warmup && !hasPeer && !probeSucceeds;
+            // Read the same public lookup again. The cache retains a distinct
+            // peer for the same episode. No other episode can prop up a warmup.
+            final evicted = warmup && !sameEpisodePeer && !probeSucceeds;
             expect(controller.cachedBackendEntries, evicted ? 0 : 1);
             expect(
               await lookup().timeout(const Duration(seconds: 3)),
@@ -5789,6 +6042,18 @@ void main() {
             // Full lookup retains its existing success-only cache-write policy;
             // warmup caches only reusable results. Do not broaden semantics.
             expect(probeCalls, evicted || (!warmup && !probeSucceeds) ? 2 : 1);
+            if (distinct == 'episode') {
+              expect(peer.available, isTrue);
+              final other = await controller.linesForEpisodeMode(
+                _subject,
+                _episodeFor(2),
+                expandAll: !warmup,
+                lookupIntent: warmup
+                    ? PlaybackLookupIntent.warmup
+                    : PlaybackLookupIntent.interactive,
+              );
+              expect(other, [same(peer)]);
+            }
           });
         }
       }
@@ -5839,7 +6104,7 @@ void main() {
         headers: first.headers,
         clientVerified: true,
       );
-      expect(replacePlaybackLine(result, checked), [same(checked), ...others]);
+      expect(upsertPlaybackLine(result, checked), [same(checked), ...others]);
     });
 
     test('retains distinct trust constraints', () {

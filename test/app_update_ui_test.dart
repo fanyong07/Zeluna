@@ -51,6 +51,7 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
+        expect(find.text('检查更新'), findsOneWidget);
         final button = find.text(installer ? '启动安装器' : '打开更新包目录');
         await tester.tap(button);
         await tester.pumpAndSettle();
@@ -78,6 +79,67 @@ void main() {
       },
     );
   }
+  for (final holdDownload in [true, false]) {
+    testWidgets('held update actions stay with their package ($holdDownload)', (
+      tester,
+    ) async {
+      final f = _UiFixture();
+      addTearDown(f.controller.dispose);
+      await f.controller.check();
+      await f.controller.download();
+      f.repository.result = UpdateRelease(
+        version: '1.3.3',
+        buildNumber: 89,
+        apkUri: Uri.parse('https://example.com/second.apk'),
+        sha256: 'b' * 64,
+        bytes: 2048,
+        notes: '',
+      );
+      await f.controller.check();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            appUpdateControllerProvider.overrideWithValue(f.controller),
+          ],
+          child: const MaterialApp(
+            home: Scaffold(body: SingleChildScrollView(child: AppUpdateCard())),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final previous = find.text('查看已下载的 v1.3.2');
+      final down = await tester.startGesture(
+        tester.getCenter(holdDownload ? find.text('下载更新') : previous),
+        pointer: 1,
+      );
+      await tester.pump();
+      if (holdDownload) {
+        final switchPackage = await tester.startGesture(
+          tester.getCenter(previous),
+          pointer: 2,
+        );
+        await switchPackage.up();
+      } else {
+        f.controller.showPreviousDownload();
+      }
+      await tester.pumpAndSettle();
+      await down.up();
+      await tester.pumpAndSettle();
+      expect(f.platform.installs, 0);
+      expect(f.controller.hasInstaller, isTrue);
+      expect(find.text('立即安装'), findsOneWidget);
+      await tester.tap(find.text('返回新版 v1.3.3'));
+      await tester.pumpAndSettle();
+      await tester.tap(previous);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除安装包'));
+      await tester.pumpAndSettle();
+      expect(f.controller.hasInstaller, isFalse);
+      expect(f.controller.release, f.repository.result);
+      expect(find.text('下载更新'), findsOneWidget);
+    });
+  }
+
   testWidgets('mobile card checks downloads and opens installer only on tap', (
     tester,
   ) async {
@@ -132,6 +194,8 @@ void main() {
           ),
         ),
       );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('检查更新'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('允许安装应用'));
       await tester.pumpAndSettle();

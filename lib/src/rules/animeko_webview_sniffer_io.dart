@@ -5,7 +5,6 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
-import '../core/serial_queue.dart';
 import 'android_webview_task_queue.dart';
 import 'animeko_webview_sniffer_base.dart';
 import 'rule_playback_cancellation.dart';
@@ -20,7 +19,7 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
 
   static final instance = _WindowsAnimekoWebViewSniffer._();
 
-  final _queue = SerialQueue();
+  final _tasks = WebViewTaskQueue();
   Future<InAppWebViewController?>? _initialization;
   HeadlessInAppWebView? _webView;
   InAppWebViewController? _controller;
@@ -60,13 +59,18 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
   @override
   Future<AnimekoWebViewSniffResult?> sniff(AnimekoWebViewSniffRequest request) {
     if (!request.manifest.webViewSniffing) return Future.value(null);
-    return _queue.run(() => _sniffSerial(request));
+    return _tasks.run(
+      timeout: request.timeout,
+      cancellationToken: request.cancellationToken,
+      task: (token) => _sniffSerial(request, token),
+    );
   }
 
   Future<AnimekoWebViewSniffResult?> _sniffSerial(
     AnimekoWebViewSniffRequest request,
+    RulePlaybackCancellationToken cancellation,
   ) async {
-    if (request.cancellationToken?.isCancelled == true) return null;
+    if (cancellation.isCancelled || _inFlightCallbacks != 0) return null;
     final controller = await _ensureController(request);
     if (controller == null) return null;
 
@@ -74,7 +78,8 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
       request,
       _SniffNetworkPolicy(request),
       () => controller,
-      request.cancellationToken,
+      cancellation,
+      trackNative: _trackCallback<void>,
     );
     try {
       if (!session.active() ||
@@ -107,7 +112,6 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
       if (!session.active()) return null;
       await session.seedCookies();
       if (!session.active()) return null;
-      session.startTimeout();
       await controller.loadUrl(
         urlRequest: URLRequest(
           url: WebUri(request.pageUrl.toString()),
@@ -136,10 +140,12 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
     AnimekoWebViewSniffRequest request,
   ) async {
     final created = Completer<InAppWebViewController>();
-    final webView = HeadlessInAppWebView(
+    late final HeadlessInAppWebView webView;
+    webView = HeadlessInAppWebView(
       initialUrlRequest: URLRequest(url: WebUri('about:blank')),
       initialSettings: _sniffSettings(request),
       onWebViewCreated: (controller) {
+        if (!identical(_webView, webView)) return;
         _controller = controller;
         if (!created.isCompleted) created.complete(controller);
       },
@@ -180,6 +186,15 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
       await webView.run();
       return await created.future.timeout(const Duration(seconds: 10));
     } catch (_) {
+      // If run succeeded but the creation callback timed out, the native
+      // instance already exists. Retire it before admitting a new one.
+      if (webView.isRunning()) {
+        try {
+          await webView.dispose();
+        } catch (_) {
+          _tasks.quarantine();
+        }
+      }
       _webView = null;
       _controller = null;
       _initialization = null;
@@ -219,6 +234,7 @@ class _WindowsAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
     try {
       await webView.dispose();
     } catch (_) {
+      _tasks.quarantine();
       return;
     }
     _webView = null;
@@ -328,8 +344,9 @@ final class _SniffSession {
     this.request,
     this.network,
     this._storageController,
-    RulePlaybackCancellationToken? cancellation,
-  ) {
+    RulePlaybackCancellationToken? cancellation, {
+    this.trackNative,
+  }) {
     _unlink = cancellation?.register(close);
   }
 
@@ -341,7 +358,25 @@ final class _SniffSession {
 
   bool active() => !result.isCompleted;
 
-  Timer? timeoutTimer;
+  final Future<void> Function(Future<void> Function())? trackNative;
+  bool _polling = false;
+
+  void _schedule(Future<void> Function() run) {
+    unawaited(trackNative?.call(run) ?? run());
+  }
+
+  void _poll(InAppWebViewController controller, String? url) {
+    if (_polling || !active()) return;
+    _polling = true;
+    _schedule(() async {
+      try {
+        await _pollDomResources(controller, url);
+      } finally {
+        _polling = false;
+      }
+    });
+  }
+
   Timer? nestedSettleTimer;
   Timer? pollTimer;
   Timer? iframeFollowTimer;
@@ -357,7 +392,7 @@ final class _SniffSession {
     if (!active()) return;
     unawaited(inspect(currentUrl));
     if (!active()) return;
-    unawaited(_pollDomResources(controller, currentUrl));
+    _poll(controller, currentUrl);
     pollTimer?.cancel();
     var ticks = 0;
     pollTimer = Timer.periodic(const Duration(milliseconds: 600), (timer) {
@@ -366,7 +401,7 @@ final class _SniffSession {
         timer.cancel();
         return;
       }
-      unawaited(_pollDomResources(controller, currentUrl));
+      _poll(controller, currentUrl);
     });
   }
 
@@ -403,7 +438,7 @@ final class _SniffSession {
           _iframeFollowScheduled = true;
           iframeFollowTimer = Timer(
             const Duration(milliseconds: 800),
-            () => unawaited(_followPlayerIframe(controller, candidate)),
+            () => _schedule(() => _followPlayerIframe(controller, candidate)),
           );
         }
       }
@@ -431,13 +466,6 @@ final class _SniffSession {
         urlRequest: URLRequest(url: WebUri(iframeUrl), headers: headers),
       );
     } catch (_) {}
-  }
-
-  void startTimeout() {
-    timeoutTimer = Timer(
-      request.timeout,
-      () => unawaited(finish(nested: nestedUrl)),
-    );
   }
 
   Future<void> seedCookies() async {
@@ -539,7 +567,6 @@ final class _SniffSession {
     if (active()) result.complete(null);
     _unlink?.call();
     _unlink = null;
-    timeoutTimer?.cancel();
     nestedSettleTimer?.cancel();
     pollTimer?.cancel();
     iframeFollowTimer?.cancel();
@@ -673,7 +700,7 @@ class _NativeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
     : _androidHost = androidHost ?? Platform.isAndroid;
 
   // Android CookieManager/WebStorage are process-wide, not per sniffer instance.
-  static final _tasks = AndroidWebViewTaskQueue();
+  static final _tasks = WebViewTaskQueue();
   final bool _androidHost;
 
   @override
@@ -684,23 +711,11 @@ class _NativeAnimekoWebViewSniffer implements AnimekoWebViewSniffer {
     AnimekoWebViewSniffRequest request,
   ) async {
     if (!supported || !request.manifest.webViewSniffing) return null;
-    final lease = await _tasks.acquire(
+    return _tasks.run(
       timeout: request.timeout,
       cancellationToken: request.cancellationToken,
+      task: (token) => _sniffSerial(request, token),
     );
-    if (lease == null) return null;
-    final cancelled = Completer<AnimekoWebViewSniffResult?>();
-    final unlink = lease.cancellation.register(() => cancelled.complete(null));
-    // Cancelled callers return promptly. The lane stays occupied until native
-    // run/setup/dispose acknowledge completion, so a late callback cannot clear
-    // another task's storage or create a second active WebView.
-    final operation = _sniffSerial(request, lease.cancellation).whenComplete(
-      () {
-        unlink();
-        lease.release();
-      },
-    );
-    return Future.any([operation, cancelled.future]);
   }
 
   Future<AnimekoWebViewSniffResult?> _sniffSerial(

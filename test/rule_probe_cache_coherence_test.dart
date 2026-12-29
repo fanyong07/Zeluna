@@ -35,6 +35,47 @@ http.Response _media() => http.Response.bytes(
 
 void main() {
   test(
+    'cancelled queued probes finish before the occupied slot is released',
+    () async {
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      var sent = 0;
+      final resolver = RulePlaybackResolver(
+        client: MockClient((_) async {
+          if (++sent == 1) entered.complete();
+          await release.future;
+          return http.Response('gone', 404);
+        }),
+      );
+      Future<PlaybackLine> start(RulePlaybackCancellationToken token) =>
+          resolver.verifyPlaybackLine(
+            line: _line,
+            forceRefresh: true,
+            cancellationToken: token,
+          );
+      final active = start(RulePlaybackCancellationToken());
+      await entered.future;
+      final token = RulePlaybackCancellationToken();
+      var retired = 0;
+      final work = [
+        for (var i = 0; i < 100; i++)
+          start(token).whenComplete(() => retired++),
+      ];
+      final next = start(RulePlaybackCancellationToken());
+      await Future<void>.delayed(Duration.zero);
+      token.cancel();
+      await Future<void>.delayed(Duration.zero);
+      final beforeRelease = retired;
+      final admitted = sent;
+      release.complete();
+      await Future.wait([active, ...work, next]);
+      expect(beforeRelease, 100);
+      expect(admitted, 1);
+      expect(sent, 2);
+    },
+  );
+
+  test(
     'a verification result keeps the original request when its caller reuses a map',
     () async {
       final input = {'X-Feed': 'one'};

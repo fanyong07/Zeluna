@@ -7,6 +7,47 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  for (final (name, body, miss) in [
+    ('empty RSS', '<rss><list/></rss>', true),
+    ('bare list', '<list/>', true),
+    ('error page', '<error>temporarily blocked</error>', false),
+    (
+      'XHTML challenge',
+      '<html><body>verification required</body></html>',
+      false,
+    ),
+    ('XHTML video', '<html><body><video src="promo"/></body></html>', false),
+    ('RSS error', '<rss><list><error>unavailable</error></list></rss>', false),
+  ]) {
+    test(
+      'only a catalogue can report a clean XML search miss: $name',
+      () async {
+        final resolver = RulePlaybackResolver(
+          client: MockClient(
+            (_) async => http.Response(
+              body,
+              200,
+              headers: {'content-type': 'text/xml; charset=utf-8'},
+            ),
+          ),
+        );
+        addTearDown(resolver.clearCaches);
+        final lines = await resolver.resolveRule(
+          rule: _xmlApiRule,
+          subject: _subject,
+          episode: _episode,
+        );
+        expect(lines.any((l) => l.available), isFalse);
+        expect(
+          lines.any(
+            (l) => l.diagnosticStatus == PlaybackDiscoveryStatus.searchMiss,
+          ),
+          miss,
+        );
+      },
+    );
+  }
+
   test(
     'TVBox XML API resolves the requested episode into a playable line',
     () async {

@@ -7,12 +7,9 @@ extension _AnimeSiteApiResolution on _RuleLookup {
   /// request.  Calling that endpoint avoids loading its ad-funded player while
   /// keeping the same search and episode selection users see in the browser.
   Future<List<PlaybackLine>> _resolveAikanbotApi() async {
-    final page = await _findAikanbotDetail(
-      _TitleQuery(subject, episode.seasonNumber),
-    );
-    if (page == null) {
-      return _unavailable('没有匹配到当前条目。');
-    }
+    final query = _TitleQuery(subject, episode.seasonNumber);
+    final page = await _findAikanbotDetail(query);
+    if (page == null) return _missingSubject(query);
     final detailHtml = await _get(page.url, _headers(referer: rule.baseUrl));
     final root = _documentRoot(detailHtml);
     final videoId =
@@ -39,14 +36,21 @@ extension _AnimeSiteApiResolution on _RuleLookup {
         ? (data['list'] as List)
         : const <Object?>[];
     final candidates = <String>[];
+    final chapters = _ListingMatches();
     for (final rawLine in rawLines) {
       if (rawLine is! Map) continue;
-      final url = _aikanbotEpisodeUrl(rawLine['resData'], episode, page: page);
+      final url = _aikanbotEpisodeUrl(
+        rawLine['resData'],
+        episode,
+        page: page,
+        chapters: chapters,
+      );
       if (url != null) candidates.add(url);
       // The quick collector already bounds its first wave. Keep the complete
       // inventory here so expanded lookup can visit every upstream group.
     }
     if (candidates.isEmpty) {
+      if (chapters.missing) return _missingEpisode();
       return _unavailable('没有找到当前集的 HLS 线路。');
     }
     final headers = _headers(referer: page.url.toString());
@@ -88,12 +92,9 @@ extension _AnimeSiteApiResolution on _RuleLookup {
   /// 短时 HLS 地址。这里复用同一套搜索、详情和清单流程，而不保存
   /// 会过期的媒体 URL。
   Future<List<PlaybackLine>> _resolveSoraniApi() async {
-    final page = await _findSoraniDetail(
-      _TitleQuery(subject, episode.seasonNumber),
-    );
-    if (page == null) {
-      return _unavailable('没有匹配到当前条目。');
-    }
+    final query = _TitleQuery(subject, episode.seasonNumber);
+    final page = await _findSoraniDetail(query);
+    if (page == null) return _missingSubject(query);
 
     final apiHeaders = _soraniHeaders(rule);
     final decoded = jsonDecode(await _get(page.url, apiHeaders));
@@ -105,6 +106,12 @@ extension _AnimeSiteApiResolution on _RuleLookup {
     final selected = _pickSoraniEpisode(episodes, episode, page: page);
     final episodeId = _soraniInt(selected?['episodeId']);
     if (episodeId == null) {
+      if (selected == null &&
+          episodes.whereType<Map>().any(
+            (row) => _soraniInt(row['episodeId']) != null,
+          )) {
+        return _missingEpisode();
+      }
       return _unavailable('没有匹配到当前集。');
     }
     if (selected?['isVip'] == true) {
@@ -222,6 +229,7 @@ extension _AnimeSiteApiResolution on _RuleLookup {
       },
       ordered: !ordered && entries.length == episodes.length,
       movie: page.movie && !ordered,
+      localNumbering: page.localNumbering,
       broadcast: page.broadcast,
     ).singleOrNull;
   }
@@ -265,32 +273,29 @@ extension _AnimeSiteApiResolution on _RuleLookup {
       return _unavailable('站点接口配置不完整。');
     }
 
-    final page = await _findXgCartoonDetail(
-      baseRoot,
-      _TitleQuery(subject, episode.seasonNumber),
-    );
-    if (page == null) {
-      return _unavailable('没有匹配到当前条目。');
-    }
+    final query = _TitleQuery(subject, episode.seasonNumber);
+    final page = await _findXgCartoonDetail(baseRoot, query);
+    if (page == null) return _missingSubject(query);
 
     final detailHtml = await _get(page.url, _headers(referer: '$baseRoot/'));
     final root = _documentRoot(detailHtml);
     final chapterAnchors = root.querySelectorAll(
-      '.detail-right__volumes a.goto-chapter[href]',
+      '.detail-right__volumes a.goto-chapter',
     );
     final anchors = chapterAnchors.isNotEmpty
         ? chapterAnchors
-        : root.querySelectorAll('a.goto-chapter[href]');
+        : root.querySelectorAll('a.goto-chapter');
     final chapters = <({String label, String chapterId})>[];
     final seenChapterIds = <String>{};
+    var repeated = false;
     for (final anchor in anchors) {
-      final href = anchor.attributes['href']?.trim() ?? '';
-      if (href.isEmpty) continue;
-      final chapterUri = Uri.tryParse(href);
+      final chapterUri = Uri.tryParse(anchor.attributes['href']?.trim() ?? '');
       final chapterId = chapterUri?.queryParameters['chapter_id']?.trim() ?? '';
-      if (chapterId.isEmpty ||
-          !RegExp(r'^[a-zA-Z0-9-]+$').hasMatch(chapterId) ||
-          !seenChapterIds.add(chapterId)) {
+      final valid = RegExp(r'^[a-zA-Z0-9-]+$').hasMatch(chapterId);
+      // A repeated key makes the row order ambiguous. Explicit episode
+      // numbers remain usable. Missing keys still occupy their original slot.
+      if (valid && !seenChapterIds.add(chapterId)) {
+        repeated = true;
         continue;
       }
       final label = _cleanText(
@@ -298,9 +303,9 @@ extension _AnimeSiteApiResolution on _RuleLookup {
             ? anchor.text
             : (anchor.attributes['title'] ?? ''),
       );
-      chapters.add((label: label, chapterId: chapterId));
+      chapters.add((label: label, chapterId: valid ? chapterId : ''));
     }
-    if (chapters.isEmpty) {
+    if (seenChapterIds.isEmpty) {
       return _unavailable('详情页未找到分集列表。');
     }
 
@@ -308,13 +313,19 @@ extension _AnimeSiteApiResolution on _RuleLookup {
       chapters,
       episode,
       (item) => item.label,
+      ordered: !repeated,
       movie: page.movie,
+      localNumbering: page.localNumbering,
       broadcast: page.broadcast,
     );
     if (matched.isEmpty) {
-      return _unavailable('没有找到当前集。');
+      return _missingEpisode();
     }
 
+    matched.removeWhere((row) => row.chapterId.isEmpty);
+    if (matched.isEmpty) {
+      return _unavailable('这一集暂时没有可用链接。');
+    }
     final videoOriginUri = Uri.tryParse(videoBase);
     final videoOrigin =
         videoOriginUri != null &&
@@ -455,6 +466,7 @@ String? _aikanbotEpisodeUrl(
   Object? raw,
   AnimeEpisode episode, {
   required _ChapterPage page,
+  required _ListingMatches chapters,
 }) {
   if (raw is! String || raw.trim().isEmpty) return null;
   Object? decoded;
@@ -472,7 +484,12 @@ String? _aikanbotEpisodeUrl(
       episode,
       (entry) => entry.split(r'$').first,
       movie: page.movie,
+      localNumbering: page.localNumbering,
       broadcast: page.broadcast,
+    );
+    chapters.observe(
+      entries.any((e) => e.indexOf(r'$') > 0),
+      matched.isNotEmpty,
     );
     for (final entry in matched) {
       final separator = entry.indexOf(r'$');

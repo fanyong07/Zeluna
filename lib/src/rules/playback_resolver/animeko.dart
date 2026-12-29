@@ -16,20 +16,20 @@ extension _AnimekoResolution on _RuleLookup {
       (word, index) => _searchAnimekoKeyword(config, query, word, index),
     );
     if (token?.isCancelled == true) return const [];
-    if (page == null) {
-      return _unavailable('没有匹配到当前条目的详情页。');
-    }
+    if (page == null) return _missingSubject(query);
 
     final detailHtml = await _get(page.url, _headers(referer: rule.baseUrl));
-    final episodeLinks = await parseRulePage(_parseAnimekoEpisodes, (
+    final parsed = await parseRulePage(_parseAnimekoEpisodes, (
       detailHtml,
       page,
       config,
       episode,
     ), cancellation: token);
     if (token?.isCancelled == true) return const [];
-    if (episodeLinks == null) throw TimeoutException('Episode parsing failed');
+    if (parsed == null) throw TimeoutException('Episode parsing failed');
+    final (episodeLinks, missing) = parsed;
     if (episodeLinks.isEmpty) {
+      if (missing) return _missingEpisode();
       return _unavailable('详情页缺少本集，没有匹配的播放入口。');
     }
     final verifyQuickCandidates = !verifyPlayable && episodeLinks.length > 1;
@@ -211,7 +211,7 @@ extension _AnimekoResolution on _RuleLookup {
     final json =
         config.subjectFormatId.trim().toLowerCase() == 'json-path-indexed';
     final jsonBase = config.rawBaseUrl.trim();
-    return parseRulePage(_parseAnimekoSearch, (
+    final parsed = await parseRulePage(_parseAnimekoSearch, (
       searchHtml,
       json
           ? (jsonBase.isEmpty ? rule.baseUrl : jsonBase)
@@ -221,6 +221,11 @@ extension _AnimekoResolution on _RuleLookup {
       query,
       preference,
     ), cancellation: cancellationToken);
+    if (parsed == null) return null;
+    // Parsing may run in a separate isolate. Merge evidence across aliases.
+    final (page, results) = parsed;
+    query.results.observe(results.listed, results.matched);
+    return page;
   }
 
   Map<String, String> _animekoVideoHeaders(
@@ -241,9 +246,19 @@ extension _AnimekoResolution on _RuleLookup {
   }
 }
 
-_RankedPage? _parseAnimekoSearch(
-  (String, String, bool, AnimekoWebSelectorConfig, _TitleQuery, int) input,
-) {
+typedef _AnimekoSearch = (
+  String,
+  String,
+  bool,
+  AnimekoWebSelectorConfig,
+  _TitleQuery,
+  int,
+);
+
+(_RankedPage?, _ListingMatches) _parseAnimekoSearch(_AnimekoSearch input) =>
+    (_rankAnimekoResults(input), input.$5.results);
+
+_RankedPage? _rankAnimekoResults(_AnimekoSearch input) {
   final (html, base, json, config, query, preference) = input;
   if (json) {
     Object? decoded;
@@ -297,12 +312,20 @@ _RankedPage? _parseAnimekoSearch(
   );
 }
 
-List<_EpisodeLink> _parseAnimekoEpisodes(
+(List<_EpisodeLink>, bool) _parseAnimekoEpisodes(
   (String, _ChapterPage, AnimekoWebSelectorConfig, AnimeEpisode) input,
 ) {
   final (html, page, config, episode) = input;
   // Channel and episode selectors can contain provider-supplied regexes too.
-  return _animekoEpisodeLinks(_documentRoot(html), page, config, episode);
+  final chapters = _ListingMatches();
+  final links = _animekoEpisodeLinks(
+    _documentRoot(html),
+    page,
+    config,
+    episode,
+    chapters,
+  );
+  return (links, chapters.missing);
 }
 
 // Every [*] pairs two arrays by their original index. Split the paths at
@@ -405,9 +428,10 @@ List<_EpisodeLink> _animekoEpisodeLinks(
   _ChapterPage page,
   AnimekoWebSelectorConfig config,
   AnimeEpisode episode,
+  _ListingMatches chapters,
 ) {
   final baseUrl = page.url.toString();
-  // Keep placeholders for malformed nonempty links until after matching.
+  // Keep all configured rows, even when no link is available yet.
   // Dropping a row earlier would shift every unnumbered episode after it.
   List<_EpisodeLink> select(
     List<dom.Element> nodes,
@@ -418,7 +442,7 @@ List<_EpisodeLink> _animekoEpisodeLinks(
     final candidates = <_EpisodeLink>[];
     for (final node in nodes) {
       final href = _animekoEpisodeHref(node, selector);
-      if (href.isNotEmpty) {
+      if (ordered || href.isNotEmpty) {
         candidates.add(_EpisodeLink(title: _cleanText(node.text), url: href));
       }
     }
@@ -428,10 +452,17 @@ List<_EpisodeLink> _animekoEpisodeLinks(
       (item) => item.title,
       ordered: ordered,
       movie: ordered && page.movie,
+      localNumbering: page.localNumbering,
       broadcast: page.broadcast,
       ruleNumber: sort == null
           ? null
           : (title) => _animekoEpisodeSort(title, sort),
+    );
+    // Only configured selectors identify a list. Unrelated anchors in the
+    // last-resort page scan are not evidence that this episode is absent.
+    chapters.observe(
+      ordered && candidates.any((item) => item.url.isNotEmpty),
+      matches.isNotEmpty,
     );
     return [
       for (final match in matches)

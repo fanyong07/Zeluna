@@ -15,7 +15,65 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
+Future<bool> _approveCurrent(SourceController controller, String id) {
+  final current = controller.snapshot.rulePlugins;
+  final rule = controller.repositoryFor(current).byId(id)!;
+  return controller.approveRulePluginPermissionsAndEnable(
+    id,
+    expectedDigest: rule.effectiveManifest.permissionDigest,
+    expectedAccountContextVersion: controller.contextVersion,
+  );
+}
+
 void main() {
+  for (final transition in ['rule update', 'account switch']) {
+    test(
+      'stale approval after $transition never enables another revision',
+      () async {
+        final controller = SourceController(
+          storage: _MemorySourceStorage(),
+          catalogRepository: const _EmptyCatalogRepository(),
+          sourceRuleBridge: const SourceRuleBridge(),
+          publishSnapshot: (_) {},
+        );
+        addTearDown(controller.dispose);
+        await controller.loadForAccount(accountId: 'a', contextVersion: 1);
+        final rule = _subscriptionRule('same-key');
+        Future<RuleImportResult> install(RulePlugin entry) =>
+            controller.importSelectedRulePlugins(
+              repositoryName: 'fixture',
+              rules: [entry],
+              sourceUrl: 'https://fixture.example/subscription',
+            );
+        await install(rule);
+        final shown = controller.snapshot.rulePlugins.customRules.single;
+        final version = controller.contextVersion;
+        if (transition == 'account switch') {
+          await controller.loadForAccount(accountId: 'b', contextVersion: 2);
+          await install(rule);
+        }
+        // The same-id revision is ahead of the approval in the write queue,
+        // but the old revision is still visible when the user clicks.
+        final replacement = transition == 'rule update'
+            ? install(rule.copyWith(version: '2.0'))
+            : null;
+        final confirmation = controller.approveRulePluginPermissionsAndEnable(
+          shown.id,
+          expectedDigest: shown.effectiveManifest.permissionDigest,
+          expectedAccountContextVersion: version,
+        );
+        await replacement;
+        expect(await confirmation, isFalse);
+        expect(controller.snapshot.rulePlugins.enabledIds, isEmpty);
+        expect(
+          controller.snapshot.rulePlugins.approvedPermissionDigests,
+          isEmpty,
+        );
+        expect(await _approveCurrent(controller, shown.id), isTrue);
+      },
+    );
+  }
+
   test(
     'a failed rule write cannot leak an enabled plugin or block retry',
     () async {
@@ -43,14 +101,11 @@ void main() {
       final saved = controller.snapshot;
       final initial = publications;
       storage.failWrites = true;
-      await expectLater(
-        controller.approveRulePluginPermissionsAndEnable(rule.id),
-        throwsStateError,
-      );
+      await expectLater(_approveCurrent(controller, rule.id), throwsStateError);
       expect(controller.snapshot, same(saved));
       expect(publications, initial);
       storage.failWrites = false;
-      await controller.approveRulePluginPermissionsAndEnable(rule.id);
+      await _approveCurrent(controller, rule.id);
       expect(controller.snapshot.rulePlugins.enabledIds, contains(rule.id));
       expect(
         (storage.values['account.a.rulePlugins'] as Map)['enabledIds'],
@@ -150,7 +205,7 @@ void main() {
         repositoryName: 'fixture',
         rules: [rule],
       );
-      await controller.approveRulePluginPermissionsAndEnable(rule.id);
+      await _approveCurrent(controller, rule.id);
       final obsolete = await controller.probeEnabledRulePlugins();
       expect(obsolete.single.shouldDisable, isTrue);
       final pending = controller.disableFailedRulePlugins(obsolete);
@@ -443,7 +498,7 @@ void main() {
       state = controller.snapshot.rulePlugins;
       expect(state.enabledIds, isNot(contains(imported.id)));
 
-      await controller.approveRulePluginPermissionsAndEnable(imported.id);
+      await _approveCurrent(controller, imported.id);
       state = controller.snapshot.rulePlugins;
       expect(state.enabledIds, contains(imported.id));
       expect(
@@ -809,8 +864,8 @@ void main() {
         accountId: 'account-a',
         contextVersion: 1,
       );
-      await controller.approveRulePluginPermissionsAndEnable(healthy.id);
-      await controller.approveRulePluginPermissionsAndEnable(failed.id);
+      await _approveCurrent(controller, healthy.id);
+      await _approveCurrent(controller, failed.id);
       final results = await controller.probeEnabledRulePlugins(concurrency: 1);
       expect(
         results.map((result) => result.ruleId),
@@ -981,7 +1036,7 @@ void main() {
         accountId: 'account-a',
         contextVersion: 1,
       );
-      await controller.approveRulePluginPermissionsAndEnable(rule.id);
+      await _approveCurrent(controller, rule.id);
       final probing = controller.probeEnabledRulePlugins(concurrency: 1);
       await started.future;
       controller.cancelRuleHealthProbe();
@@ -1029,7 +1084,7 @@ void main() {
         accountId: 'account-a',
         contextVersion: 1,
       );
-      await controller.approveRulePluginPermissionsAndEnable(rule.id);
+      await _approveCurrent(controller, rule.id);
       final probing = controller.probeEnabledRulePlugins(concurrency: 1);
       await started.future;
       await controller.loadForAccount(

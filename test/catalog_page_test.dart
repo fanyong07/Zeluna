@@ -339,6 +339,55 @@ void main() {
     expect(_catalogGridCount(tester), 3);
   });
 
+  testWidgets('a hidden catalogue pauses automatic pagination until visible', (
+    tester,
+  ) async {
+    final first = Completer<CatalogPageResult>();
+    _QueryTrackingController.requests.clear();
+    _QueryTrackingController.loader = (_, cursor) => cursor == null
+        ? first.future
+        : Future.value(CatalogPageResult(subjects: _queryPageSubjects(6000)));
+    addTearDown(() => _QueryTrackingController.loader = null);
+    await _mountQueryHub(tester);
+    await tester.tap(find.widgetWithText(FilterChip, '科幻'));
+    await tester.pump();
+    final nav = Navigator.of(tester.element(find.byType(MetadataHubPage)));
+    nav.push(MaterialPageRoute<void>(builder: (_) => const Scaffold()));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    first.complete(const CatalogPageResult(subjects: [], nextCursor: 'p2'));
+    await tester.pumpAndSettle();
+    expect(_QueryTrackingController.requests, hasLength(1));
+    nav.pop();
+    await tester.pumpAndSettle();
+    expect(_QueryTrackingController.requests, hasLength(2));
+    expect(_catalogGridCount(tester), 30);
+  });
+
+  testWidgets(
+    'a stream of distinct empty pages needs an explicit continuation',
+    (tester) async {
+      _QueryTrackingController.requests.clear();
+      _QueryTrackingController.loader = (_, _) async {
+        final count = _QueryTrackingController.requests.length;
+        return count > 3
+            ? CatalogPageResult(subjects: _queryPageSubjects(6000))
+            : CatalogPageResult(subjects: const [], nextCursor: 'p$count');
+      };
+      addTearDown(() => _QueryTrackingController.loader = null);
+      await _mountQueryHub(tester);
+      await tester.tap(find.widgetWithText(FilterChip, '科幻'));
+      await tester.pumpAndSettle();
+      expect(_QueryTrackingController.requests, hasLength(3));
+      final more = find.byKey(const ValueKey('catalog-continue'));
+      await tester.ensureVisible(more);
+      await tester.tap(more);
+      await tester.pumpAndSettle();
+      expect(_QueryTrackingController.requests, hasLength(4));
+      expect(_catalogGridCount(tester), 30);
+    },
+  );
+
   testWidgets('catalogue downranking preserves an in-flight page', (
     tester,
   ) async {
@@ -818,7 +867,11 @@ void main() {
         await tester.runAsync(() async {
           final image = await boundary.toImage(pixelRatio: 1);
           final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-          final file = File('output/catalog-regression-20261006/$name.png');
+          const output = String.fromEnvironment(
+            'ZELUNA_CATALOG_CAPTURE',
+            defaultValue: 'output/catalog-regression-20261006',
+          );
+          final file = File('$output/$name.png');
           await file.parent.create(recursive: true);
           await file.writeAsBytes(bytes!.buffer.asUint8List());
           image.dispose();
@@ -946,7 +999,8 @@ void main() {
     final menu = find.byKey(menuKey);
     expect(menu, findsOneWidget);
     await tester.ensureVisible(menu);
-    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    await tester.tap(menu.hitTestable());
     await tester.pumpAndSettle();
     await tester.tap(find.text('不感兴趣'));
     await tester.pumpAndSettle();
@@ -1476,11 +1530,12 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('立即播放'));
+    await tester.tap(find.text('继续第 1 集'));
     await tester.pumpAndSettle();
 
     expect(find.text('测试播放页'), findsOneWidget);
     expect(capturedRequest?.initialLine?.id, _prefetchedLine.id);
+    expect(capturedRequest?.resumePosition, const Duration(minutes: 2));
     expect(capturedRequest?.inventoryScope, isNotNull);
     final request = capturedRequest!;
     final origin = request.inventoryScope!;
@@ -1619,7 +1674,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('设置'), findsWidgets);
-    expect(find.text('下载管理'), findsOneWidget);
+    expect(find.text('主页设置'), findsOneWidget);
+    expect(find.text('下载管理'), findsNothing);
     expect(find.text('播放规则'), findsNothing);
     expect(find.text('自定义仓库'), findsNothing);
     expect(find.text('外部源目录'), findsNothing);
@@ -1828,189 +1884,195 @@ void main() {
   });
 
   testWidgets(
-    'rule plugin pages separate anime series and movie repositories',
+    'live source routes keep approvals and repository categories separate',
     (tester) async {
-      _setCatalogViewport(tester, const Size(1200, 900));
-      _FakeAnimeController.lastRulePlugins = const RulePluginRepository()
-          .defaultState();
-
+      _setCatalogViewport(tester, const Size(1200, 1150));
+      final original = _FakeAnimeController.lastRulePlugins;
+      addTearDown(() => _FakeAnimeController.lastRulePlugins = original);
+      RulePlugin plugin(
+        String id,
+        RuleContentType type, {
+        bool manual = false,
+      }) => RulePlugin(
+        id: 'custom:$id',
+        name: '测试来源 $id',
+        version: '1.0',
+        source: RuleSourceKind.custom,
+        contentType: type,
+        engine: 'native',
+        updatedAt: _testRuleDate,
+        qualityScore: 60,
+        tags: const ['用户导入'],
+        baseUrl: 'https://$id.example/',
+        searchUrl: 'https://$id.example/search?wd=@keyword',
+        searchable: true,
+        quickSearch: true,
+        filterable: false,
+        requiresCaptcha: manual,
+        kazumi: const KazumiParserConfig(
+          searchList: '//article',
+          searchName: '//h2',
+          searchResult: '//a',
+          chapterRoads: '//ul',
+          chapterResult: '//li/a',
+        ),
+      );
+      final rules = [
+        plugin('anime', RuleContentType.anime),
+        plugin('manual', RuleContentType.anime, manual: true),
+        plugin('series', RuleContentType.series),
+        plugin('movie', RuleContentType.movie),
+      ];
+      _FakeAnimeController.lastRulePlugins = RulePluginState(
+        installedIds: {for (final rule in rules) rule.id},
+        customRules: rules,
+      );
       await tester.pumpWidget(_catalogFixture(const AnimeApp()));
-      await tester.pump();
-
-      await tester.tap(find.text('我的'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('扩展来源').first);
-      await tester.pumpAndSettle();
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(AnimeApp)),
+      );
+      Future<void> tap(Finder widget) async {
+        await tester.ensureVisible(widget.first);
+        await tester.pumpAndSettle();
+        await tester.tap(widget.hitTestable().first);
+        await tester.pumpAndSettle();
+      }
 
-      expect(find.text('扩展来源'), findsWidgets);
+      await tap(find.text('设置').last);
+      await tap(find.text('扩展来源'));
+      expect(container.read(routerProvider).state.uri.path, '/profile/rules');
       expect(find.text('扩展播放来源'), findsOneWidget);
-      expect(find.text('自动来源包'), findsOneWidget);
+      expect(find.text('自动来源'), findsOneWidget);
       expect(find.text('测试 TVBox'), findsOneWidget);
-      expect(find.text('提供 2 条可执行播放规则'), findsOneWidget);
-      expect(find.text('番剧规则'), findsOneWidget);
-      expect(
-        find.byKey(const ValueKey('ruleGroupRefresh:anime')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('ruleGroupToggle:anime')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('ruleGroupRefresh:series')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('ruleGroupToggle:movie')),
-        findsOneWidget,
-      );
-      final expandAnimeRules = find.byTooltip('展开番剧规则');
-      expect(expandAnimeRules, findsOneWidget);
-      await tester.ensureVisible(expandAnimeRules);
-      await tester.tap(expandAnimeRules);
-      await tester.pumpAndSettle();
+      expect(find.text('可以提供 2 条播放线路'), findsOneWidget);
+      for (final type in RuleContentType.values) {
+        expect(
+          find.byKey(ValueKey('ruleGroupRefresh:${type.name}')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(ValueKey('ruleGroupToggle:${type.name}')),
+          findsOneWidget,
+        );
+      }
+      await tap(find.byTooltip('展开番剧规则'));
       expect(find.byTooltip('收起番剧规则'), findsOneWidget);
-      expect(find.text('全部启用'), findsOneWidget);
-      expect(find.text('全部关闭'), findsOneWidget);
-      final executableRule = find.byKey(
-        const ValueKey('installedRule:kazumi:enlie'),
-      );
-      final webViewRule = find.byKey(
-        const ValueKey('installedRule:kazumi:omofun03'),
-      );
-      expect(
-        find.descendant(of: executableRule, matching: find.text('可执行')),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(of: webViewRule, matching: find.text('需 WebView')),
-        findsOneWidget,
-      );
-      expect(
-        tester
-            .widget<Switch>(
-              find.byKey(const ValueKey('ruleToggle:kazumi:enlie')),
-            )
-            .onChanged,
-        isNotNull,
-      );
-      expect(
-        tester
-            .widget<Switch>(
-              find.byKey(const ValueKey('ruleToggle:kazumi:omofun03')),
-            )
-            .onChanged,
-        isNull,
-      );
-
-      await tester.tap(find.byTooltip('添加规则'));
+      Finder toggle(String id) => find.byKey(ValueKey('ruleToggle:custom:$id'));
+      for (final (id, label) in [('anime', '待授权'), ('manual', '需手动验证')]) {
+        final card = find.byKey(ValueKey('installedRule:custom:$id'));
+        expect(
+          find.descendant(of: card, matching: find.text(label)),
+          findsOneWidget,
+        );
+        expect(
+          tester.widget<Switch>(toggle(id)).onChanged != null,
+          id == 'anime',
+        );
+      }
+      await tap(toggle('anime'));
+      expect(find.text('确认规则权限'), findsOneWidget);
+      expect(find.text('批准并启用'), findsOneWidget);
+      await tap(find.text('取消'));
+      expect(tester.widget<Switch>(toggle('anime')).value, isFalse);
+      final saved = container
+          .read(animeControllerProvider)
+          .requireValue
+          .rulePlugins;
+      expect(saved.enabledIds, isEmpty);
+      expect(saved.approvedPermissionDigests, isEmpty);
+      expect(find.text('待授权'), findsOneWidget);
+      await tap(find.byTooltip('更多操作'));
+      expect(find.text('更新规则'), findsNothing);
+      expect(find.text('移除规则'), findsOneWidget);
+      await tester.tapAt(const Offset(8, 8));
       await tester.pumpAndSettle();
-      expect(find.text('粘贴 GitHub 仓库或 raw JSON'), findsOneWidget);
-      expect(find.text('新建规则'), findsOneWidget);
-      await tester.tap(find.text('从来源合集导入'));
-      await tester.pumpAndSettle();
-
+      expect(find.text('移除规则'), findsNothing);
+      await tap(find.byTooltip('添加规则'));
+      expect(find.text('粘贴 GitHub 仓库或规则文件地址'), findsOneWidget);
+      expect(find.text('手动添加站点'), findsOneWidget);
+      await tap(find.text('从来源合集导入'));
+      expect(
+        container.read(routerProvider).state.uri.path,
+        '/profile/rules/repository',
+      );
       expect(find.text('来源合集'), findsWidgets);
-      expect(find.text('omofun03'), findsOneWidget);
-      expect(find.text('内置番剧规则'), findsOneWidget);
-      expect(find.textContaining('已内置 22 条规则目录'), findsOneWidget);
-      expect(find.text('批量安装'), findsOneWidget);
       expect(find.text('自定义仓库'), findsOneWidget);
-      expect(find.text('粘贴仓库地址'), findsOneWidget);
-
-      final pasteRepositoryButton = find.widgetWithText(
-        OutlinedButton,
-        '粘贴仓库地址',
-      );
-      await tester.ensureVisible(pasteRepositoryButton);
-      await tester.tap(pasteRepositoryButton);
-      await tester.pumpAndSettle();
+      await tap(find.text('粘贴仓库地址'));
       expect(find.text('添加自定义仓库'), findsOneWidget);
       expect(find.text('扫描 / 预览'), findsOneWidget);
-      expect(find.textContaining('配置字段会按原样保留'), findsOneWidget);
-      expect(find.textContaining('出于安全考虑'), findsNothing);
-      await tester.tap(find.text('取消'));
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.byTooltip('返回'));
-      await tester.pumpAndSettle();
-      expect(find.text('扩展来源'), findsWidgets);
-
-      await tester.tap(find.byTooltip('更多操作').first);
-      await tester.pumpAndSettle();
-
-      expect(find.text('更新规则'), findsOneWidget);
-      expect(find.text('删除规则'), findsOneWidget);
-      expect(find.text('omofun03'), findsWidgets);
-
-      await tester.tap(find.text('更新规则'));
-      await tester.pumpAndSettle();
-      expect(find.text('删除规则'), findsNothing);
-
-      await tester.tap(find.text('打开来源合集'));
-      await tester.pumpAndSettle();
-
-      expect(find.text('来源合集'), findsWidgets);
-      expect(find.text('omofun03'), findsOneWidget);
-      expect(find.text('韩剧看看'), findsNothing);
-      expect(find.text('电影先生'), findsNothing);
-
-      await tester.tap(
-        find.byKey(const ValueKey('ruleRepositorySegment:series')),
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('韩剧看看'), findsOneWidget);
+      expect(find.textContaining('先列出里面的文件'), findsOneWidget);
+      await tap(find.text('取消'));
+      for (final type in RuleContentType.values) {
+        await tap(find.byKey(ValueKey('ruleRepositorySegment:${type.name}')));
+        for (final rule in rules) {
+          expect(
+            find.byKey(ValueKey('ruleCard:${rule.id}')),
+            type == rule.contentType ? findsOneWidget : findsNothing,
+          );
+        }
+      }
+      await tap(find.byTooltip('返回'));
+      expect(container.read(routerProvider).state.uri.path, '/profile/rules');
       expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('ruleCard:tvbox:meijutt')),
-          matching: find.text('缺执行器'),
-        ),
-        findsOneWidget,
+        container
+            .read(animeControllerProvider)
+            .requireValue
+            .rulePlugins
+            .approvedPermissionDigests,
+        isEmpty,
       );
-      expect(find.text('电影先生'), findsNothing);
-      expect(find.text('omofun03'), findsNothing);
-
-      await tester.tap(
-        find.byKey(const ValueKey('ruleRepositorySegment:movie')),
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('电影先生'), findsOneWidget);
-      expect(find.text('电影港'), findsOneWidget);
-      expect(find.text('韩剧看看'), findsNothing);
     },
-    // 旧规则管理页面已从统一后端架构中移除。
-    skip: true,
   );
 
-  testWidgets('external source route opens the source catalog', (tester) async {
-    _setCatalogViewport(tester, const Size(1200, 900));
-
-    _FakeAnimeController.lastSourceToggle = null;
-
-    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
-    await tester.pump();
-
-    final container = ProviderScope.containerOf(
-      tester.element(find.byType(AnimeApp)),
-    );
-    container.read(routerProvider).go('/profile/sources');
-    await tester.pumpAndSettle();
-
-    expect(find.text('播放规则插件'), findsNothing);
-    expect(find.text('自动规则包'), findsNothing);
-    expect(find.text('测试 TVBox'), findsOneWidget);
-    expect(find.text('已登记外部资源'), findsOneWidget);
-    expect(find.text('测试直播'), findsOneWidget);
-
-    final sourceSwitch = find.byKey(const ValueKey('sourceToggle:source:m3u'));
-    expect(sourceSwitch, findsOneWidget);
-    expect(tester.widget<Switch>(sourceSwitch).value, isFalse);
-    await tester.tap(sourceSwitch);
-    await tester.pumpAndSettle();
-
-    expect(_FakeAnimeController.lastSourceToggle, ('source:m3u', true));
-    expect(tester.widget<Switch>(sourceSwitch).value, isTrue);
-  }, skip: true); // 旧外部源目录已从统一后端架构中移除。
+  testWidgets(
+    'live source routes retain the current package switch after navigation',
+    (tester) async {
+      _setCatalogViewport(tester, const Size(1200, 900));
+      _FakeAnimeController.lastSourceToggle = null;
+      await tester.pumpWidget(_catalogFixture(const AnimeApp()));
+      await tester.pumpAndSettle();
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(AnimeApp)),
+      );
+      final router = container.read(routerProvider);
+      router.go('/profile/rules');
+      await tester.pumpAndSettle();
+      expect(find.text('测试 TVBox'), findsOneWidget);
+      // A source with zero playback rules must not gain a package switch.
+      expect(find.text('测试直播'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('automaticRulePackage:source:m3u')),
+        findsNothing,
+      );
+      final sourceSwitch = find.byKey(
+        const ValueKey('automaticRulePackage:source:tvbox'),
+      );
+      expect(tester.widget<Switch>(sourceSwitch).value, isTrue);
+      for (final enabled in [false, true]) {
+        await tester.tap(sourceSwitch);
+        await tester.pumpAndSettle();
+        expect(_FakeAnimeController.lastSourceToggle, (
+          'source:tvbox',
+          enabled,
+        ));
+        final state = container
+            .read(animeControllerProvider)
+            .requireValue
+            .sourceCatalog;
+        expect(state.activePlaybackRuleCount, enabled ? 2 : 0);
+        expect(
+          state.sources.singleWhere((s) => s.id == 'source:m3u').enabled,
+          isFalse,
+        );
+        router.go('/settings');
+        await tester.pumpAndSettle();
+        router.go('/profile/rules');
+        await tester.pumpAndSettle();
+        expect(tester.widget<Switch>(sourceSwitch).value, enabled);
+      }
+    },
+  );
 
   testWidgets('playback settings rows are actionable', (tester) async {
     _setCatalogViewport(tester, const Size(1200, 900));
@@ -2459,99 +2521,6 @@ class _FakeAnimeController extends AnimeController {
           activePlaybackRuleCount: activePlaybackRuleCount,
         ),
       ),
-    );
-  }
-
-  @override
-  Future<RuleImportResult> importRuleRepositoryText(String text) async {
-    final importedRule = RulePlugin(
-      id: 'custom:test',
-      name: '用户测试规则',
-      version: '1.0',
-      source: RuleSourceKind.custom,
-      contentType: RuleContentType.anime,
-      engine: 'native',
-      updatedAt: _testRuleDate,
-      qualityScore: 60,
-      tags: ['用户导入'],
-      baseUrl: 'https://example.com',
-      searchUrl: 'https://example.com/search?wd=@keyword',
-      searchable: true,
-      quickSearch: true,
-      filterable: false,
-      unsupportedReason: '测试规则不解析',
-      note: '测试导入',
-    );
-    final current = state.value ?? const AnimeState(homeFeed: _feed);
-    final nextRules = [...current.rulePlugins.customRules, importedRule];
-    lastRulePlugins = current.rulePlugins.copyWith(
-      installedIds: {...current.rulePlugins.installedIds, importedRule.id},
-      customRules: nextRules,
-      repositories: [
-        RuleRepositoryRecord(
-          id: 'clipboard:test',
-          name: '剪贴板仓库',
-          url: '',
-          importedAt: _testRuleDate,
-          ruleCount: 1,
-        ),
-      ],
-    );
-    state = AsyncData(current.copyWith(rulePlugins: lastRulePlugins));
-    return const RuleImportResult(
-      repositoryName: '剪贴板仓库',
-      ruleCount: 1,
-      installedCount: 1,
-    );
-  }
-
-  @override
-  Future<RuleImportResult> importRuleRepositoryUrl(String url) async {
-    final importedRule = RulePlugin(
-      id: 'custom:creamycake',
-      name: 'CreamyCake 测试规则',
-      version: '1.0',
-      source: RuleSourceKind.custom,
-      contentType: RuleContentType.anime,
-      engine: 'animeko-web-selector',
-      updatedAt: _testRuleDate,
-      qualityScore: 80,
-      tags: ['Animeko', 'CSS'],
-      baseUrl: 'https://example.com',
-      searchUrl: 'https://example.com/search?wd={keyword}',
-      searchable: true,
-      quickSearch: true,
-      filterable: false,
-      groupId: 'repo:test',
-      priority: 0,
-      animeko: const AnimekoWebSelectorConfig(
-        searchUrl: 'https://example.com/search?wd={keyword}',
-        subjectFormatId: 'a',
-        channelFormatId: 'index-grouped',
-        matchVideoUrl: r'(?<v>https?:\/\/.+\.(m3u8|mp4))',
-      ),
-      note: '测试 URL 导入',
-    );
-    final current = state.value ?? const AnimeState(homeFeed: _feed);
-    lastRulePlugins = current.rulePlugins.copyWith(
-      installedIds: {...current.rulePlugins.installedIds, importedRule.id},
-      enabledIds: current.rulePlugins.enabledIds,
-      customRules: [...current.rulePlugins.customRules, importedRule],
-      repositories: [
-        RuleRepositoryRecord(
-          id: 'url:test',
-          name: 'CreamyCake CSS',
-          url: url,
-          importedAt: _testRuleDate,
-          ruleCount: 37,
-        ),
-      ],
-    );
-    state = AsyncData(current.copyWith(rulePlugins: lastRulePlugins));
-    return const RuleImportResult(
-      repositoryName: 'CreamyCake CSS',
-      ruleCount: 37,
-      installedCount: 37,
     );
   }
 

@@ -1,5 +1,6 @@
 import 'package:anime/src/data/playback_source_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
+import 'package:anime/src/player/lines/playback_line_repository.dart';
 import 'package:anime/src/player/player_page.dart';
 import 'package:anime/src/rules/rule_models.dart';
 import 'package:anime/src/rules/rule_playback_resolver.dart';
@@ -8,6 +9,127 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets(
+    'continue searches only the untouched sources and keeps earlier lines',
+    (tester) async {
+      final rules = List.generate(
+        37,
+        (i) => _directApiRule(
+          id: 'custom:tvbox:page-$i',
+          name: '来源$i',
+          host: 'page-$i.example.com',
+          priority: i,
+        ),
+      );
+      final resolver = _CountingResolver(
+        availableIds: rules.map((r) => r.id).toSet(),
+      );
+      final source = RulePlaybackSourceRepository(
+        repository: RulePluginRepository(extraRules: rules),
+        ruleState: _approvedState(rules),
+        resolver: resolver,
+      );
+      final repository = PlaybackLineRepository(
+        initialEpisodeId: _sampleEpisode.id,
+        loadQuickLines: (_, _, _) async => [],
+        verifyLine: (line, _) async => line,
+        loadExpandedLines: (s, e, t) =>
+            source.lineUpdatesForEpisode(s, e, cancellationToken: t),
+        loadSingleBackup: (_, _, _, _) async => [],
+      );
+      addTearDown(repository.dispose);
+      int started = 0;
+      void run([PlaybackRuleCoverage? coverage]) {
+        final accepted = repository.startExpandedLookup(
+          subject: _sampleSubject,
+          episode: _sampleEpisode,
+          hasActivePlayableLine: repository.lines.isNotEmpty,
+          continueWith: coverage == null
+              ? null
+              : (s, e, t) => source.lineUpdatesForEpisode(
+                  s,
+                  e,
+                  cancellationToken: t,
+                  continueFrom: coverage,
+                ),
+          preserveLoadedLine: (lines) => lines,
+          onUpdate: (_) {},
+          onError: (error, _) => fail(error.toString()),
+          onDone: () {},
+        );
+        if (accepted) started++;
+      }
+
+      Future<void> settle() async {
+        for (var i = 0; i < 100 && repository.hasExpandedLookup; i++) {
+          await tester.pump(Duration.zero);
+        }
+        expect(repository.hasExpandedLookup, isFalse);
+      }
+
+      Future<void> panel(double width) => tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: width,
+              height: 360,
+              child: PlaybackSourcePanel(
+                lines: repository.lines,
+                selected: repository.lines.firstOrNull,
+                failedRequests: const {},
+                scanning: repository.scanInProgress,
+                completedRules: repository.scanCompletedRules,
+                totalRules: repository.scanTotalRules,
+                ruleCoverage: repository.ruleCoverage,
+                onContinue: run,
+                onSelected: (_) => fail('a search must not select a route'),
+                onPickLocal: () async {},
+                onOpenNetwork: (_, _) async {},
+                onSearch: () async =>
+                    fail('a continuation must not restart the scan'),
+                onCopyDiagnostics: () async {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await panel(288);
+      expect(find.text('重新查找'), findsOneWidget);
+      expect(find.text('搜索全部'), findsNothing);
+      expect(find.textContaining('规则来源已查'), findsNothing);
+      run();
+      await settle();
+      expect(repository.lines, hasLength(24));
+      final initialOrder = repository.lines
+          .map((line) => line.providerId)
+          .toList();
+      for (final width in [560.0, 288.0]) {
+        await panel(width);
+        expect(find.text('规则来源已查 24 个，剩余 13 个'), findsOneWidget);
+        expect(find.byTooltip('复制播放诊断'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+      final next = find.text('继续查找');
+      await tester.tap(next);
+      await tester.tap(next);
+      expect(started, 2);
+      await settle();
+      await panel(288);
+      expect(next, findsNothing);
+      expect(find.text('规则来源已查 37 个，剩余 0 个'), findsOneWidget);
+      final providers = repository.lines.map((l) => l.providerId);
+      expect(providers.take(24), initialOrder);
+      expect(providers, hasLength(37));
+      expect(providers.toSet(), rules.map((r) => r.id).toSet());
+      expect(resolver.discoveryCalls, hasLength(37));
+      repository.resetForEpisode(
+        episodeId: _sampleEpisode.id,
+        lookupInProgress: false,
+      );
+      expect(repository.ruleCoverage, isNull);
+    },
+  );
+
   test(
     'expanded line lookup bounds total rules, caps WebView rules, prioritizes direct APIs, and skips empty rules in verification',
     () async {
@@ -59,6 +181,27 @@ void main() {
       // Large inventories must NOT re-query empty/failed rules in verification.
       expect(resolver.verificationCalls.toSet(), candidateIds);
       expect(resolver.verificationCalls, hasLength(candidateIds.length));
+      // A small remainder still uses the WebView cap of the original large pool.
+      var coverage = updates.last.ruleCoverage!;
+      while (coverage.remaining > 0) {
+        final last = await source
+            .lineUpdatesForEpisode(
+              _sampleSubject,
+              _sampleEpisode,
+              continueFrom: coverage,
+            )
+            .last;
+        final next = last.ruleCoverage!;
+        expect(next.checked - coverage.checked, inInclusiveRange(1, 3));
+        expect(next.remaining, lessThan(coverage.remaining));
+        coverage = next;
+      }
+      expect(coverage.checked, allRules.length);
+      expect(
+        resolver.discoveryCalls.toSet(),
+        allRules.map((r) => r.id).toSet(),
+      );
+      expect(resolver.discoveryCalls, hasLength(allRules.length));
     },
   );
 

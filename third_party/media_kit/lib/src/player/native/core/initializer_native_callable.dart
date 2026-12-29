@@ -6,7 +6,7 @@
 import 'dart:collection';
 import 'dart:ffi';
 
-import 'package:media_kit/ffi/ffi.dart';
+import 'package:media_kit/src/player/native/core/native_handle.dart';
 import 'package:media_kit/generated/libmpv/bindings.dart' as generated;
 import 'package:synchronized/synchronized.dart';
 
@@ -38,15 +38,7 @@ class InitializerNativeCallable {
     Future<void> Function(Pointer<generated.mpv_event>) callback, {
     Map<String, String> options = const {},
   }) async {
-    final ctx = mpv.mpv_create();
-    for (final entry in options.entries) {
-      final name = entry.key.toNativeUtf8();
-      final value = entry.value.toNativeUtf8();
-      mpv.mpv_set_option_string(ctx, name.cast(), value.cast());
-      calloc.free(name);
-      calloc.free(value);
-    }
-    mpv.mpv_initialize(ctx);
+    final ctx = createNativeHandle(mpv, options);
     final lock = Lock();
     final nativeCallable = WakeUpNativeCallable.listener(
       (Pointer<generated.mpv_handle> handle) => _callback(handle, lock),

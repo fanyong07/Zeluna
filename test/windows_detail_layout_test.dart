@@ -166,7 +166,7 @@ void main() {
       expect(_selected(0), findsNothing);
       expect(_selected(1), findsOneWidget);
       expect(tester.widget<Tooltip>(_tile(1)).message, contains('第2季'));
-      await tester.tap(_action('继续第 3 集'));
+      await tester.tap(_action('继续第 2 季 · 第 3 集'));
       await tester.pumpAndSettle();
       expect(request?.episode, same(current));
       expect(request?.resumePosition, const Duration(minutes: 2));
@@ -192,15 +192,17 @@ void main() {
       );
       PlaySessionRequest? request;
       await _pump(tester, controller, onPlay: (value) => request = value);
-      await _showEpisodes(tester);
       for (final number in [4, 3]) {
         controller.setHistory(_episode(number));
         await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(Tab, '简介'));
+        await tester.pumpAndSettle();
         expect(find.textContaining('请手动选集'), findsOneWidget);
-        expect(_selected(0), findsNothing);
-        expect(_selected(1), findsNothing);
         await tester.tap(_action('立即播放'));
         await tester.pumpAndSettle();
+        expect(_tile(0).hitTestable(), findsOneWidget);
+        expect(_selected(0), findsNothing);
+        expect(_selected(1), findsNothing);
         expect(request, isNull);
       }
       await tester.tap(_tile(1));

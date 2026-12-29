@@ -204,6 +204,12 @@ bool sameSubjectIdentity(AnimeSubject first, AnimeSubject second) {
   if (first.source.trim().toLowerCase() != second.source.trim().toLowerCase()) {
     return false;
   }
+  // A reused number cannot override two conflicting work keys. Older rows
+  // without a key and explicit aliases after a renumbering remain readable.
+  if (first.id == second.id) {
+    return _blankToNull(first.stableKey) == null ||
+        _blankToNull(second.stableKey) == null;
+  }
   final ids = {first.id, ?first.legacyId, ...first.legacyIds};
   return ids.contains(second.id) ||
       ids.contains(second.legacyId) ||
@@ -474,6 +480,8 @@ class PlaybackLine {
     bool captionAdRisk = false,
     RouteAdRisk? captionEvidence,
     this.adFallback = false,
+    this.managedLiveAction = false,
+    this.seriesEpisodeCounts,
     this.vodSeconds,
     this.reviewedHls,
     this.catalogRuntime = '',
@@ -539,6 +547,13 @@ class PlaybackLine {
   /// Source policy applies even when the current media host is unfamiliar.
   /// It cannot establish that a particular video contains caption ads.
   final bool adFallback;
+
+  /// Set by managed film and series lookups from catalogue metadata. A media
+  /// host or an upstream flag alone cannot change selection policy.
+  final bool managedLiveAction;
+
+  /// Only for a completed series and a continuous, uniquely numbered release.
+  final ({int catalog, int release})? seriesEpisodeCounts;
 
   /// Duration measured from a finite media playlist or a file, never a
   /// catalogue estimate. Different cuts can have the same episode number.
@@ -620,6 +635,7 @@ class PlaybackLine {
     bool adaptive = false,
     RouteAdRisk captionEvidence = RouteAdRisk.unknown,
     bool adFallback = false,
+    ({int catalog, int release})? seriesEpisodeCounts,
     double? vodSeconds,
     ReviewedHls? reviewedHls,
     String? catalogRuntime,
@@ -678,6 +694,8 @@ class PlaybackLine {
       clientVerified: outcome == null ? clientVerified : passed,
       captionEvidence: this.captionEvidence.merge(captionEvidence),
       adFallback: adFallback || this.adFallback,
+      managedLiveAction: managedLiveAction,
+      seriesEpisodeCounts: this.seriesEpisodeCounts ?? seriesEpisodeCounts,
       reviewedHls: live || rejected
           ? null
           : reviewedHls ?? (replaceRendition ? null : this.reviewedHls),
@@ -729,28 +747,6 @@ class PlaybackLine {
     }
     return result;
   }
-}
-
-class SubtitleCandidate {
-  const SubtitleCandidate({
-    required this.provider,
-    required this.title,
-    required this.language,
-    this.fileName,
-    this.downloadUrl,
-    this.downloadCount = 0,
-    this.available = false,
-    this.message,
-  });
-
-  final String provider;
-  final String title;
-  final String language;
-  final String? fileName;
-  final String? downloadUrl;
-  final int downloadCount;
-  final bool available;
-  final String? message;
 }
 
 class DanmakuMatch {
@@ -1216,31 +1212,28 @@ class LibraryEntry {
     final key = subject.identityKey;
     final id = stored.identityKey(subjectKey: key);
     if (id != candidate.identityKey(subjectKey: key)) return false;
-    // Multiple seasons can share a provider key, even its numeric source ID.
-    // A v1 update without coordinates must not override a qualified point.
-    if (stored.seasonNumber == null &&
-        candidate.seasonNumber != null &&
-        previousEpisodes.keys.any(
-          (key) => key.startsWith('season:') && key.endsWith('|$id'),
-        )) {
-      return false;
-    }
-    if (stored.seasonNumber != null &&
-        candidate.seasonNumber != null &&
-        stored.seasonNumber != candidate.seasonNumber) {
-      return false;
+    // A provider key can be reused across seasons. Once scoped, a checkpoint
+    // belongs to that exact slot, including the season-only legacy slot.
+    if (stored.seasonNumber != null) {
+      return stored.seasonNumber == candidate.seasonNumber &&
+          stored.seasonEpisodeNumber == candidate.seasonEpisodeNumber;
     }
     if (stored.seasonEpisodeNumber != null &&
         candidate.seasonEpisodeNumber != null &&
         stored.seasonEpisodeNumber != candidate.seasonEpisodeNumber) {
       return false;
     }
-    if (stored.seasonNumber == candidate.seasonNumber ||
-        stored.id == candidate.id) {
-      return true;
+    if (candidate.seasonNumber == null) return true;
+    // A v1 checkpoint can be enriched only before any season-specific
+    // points exist for this key. Archived positions take precedence.
+    if (previousEpisodes.keys.any(
+      (key) => key.startsWith('season:') && key.endsWith('|$id'),
+    )) {
+      return false;
     }
-    return id !=
-        stableEpisodeKey(subjectKey: key, normalizedNumber: stored.number);
+    return stored.id == candidate.id ||
+        id !=
+            stableEpisodeKey(subjectKey: key, normalizedNumber: stored.number);
   }
 
   Duration resumePositionFor(AnimeEpisode candidate) => Duration(

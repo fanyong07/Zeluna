@@ -17,6 +17,7 @@ import '../domain/anime_models.dart';
 import '../theme/theme_ripple_transition.dart';
 import 'app_design.dart';
 import 'app_interactions.dart';
+import 'page_account.dart';
 import 'poster_card.dart';
 
 export 'app_design.dart';
@@ -574,7 +575,7 @@ class _AccentButtonState extends State<AccentButton> {
   bool get compact => widget.compact;
 
   void _setPressed(bool value) {
-    if (_pressed == value) return;
+    if (!mounted || _pressed == value) return;
     setState(() => _pressed = value);
   }
 
@@ -1481,9 +1482,12 @@ class _ThemeModeButton extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final appearance = ref.watch(
-      animeControllerProvider.select((state) => state.value?.appearance),
+    final (appearance, _) = ref.watch(
+      animeControllerProvider.select(
+        (state) => (state.value?.appearance, state.value?.accountSession),
+      ),
     );
+    final account = PageAccount(ref);
     final dark = Theme.of(context).brightness == Brightness.dark;
     final scheme = Theme.of(context).colorScheme;
     final reduceMotion =
@@ -1498,9 +1502,11 @@ class _ThemeModeButton extends ConsumerWidget {
         shape: const CircleBorder(),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
+          key: account.key,
           onTap: appearance == null
               ? null
               : () async {
+                  if (account.current?.appearance != appearance) return;
                   zelunaSelectionHaptic();
                   final nextDark = !dark;
                   final next = appearance.copyWith(
@@ -1515,9 +1521,10 @@ class _ThemeModeButton extends ConsumerWidget {
                       dark: nextDark,
                     ),
                     nextIsDark: nextDark,
-                    applyChange: () => ref
-                        .read(animeControllerProvider.notifier)
-                        .updateAppearance(next),
+                    applyChange: () async {
+                      if (account.current?.appearance != appearance) return;
+                      await account.controller.updateAppearance(next);
+                    },
                   );
                 },
           child: SizedBox.square(

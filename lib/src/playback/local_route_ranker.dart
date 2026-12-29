@@ -419,6 +419,14 @@ final class LocalRouteRanker {
         _ => 0,
       };
 
+  // Only the supplement cleared both series and movie long-play checks.
+  // A fast first frame alone does not justify a permanent boost.
+  static int liveActionFeedTieBreak(String name, {required bool supplement}) =>
+      switch (name.replaceAll(_decorations, '').toLowerCase()) {
+        '厂长资源' when supplement => -1,
+        _ => 0,
+      };
+
   static const _resourceCollectionShortNames = <String>{
     '豪华',
     '暴风',
@@ -1002,7 +1010,17 @@ final class LocalRouteRanker {
     return RouteAdRisk.unknown;
   }
 
-  bool hasAdRisk(PlaybackLine line) => adRisk(line) != RouteAdRisk.unknown;
+  /// Keep observations for diagnostics and the explicit ad-report action.
+  /// Managed live-action playback only acts on the viewer's own rejection.
+  RouteAdRisk selectionRisk(PlaybackLine line) {
+    if (!line.managedLiveAction || line.isLive || line.animeMirror) {
+      return adRisk(line);
+    }
+    return isAdDemoted(line) ? RouteAdRisk.reported : RouteAdRisk.unknown;
+  }
+
+  bool hasAdRisk(PlaybackLine line) =>
+      selectionRisk(line) != RouteAdRisk.unknown;
 
   bool needsAlternative(PlaybackLine line) =>
       hasAdRisk(line) || recentlyInterrupted(line);
@@ -1022,7 +1040,7 @@ final class LocalRouteRanker {
 
   /// A reported line or confirmed recurring overlay remains available by hand.
   bool manualOnly(PlaybackLine line, {bool allowBurnedInFallback = false}) =>
-      adRisk(
+      selectionRisk(
         line,
       ).requiresManualChoice(allowBurnedInFallback: allowBurnedInFallback);
 
@@ -1046,7 +1064,7 @@ final class LocalRouteRanker {
   /// Prepare a reserve for expensive starts, but only a real interruption
   /// or an ad signal displaces an eligible domestic animation source.
   int autoplayPenalty(PlaybackLine line) {
-    final risk = adRisk(line);
+    final risk = selectionRisk(line);
     if (risk != RouteAdRisk.unknown) return risk.index + 1;
     if (_domesticAnimation(line)) return recentlyInterrupted(line) ? 1 : 0;
     return needsStartupReserve(line) ? 1 : 0;

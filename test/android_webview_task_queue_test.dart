@@ -6,7 +6,7 @@ void main() {
   test(
     'quarantine drains waiters and never admits after failed native teardown',
     () async {
-      final queue = AndroidWebViewTaskQueue();
+      final queue = WebViewTaskQueue();
       final first = await queue.acquire(timeout: const Duration(seconds: 10));
       final waiting = queue.acquire(timeout: const Duration(seconds: 10));
       queue.quarantine();
@@ -21,7 +21,7 @@ void main() {
   testWidgets('one active lease, bounded waiting, and FIFO admission', (
     tester,
   ) async {
-    final queue = AndroidWebViewTaskQueue(maxWaiting: 1);
+    final queue = WebViewTaskQueue(maxWaiting: 1);
     final first = await queue.acquire(timeout: const Duration(seconds: 10));
     var secondReady = false;
     final second = queue.acquire(timeout: const Duration(seconds: 10))
@@ -36,7 +36,7 @@ void main() {
   testWidgets('waiting cancellation and timeout do not wait for active task', (
     tester,
   ) async {
-    final queue = AndroidWebViewTaskQueue(maxWaiting: 2);
+    final queue = WebViewTaskQueue(maxWaiting: 2);
     final first = await queue.acquire(timeout: const Duration(seconds: 10));
     final token = RulePlaybackCancellationToken();
     final cancelled = queue.acquire(
@@ -56,7 +56,7 @@ void main() {
   testWidgets('active cancellation retains lane until teardown releases it', (
     tester,
   ) async {
-    final queue = AndroidWebViewTaskQueue();
+    final queue = WebViewTaskQueue();
     final first = await queue.acquire(timeout: const Duration(seconds: 1));
     var admitted = false;
     final next = queue.acquire(timeout: const Duration(seconds: 5))

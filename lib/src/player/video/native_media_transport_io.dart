@@ -33,6 +33,29 @@ part 'public_mp4_index.dart';
 /// Android and Windows share its TLS/DNS path through a per-open local relay.
 /// The capability URL and upstream credentials exist only for this open.
 class NativeMediaTransport {
+  // The old relay belongs to the stopped open, not to the next lookup. A
+  // failure to find a replacement must not leave its local capability live.
+  Future<void> stopForSwitch(Future<void> Function() stop) async {
+    final owner = _generation;
+    try {
+      await stop();
+    } finally {
+      if (owner == _generation && !_disposed) {
+        ++_generation;
+        await _retireCurrent();
+      }
+    }
+  }
+
+  Future<void> _retireCurrent() async {
+    final bridge = _bridge;
+    final worker = _worker;
+    _bridge = null;
+    _worker = null;
+    await bridge?.dispose();
+    await worker?.dispose();
+  }
+
   final _indexes = _Mp4Indexes();
   _NextOpening? _nextOpening;
   int get openingBytes => _worker?.stats.openingBytes ?? 0;
@@ -252,12 +275,7 @@ class NativeMediaTransport {
     if (_disposed) throw StateError('Media transport is disposed.');
     cancelNextIndex();
     final generation = ++_generation;
-    final previous = _bridge;
-    final worker = _worker;
-    _bridge = null;
-    _worker = null;
-    await previous?.dispose();
-    await worker?.dispose();
+    await _retireCurrent();
     final uri = Uri.tryParse(resource);
     final effectiveHeaders = effectiveMediaRequestHeaders(
       headers,
@@ -340,13 +358,29 @@ class NativeMediaTransport {
         _Mp4Indexes.key(uri, effectiveHeaders) == next.key) {
       _nextOpening = null;
       next.expiry.cancel();
-      next.onFailure = onFailure;
       prepared = await next.worker;
+      // Ready describes the original bind, not the lifetime of the reader.
+      // Never hand an exited reader's loopback address to a later open.
+      if (prepared != null && prepared.hasExited) {
+        await prepared.dispose();
+        prepared = null;
+      }
+      if (_disposed || generation != _generation) {
+        await prepared?.dispose();
+        throw StateError('Media open was replaced.');
+      }
+      if (prepared != null) next.onFailure = onFailure;
     } else {
       cancelNextOpening();
     }
+    final liveActionReader =
+        Platform.isAndroid &&
+        manifestOnlyRelay &&
+        readAheadPublicHls &&
+        VerifiedVodManifests.isPlainPlaylist(uri, effectiveHeaders);
     if (pageRelay ||
         publicMp4 ||
+        liveActionReader ||
         manifestOnlyRelay && readAheadPublicHls && Platform.isWindows) {
       final session =
           prepared ??
@@ -430,12 +464,7 @@ class NativeMediaTransport {
     _nextOpening = null;
     final cancelling = next?.cancel();
     _generation++;
-    final bridge = _bridge;
-    final worker = _worker;
-    _bridge = null;
-    _worker = null;
-    await bridge?.dispose();
-    await worker?.dispose();
+    await _retireCurrent();
     await cancelling;
   }
 }
@@ -620,6 +649,7 @@ class NativeMediaBridge {
     bool recoverPublicMp4 = false,
     bool primeMp4 = false,
     bool primeHls = false,
+    bool liveActionReader = false,
     bool reuseOpeningConnection = false,
     bool publicHttpOnly = false,
     Uri? privateLibraryOrigin,
@@ -639,8 +669,16 @@ class NativeMediaBridge {
     final pageRelay =
         readAheadPublicHls &&
         NativeMediaTransport._publicPageHeaders(source, headers);
+    final androidHls =
+        Platform.isAndroid &&
+        liveActionReader &&
+        readAheadPublicHls &&
+        !primeHls &&
+        !recoverPublicMp4 &&
+        !pageRelay &&
+        VerifiedVodManifests.isPlainPlaylist(source, headers);
     if ((readAheadPublicHls || recoverPublicMp4) &&
-        (!Platform.isWindows ||
+        (!Platform.isWindows && !androidHls ||
             privateLibraryOrigin != null ||
             source.userInfo.isNotEmpty ||
             !pageRelay &&

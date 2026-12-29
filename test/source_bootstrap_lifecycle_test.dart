@@ -512,7 +512,12 @@ void main() {
     );
     await c.toggleRulePlugin('visible', true);
     expect(c.snapshot.rulePlugins.enabledIds, isEmpty);
-    await c.approveRulePluginPermissionsAndEnable('visible');
+    await c.approveRulePluginPermissionsAndEnable(
+      'visible',
+      expectedDigest:
+          pending.customRules.single.effectiveManifest.permissionDigest,
+      expectedAccountContextVersion: c.contextVersion,
+    );
     expect(c.snapshot.rulePlugins.enabledIds, ['visible']);
     c.dispose();
   });

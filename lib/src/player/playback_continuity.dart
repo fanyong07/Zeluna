@@ -61,10 +61,11 @@ bool prematurePlaybackEnd({
   required bool readError,
   required bool timelineReset,
 }) {
-  if (duration <= Duration.zero || position >= duration) return false;
+  if (duration <= Duration.zero) return readError || timelineReset;
+  if (position >= duration) return false;
   final left = duration - position;
-  if (timelineReset && left > const Duration(seconds: 15)) return true;
-  if (duration - buffer <= const Duration(seconds: 5)) return false;
+  // A full decoder cache describes fetched data, not presented frames.
+  // In particular it must never override the position or a read error.
   final tolerance = (duration.inMilliseconds ~/ 6).clamp(
     2000,
     readError || timelineReset ? 15000 : 30000,
@@ -279,30 +280,6 @@ Duration? calculateRequiredWarmupValidity({
       ? duration
       : position;
   return playbackWallTime(duration - normalizedPosition, rate) + safetyMargin;
-}
-
-/// Whether [bundle] can safely cover the expected episode transition.
-///
-/// The primary route must still be available, verified, backed by an HTTP(S)
-/// URL and valid strictly beyond the required threshold. When
-/// [requireVerifiedFallback] is true, the bundle must also contain a fallback
-/// that satisfies the same checks.
-bool warmupBundleCoversExpectedTransition(
-  NextEpisodeWarmupBundle bundle, {
-  required String expectedEpisodeIdentity,
-  required DateTime now,
-  required Duration requiredValidity,
-  bool requireVerifiedFallback = false,
-}) {
-  _requireNonNegative(requiredValidity, 'requiredValidity');
-  if (!_matchesEpisodeIdentity(bundle, expectedEpisodeIdentity)) return false;
-  if (!_isVerifiedRouteValidBeyond(bundle.primary, now, requiredValidity)) {
-    return false;
-  }
-  if (!requireVerifiedFallback) return true;
-  final fallback = bundle.fallback;
-  return fallback != null &&
-      _isVerifiedRouteValidBeyond(fallback, now, requiredValidity);
 }
 
 /// Builds the bounded route inventory consumed at an episode transition.

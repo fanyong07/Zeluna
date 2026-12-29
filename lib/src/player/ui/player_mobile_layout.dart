@@ -18,8 +18,13 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
   ScrollController? _episodeScroll;
   late int _episodeIndex = _selectedIndex();
 
-  int _selectedIndex() =>
-      _layout.episodes.indexWhere((item) => item.id == _layout.episode.id);
+  int _selectedIndex() {
+    final subjectKey = _layout.subject.identityKey;
+    final selectedKey = _layout.episodeKey;
+    return _layout.episodes.indexWhere(
+      (item) => item.scopedKey(subjectKey: subjectKey) == selectedKey,
+    );
+  }
 
   double _episodeOffset(double width) {
     final center = (_episodeIndex + 0.5) * _stride;
@@ -31,7 +36,7 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
   void didUpdateWidget(_PortraitPlayerDetails oldWidget) {
     super.didUpdateWidget(oldWidget);
     final old = oldWidget.layout;
-    if (old.episode.id == _layout.episode.id &&
+    if (old.episodeKey == _layout.episodeKey &&
         identical(old.episodes, _layout.episodes)) {
       return;
     }
@@ -68,6 +73,7 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
       initialScrollOffset: _episodeOffset(constraints.maxWidth),
       keepScrollOffset: false,
     );
+    final multiple = _multipleSeasons(_layout.episodes);
     return ListView.builder(
       controller: scroll,
       scrollDirection: Axis.horizontal,
@@ -75,14 +81,20 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
       itemCount: _layout.episodes.length,
       itemBuilder: (context, index) {
         final episode = _layout.episodes[index];
-        return Padding(
-          padding: const EdgeInsets.symmetric(horizontal: _inset),
-          child: _PortraitEpisodeCard(
-            subject: _layout.subject,
-            episode: episode,
-            release: _layout.schedule[episode],
-            selected: index == _episodeIndex,
-            onTap: () => _layout.onEpisodeSelected(episode),
+        final key = episode.scopedKey(subjectKey: _layout.subject.identityKey);
+        return Semantics(
+          key: ValueKey(('playerEpisode', key)),
+          selected: index == _episodeIndex,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: _inset),
+            child: _PortraitEpisodeCard(
+              subject: _layout.subject,
+              episode: episode,
+              multiple: multiple,
+              release: _layout.schedule[episode],
+              selected: index == _episodeIndex,
+              onTap: () => _layout.onEpisodeSelected(episode),
+            ),
           ),
         );
       },
@@ -93,10 +105,14 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
   Widget build(BuildContext context) {
     final summary = _portraitPlayerSummary(_layout.subject, _layout.episode);
     final displayLines = withSelectedPlaybackLine(_layout.lines, _layout.line);
-    final routeCount = displayLines.where((line) => line.hasRouteUrl).length;
+    final routeCount = displayLines
+        .where((line) => line.hasRouteUrl && !line.isChapterResolution)
+        .length;
     final pendingCount = displayLines.length - routeCount;
     final playableCount = selectablePlaybackLines(
-      displayLines,
+      displayLines.where(
+        (line) => !line.isChapterResolution && !playbackRowNeedsCheck(line),
+      ),
       _layout.failedRequests,
     ).length;
     final metadata = <String>[
@@ -212,7 +228,7 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
                       trailing: displayLines.isEmpty
                           ? (_layout.loadingLines ? '查找中' : '暂无')
                           : '$routeCount 条 · $playableCount 可播'
-                                '${pendingCount > 0 ? ' · $pendingCount 项待查' : ''}',
+                                '${pendingCount > 0 ? ' · $pendingCount 项暂无线路' : ''}',
                       onTap: _layout.onLinePanel,
                     ),
                     const Divider(height: 21, color: AppColors.theaterBorder),
@@ -250,6 +266,7 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
                       )
                     else
                       PortraitPlaybackLineList(
+                        key: ValueKey(_layout.episodeKey),
                         lines: displayLines,
                         selectedLine: _layout.line,
                         failedRequests: _layout.failedRequests,
@@ -295,15 +312,7 @@ class PortraitPlaybackLineList extends StatelessWidget {
     );
     return SizedBox(
       height: math.min(visible.length * 168.0, 420),
-      child: ListView.separated(
-        primary: false,
-        itemCount: visible.length,
-        separatorBuilder: (_, _) =>
-            const Divider(height: 1, color: AppColors.theaterBorder),
-        itemBuilder: (_, index) {
-          return rows.tile(visible[index], portrait: true);
-        },
-      ),
+      child: rows.compactList(portrait: true),
     );
   }
 }
@@ -419,6 +428,7 @@ class _PortraitEpisodeCard extends StatelessWidget {
   const _PortraitEpisodeCard({
     required this.subject,
     required this.episode,
+    required this.multiple,
     required this.release,
     required this.selected,
     required this.onTap,
@@ -426,6 +436,7 @@ class _PortraitEpisodeCard extends StatelessWidget {
 
   final AnimeSubject subject;
   final AnimeEpisode episode;
+  final bool multiple;
   final EpisodeRelease? release;
   final bool selected;
   final VoidCallback onTap;
@@ -505,7 +516,10 @@ class _PortraitEpisodeCard extends StatelessWidget {
             ),
             const SizedBox(height: 7),
             Text(
-              episode.displayTitle,
+              multiple && MediaQuery.textScalerOf(context).scale(14) * 9 > width
+                  ? _episodeLabel(episode, multiple, compact: true)
+                  : _episodeLabel(episode, multiple),
+              semanticsLabel: _episodeLabel(episode, multiple),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: Theme.of(context).textTheme.bodyMedium?.copyWith(

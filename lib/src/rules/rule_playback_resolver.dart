@@ -21,6 +21,7 @@ import '../domain/reviewed_hls.dart';
 import '../playback/catalog_entry_match.dart';
 import '../playback/catalog_short_clip.dart';
 import '../playback/hls_byte_range.dart';
+import '../playback/live_action_routes.dart';
 import '../playback/local_route_ranker.dart';
 import '../playback/verified_vod_manifests.dart';
 import '../domain/subject_content_type.dart';
@@ -422,6 +423,8 @@ class RulePlaybackResolver {
         id: line.id,
         episodeId: line.episodeId,
         catalogRuntime: line.catalogRuntime,
+        managedLiveAction: line.managedLiveAction,
+        seriesEpisodeCounts: line.seriesEpisodeCounts,
         providerId: line.providerId,
         providerName: line.providerName,
         title: line.title,
@@ -492,6 +495,7 @@ class RulePlaybackResolver {
     RulePlaybackCancellationToken? cancellationToken,
   }) async {
     if (cancellationToken?.isCancelled ?? false) return const [];
+    if (rule.liveActionOnly && !usesLiveActionRoutes(subject)) return const [];
     final engine = rule.engine.toLowerCase();
     if (rule.requiresManualVerification || rule.unsupportedReason != null) {
       if (engine == 'android-csp') return const [];
@@ -522,7 +526,7 @@ class RulePlaybackResolver {
       client,
       cancellationToken,
       rule: rule,
-      subject: subject,
+      subject: rule.liveActionOnly ? _supplementQuery(subject) : subject,
       episode: target,
       verifyPlayable: verifyPlayable,
       publicHttpOnly: isDrpy,
@@ -543,9 +547,11 @@ PlaybackLine _unavailableLine(
   RulePlugin rule,
   AnimeSubject subject,
   AnimeEpisode episode,
-  String message,
-) {
+  String message, {
+  String diagnosticStatus = '',
+}) {
   return PlaybackLine(
+    diagnosticStatus: diagnosticStatus,
     id: 'rule:${rule.id}:${episode.id}:unavailable',
     episodeId: episode.id,
     providerId: rule.id,
@@ -640,8 +646,17 @@ final class _RuleLookup extends _MediaRequest {
     _ => _unavailable('这类来源暂时不支持。'),
   };
 
-  List<PlaybackLine> _unavailable(String message) => [
-    _unavailableLine(rule, subject, episode, message),
+  List<PlaybackLine> _unavailable(
+    String message, {
+    String diagnosticStatus = '',
+  }) => [
+    _unavailableLine(
+      rule,
+      subject,
+      episode,
+      message,
+      diagnosticStatus: diagnosticStatus,
+    ),
   ];
 
   Future<_PlayableProbeResult> _playableCandidateStatus(
@@ -721,6 +736,7 @@ final class _RuleLookup extends _MediaRequest {
       reviewedHls: media?.reviewedHls,
       captionEvidence: media?.captionEvidence,
       adFallback: rule.adFallback,
+      managedLiveAction: rule.managedInternal && usesLiveActionRoutes(subject),
       vodSeconds: media?.vodSeconds,
       catalogRuntime: media == null ? '' : episode.catalogRuntime,
       startupProfile: media?.startupProfile ?? PlaybackStartupProfile.unknown,

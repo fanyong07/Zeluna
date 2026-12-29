@@ -7,7 +7,7 @@ import 'package:go_router/go_router.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../accounts/local_account_repository.dart';
-import '../app/anime_app.dart';
+import '../app/async_anime_gate.dart';
 import '../core/identity/stable_identity.dart';
 import '../data/anime_controller.dart';
 import '../shared_ui/app_chrome.dart';
@@ -61,8 +61,9 @@ class _RuleLists {
 
   late final installed = _visible(_repository.installedRules(_plugins));
   late final executable = installed
-      .where((rule) => rule.canResolveNatively)
+      .where((rule) => _repository.canActivateRule(rule, _plugins))
       .toList(growable: false);
+  late final executableIds = {for (final rule in executable) rule.id};
   bool _enabled(RulePlugin rule) => _plugins.isEnabled(rule.id);
   late final enabledCount = installed.where(_enabled).length;
   late final playbackCount = executable
@@ -120,7 +121,7 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
   final Set<RuleContentType> _refreshingGroups = <RuleContentType>{};
   final Map<String, RuleHealthProbeResult> _healthResults =
       <String, RuleHealthProbeResult>{};
-  String? _healthAccountId;
+  LocalAccountSession? _healthSession;
   Object? _healthBatch;
   bool _checkingHealth = false;
 
@@ -137,8 +138,11 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
     bool isCurrent() =>
         mounted &&
         identical(batch, _healthBatch) &&
-        ref.read(animeControllerProvider).value?.accountSession.current?.id ==
-            _healthAccountId;
+        identical(
+          ref.read(animeControllerProvider).value?.accountSession,
+          _healthSession,
+        ) &&
+        ref.read(animeControllerProvider.notifier).isAccountViewCurrent;
     setState(() {
       _healthBatch = batch;
       _checkingHealth = true;
@@ -207,9 +211,9 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
       select: (state) =>
           (state.accountSession, state.rulePlugins, state.sourceCatalog),
       builder: (context, state) {
-        final accountId = state.accountSession.current?.id;
-        if (_healthAccountId != accountId) {
-          _healthAccountId = accountId;
+        final session = state.accountSession;
+        if (!identical(_healthSession, session)) {
+          _healthSession = session;
           _retireHealthBatch();
           _healthResults.clear();
         }
@@ -218,15 +222,34 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
         final playbackCount =
             lists.playbackCount + state.sourceCatalog.activePlaybackRuleCount;
         final packages = lists.packagesFor(state.sourceCatalog);
-        final updatingAll = identical(_updatingAll, state.accountSession);
+        final updatingAll = identical(_updatingAll, session);
+        bool sameSession() =>
+            mounted &&
+            context.mounted &&
+            ref.read(animeControllerProvider.notifier).isAccountViewCurrent &&
+            identical(
+              ref.read(animeControllerProvider).value?.accountSession,
+              session,
+            );
+        bool sameCatalog() =>
+            sameSession() &&
+            identical(
+              ref.read(animeControllerProvider).value?.sourceCatalog,
+              packages.catalog,
+            );
+        bool sameRules() =>
+            sameSession() &&
+            identical(
+              ref.read(animeControllerProvider).value?.rulePlugins,
+              state.rulePlugins,
+            );
         Future<void> setAllEnabled(bool enabled) async {
+          if (identical(_updatingAll, session) ||
+              !sameRules() ||
+              !sameCatalog()) {
+            return;
+          }
           final controller = ref.read(animeControllerProvider.notifier);
-          final session = state.accountSession;
-          bool sameSession() => identical(
-            ref.read(animeControllerProvider).value?.accountSession,
-            session,
-          );
-          if (identical(_updatingAll, session) || !sameSession()) return;
           setState(() => _updatingAll = session);
           try {
             final rules = enabled ? lists.executable : installed;
@@ -235,13 +258,28 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
               enabled,
             );
             // Starting a second mutation after a switch would target the new account.
-            if (!context.mounted || !sameSession()) return;
+            if (!sameCatalog()) return;
             final ids = enabled ? packages.disabledIds : packages.enabledIds;
             if (ids.isNotEmpty) {
               await controller.setVideoSourcesEnabled(ids, enabled);
             }
             if (context.mounted && sameSession()) {
-              _showSnack(context, enabled ? '已启用全部扩展来源' : '已关闭全部扩展来源');
+              final latest = ref.read(animeControllerProvider).requireValue;
+              final current = _RuleLists.forState(latest, _lists);
+              final automatic = current.packagesFor(latest.sourceCatalog);
+              final applied = enabled
+                  ? current.allEnabled && automatic.disabledIds.isEmpty
+                  : current.enabledCount == 0 && automatic.enabledIds.isEmpty;
+              _showSnack(
+                context,
+                !applied
+                    ? '部分来源的状态已变化，请检查当前开关。'
+                    : !enabled
+                    ? '已关闭全部扩展来源'
+                    : current.executable.length == current.installed.length
+                    ? '已启用全部扩展来源'
+                    : '已启用可用来源，未授权或不兼容的规则保持关闭。',
+              );
             }
           } catch (_) {
             if (context.mounted && sameSession()) {
@@ -311,16 +349,21 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
                                     packages.enabledIds.isEmpty)
                             ? null
                             : () => setAllEnabled(false),
-                        onReset: () => ref
-                            .read(animeControllerProvider.notifier)
-                            .resetRulePlugins(),
+                        onReset: () {
+                          if (sameRules()) {
+                            ref
+                                .read(animeControllerProvider.notifier)
+                                .resetRulePlugins();
+                          }
+                        },
                       ),
                       const SizedBox(height: 16),
-                      if (packages.groups.isNotEmpty) ...[
-                        _AutomaticRulePackages(packages.groups),
-                        const SizedBox(height: 16),
-                      ],
-                      if (installed.isEmpty)
+                      if (state.sourceCatalog.hasError)
+                        const Padding(
+                          padding: EdgeInsets.only(bottom: 16),
+                          child: Text('自动来源暂时无法加载，请稍后重试。'),
+                        )
+                      else if (installed.isEmpty && packages.groups.isEmpty)
                         _RuleEmpty(
                           onOpenRepository: () =>
                               context.push('/profile/rules/repository'),
@@ -329,6 +372,11 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
                   ),
                 ),
               ),
+              if (packages.groups.isNotEmpty)
+                SliverPadding(
+                  padding: horizontalPadding.copyWith(bottom: 16),
+                  sliver: _AutomaticRulePackages(packages.groups, sameCatalog),
+                ),
               if (installed.isNotEmpty)
                 for (final type in RuleContentType.values) ...[
                   SliverPadding(
@@ -337,6 +385,7 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
                       child: _InstalledRuleGroupHeader(
                         type: type,
                         rules: rulesByType[type]!,
+                        executableIds: lists.executableIds,
                         state: state.rulePlugins,
                         expanded: _expandedGroups.contains(type),
                         refreshing: _refreshingGroups.contains(type),
@@ -345,12 +394,15 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
                             _expandedGroups.add(type);
                           }
                         }),
-                        onSetEnabled: (rules, enabled) => ref
-                            .read(animeControllerProvider.notifier)
-                            .setInstalledRulePluginsEnabled(
-                              rules.map((rule) => rule.id),
-                              enabled,
-                            ),
+                        onSetEnabled: (rules, enabled) async {
+                          if (!sameRules()) return;
+                          await ref
+                              .read(animeControllerProvider.notifier)
+                              .setInstalledRulePluginsEnabled(
+                                rules.map((rule) => rule.id),
+                                enabled,
+                              );
+                        },
                         onRefresh: () => _refreshGroup(type),
                       ),
                     ),
@@ -384,19 +436,42 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
                             final rule = rulesByType[type]![index];
                             return _InstalledRuleRow(
                               rule: rule,
-                              enabled: state.rulePlugins.isEnabled(rule.id),
+                              state: state.rulePlugins,
                               health: _healthResults[rule.id],
-                              onToggle: (value) =>
-                                  _toggleRulePluginWithApproval(
-                                    context,
-                                    ref,
-                                    state.rulePlugins,
-                                    rule,
-                                    value,
-                                  ),
-                              onRemove: () => ref
-                                  .read(animeControllerProvider.notifier)
-                                  .uninstallRulePlugin(rule.id),
+                              onToggle: (value) async {
+                                if (!sameRules()) return;
+                                await _toggleRulePluginWithApproval(
+                                  context,
+                                  ref,
+                                  state.rulePlugins,
+                                  rule,
+                                  value,
+                                );
+                              },
+                              isCurrent: sameRules,
+                              onRemove: () async {
+                                if (!sameRules()) return;
+                                try {
+                                  await ref
+                                      .read(animeControllerProvider.notifier)
+                                      .uninstallRulePlugin(rule.id);
+                                  if (!context.mounted || !sameSession()) {
+                                    return;
+                                  }
+                                  final latest = ref
+                                      .read(animeControllerProvider)
+                                      .requireValue;
+                                  if (!latest.rulePlugins.installedIds.contains(
+                                    rule.id,
+                                  )) {
+                                    _showSnack(context, '已移除 ${rule.name}');
+                                  }
+                                } catch (_) {
+                                  if (context.mounted && sameSession()) {
+                                    _showSnack(context, '移除失败，请稍后重试');
+                                  }
+                                }
+                              },
                             );
                           },
                         ),
@@ -430,6 +505,16 @@ class _RuleRepositoryPageState extends ConsumerState<RuleRepositoryPage> {
       builder: (context, state) {
         final lists = _lists = _RuleLists.forState(state, _lists);
         final rules = lists.forType(_type);
+        bool current() {
+          if (!mounted || !context.mounted) return false;
+          final latest = ref.read(animeControllerProvider).value;
+          return ref
+                  .read(animeControllerProvider.notifier)
+                  .isAccountViewCurrent &&
+              identical(latest?.accountSession, state.accountSession) &&
+              identical(latest?.rulePlugins, state.rulePlugins);
+        }
+
         final compact = MediaQuery.sizeOf(context).width < 760;
         final topActions = _RuleTopActions(
           onAdd: () => _showImportSheet(context, ref),
@@ -462,19 +547,21 @@ class _RuleRepositoryPageState extends ConsumerState<RuleRepositoryPage> {
                         repositories: lists.repositories,
                         onSelected: (value) => setState(() => _type = value),
                         onImport: () => _showRepositoryUrlDialog(context, ref),
-                        onReviewSubscription: (url) =>
-                            _handleRepositoryAddress(
+                        onReviewSubscription: (url) async {
+                          if (!current()) return;
+                          try {
+                            await _handleRepositoryAddress(
                               context,
                               ref,
                               url,
-                            ).onError<Object>((error, _) {
-                              if (context.mounted) {
-                                _showSnack(
-                                  context,
-                                  _friendlyImportError(error),
-                                );
-                              }
-                            }),
+                              isCurrent: current,
+                            );
+                          } catch (error) {
+                            if (context.mounted && current()) {
+                              _showSnack(context, _friendlyImportError(error));
+                            }
+                          }
+                        },
                       ),
                     ],
                   ),
@@ -492,10 +579,13 @@ class _RuleRepositoryPageState extends ConsumerState<RuleRepositoryPage> {
                       padding: const EdgeInsets.only(bottom: 12),
                       child: _RepositoryRuleCard(
                         rule: rule,
-                        installed: state.rulePlugins.isInstalled(rule.id),
-                        onInstall: () => ref
-                            .read(animeControllerProvider.notifier)
-                            .installRulePlugin(rule.id),
+                        state: state.rulePlugins,
+                        onInstall: () {
+                          if (!current()) return;
+                          ref
+                              .read(animeControllerProvider.notifier)
+                              .installRulePlugin(rule.id);
+                        },
                       ),
                     );
                   },
@@ -635,22 +725,41 @@ class _RuleHero extends StatelessWidget {
 }
 
 class _AutomaticRulePackages extends ConsumerWidget {
-  const _AutomaticRulePackages(this.groups);
+  const _AutomaticRulePackages(this.groups, this.isCurrent);
   final List<_AutomaticRulePackageGroup> groups;
+  final bool Function() isCurrent;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    return AppPanel(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const SectionTitle(title: '自动来源', subtitle: '跟着在线服务自动更新，不用单独管理'),
-          const SizedBox(height: 10),
-          for (final (index, group) in groups.indexed) ...[
-            if (index > 0) Divider(height: 1, color: _surfaceBorder(context)),
-            _row(context, ref, group),
-          ],
-        ],
+    return DecoratedSliver(
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: _surfaceBorder(context), width: 0.75),
+      ),
+      sliver: SliverPadding(
+        padding: const EdgeInsets.all(16),
+        sliver: SliverList.builder(
+          itemCount: groups.length + 1,
+          itemBuilder: (context, index) {
+            if (index == 0) {
+              return const Padding(
+                padding: EdgeInsets.only(bottom: 10),
+                child: SectionTitle(
+                  title: '自动来源',
+                  subtitle: '跟着在线服务自动更新，不用单独管理',
+                ),
+              );
+            }
+            return Column(
+              children: [
+                if (index > 1)
+                  Divider(height: 1, color: _surfaceBorder(context)),
+                _row(context, ref, groups[index - 1]),
+              ],
+            );
+          },
+        ),
       ),
     );
   }
@@ -683,8 +792,8 @@ class _AutomaticRulePackages extends ConsumerWidget {
                 Text(
                   group.ids.length == 1
                       ? '可以提供 ${group.candidateRuleCount} 条播放线路'
-                      : '合并了 ${group.ids.length} 个同名来源，共 '
-                            '${group.candidateRuleCount} 条线路，找线路时会自动去掉重复的',
+                      : '同名来源已启用 ${group.enabledCount}/${group.ids.length}，'
+                            '共 ${group.candidateRuleCount} 条线路，查找时自动去重',
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: _surfaceMuted(context),
                   ),
@@ -697,6 +806,7 @@ class _AutomaticRulePackages extends ConsumerWidget {
             key: ValueKey('automaticRulePackage:${group.key}'),
             value: group.enabled,
             onChanged: (enabled) async {
+              if (!context.mounted || !isCurrent()) return;
               final controller = ref.read(animeControllerProvider.notifier);
               final ids = group.ids;
               if (ids.length == 1) {
@@ -725,7 +835,7 @@ class _AutomaticRules {
         () => _AutomaticRulePackageGroup(name),
       );
       group.ids.add(source.id);
-      group.enabled &= source.enabled;
+      if (source.enabled) group.enabledCount++;
       group.candidateRuleCount += count;
     }
     groups = grouped.values.toList(growable: false);
@@ -742,14 +852,24 @@ class _AutomaticRulePackageGroup {
   final String displayName;
   final ids = <String>[];
   late final key = ids.join('|');
-  bool enabled = true;
+  int enabledCount = 0;
+  bool get enabled => enabledCount == ids.length;
   int candidateRuleCount = 0;
+}
+
+// An unsupported core cannot be made compatible by granting permissions.
+extension on RulePlugin {
+  bool get _supportsCore =>
+      isRuleCoreVersionCompatible(effectiveManifest.minimumCoreVersion);
+  bool get _canToggle => canResolveNatively && _supportsCore;
+  String get _statusLabel => _supportsCore ? executionStatus.label : '版本不兼容';
 }
 
 class _InstalledRuleGroupHeader extends StatelessWidget {
   const _InstalledRuleGroupHeader({
     required this.type,
     required this.rules,
+    required this.executableIds,
     required this.state,
     required this.expanded,
     required this.refreshing,
@@ -760,6 +880,7 @@ class _InstalledRuleGroupHeader extends StatelessWidget {
 
   final RuleContentType type;
   final List<RulePlugin> rules;
+  final Set<String> executableIds;
   final RulePluginState state;
   final bool expanded;
   final bool refreshing;
@@ -771,8 +892,11 @@ class _InstalledRuleGroupHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final executableRules = rules
-        .where((rule) => rule.canResolveNatively)
+        .where((rule) => executableIds.contains(rule.id))
         .toList(growable: false);
+    final pending = rules
+        .where((rule) => rule._canToggle && !state.hasApprovedPermissions(rule))
+        .length;
     final enabledCount = executableRules
         .where((rule) => state.isEnabled(rule.id))
         .length;
@@ -821,7 +945,8 @@ class _InstalledRuleGroupHeader extends StatelessWidget {
             title: title,
             subtitle:
                 '${rules.length} 个已安装 · '
-                '$enabledCount/${executableRules.length} 个可用的已开启',
+                '$enabledCount/${executableRules.length} 个可用的已开启'
+                '${pending > 0 ? ' · $pending 个需单独授权' : ''}',
           );
           if (constraints.maxWidth < 720) {
             return Column(
@@ -862,22 +987,27 @@ class _InstalledRuleGroupHeader extends StatelessWidget {
 class _InstalledRuleRow extends StatelessWidget {
   const _InstalledRuleRow({
     required this.rule,
-    required this.enabled,
+    required this.state,
     this.health,
     required this.onToggle,
+    required this.isCurrent,
     required this.onRemove,
   });
 
   final RulePlugin rule;
-  final bool enabled;
+  final RulePluginState state;
   final RuleHealthProbeResult? health;
   final ValueChanged<bool> onToggle;
-  final VoidCallback onRemove;
+  final bool Function() isCurrent;
+  final Future<void> Function() onRemove;
 
   @override
   Widget build(BuildContext context) {
-    final canExecute = rule.canResolveNatively;
-    final effectiveEnabled = enabled && canExecute;
+    final canExecute = rule._canToggle;
+    final effectiveEnabled =
+        state.isEnabled(rule.id) &&
+        canExecute &&
+        state.hasApprovedPermissions(rule);
     return Padding(
       key: ValueKey('installedRule:${rule.id}'),
       padding: const EdgeInsets.only(bottom: 10),
@@ -904,7 +1034,7 @@ class _InstalledRuleRow extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    _RuleCardText(rule: rule),
+                    _RuleCardText(rule: rule, state: state),
                     if (health != null)
                       Padding(
                         padding: const EdgeInsets.only(top: 4),
@@ -925,7 +1055,7 @@ class _InstalledRuleRow extends StatelessWidget {
                 ),
               ),
               Tooltip(
-                message: canExecute ? '开启或关闭这个规则' : rule.executionStatus.label,
+                message: canExecute ? '开启或关闭这个规则' : rule._statusLabel,
                 child: Switch(
                   key: ValueKey('ruleToggle:${rule.id}'),
                   value: effectiveEnabled,
@@ -934,7 +1064,8 @@ class _InstalledRuleRow extends StatelessWidget {
               ),
               IconButton(
                 tooltip: '更多操作',
-                onPressed: () => _showRuleActionSheet(context, rule, onRemove),
+                onPressed: () =>
+                    _showRuleActionSheet(context, rule, isCurrent, onRemove),
                 icon: const Icon(Icons.more_vert_rounded),
               ),
             ],
@@ -948,7 +1079,8 @@ class _InstalledRuleRow extends StatelessWidget {
 void _showRuleActionSheet(
   BuildContext context,
   RulePlugin rule,
-  VoidCallback onRemove,
+  bool Function() isCurrent,
+  Future<void> Function() onRemove,
 ) {
   showModalBottomSheet<void>(
     context: context,
@@ -981,28 +1113,20 @@ void _showRuleActionSheet(
                   subtitle: '跳到规则对应的网站，手动完成验证或查找资源',
                   onTap: () async {
                     Navigator.of(sheetContext).pop();
-                    await _openRuleSite(context, rule);
+                    if (isCurrent()) {
+                      await _openRuleSite(context, rule, isCurrent);
+                    }
                   },
                 ),
               ],
               _RuleAction(
-                icon: Icons.refresh_rounded,
-                title: '更新规则',
-                subtitle: '当前使用内置版本，暂时没有更新',
-                onTap: () {
-                  Navigator.of(sheetContext).pop();
-                  _showSnack(context, '${rule.name} 用的是内置版本，暂时没有更新');
-                },
-              ),
-              _RuleAction(
                 icon: Icons.delete_outline,
-                title: '删除规则',
-                subtitle: '删掉之后还能从来源合集里重新装回来',
+                title: '移除规则',
+                subtitle: '从已安装列表移除，同时撤销这条规则的授权',
                 destructive: true,
-                onTap: () {
+                onTap: () async {
                   Navigator.of(sheetContext).pop();
-                  onRemove();
-                  _showSnack(context, '已删除 ${rule.name}');
+                  await onRemove();
                 },
               ),
             ],
@@ -1178,20 +1302,23 @@ class _RepositoryHeader extends StatelessWidget {
 class _RepositoryRuleCard extends StatelessWidget {
   const _RepositoryRuleCard({
     required this.rule,
-    required this.installed,
+    required this.state,
     required this.onInstall,
   });
 
   final RulePlugin rule;
-  final bool installed;
+  final RulePluginState state;
   final VoidCallback onInstall;
 
   @override
   Widget build(BuildContext context) {
+    final installed = state.isInstalled(rule.id);
     return AppPanel(
       child: Row(
         children: [
-          Expanded(child: _RuleCardText(rule: rule)),
+          Expanded(
+            child: _RuleCardText(rule: rule, state: state),
+          ),
           const SizedBox(width: 12),
           TextButton(
             onPressed: installed ? null : onInstall,
@@ -1204,12 +1331,15 @@ class _RepositoryRuleCard extends StatelessWidget {
 }
 
 class _RuleCardText extends StatelessWidget {
-  const _RuleCardText({required this.rule});
+  const _RuleCardText({required this.rule, required this.state});
 
   final RulePlugin rule;
+  final RulePluginState state;
 
   @override
   Widget build(BuildContext context) {
+    final canToggle = rule._canToggle;
+    final pending = canToggle && !state.hasApprovedPermissions(rule);
     return Column(
       key: ValueKey('ruleCard:${rule.id}'),
       mainAxisSize: MainAxisSize.min,
@@ -1246,24 +1376,22 @@ class _RuleCardText extends StatelessWidget {
             ),
             if (rule.requiresCaptcha) const SmallBadge(label: '需验证码'),
             SmallBadge(
-              label: _ruleStatusLabel(rule),
-              active: rule.canResolveNatively,
+              label: pending ? '待授权' : rule._statusLabel,
+              active: canToggle && !pending,
             ),
           ],
         ),
         const SizedBox(height: 8),
         Text(
           '更新时间：${rule.updateLabel}',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
           style: Theme.of(
             context,
           ).textTheme.bodyMedium?.copyWith(color: _surfaceMuted(context)),
         ),
         const SizedBox(height: 4),
         Text(
-          _ruleDisplayNote(rule),
-          maxLines: 1,
+          pending ? '开启前请先确认这条规则的权限。' : _ruleDisplayNote(rule),
+          maxLines: 2,
           overflow: TextOverflow.ellipsis,
           style: Theme.of(
             context,
@@ -1282,17 +1410,43 @@ Future<void> _toggleRulePluginWithApproval(
   bool enabled,
 ) async {
   final controller = ref.read(animeControllerProvider.notifier);
+  // A new account can be active before its rule list replaces the old view.
+  if (!controller.isAccountViewCurrent ||
+      !identical(ref.read(animeControllerProvider).value?.rulePlugins, state)) {
+    _showSnack(context, '规则列表正在更新，请稍后重试');
+    return;
+  }
   if (!enabled || state.hasApprovedPermissions(rule)) {
     await controller.toggleRulePlugin(rule.id, enabled);
     return;
   }
+  final version = controller.accountContextVersion;
+  final digest = rule.effectiveManifest.permissionDigest;
   final approved = await showDialog<bool>(
     context: context,
     barrierDismissible: false,
     builder: (dialogContext) => _RulePermissionDialog(rule: rule),
   );
-  if (approved == true) {
-    await controller.approveRulePluginPermissionsAndEnable(rule.id);
+  if (approved != true || !context.mounted) return;
+  if (!controller.isAccountContextCurrent(version)) {
+    _showSnack(context, '账号已切换，请重新确认规则权限');
+    return;
+  }
+  try {
+    final enabled = await controller.approveRulePluginPermissionsAndEnable(
+      rule.id,
+      expectedDigest: digest,
+      expectedAccountContextVersion: version,
+    );
+    if (!enabled &&
+        context.mounted &&
+        controller.isAccountContextCurrent(version)) {
+      _showSnack(context, '规则已变更，请重新确认权限');
+    }
+  } catch (_) {
+    if (context.mounted && controller.isAccountContextCurrent(version)) {
+      _showSnack(context, '未能保存规则权限，请稍后重试');
+    }
   }
 }
 
@@ -1440,10 +1594,6 @@ String _permissionFingerprint(String hash) {
   return normalized.substring(0, 8);
 }
 
-String _ruleStatusLabel(RulePlugin rule) {
-  return rule.executionStatus.label;
-}
-
 /// 把内部引擎代号换成可读的规则类型名，避免 `xbpq` / `drpy-js` 这类裸代号上屏。
 String _ruleEngineLabel(String engine) {
   return switch (engine.trim().toLowerCase()) {
@@ -1454,15 +1604,20 @@ String _ruleEngineLabel(String engine) {
     'tvbox-json-api' || 'tvbox-xml-api' => 'TVBox 接口',
     'tvbox-spider' => 'TVBox 扩展',
     'android-csp' || 'csp' => 'CSP 规则',
-    'native' => '内置规则',
+    'native' => '原生解析',
     'aikanbot-api' || 'sorani-api' || 'xgcartoon-api' => '站点接口',
     'repository-link' => '合集地址',
     _ => '其他规则',
   };
 }
 
+const _siteNote = '仅保存站点，可从更多操作打开原站。要自动查线，请导入完整规则。';
+
 String _ruleDisplayNote(RulePlugin rule) {
+  if (!rule._supportsCore) return '当前版本不支持这条规则，请更新 Zeluna 后再试。';
   final reason = rule.unsupportedReason?.trim() ?? '';
+  // Older clients stored this instruction, but there is no in-app parser editor.
+  if (reason == '手动新建规则还缺少播放页 XPath 字段，请继续补全后再启用播放。') return _siteNote;
   if (!rule.canResolveNatively && reason.isNotEmpty) return reason;
   if (rule.canResolveNatively) {
     return rule.note.trim().isEmpty ? '这个来源可以直接用来找线路。' : rule.note;
@@ -1476,15 +1631,44 @@ String _ruleDisplayNote(RulePlugin rule) {
   };
 }
 
-Future<void> _openRuleSite(BuildContext context, RulePlugin rule) async {
+Uri? _ruleSite(RulePlugin rule) {
   final uri = Uri.tryParse(rule.baseUrl.trim());
-  if (uri == null || !uri.hasScheme) {
+  if (uri == null ||
+      uri.host.isEmpty ||
+      !RuleUrlPolicy(rule.effectiveManifest).allows(uri, RuleUrlPurpose.page)) {
+    return null;
+  }
+  try {
+    if (uri.port < 1 ||
+        uri.port > 65535 ||
+        Uri.decodeComponent(uri.host).contains(RegExp(r'[\s\x00-\x1f\x7f]'))) {
+      return null;
+    }
+  } on FormatException {
+    return null;
+  } on ArgumentError {
+    return null;
+  }
+  return uri;
+}
+
+Future<void> _openRuleSite(
+  BuildContext context,
+  RulePlugin rule,
+  bool Function() isCurrent,
+) async {
+  final uri = _ruleSite(rule);
+  if (uri == null) {
     _showSnack(context, '这个规则没有可打开的网站地址');
     return;
   }
-  final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
-  if (!launched && context.mounted) {
-    _showSnack(context, '没有找到可以打开网站的应用');
+  try {
+    if (await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
+  } catch (_) {
+    // The OS may reject the request even with a valid address.
+  }
+  if (context.mounted && isCurrent()) {
+    _showSnack(context, '无法打开网站，请检查浏览器设置');
   }
 }
 
@@ -1666,8 +1850,8 @@ void _showImportSheet(BuildContext context, WidgetRef ref) {
               const SizedBox(height: 16),
               _ImportAction(
                 icon: Icons.edit_note_rounded,
-                title: '新建规则',
-                subtitle: '填名称和搜索地址，存在这台设备上',
+                title: '手动添加站点',
+                subtitle: '仅保存站点，方便打开原站，不会自动查线',
                 onTap: () {
                   Navigator.of(sheetContext).pop();
                   _showManualRuleDialog(context, ref);
@@ -1894,6 +2078,7 @@ Future<void> _importFromClipboard(BuildContext context, WidgetRef ref) async {
   final controller = ref.read(animeControllerProvider.notifier);
   final version = controller.accountContextVersion;
   try {
+    _checkImportAccount(controller, version);
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     if (!context.mounted) return;
     _checkImportAccount(controller, version);
@@ -1909,8 +2094,9 @@ Future<void> _importFromClipboard(BuildContext context, WidgetRef ref) async {
 Future<void> _handleRepositoryAddress(
   BuildContext context,
   WidgetRef ref,
-  String url,
-) async {
+  String url, {
+  bool Function()? isCurrent,
+}) async {
   final trimmed = url.trim();
   if (trimmed.isEmpty) throw const FormatException('请输入 GitHub 仓库或规则文件地址');
   final controller = ref.read(animeControllerProvider.notifier);
@@ -1918,13 +2104,13 @@ Future<void> _handleRepositoryAddress(
   final RuleImportBundle? bundle;
   if (GitHubRuleRepositoryScanner.isRepositoryUrl(trimmed)) {
     final scan = await const GitHubRuleRepositoryScanner().scan(trimmed);
-    if (!context.mounted) return;
+    if (!context.mounted || isCurrent?.call() == false) return;
     _checkImportAccount(controller, version);
     bundle = await _showGitHubCandidateDialog(context, scan);
   } else {
     bundle = await const RuleImporter().importFromUrl(trimmed);
   }
-  if (bundle == null || !context.mounted) return;
+  if (bundle == null || !context.mounted || isCurrent?.call() == false) return;
   _checkImportAccount(controller, version);
   await _showRuleSelectionDialog(context, ref, bundle);
 }
@@ -2053,7 +2239,7 @@ Future<void> _showRuleSelectionDialog(
               title: Text(rule.name),
               subtitle: Text(
                 '${rule.contentLabel} · ${_ruleEngineLabel(rule.engine)} · '
-                '${rule.executionStatus.label} · ${manifest.version}\n'
+                '${rule._statusLabel} · ${manifest.version}\n'
                 '页面域名：${_permissionList(manifest.pageDomains)}\n'
                 '附加权限：${_permissionList(capabilities)}',
               ),
@@ -2090,12 +2276,16 @@ Future<void> _showRuleSelectionDialog(
 }
 
 void _checkImportAccount(AnimeController controller, int version) {
-  if (!controller.isAccountContextCurrent(version)) {
+  if (!controller.isAccountViewCurrent ||
+      !controller.isAccountContextCurrent(version)) {
     throw const FormatException('账号已切换，请重新打开规则预览。');
   }
 }
 
 void _showRepositoryUrlDialog(BuildContext context, WidgetRef ref) {
+  final controller = ref.read(animeControllerProvider.notifier);
+  final version = controller.accountContextVersion;
+  if (!controller.isAccountViewCurrent) return;
   var url = '';
   showDialog<void>(
     context: context,
@@ -2140,11 +2330,10 @@ void _showRepositoryUrlDialog(BuildContext context, WidgetRef ref) {
         ),
         actions: [
           step.cancel,
-          step.confirm(
-            '扫描 / 预览',
-            Icons.manage_search_rounded,
-            () => _handleRepositoryAddress(context, ref, url),
-          ),
+          step.confirm('扫描 / 预览', Icons.manage_search_rounded, () async {
+            _checkImportAccount(controller, version);
+            await _handleRepositoryAddress(context, ref, url);
+          }),
         ],
       ),
     ),
@@ -2154,59 +2343,100 @@ void _showRepositoryUrlDialog(BuildContext context, WidgetRef ref) {
 Future<void> _showManualRuleDialog(BuildContext context, WidgetRef ref) async {
   final controller = ref.read(animeControllerProvider.notifier);
   final version = controller.accountContextVersion;
+  if (!controller.isAccountViewCurrent) return;
   var name = '';
   var baseUrl = '';
   var searchUrl = '';
   var type = RuleContentType.anime;
 
-  Future<String> save() async {
+  bool current() =>
+      context.mounted &&
+      controller.isAccountViewCurrent &&
+      controller.isAccountContextCurrent(version);
+  Future<String?> save() async {
     _checkImportAccount(controller, version);
-    if (name.isEmpty || baseUrl.isEmpty || searchUrl.isEmpty) {
-      throw const FormatException('请填写名称、主页和搜索地址');
+    if (name.isEmpty || baseUrl.isEmpty) {
+      throw const FormatException('请填写站点名称和主页');
     }
+    final key = stableRuleKey(
+      ruleId: 'manual:${name.toLowerCase()}',
+      engine: 'native',
+      sourceRepository: baseUrl,
+      contentHash: stableDigest('${type.name}|$searchUrl'),
+    );
     final rule = {
-      'id': stableRuleKey(
-        ruleId: 'manual:${name.toLowerCase()}',
-        engine: 'native',
-        sourceRepository: baseUrl,
-        contentHash: stableDigest('${type.name}|$searchUrl'),
-      ),
+      'id': 'custom:$key',
       'name': name,
       'source': 'custom',
       'contentType': type.name,
       'engine': 'native',
       'baseUrl': baseUrl,
       'searchUrl': searchUrl,
-      'searchable': true,
-      'quickSearch': true,
+      'searchable': false,
+      'quickSearch': false,
       'filterable': false,
-      'unsupportedReason': '手动新建规则还缺少播放页 XPath 字段，请继续补全后再启用播放。',
-      'note': '用户手动新建规则。',
+      'unsupportedReason': _siteNote,
     };
-    final message = '已新建规则：$name';
-    await controller.importRuleRepositoryText(
-      jsonEncode({
-        'name': '手动规则',
-        'rules': [rule],
-      }),
-    );
-    return message;
+    final site = RulePlugin.fromJson(rule);
+    if (_ruleSite(site) == null) {
+      throw const FormatException('请填写可打开的 http 或 https 站点主页');
+    }
+    // Use the inventory's own alias resolution. Saving a website must not
+    // replace a working parser or change an existing permission decision.
+    String? existingMessage({required bool preview}) {
+      final plugins = ref
+          .read(animeControllerProvider)
+          .requireValue
+          .rulePlugins;
+      // Normalization can drop an alias. Re-resolve the submitted site
+      // against the surviving inventory as well as the preview.
+      final match = RulePluginRepository(
+        extraRules: [...plugins.customRules, site],
+      ).byId(site.id);
+      if (match == null || !plugins.isInstalled(match.id)) return null;
+      if (!preview && !plugins.isEnabled(match.id)) return null;
+      return '「${match.name}」已在列表中，保留原有设置';
+    }
+
+    final previous = existingMessage(preview: true);
+    if (previous != null) return previous;
+    try {
+      final result = await controller.importRuleRepositoryText(
+        jsonEncode({
+          'name': '手动规则',
+          'rules': [rule],
+        }),
+      );
+      if (result.installedCount == 0) {
+        throw const FormatException('未保存站点，请检查名称和地址');
+      }
+      if (!current()) return null;
+      // Another import can finish while this save waits in the account queue.
+      return existingMessage(preview: false) ?? '已保存站点「${site.name}」，未启用自动查线';
+    } catch (_) {
+      if (!current()) return null;
+      rethrow;
+    }
   }
 
   final message = await showDialog<String>(
     context: context,
-    builder: (_) => _ImportDialog<String>(
+    builder: (_) => _ImportDialog<String?>(
       (context, step) => AlertDialog(
         backgroundColor: Theme.of(context).colorScheme.surfaceContainer,
-        title: const Text('新建规则'),
+        title: const Text('手动添加站点'),
+        scrollable: true,
         content: SizedBox(
           width: 540,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              const Text('保存后可打开原站。要自动查线，请导入完整规则。'),
+              const SizedBox(height: 12),
               TextField(
+                enabled: !step.busy,
                 onChanged: (value) => name = value.trim(),
-                decoration: const InputDecoration(labelText: '规则名称'),
+                decoration: const InputDecoration(labelText: '站点名称'),
               ),
               const SizedBox(height: 12),
               DropdownButtonFormField<RuleContentType>(
@@ -2216,12 +2446,15 @@ Future<void> _showManualRuleDialog(BuildContext context, WidgetRef ref) async {
                   for (final value in RuleContentType.values)
                     DropdownMenuItem(value: value, child: Text(value.label)),
                 ],
-                onChanged: (value) {
-                  if (value != null) type = value;
-                },
+                onChanged: step.busy
+                    ? null
+                    : (value) {
+                        if (value != null) type = value;
+                      },
               ),
               const SizedBox(height: 12),
               TextField(
+                enabled: !step.busy,
                 onChanged: (value) => baseUrl = value.trim(),
                 decoration: const InputDecoration(
                   labelText: '站点主页',
@@ -2230,9 +2463,10 @@ Future<void> _showManualRuleDialog(BuildContext context, WidgetRef ref) async {
               ),
               const SizedBox(height: 12),
               TextField(
+                enabled: !step.busy,
                 onChanged: (value) => searchUrl = value.trim(),
                 decoration: const InputDecoration(
-                  labelText: '搜索地址',
+                  labelText: '搜索地址（选填，仅记录）',
                   hintText: 'https://example.com/search?wd=@keyword',
                 ),
               ),
@@ -2246,9 +2480,7 @@ Future<void> _showManualRuleDialog(BuildContext context, WidgetRef ref) async {
       ),
     ),
   );
-  if (message != null &&
-      context.mounted &&
-      controller.isAccountContextCurrent(version)) {
+  if (message != null && context.mounted && current()) {
     _showSnack(context, message);
   }
 }
@@ -2265,13 +2497,23 @@ Future<void> _refreshRules(
   WidgetRef ref, {
   String? groupLabel,
 }) async {
-  final managedRefreshed = await ref
-      .read(animeControllerProvider.notifier)
-      .refreshManagedCommunityRules();
-  final result = await ref
-      .read(animeControllerProvider.notifier)
-      .refreshRuleRepositories();
-  if (!context.mounted) return;
+  final controller = ref.read(animeControllerProvider.notifier);
+  final version = controller.accountContextVersion;
+  bool current() =>
+      controller.isAccountViewCurrent &&
+      controller.isAccountContextCurrent(version);
+  if (!current()) return;
+  final bool managedRefreshed;
+  final RuleRepositoryRefreshResult result;
+  try {
+    managedRefreshed = await controller.refreshManagedCommunityRules();
+    if (!context.mounted || !current()) return;
+    result = await controller.refreshRuleRepositories();
+  } catch (_) {
+    if (context.mounted && current()) _showSnack(context, '规则更新失败，请稍后重试');
+    return;
+  }
+  if (!context.mounted || !current()) return;
   final prefix = groupLabel == null ? '播放规则' : '$groupLabel规则';
   if (!result.hasRemoteRepositories) {
     _showSnack(

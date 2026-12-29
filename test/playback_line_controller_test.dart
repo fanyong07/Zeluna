@@ -256,10 +256,10 @@ void main() {
         expect(spare.latency, const Duration(milliseconds: 113));
         expect(controller.canInterruptFor(spare), isTrue);
       }
-      final measured = preservePlaybackLineProbeMetadata(
-        previous: spare,
-        incoming: route(2700, checked: true),
-      );
+      final measured = mergePlaybackLineSnapshot(
+        currentLines: [spare],
+        snapshotLines: [route(2700, checked: true)],
+      ).single;
       expect(measured.latency, const Duration(milliseconds: 2700));
       expect(controller.canInterruptFor(measured), isFalse);
     },
@@ -1251,6 +1251,42 @@ void main() {
         controller.nextPlayableLine(currentLine: old, lines: rows),
         same(refreshed),
       );
+    },
+  );
+
+  test(
+    'inventory changes preserve the loaded request until it actually fails',
+    () {
+      final controller = PlaybackLineController();
+      addTearDown(controller.dispose);
+      final current = _line(
+        'slot',
+        'provider',
+        headers: const {'Origin': 'https://old.example'},
+      );
+      final other = _line(
+        'slot',
+        'provider',
+        headers: const {'Origin': 'https://new.example'},
+      );
+      final refreshed = _line(
+        'slot',
+        'provider',
+        headers: const {'origin': 'https://old.example'},
+        latencyMs: 51,
+      );
+      List<PlaybackLine> update(List<PlaybackLine> lines) =>
+          controller.preserveLoadedLineIfProbeDisagrees(
+            lines: lines,
+            currentLine: current,
+            loadedUrl: current.url,
+            playbackFailed: false,
+          );
+      expect(update([]), [same(current)]);
+      expect(update([other]), unorderedEquals([same(current), same(other)]));
+      expect(update([other, refreshed]), [same(other), same(refreshed)]);
+      controller.markFailure(current, definitive: true);
+      expect(update([other]), [same(other)]);
     },
   );
 

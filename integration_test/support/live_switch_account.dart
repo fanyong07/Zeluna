@@ -454,7 +454,6 @@ class LiveSwitchAccount extends AnimeController {
         );
         state = AsyncData(current.copyWith(history: snapshot.history));
       },
-      syncHistory: (_, _, _) async {},
     );
     ref.onDispose(library.dispose);
     await library.loadForAccount(

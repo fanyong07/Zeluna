@@ -148,6 +148,8 @@ final class NativeResumeSeekController {
   bool get _waitingForNativeStart =>
       _phase == _SeekPhase.nativeStart || _phase == _SeekPhase.segmentedStart;
   Duration? _scrubFrom;
+  void Function(Duration)? _scrubPreroll;
+  void Function(Duration)? get _activePreroll => _scrubPreroll ?? setPreroll;
   Duration? _preroll;
   bool _resetOpeningPreroll = false;
   bool get correctingOvershoot => _preroll != null;
@@ -190,6 +192,7 @@ final class NativeResumeSeekController {
     bool publicVod = false,
     bool openingPreroll = false,
     Duration? scrubFrom,
+    void Function(Duration)? scrubPreroll,
   }) {
     if (_disposed) return;
     cancel();
@@ -197,8 +200,11 @@ final class NativeResumeSeekController {
     _openSerial = openSerial;
     if (startRequested) {
       _phase = segmented ? _SeekPhase.segmentedStart : _SeekPhase.nativeStart;
+      if (segmented && scrubFrom != null) _scrubPreroll = scrubPreroll;
       _publicVod =
-          segmented && setPreroll != null && (publicVod || scrubFrom != null);
+          segmented &&
+          _activePreroll != null &&
+          (publicVod || scrubFrom != null);
       _resetOpeningPreroll = _publicVod && openingPreroll;
       _scrubFrom = scrubFrom;
       // The demuxer may echo --start, then never produce a real tick. Let
@@ -258,8 +264,14 @@ final class NativeResumeSeekController {
     // several seconds into the next GOP. Keep the original target until the
     // first real tick, and make at most one corrective backwards seek. If
     // that rendition has a gap, repeated backwards seeks would loop forever.
+    // mpv is sent whole milliseconds. Converting its time-pos double back
+    // to integer microseconds can truncate a scrub echo by one microsecond.
+    final roundedScrubEcho =
+        _scrubPreroll != null &&
+        value.inMicroseconds + 1 ==
+            target.inMilliseconds * Duration.microsecondsPerMillisecond;
     if ((_waitingForNativeStart || correctingOvershoot) &&
-        value.inMilliseconds == target.inMilliseconds) {
+        (value.inMilliseconds == target.inMilliseconds || roundedScrubEcho)) {
       // A seek echo can precede a jump to the wrong segment. It is not
       // a decoded frame, nor permission to restore the original offset.
       if (_scrubFrom != null) _scrubFrom = target;
@@ -281,7 +293,11 @@ final class NativeResumeSeekController {
       _nativeStartGrace = null;
     }
     final gap = value - target;
-    final tolerance = _publicVod
+    // A second Android seek costs another network round trip. Leave normal
+    // keyframe jitter alone, without relaxing the opening or Windows policy.
+    final tolerance = _scrubPreroll != null
+        ? const Duration(milliseconds: 1800)
+        : _publicVod
         ? const Duration(milliseconds: 750)
         : const Duration(seconds: 2);
     if (gap > tolerance) {
@@ -332,8 +348,9 @@ final class NativeResumeSeekController {
   void cancel() {
     if ((_resetOpeningPreroll || _preroll != null && _attempts > 0) &&
         _openSerial == _readOpenSerial()) {
-      setPreroll!(Duration.zero);
+      _activePreroll!(Duration.zero);
     }
+    _scrubPreroll = null;
     _resetOpeningPreroll = false;
     _scrubFrom = _preroll = _secondLanding = null;
     _publicVod = false;
@@ -396,7 +413,7 @@ final class NativeResumeSeekController {
       _seeking = false;
     });
     try {
-      if (_preroll case final offset?) setPreroll!(offset);
+      if (_preroll case final offset?) _activePreroll!(offset);
       await _seek(position);
     } catch (_) {
       // Some demuxers reject seeking until duration or the first frame exists.
@@ -467,18 +484,66 @@ final class NativeStartupTimeoutEvent {
   final bool hasAlternative;
 }
 
+// Count only time when a surface can present a frame. Repeatedly hiding the
+// window must neither spend nor renew the remaining startup budget.
+final class _StartupTimer {
+  _StartupTimer(this.delay, this.fire);
+
+  final Duration delay;
+  final void Function() fire;
+  final _elapsed = Stopwatch();
+  Timer? _timer;
+
+  void suspend() {
+    if (_timer?.isActive != true) return;
+    _timer!.cancel();
+    _timer = null;
+    _elapsed.stop();
+  }
+
+  void resume() {
+    if (_timer != null) return;
+    final remaining = delay - _elapsed.elapsed;
+    _elapsed.start();
+    _timer = Timer(remaining, fire);
+  }
+
+  void cancel() => _timer?.cancel();
+}
+
 /// Owns native first-frame timeout polling independently from page state.
 final class NativeFirstFrameWatchdog {
   static const _prepareAfter = Duration(milliseconds: 1200);
   static const silentOpenGrace = Duration(milliseconds: 3500);
-  Timer? _timer;
-  Timer? _hardDeadline;
-  Timer? _reserve;
+  _StartupTimer? _timer;
+  _StartupTimer? _hardDeadline;
+  _StartupTimer? _reserve;
   void Function()? _recheckSilent;
+  var _suspended = false;
+
+  void setSuspended(bool value) {
+    if (_disposed || _suspended == value) return;
+    _suspended = value;
+    for (final timer in [_timer, _hardDeadline, _reserve]) {
+      if (value) {
+        timer?.suspend();
+      } else {
+        timer?.resume();
+      }
+    }
+  }
+
+  _StartupTimer _schedule(Duration delay, void Function() callback) {
+    final timer = _StartupTimer(delay, callback);
+    if (!_suspended) timer.resume();
+    return timer;
+  }
 
   /// A verified spare may finish just after the early check. Reassess
   /// current delivery then, without polling or renewing either deadline.
-  void reserveReady() => _recheckSilent?.call();
+  void reserveReady() {
+    if (!_suspended) _recheckSilent?.call();
+  }
 
   var _generation = 0;
   var _disposed = false;
@@ -643,7 +708,7 @@ final class NativeFirstFrameWatchdog {
           probe?.ignore();
           if (_disposed || generation != _generation) return;
         }
-        _timer = Timer(pollInterval, () => check(hardTimedOut: false));
+        _timer = _schedule(pollInterval, () => check(hardTimedOut: false));
         return;
       }
       // An HLS resume may echo --start while the demuxer is still reading
@@ -663,7 +728,10 @@ final class NativeFirstFrameWatchdog {
         final wait = recheckedIndex && pollInterval < remaining
             ? pollInterval
             : remaining;
-        _timer = Timer(wait, () => check(hardTimedOut: false, waited: wait));
+        _timer = _schedule(
+          wait,
+          () => check(hardTimedOut: false, waited: wait),
+        );
         return;
       }
       // mpv can leave buffering with known dimensions and duration just
@@ -675,7 +743,10 @@ final class NativeFirstFrameWatchdog {
           !waitedForDecoder) {
         waitedForDecoder = true;
         const wait = Duration(seconds: 3);
-        _timer = Timer(wait, () => check(hardTimedOut: false, waited: wait));
+        _timer = _schedule(
+          wait,
+          () => check(hardTimedOut: false, waited: wait),
+        );
         return;
       }
       cancel();
@@ -707,7 +778,7 @@ final class NativeFirstFrameWatchdog {
         return state;
       }
 
-      _reserve = Timer(_prepareAfter, () {
+      _reserve = _schedule(_prepareAfter, () {
         final start = silent();
         if (start == null) return;
         var canSwitch = false;
@@ -736,7 +807,7 @@ final class NativeFirstFrameWatchdog {
         }
 
         _recheckSilent = reconsider;
-        _reserve = Timer(silentOpenGrace - _prepareAfter, () {
+        _reserve = _schedule(silentOpenGrace - _prepareAfter, () {
           canSwitch = true;
           reconsider();
         });
@@ -749,8 +820,8 @@ final class NativeFirstFrameWatchdog {
 
     // A busy UI isolate can delay polls. A deadline scheduled once at startup
     // must remain due even when relative poll callbacks are running late.
-    _hardDeadline = Timer(hardTimeout, () => check(hardTimedOut: true));
-    _timer = Timer(softTimeout, () => check(hardTimedOut: false));
+    _hardDeadline = _schedule(hardTimeout, () => check(hardTimedOut: true));
+    _timer = _schedule(softTimeout, () => check(hardTimedOut: false));
   }
 
   bool handleProgress({
@@ -912,6 +983,7 @@ final class NativePlaybackRequest {
     required this.publicHttpOnly,
     this.serverVerified = false,
     this.adaptiveVod = false,
+    this.verifiedLiveAction = false,
     this.isLive = false,
     this.verifiedVod,
     this.openingOwner,
@@ -924,6 +996,21 @@ final class NativePlaybackRequest {
   final bool publicHttpOnly;
   final bool serverVerified;
   final bool adaptiveVod;
+  final bool verifiedLiveAction;
+
+  /// The bounded reader is opt-in for managed public VOD. Leave signed
+  /// URLs, private requests, live windows and page-specific headers alone.
+  bool get useLiveActionHlsReader {
+    if (!verifiedLiveAction ||
+        isLive ||
+        privateLibraryOrigin != null ||
+        format.trim().toLowerCase() != 'hls') {
+      return false;
+    }
+    final uri = Uri.tryParse(url);
+    return uri != null && VerifiedVodManifests.isPlainPlaylist(uri, headers);
+  }
+
   final bool isLive;
   final VerifiedVodManifests? verifiedVod;
   final Object? openingOwner;
@@ -997,7 +1084,12 @@ typedef NativeMediaPreparer =
 final class NativeVideoController {
   NativeVideoController({int Function()? readOpenSerial})
     : player = Player(
-        configuration: const PlayerConfiguration(bufferSize: 64 * 1024 * 1024),
+        // Keep healthy rapid reopens within the native release grace period,
+        // but bound handles that never return an acknowledgement.
+        configuration: const PlayerConfiguration(
+          bufferSize: 64 * 1024 * 1024,
+          nativeHandleLimit: 16,
+        ),
       ) {
     _configuration = _configureNativePlayer(player);
     final compatibility = NativeVideoCompatibility.instance;
@@ -1008,7 +1100,7 @@ final class NativeVideoController {
             gpu: compatibility.usesGpuSurface,
           )
         : VideoController(player, configuration: compatibility.configuration);
-    _observeSurface();
+    _observeSurface(readOpenSerial);
     resumeSeek = NativeResumeSeekController(
       readOpenSerial: readOpenSerial ?? () => 0,
       seek: _seekIfCurrent,
@@ -1016,18 +1108,7 @@ final class NativeVideoController {
           !kIsWeb &&
               defaultTargetPlatform == TargetPlatform.windows &&
               player.platform is NativePlayer
-          ? (offset) {
-              if (offset > Duration.zero) {
-                _onHlsCorrection?.call();
-                _onHlsCorrection = null;
-              }
-              unawaited(
-                _setLocalOption(
-                  'hr-seek-demuxer-offset',
-                  (offset.inMilliseconds / 1000).toStringAsFixed(3),
-                ),
-              );
-            }
+          ? _setHlsPreroll
           : null,
     );
     if (resumeSeek.setPreroll != null) {
@@ -1036,6 +1117,20 @@ final class NativeVideoController {
   }
 
   ({int serial, String uri, Duration offset})? _openingPreroll;
+  int? _androidScrubSerial;
+
+  void _setHlsPreroll(Duration offset) {
+    if (offset > Duration.zero) {
+      _onHlsCorrection?.call();
+      _onHlsCorrection = null;
+    }
+    unawaited(
+      _setLocalOption(
+        'hr-seek-demuxer-offset',
+        (offset.inMilliseconds / 1000).toStringAsFixed(3),
+      ),
+    );
+  }
 
   // File-local options must be set inside mpv's on_load, before --start.
   // A cancelled load must not borrow the next episode's offset.
@@ -1096,6 +1191,9 @@ final class NativeVideoController {
       'cache': 'yes',
       'demuxer-max-bytes': '67108864',
       'demuxer-max-back-bytes': '16777216',
+      // Otherwise libmpv lends unused read-ahead memory to played packets,
+      // so the 16 MiB rewind limit can effectively become 80 MiB.
+      if (_usesNetworkCacheWindow) 'demuxer-donate-buffer': 'no',
       'demuxer-readahead-secs': networkCacheSeconds(1).toString(),
       // The network cache can otherwise extend a 60 s read-ahead to several
       // minutes on a low-bitrate stream. Keep the independent byte caps.
@@ -1189,7 +1287,7 @@ final class NativeVideoController {
        _createFallback = createFallback,
        _prepareMediaForTesting = prepareMedia {
     assert(identical(surfaceController.player, player));
-    _observeSurface();
+    _observeSurface(readOpenSerial);
     resumeSeek = NativeResumeSeekController(
       readOpenSerial: readOpenSerial,
       seek: _seekIfCurrent,
@@ -1197,38 +1295,112 @@ final class NativeVideoController {
   }
 
   final Player player;
+  Future<void> stopForSwitch() => _mediaTransport.stopForSwitch(player.stop);
   void Function(MediaTransportFailure)? onTransportFailure;
   final NativeMediaEventGuard events = NativeMediaEventGuard();
   bool _softwareDecodeTried = false;
   Future<bool> Function()? _readDecodedFrame;
   final NativeDecodedFrameMonitor _decodedFrames = NativeDecodedFrameMonitor();
   bool _decodedFrame = false;
-  bool get hasDecodedFrame => _decodedFrame;
+  bool get hasDecodedFrame => _decodedFrame && !awaitingRestoredFrame;
+
+  // Replacing an Android surface does not open another episode. Invalidate
+  // only its picture, so Play can resume the same decoder and timeline.
+  int? _missingSurfaceSerial;
+  Timer? _surfaceFrameDeadline;
+  bool get awaitingRestoredFrame =>
+      !_disposed && _missingSurfaceSerial == _activeSerial;
+
+  void _forgetSurfaceFrame(int serial) {
+    if (!_decodedFrame || serial < 0 || serial != _activeSerial) return;
+    _missingSurfaceSerial = serial;
+    _cancelSurfaceProbe();
+  }
+
+  void _cancelSurfaceProbe() {
+    if (_surfaceFrameDeadline == null) return;
+    _surfaceFrameDeadline?.cancel();
+    _surfaceFrameDeadline = null;
+    _decodedFrames.cancel();
+  }
+
+  // Only while playing, on actual clock movement or an observed EOF.
+  void checkRestoredFrame(ValueChanged<int> onConfirmed) {
+    if (!awaitingRestoredFrame || _surfaceFrameDeadline != null) return;
+    final serial = _activeSerial;
+    final output = surfaceController;
+    if (output is NativeAndroidSurfaceController && output.suspended) return;
+    bool current() => awaitingRestoredFrame && serial == _activeSerial;
+    _decodedFrames.start(
+      isCurrent: current,
+      canRead: () =>
+          output is! NativeAndroidSurfaceController || !output.suspended,
+      readFrame: _probeFrame,
+      onFrame: () {
+        _cancelSurfaceProbe();
+        _missingSurfaceSerial = null;
+        onSurfaceChanged?.call();
+        onConfirmed(serial);
+      },
+    );
+    _surfaceFrameDeadline = Timer(const Duration(seconds: 6), () {
+      _cancelSurfaceProbe();
+      if (!current()) return;
+      final state = player.state;
+      if (state.completed || (state.playing && !state.buffering)) {
+        onSurfaceUnavailable?.call(serial);
+      }
+    });
+    _decodedFrames.onProgress();
+  }
+
   bool get receivingMedia => _mediaTransport.receivingMedia;
 
-  Future<void> seekTo(Duration position, {required bool segmented}) {
+  bool get usesDirectAndroidOutput =>
+      surfaceController is NativeAndroidSurfaceController &&
+      (surfaceController as NativeAndroidSurfaceController).directOutput;
+
+  Future<void> seekTo(
+    Duration position, {
+    required bool segmented,
+    bool userScrub = false,
+  }) {
     _openingPreroll = null;
     resumeSeek.cancel();
-    return _seekIfCurrent(position, segmented: segmented);
+    return _seekIfCurrent(position, segmented: segmented, userScrub: userScrub);
   }
+
+  // This low-priority replay may lose to a user seek, but it must never
+  // advance the seek generation and invalidate a command already waiting.
+  Future<void> replayTail(
+    Duration position, {
+    required bool Function() stillCurrent,
+  }) => _seekIfCurrent(position, stillCurrent: stillCurrent);
 
   // A newer seek, line change or exit can retire the request while
   // media-kit holds its command lock. Arm HLS only for the command sent.
-  Future<void> _seekIfCurrent(Duration position, {bool segmented = false}) {
+  Future<void> _seekIfCurrent(
+    Duration position, {
+    bool segmented = false,
+    bool userScrub = false,
+    bool Function()? stillCurrent,
+  }) {
     final generation = resumeSeek._generation;
     final serial = resumeSeek._readOpenSerial();
     bool beginSeek() {
       if (_disposed ||
           resumeSeek.isDisposed ||
           generation != resumeSeek._generation ||
-          serial != resumeSeek._readOpenSerial()) {
+          serial != resumeSeek._readOpenSerial() ||
+          (stillCurrent != null && !stillCurrent())) {
         return false;
       }
+      final androidScrub = userScrub && _androidScrubSerial == serial;
       if (segmented &&
           _activeSerial == serial &&
           _decodedFrame &&
           _mediaTransport.usesPublicWorker &&
-          resumeSeek.setPreroll != null &&
+          (androidScrub || resumeSeek.setPreroll != null) &&
           position >= const Duration(seconds: 10) &&
           player.state.duration > position + const Duration(seconds: 3)) {
         resumeSeek.arm(
@@ -1237,6 +1409,7 @@ final class NativeVideoController {
           startRequested: true,
           segmented: true,
           scrubFrom: player.state.position,
+          scrubPreroll: androidScrub ? _setHlsPreroll : null,
         );
       }
       return true;
@@ -1263,6 +1436,14 @@ final class NativeVideoController {
   );
   void cancelNextOpening() => _mediaTransport.cancelNextOpening();
   final NativeMediaTransport _mediaTransport = NativeMediaTransport();
+  Future<void>? _transportRelease;
+
+  // Quarantine blocks further player commands, but the loopback capability
+  // can be revoked immediately. Page disposal will join the same cleanup.
+  void retireTransport() {
+    (_transportRelease ??= _mediaTransport.dispose()).ignore();
+  }
+
   void Function()? _onHlsCorrection;
   NativeMediaPreparer? _prepareMediaForTesting;
   int get _activeSerial => events._openSerial ?? -1;
@@ -1359,6 +1540,7 @@ final class NativeVideoController {
     Object? openingOwner,
     bool fromStart = false,
     bool reuseOpeningConnection = false,
+    bool liveActionHls = false,
     Duration resumePosition = Duration.zero,
     void Function(MediaTransportFailure)? onFailure,
   }) {
@@ -1375,7 +1557,9 @@ final class NativeVideoController {
     return _mediaTransport.prepare(
       resource,
       readAheadPublicHls:
-          !kIsWeb && defaultTargetPlatform == TargetPlatform.windows,
+          !kIsWeb &&
+          (defaultTargetPlatform == TargetPlatform.windows ||
+              defaultTargetPlatform == TargetPlatform.android && liveActionHls),
       serverVerified: serverVerified,
       recoverPublicMp4:
           !kIsWeb && defaultTargetPlatform == TargetPlatform.windows,
@@ -1398,12 +1582,14 @@ final class NativeVideoController {
   Future<bool> openRequest(
     NativePlaybackRequest request, {
     required int serial,
+    bool softwareRetry = false,
     required bool Function() isCurrent,
     required bool Function() canPlay,
     required void Function() onDispatched,
   }) async {
     if (_disposed || !isCurrent()) return false;
     finishStartupSync();
+    _androidScrubSerial = null;
     _onHlsCorrection = null;
     _startupSync = null;
     final resource = nativeMediaPlaybackResource(
@@ -1426,6 +1612,7 @@ final class NativeVideoController {
       openingOwner: request.openingOwner,
       fromStart: request.resumePosition == Duration.zero,
       reuseOpeningConnection: request._directHlsStart,
+      liveActionHls: request.useLiveActionHlsReader,
       resumePosition: request.resumePosition,
       onFailure: (failure) {
         if (!_disposed && isCurrent()) onTransportFailure?.call(failure);
@@ -1433,7 +1620,7 @@ final class NativeVideoController {
     );
     if (_disposed || !isCurrent()) return false;
     await _configureTransport(isCurrent, request);
-    final restoring = _restoringSurface;
+    final restoring = _surfaceResult;
     if (restoring != null && !await restoring) {
       if (!_disposed && isCurrent()) onSurfaceUnavailable?.call(serial);
       return false;
@@ -1455,10 +1642,14 @@ final class NativeVideoController {
       await player.stop();
       if (_disposed || !isCurrent()) return false;
       try {
-        await surface.beginOpen(serial);
+        await surface.beginOpen(serial, softwareRetry: softwareRetry);
       } catch (_) {
-        if (!surface.gpu) rethrow;
         if (_disposed || !isCurrent()) return false;
+        if (!surface.gpu) {
+          if (onSurfaceUnavailable == null) rethrow;
+          onSurfaceUnavailable!(serial);
+          return false;
+        }
         // The selected media has not been dispatched. Retry just the output,
         // keeping this request, position and user play intent intact.
         if (!await _restorePluginSurface(surface, serial)) return false;
@@ -1501,6 +1692,13 @@ final class NativeVideoController {
       _startupSync = NativeStartupAudioSync()..begin();
     }
     events.finishOpen(openSerial: serial);
+    if (!kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.android &&
+        request.useLiveActionHlsReader &&
+        _mediaTransport.usesPublicWorker &&
+        player.platform is NativePlayer) {
+      _androidScrubSerial = serial;
+    }
     if (request.resumePosition > Duration.zero) {
       final path = Uri.tryParse(request.url)?.path.toLowerCase() ?? '';
       resumeSeek.arm(
@@ -1540,17 +1738,18 @@ final class NativeVideoController {
         player.platform is! NativePlayer) {
       return false;
     }
+    final surface = surfaceController;
+    if (surface is NativeAndroidSurfaceController && !surface.gpu) {
+      // The retry installs its output once when that request actually opens.
+      // A newer episode or a user-selected route keeps its default decoder.
+      return !surface.softwareOutput;
+    }
     _softwareDecodeTried = true;
     try {
-      final surface = surfaceController;
-      if (surface is NativeAndroidSurfaceController && surface.gpu) {
+      if (surface is NativeAndroidSurfaceController) {
         // A texture that never presents an image may be the failing part.
         // Keep the ordinary plugin as the fallback for this player's lifetime.
         return _restorePluginSurface(surface, serial, software: true);
-      } else if (surface is NativeAndroidSurfaceController) {
-        // Preserve a real software fallback instead of repeatedly reopening
-        // a direct MediaCodec-only output with an incompatible decoder.
-        await surface.useSoftwareOutput();
       } else {
         final native = player.platform as dynamic;
         await native.setProperty('hwdec', 'no');
@@ -1565,14 +1764,70 @@ final class NativeVideoController {
   VoidCallback? onSurfaceChanged;
   ValueChanged<int>? onSurfaceUnavailable;
   VideoController Function(VideoControllerConfiguration)? _createFallback;
-  Future<bool>? _restoringSurface;
+  Future<bool>? _surfaceResult;
+  VoidCallback? _detachOutputListener;
 
-  void _observeSurface() {
+  void _observeSurface(int Function()? readOpenSerial) {
     final output = surfaceController;
-    if (output is! NativeAndroidSurfaceController || !output.gpu) return;
+    if (output is! NativeAndroidSurfaceController) {
+      void failOutput() {
+        if (_disposed ||
+            !identical(surfaceController, output) ||
+            _surfaceResult != null) {
+          return;
+        }
+        _surfaceResult = Future.value(false);
+        // The output belongs to the player, including gaps between media
+        // generations (e.g. probing the new line with old audio still live).
+        if (onSurfaceUnavailable == null) return;
+        final serial = readOpenSerial?.call() ?? events._openSerial;
+        if (serial != null) onSurfaceUnavailable?.call(serial);
+      }
+
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
+        // The Windows renderer reserves id 0 for terminal output loss. A
+        // null id during startup or a provisional 0x0 size is still pending.
+        final id = output.id;
+        void checkTexture() {
+          if (id.value == 0) failOutput();
+        }
+
+        id.addListener(checkTexture);
+        _detachOutputListener = () => id.removeListener(checkTexture);
+        checkTexture();
+      }
+
+      // The plugin completes this future after the first Flutter frame, even
+      // if the player has already failed or the page has been closed. Observe
+      // it immediately. A failed output cannot be repaired by changing URL.
+      unawaited(
+        output.platform.future.then<void>(
+          (_) {},
+          onError: (Object _) => failOutput(),
+        ),
+      );
+      return;
+    }
+    _firstFrameWatchdog.setSuspended(output.suspended);
+    output.onSuspensionChanged = (suspended) {
+      if (_disposed || !identical(surfaceController, output)) return;
+      _firstFrameWatchdog.setSuspended(suspended);
+      if (suspended) _forgetSurfaceFrame(_activeSerial);
+    };
     output.onOutputFailure = (serial) {
-      if (_disposed || serial != _activeSerial) return;
-      unawaited(_restorePluginSurface(output, serial));
+      if (_disposed ||
+          !identical(surfaceController, output) ||
+          serial != _activeSerial) {
+        return;
+      }
+      if (output.gpu) {
+        _forgetSurfaceFrame(serial);
+        unawaited(_restorePluginSurface(output, serial));
+      } else {
+        // Direct output is used on devices where the regular plugin failed.
+        // Let the page close this player instead of continuing with audio only.
+        onSurfaceUnavailable?.call(serial);
+      }
     };
   }
 
@@ -1582,9 +1837,9 @@ final class NativeVideoController {
     NativeAndroidSurfaceController previous,
     int serial, {
     bool software = false,
-  }) => _restoringSurface ??= () async {
+  }) => _surfaceResult ??= () async {
     try {
-      await previous.dispose();
+      await previous.dispose(replacing: true);
       if (_disposed) return false;
       final configuration = VideoControllerConfiguration(
         hwdec: software ? 'no' : 'auto-safe',
@@ -1593,6 +1848,7 @@ final class NativeVideoController {
           _createFallback?.call(configuration) ??
           VideoController(player, configuration: configuration);
       surfaceController = output;
+      _firstFrameWatchdog.setSuspended(false);
       onSurfaceChanged?.call();
       // AndroidVideoController.create sets vo, wid and vid for the new output.
       await output.platform.future;
@@ -1635,11 +1891,17 @@ final class NativeVideoController {
     required void Function(NativePlaybackStartupSnapshot snapshot) onFirstFrame,
   }) {
     if (_disposed) return;
+    _cancelSurfaceProbe();
+    _missingSurfaceSerial = null;
     _decodedFrame = false;
     _decodedFrames.start(
       isCurrent: isCurrent,
       canRead: () {
         if (_activeSerial < 0) return false;
+        final output = surfaceController;
+        if (output is NativeAndroidSurfaceController && output.suspended) {
+          return false;
+        }
         final snapshot = readSnapshot();
         // A seek can expose exactly the target and an image left on the
         // output before data arrives. Wait for a real clock tick when playing.
@@ -1673,6 +1935,16 @@ final class NativeVideoController {
       readSnapshot: readSnapshot,
       onTimeout: (event) {
         _decodedFrames.cancel();
+        final output = surfaceController;
+        if (output is NativeAndroidSurfaceController &&
+            output.lastFrame?.openSerial == _activeSerial &&
+            output.lastFrame?.reason == 'texture_consume_failed' &&
+            onSurfaceUnavailable != null) {
+          // Let a transient texture error recover throughout the normal
+          // startup window. A persistent consumer failure is not a bad URL.
+          onSurfaceUnavailable!(_activeSerial);
+          return;
+        }
         onTimeout(event);
       },
       onFirstFrame: onFirstFrame,
@@ -1717,6 +1989,7 @@ final class NativeVideoController {
   }
 
   void cancelFirstFrameWatchdog() {
+    _cancelSurfaceProbe();
     _decodedFrames.cancel();
     _firstFrameWatchdog.cancel();
   }
@@ -1788,22 +2061,33 @@ final class NativeVideoController {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    _detachOutputListener?.call();
+    _detachOutputListener = null;
     _firstFrameWatchdog.dispose();
+    _cancelSurfaceProbe();
     _decodedFrames.dispose();
     _onHlsCorrection = null;
     resumeSeek.dispose();
     _startupSync?.end();
     final subscriptions = List.of(_subscriptions);
     _subscriptions.clear();
-    await Future.wait(subscriptions.map((item) => item.cancel()));
-    await _mediaTransport.dispose();
-    await _restoringSurface;
-    final surface = surfaceController;
-    if (surface is NativeAndroidSurfaceController) {
-      await surface.dispose();
-    } else {
-      await drainNativeVideoOutput(surface);
+    try {
+      await Future.wait<void>([
+        _transportRelease ??= _mediaTransport.dispose(),
+        ?_surfaceResult,
+        for (final subscription in subscriptions) subscription.cancel(),
+      ]);
+    } finally {
+      try {
+        final surface = surfaceController;
+        if (surface is NativeAndroidSurfaceController) {
+          await surface.dispose();
+        } else {
+          await drainNativeVideoOutput(surface);
+        }
+      } finally {
+        await player.dispose();
+      }
     }
-    await player.dispose();
   }
 }

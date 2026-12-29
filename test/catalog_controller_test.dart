@@ -729,6 +729,39 @@ void main() {
     },
   );
 
+  test('offline episodes remain provisional until real rows arrive', () async {
+    final subject = _subject.copyWith(totalEpisodes: 12);
+    var attempts = 0, prefetches = 0;
+    final controller = _controller(
+      _MemoryCatalogStorage(),
+      loadDetail: (_, _) async => ++attempts == 1
+          ? CatalogOfflineDetail(subject)
+          : _detailForSubject(subject),
+      prefetchPlayback: (_, _) => prefetches++,
+      // Optional cast metadata must never legitimize an offline index.
+      enrichDetail: (base, _) async => AnimeDetailBundle(
+        subject: subject,
+        episodes: base.episodes,
+        characters: const [],
+        staff: const [],
+        recommendations: const [],
+      ),
+    );
+    addTearDown(controller.dispose);
+    await controller.loadForAccount(
+      accountId: 'test',
+      contextVersion: 1,
+      services: const ExternalServiceSettings(),
+      fallbackHomeFeed: _feed,
+    );
+    expect(await controller.detail(subject), isA<CatalogOfflineDetail>());
+    await Future<void>.delayed(Duration.zero);
+    expect(prefetches, 0);
+    expect((await controller.detail(subject)).episodes.single.id, _episode.id);
+    expect(attempts, 2);
+    expect(prefetches, 1);
+  });
+
   test('many concurrent details keep a bounded immutable cache', () async {
     final sizes = <int>[];
     final controller = _controller(

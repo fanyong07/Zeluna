@@ -13,6 +13,11 @@ extension _ScriptSourceResolution on _RuleLookup {
         keyword: subject.title,
         episodeNumber: episode.number,
         episodeTitle: episode.title,
+        seasonNumber: episode.seasonNumber,
+        seasonEpisodeNumber: episode.seasonEpisodeNumber,
+        singleFeature:
+            subject.totalEpisodes == 1 ||
+            subjectContentTypeOf(subject) == SubjectContentType.movie,
         ruleSource: inlineSource,
         ruleUrl: extUrl,
         requestHeaders: filterRuleRequestHeaders(
@@ -24,8 +29,16 @@ extension _ScriptSourceResolution on _RuleLookup {
       client: client,
       cancellationToken: cancellationToken,
     );
-    if (runtimeResult.error != null || runtimeResult.candidates.isEmpty) {
-      return const [];
+    if (cancelled || runtimeResult.error != null) return const [];
+    if (runtimeResult.candidates.isEmpty) {
+      return switch (runtimeResult.catalogueMiss) {
+        DrpyCatalogueMiss.search => _unavailable(
+          '没有匹配到当前条目。',
+          diagnosticStatus: PlaybackDiscoveryStatus.searchMiss,
+        ),
+        DrpyCatalogueMiss.episode => _missingEpisode(),
+        null => const [],
+      };
     }
 
     final lines = <PlaybackLine>[];

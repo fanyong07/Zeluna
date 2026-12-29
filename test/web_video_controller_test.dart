@@ -2,6 +2,30 @@ import 'package:anime/src/player/video/web_video_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets(
+    'web startup respects disabling auto-switch before the soft deadline',
+    (tester) async {
+      final controller = WebVideoController();
+      addTearDown(controller.dispose);
+      final events = <WebStartupTimeoutEvent>[];
+      var enabled = true;
+      controller.startStartupWatchdog(
+        isCurrent: () => true,
+        waitingForReady: () => true,
+        hasAlternative: () => true,
+        autoSwitchEnabled: () => enabled,
+        onTimeout: events.add,
+      );
+      await tester.pump(const Duration(seconds: 6));
+      enabled = false;
+      await tester.pump(const Duration(seconds: 18));
+      expect(events, isEmpty);
+      await tester.pump(const Duration(seconds: 1));
+      expect(events.single.phase, WebStartupTimeoutPhase.hard);
+      expect(events.single.hasAlternative, isFalse);
+    },
+  );
+
   testWidgets('replacing a web startup watchdog cancels the previous attempt', (
     tester,
   ) async {

@@ -14,6 +14,88 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   test(
+    'episode fence before ranking, backup, reset and expanded publication',
+    () async {
+      final foreign = _line('old', episodeId: 200, clientVerified: true);
+      final current = _line('new', clientVerified: true);
+      final repository = _repository(
+        initialLines: [foreign],
+        loadQuickLines: (_, _, _) async => [
+          foreign,
+          _line('new', requiresClientProbe: true),
+        ],
+        verifyLine: (_, _) async => current,
+        loadExpandedLines: (_, _, _) async* {
+          yield PlaybackLineLookupUpdate(
+            phase: PlaybackLineLookupPhase.complete,
+            completedRules: 1,
+            totalRules: 1,
+            lines: [foreign, current],
+          );
+        },
+        loadSingleBackup: (_, _, _, _) async => [foreign],
+      );
+      addTearDown(repository.dispose);
+      final initial = repository.lines;
+      final quick = await repository.lookupQuick(
+        subject: _subject,
+        episode: _episode,
+        progressive: true,
+      );
+      expect(quick?.playableLines, [current]);
+      expect(initial, isEmpty);
+      final done = Completer<void>();
+      repository.startExpandedLookup(
+        subject: _subject,
+        episode: _episode,
+        hasActivePlayableLine: true,
+        preserveLoadedLine: (lines) => lines,
+        onUpdate: (event) => expect(event.inventory.lines, [current]),
+        onError: (_, _) => fail('bad update'),
+        onDone: done.complete,
+      );
+      await done.future;
+      await repository.prepareSingleBackup(
+        subject: _subject,
+        episode: _episode,
+        currentLine: current,
+        preserveLoadedLine: (lines) => lines,
+      );
+      expect(repository.lines, [current]);
+      repository.resetForEpisode(
+        episodeId: 200,
+        initialLines: [current, foreign],
+        lookupInProgress: false,
+      );
+      expect(repository.lines, [foreign]);
+    },
+  );
+
+  test(
+    'episode fence rejects a verifier returning a different episode',
+    () async {
+      final repository = _repository(
+        loadQuickLines: (_, _, _) async => [
+          _line('wrong', requiresClientProbe: true),
+          _line('right', requiresClientProbe: true),
+        ],
+        verifyLine: (line, _) async => _line(
+          line.id,
+          clientVerified: true,
+          episodeId: line.id == 'wrong' ? 200 : _episode.id,
+        ),
+      );
+      addTearDown(repository.dispose);
+      final quick = await repository.lookupQuick(
+        subject: _subject,
+        episode: _episode,
+        progressive: true,
+      );
+      expect(quick?.playableLines.map((line) => line.id), ['right']);
+    },
+  );
+
+  test(
     'interactive verification skips failed work and stops on a clean hit',
     () async {
       final parent = RulePlaybackCancellationToken();
@@ -848,6 +930,7 @@ const _episode = AnimeEpisode(
 
 PlaybackLine _line(
   String id, {
+  int? episodeId,
   String host = 'example.invalid',
   bool requiresClientProbe = false,
   bool clientVerified = false,
@@ -855,7 +938,7 @@ PlaybackLine _line(
 }) {
   return PlaybackLine(
     id: id,
-    episodeId: _episode.id,
+    episodeId: episodeId ?? _episode.id,
     providerId: 'provider-$id',
     providerName: id,
     title: id,

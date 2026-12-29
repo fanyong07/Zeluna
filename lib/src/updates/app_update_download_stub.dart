@@ -1,6 +1,6 @@
 import 'package:http/http.dart' as http;
 
-import 'app_update_download.dart';
+import 'app_update_download_contract.dart';
 import 'app_update_models.dart';
 
 AppUpdateDownloader createAppUpdateDownloader({

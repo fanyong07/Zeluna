@@ -1027,6 +1027,41 @@ void main() {
     );
   }
 
+  for (final cancelled in [false, true]) {
+    testWidgets(
+      'hidden output freezes startup until resumed, cancel=$cancelled',
+      (tester) async {
+        final watchdog = NativeFirstFrameWatchdog();
+        addTearDown(watchdog.dispose);
+        final events = <NativeStartupTimeoutEvent>[];
+        var reads = 0;
+        watchdog.start(
+          isCurrent: () => true,
+          readSnapshot: () {
+            reads++;
+            return _snapshot(hasAlternative: true);
+          },
+          onTimeout: events.add,
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+        watchdog.setSuspended(true);
+        final before = reads;
+        await tester.pump(const Duration(seconds: 30));
+        expect(events, isEmpty);
+        expect(reads, before);
+        if (cancelled) watchdog.cancel();
+        watchdog.setSuspended(false);
+        await tester.pump(const Duration(seconds: 30));
+        if (cancelled) {
+          expect(reads, before);
+          expect(events, isEmpty);
+        } else {
+          expect(events.single.phase, NativeStartupTimeoutPhase.soft);
+        }
+      },
+    );
+  }
+
   testWidgets('native startup emits a soft timeout when a fallback is ready', (
     tester,
   ) async {

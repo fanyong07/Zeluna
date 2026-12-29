@@ -60,6 +60,7 @@ Future<MediaDownloadResult> downloadHlsMedia({
   var source = DownloadVersion(request.etag, request.lastModified);
   final progressClock = Stopwatch()..start();
   var finalized = false;
+  var openingPlaylist = true;
   _HlsCheckpoint? completedCheckpoint;
 
   void emitProgress({bool force = false}) {
@@ -86,6 +87,12 @@ Future<MediaDownloadResult> downloadHlsMedia({
   }) => MediaDownloadResult(
     outcome: outcome,
     message: message,
+    checkpointUnchanged:
+        (outcome == MediaDownloadOutcome.failed ||
+            outcome == MediaDownloadOutcome.paused) &&
+        openingPlaylist &&
+        prior != null &&
+        !request.unboundCheckpoint,
     path: targetManifest.path,
     temporaryPath: keep && outcome != MediaDownloadOutcome.completed
         ? currentPath()
@@ -140,13 +147,19 @@ Future<MediaDownloadResult> downloadHlsMedia({
       media = await load(master.uri, 'video:$depth');
     }
     final workspace = request.unboundCheckpoint ? replacement : temporary;
-    final tracks = [_parseMediaPlaylist(media, 'video', workspace)];
+    final canResume =
+        prior != null && !request.unboundCheckpoint && !requestSourceChanged;
+    final tracks = [
+      _parseMediaPlaylist(media, 'video', workspace, canResume: canResume),
+    ];
     if (audio != null) {
       final fetched = await load(audio.uri, 'audio:0');
       if (_masterSelection(fetched) != null) {
         throw const _HlsUnsupported('暂不支持使用 master 清单的独立 HLS 音轨');
       }
-      tracks.add(_parseMediaPlaylist(fetched, 'audio', workspace));
+      tracks.add(
+        _parseMediaPlaylist(fetched, 'audio', workspace, canResume: canResume),
+      );
     }
     final items = tracks.expand((track) => track.items).toList(growable: false);
     final fingerprint = sha256
@@ -154,6 +167,7 @@ Future<MediaDownloadResult> downloadHlsMedia({
           utf8.encode(items.map((item) => item.fingerprintPart).join('\n')),
         )
         .toString();
+    openingPlaylist = false;
     source = request.unboundCheckpoint
         ? root.version
         : root.version.withFallback(source);
@@ -164,11 +178,7 @@ Future<MediaDownloadResult> downloadHlsMedia({
       playlistValidators,
       items,
     );
-    final fresh =
-        prior == null ||
-        request.unboundCheckpoint ||
-        requestSourceChanged ||
-        !await checkpoint.restore();
+    final fresh = !canResume || !await checkpoint.restore();
     if (fresh && prior != null && await prior.exists()) {
       await prior.delete(recursive: true);
     }
@@ -284,7 +294,7 @@ Future<MediaDownloadResult> downloadHlsMedia({
       await completedCheckpoint?.write(interrupted: true);
     }
     return resultFor(
-      cancelled ? 'HLS 下载已取消' : 'HLS 下载已暂停',
+      cancelled ? 'HLS 下载已取消' : control.pauseMessage,
       outcome: cancelled
           ? MediaDownloadOutcome.cancelled
           : MediaDownloadOutcome.paused,
@@ -433,8 +443,9 @@ _masterSelection(_FetchedPlaylist playlist) {
 _HlsTrack _parseMediaPlaylist(
   _FetchedPlaylist playlist,
   String trackName,
-  Directory workspace,
-) {
+  Directory workspace, {
+  required bool canResume,
+}) {
   final segments = workspace.uri.resolve('$trackName/segments/');
   final output = <String>[];
   final items = <_HlsItem>[];
@@ -493,6 +504,11 @@ _HlsTrack _parseMediaPlaylist(
     }
   }
   if (!hasEndList) {
+    // A truncated response may look live. Never append its bytes, and keep
+    // the old checkpoint until a complete manifest can validate the revision.
+    if (canResume) {
+      throw const _HlsFailure('播放清单暂不完整，请稍后重试');
+    }
     throw const _HlsUnsupported('直播内容无法离线下载');
   }
   if (items.isEmpty) throw const _HlsFailure('该线路无法离线下载');

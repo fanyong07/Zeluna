@@ -227,18 +227,40 @@ final class _EpisodeSkipCacheKey {
   );
 }
 
-final class _MalLookupResult {
-  const _MalLookupResult(this.id, {this.cacheable = true});
+final class _LookupResult<T> {
+  const _LookupResult(this.value, {this.cacheable = true});
 
-  final int? id;
+  final T value;
   final bool cacheable;
 }
 
-final class _SkipLookupResult {
-  const _SkipLookupResult(this.segments, {this.cacheable = true});
+typedef _MalLookupResult = _LookupResult<int?>;
+typedef _SkipLookupResult = _LookupResult<List<SkipSegment>>;
 
-  final List<SkipSegment> segments;
-  final bool cacheable;
+// Player pages share this cache. Retain only recent entries, including any
+// in-flight lookups that a second page can still reuse.
+final class _RecentLookups<K, T> {
+  _RecentLookups(this.limit);
+  final int limit;
+  final _entries = <K, Future<_LookupResult<T>>>{};
+
+  Future<_LookupResult<T>> read(
+    K key,
+    Future<_LookupResult<T>> Function() lookup,
+  ) async {
+    final pending = _entries.remove(key) ?? lookup();
+    _entries[key] = pending;
+    if (_entries.length > limit) _entries.remove(_entries.keys.first);
+    var keep = false;
+    try {
+      final result = await pending;
+      keep = result.cacheable;
+      return result;
+    } finally {
+      // An evicted request may finish after a retry has taken its place.
+      if (!keep && identical(_entries[key], pending)) _entries.remove(key);
+    }
+  }
 }
 
 class EpisodeSkipRepository {
@@ -249,8 +271,10 @@ class EpisodeSkipRepository {
             NetworkRequestPolicy.forService(NetworkServiceKind.metadataApi),
           );
   final http.Client _client;
-  final _episodes = <_EpisodeSkipCacheKey, Future<_SkipLookupResult>>{};
-  final _malIds = <String, Future<_MalLookupResult>>{};
+  final _episodes = _RecentLookups<_EpisodeSkipCacheKey, List<SkipSegment>>(
+    256,
+  );
+  final _malIds = _RecentLookups<String, int?>(128);
   void dispose() => _client.close();
 
   Future<List<SkipSegment>> load({
@@ -266,12 +290,11 @@ class EpisodeSkipRepository {
       backendEnabled: services.playbackBackendEnabled,
       backendEndpoint: services.playbackBackendEndpoint.trim(),
     );
-    final result = await _episodes.putIfAbsent(
+    final result = await _episodes.read(
       key,
       () => _lookup(subject, episodeNumber, duration, services),
     );
-    if (!result.cacheable) _episodes.remove(key);
-    return result.segments;
+    return result.value;
   }
 
   Future<Map<String, dynamic>?> _json(
@@ -294,6 +317,7 @@ class EpisodeSkipRepository {
     Duration duration,
     ExternalServiceSettings services,
   ) async {
+    var canCacheMiss = true;
     final official = Uri.https('api.zeluna.top', '');
     final endpoint = Uri.tryParse(services.playbackBackendEndpoint.trim());
     if (services.playbackBackendEnabled &&
@@ -313,6 +337,8 @@ class EpisodeSkipRepository {
         },
       );
       final data = await _json(() => _client.get(uri));
+      // A transient failure followed by an empty fallback is still retryable.
+      canCacheMiss = data?['found'] == false;
       if (data case {'found': true, 'segments': List rows}) {
         final segments = mergeSkipSegments(
           _decodeSegments(rows, official: true),
@@ -321,32 +347,36 @@ class EpisodeSkipRepository {
         if (segments.isNotEmpty) return _SkipLookupResult(segments);
       }
     }
-    final malResult = await _malIds.putIfAbsent(
+    final malResult = await _malIds.read(
       subject.identityKey,
       () => _findMal(subject),
     );
-    if (!malResult.cacheable) _malIds.remove(subject.identityKey);
-    final mal = malResult.id;
+    final mal = malResult.value;
     if (mal == null) {
-      return _SkipLookupResult(const [], cacheable: malResult.cacheable);
+      return _SkipLookupResult(
+        const [],
+        cacheable: canCacheMiss && malResult.cacheable,
+      );
     }
     final uri = Uri.https('api.aniskip.com', '/v2/skip-times/$mal/$episode', {
       'types': ['op', 'ed', 'mixed-op', 'mixed-ed', 'recap'],
       'episodeLength': '${duration.inSeconds}',
     });
     final data = await _json(() => _client.get(uri));
-    if (data == null) {
-      return const _SkipLookupResult([], cacheable: false);
+    if (data?['found'] == false) {
+      return _SkipLookupResult(const [], cacheable: canCacheMiss);
     }
-    if (data case {'results': List rows} when data['found'] != false) {
+    if (data case {'results': List rows}) {
+      final segments = mergeSkipSegments(
+        _decodeSegments(rows, official: false),
+        episodeDuration: duration,
+      );
       return _SkipLookupResult(
-        mergeSkipSegments(
-          _decodeSegments(rows, official: false),
-          episodeDuration: duration,
-        ),
+        segments,
+        cacheable: segments.isNotEmpty || (canCacheMiss && rows.isEmpty),
       );
     }
-    return const _SkipLookupResult([], cacheable: true);
+    return const _SkipLookupResult([], cacheable: false);
   }
 
   Future<_MalLookupResult> _findMal(AnimeSubject subject) async {

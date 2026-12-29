@@ -41,6 +41,8 @@ class _ResponsivePlayerLayout extends StatelessWidget {
   final ValueChanged<PlaybackLine> onLineSelected;
   final ValueChanged<PlaybackLine> onReportAd;
 
+  String get episodeKey => episode.scopedKey(subjectKey: subject.identityKey);
+
   @override
   Widget build(BuildContext context) {
     if (portrait) {
@@ -101,10 +103,6 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
       allPlaybackLinesForDisplay(_layout.lines),
       _layout.line,
     );
-    final playableCount = selectablePlaybackLines(
-      displayLines,
-      _layout.failedRequests,
-    ).length;
     final rows = _PlaybackRows(
       displayLines,
       _layout.line,
@@ -113,6 +111,7 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
       onReportAd: _layout.onReportAd,
     );
 
+    final playableCount = rows.readyCount;
     return ColoredBox(
       color: AppColors.theaterBg,
       child: Row(
@@ -190,8 +189,9 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                             const SizedBox(height: 4),
                             Text(
                               [
-                                if (_layout.line?.providerName.isNotEmpty ??
-                                    false)
+                                if (_layout.line?.providerName.isNotEmpty ==
+                                        true &&
+                                    !_layout.line!.providerName.contains('://'))
                                   _layout.line!.providerName,
                                 if (quality != null && quality.isNotEmpty)
                                   quality,
@@ -251,7 +251,7 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                       ),
                       const SizedBox(width: 8),
                       _TheaterSidebarTab(
-                        label: '线路 (${displayLines.length})',
+                        label: '线路 (${rows.routeCount})',
                         selected: _sidebarTab == 1,
                         onTap: () => setState(() => _sidebarTab = 1),
                       ),
@@ -277,7 +277,8 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                       ? _DesktopEpisodeGrid(
                           episodes: _layout.episodes,
                           schedule: _layout.schedule,
-                          selected: _layout.episode,
+                          subjectKey: _layout.subject.identityKey,
+                          selectedKey: _layout.episodeKey,
                           onSelected: _layout.onEpisodeSelected,
                         )
                       : displayLines.isEmpty
@@ -292,19 +293,9 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
                             ),
                           ),
                         )
-                      : ListView.separated(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 8,
-                          ),
-                          itemCount: displayLines.length,
-                          separatorBuilder: (_, _) => const Divider(
-                            height: 1,
-                            color: AppColors.theaterBorder,
-                          ),
-                          itemBuilder: (_, index) {
-                            return rows.tile(displayLines[index]);
-                          },
+                      : KeyedSubtree(
+                          key: ValueKey(_layout.episodeKey),
+                          child: rows.compactList(),
                         ),
                 ),
               ],
@@ -355,13 +346,15 @@ class _DesktopEpisodeGrid extends StatelessWidget {
   const _DesktopEpisodeGrid({
     required this.episodes,
     required this.schedule,
-    required this.selected,
+    required this.subjectKey,
+    required this.selectedKey,
     required this.onSelected,
   });
 
   final List<AnimeEpisode> episodes;
   final EpisodeSchedule schedule;
-  final AnimeEpisode selected;
+  final String subjectKey;
+  final String selectedKey;
   final ValueChanged<AnimeEpisode> onSelected;
 
   @override
@@ -372,6 +365,7 @@ class _DesktopEpisodeGrid extends StatelessWidget {
         child: Text('暂无可选剧集', style: TextStyle(color: AppColors.theaterMuted)),
       );
     }
+    final multiple = _multipleSeasons(episodes);
     return GridView.builder(
       padding: const EdgeInsets.all(12),
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
@@ -385,44 +379,50 @@ class _DesktopEpisodeGrid extends StatelessWidget {
       itemBuilder: (context, index) {
         final ep = episodes[index];
         final release = schedule[ep];
-        final isSelected = ep.id == selected.id;
-        return Tooltip(
-          message: release == null
-              ? ep.displayTitle
-              : '${ep.displayTitle}\n${release.label}',
-          child: Material(
-            color: isSelected ? scheme.primary : AppColors.theaterPanelHigh,
-            borderRadius: BorderRadius.circular(AppRadius.sm),
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              onTap: () => onSelected(ep),
-              child: Center(
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        ep.displayNumber.toString().padLeft(2, '0'),
-                        style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                          color: isSelected
-                              ? scheme.onPrimary
-                              : AppColors.theaterInk,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      if (release != null)
+        final key = ep.scopedKey(subjectKey: subjectKey);
+        final isSelected = key == selectedKey;
+        final title = _episodeLabel(ep, multiple);
+        return Semantics(
+          key: ValueKey(('playerEpisode', key)),
+          selected: isSelected,
+          child: Tooltip(
+            message: release == null ? title : '$title\n${release.label}',
+            child: Material(
+              color: isSelected ? scheme.primary : AppColors.theaterPanelHigh,
+              borderRadius: BorderRadius.circular(AppRadius.sm),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () => onSelected(ep),
+                child: Center(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
                         Text(
-                          release.compactLabel,
-                          textAlign: TextAlign.center,
-                          style: Theme.of(context).textTheme.labelSmall
+                          _episodeLabel(ep, multiple, compact: true),
+                          semanticsLabel: title,
+                          style: Theme.of(context).textTheme.labelLarge
                               ?.copyWith(
                                 color: isSelected
                                     ? scheme.onPrimary
-                                    : AppColors.theaterMuted,
+                                    : AppColors.theaterInk,
+                                fontWeight: FontWeight.w700,
                               ),
                         ),
-                    ],
+                        if (release != null)
+                          Text(
+                            release.compactLabel,
+                            textAlign: TextAlign.center,
+                            style: Theme.of(context).textTheme.labelSmall
+                                ?.copyWith(
+                                  color: isSelected
+                                      ? scheme.onPrimary
+                                      : AppColors.theaterMuted,
+                                ),
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               ),

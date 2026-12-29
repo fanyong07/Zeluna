@@ -17,7 +17,6 @@ import 'package:anime/src/settings/settings_page.dart';
 import 'package:anime/src/shared_ui/app_chrome.dart';
 import 'package:anime/src/shared_ui/settings_ui.dart';
 import 'package:anime/src/sources/source_catalog_models.dart';
-import 'package:anime/src/sources/source_management_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -87,6 +86,13 @@ class _Account extends AnimeController {
     bool enabled,
   ) async {
     sourceWrites.add((ids: ids.toList(), enabled: enabled));
+    change(
+      (s) => s.copyWith(
+        sourceCatalog: s.sourceCatalog.applyEnabledOverrides({
+          for (final id in ids) id: enabled,
+        }),
+      ),
+    );
   }
 
   final requests = <String>[];
@@ -261,13 +267,8 @@ class _LargeCatalog extends SourceCatalogState {
             }),
         ],
       );
-  final requested = <String>{};
-
   @override
-  int playbackRuleCountFor(String sourceId) {
-    requested.add(sourceId);
-    return super.playbackRuleCountFor(sourceId);
-  }
+  int playbackRuleCountFor(String sourceId) => 1;
 }
 
 void main() {
@@ -443,20 +444,34 @@ void main() {
   testWidgets('source rows are prepared on demand as the user scrolls', (
     tester,
   ) async {
-    final owner = await _mount(tester, const SourceManagementPage());
+    final owner = await _mount(tester, const RuleManagementPage());
     final catalog = _LargeCatalog();
     owner.change((state) => state.copyWith(sourceCatalog: catalog));
     await tester.pumpAndSettle();
-    final initial = catalog.requested.length;
-    expect(initial, inInclusiveRange(1, 30));
+    Set<Key?> mounted() => tester
+        .widgetList<Switch>(find.byType(Switch, skipOffstage: false))
+        .map((widget) => widget.key)
+        .where(
+          (key) =>
+              key is ValueKey<String> &&
+              key.value.startsWith('automaticRulePackage:source-'),
+        )
+        .toSet();
+    final initial = mounted();
+    expect(initial.length, inInclusiveRange(1, 30));
     expect(find.text('来源 0'), findsOneWidget);
     final list = find
-        .ancestor(of: find.text('来源 0'), matching: find.byType(ListView))
+        .ancestor(
+          of: find.text('来源 0'),
+          matching: find.byType(CustomScrollView),
+        )
         .first;
     await tester.drag(list, const Offset(0, -750));
     await tester.pumpAndSettle();
-    expect(catalog.requested.length, greaterThan(initial));
-    expect(catalog.requested, isNot(contains('source-399')));
+    final after = mounted();
+    expect(after.difference(initial), isNotEmpty);
+    expect(after.length, inInclusiveRange(1, 30));
+    expect(find.text('来源 399', skipOffstage: false), findsNothing);
   });
 
   testWidgets(
@@ -655,6 +670,40 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('全部历史 ›'), findsOneWidget);
       expect(eager, isFalse);
+    },
+  );
+
+  testWidgets(
+    'following ignores a recycled work number and keeps the first valid alias',
+    (tester) async {
+      final owner = await _mount(
+        tester,
+        LibraryPage(
+          title: '追番',
+          emptyTitle: '空',
+          emptyMessage: '待添加',
+          entriesOf: (s) => s.following,
+          showFollowingUpdates: true,
+        ),
+      );
+      owner.tracker.aired = 12;
+      final conflict = _entry(9, key: 'other-work', episode: 12);
+      final alias = _entry(22, previous: 9, episode: 4);
+      final exact = _entry(9, episode: 8);
+      owner.change(
+        (s) => s.copyWith(
+          following: [_entry(9)],
+          history: [conflict, alias, exact],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('未看 9 集'), findsOneWidget);
+      owner.change((s) => s.copyWith(history: [conflict, exact]));
+      await tester.pumpAndSettle();
+      expect(find.text('未看 5 集'), findsOneWidget);
+      owner.change((s) => s.copyWith(history: [conflict]));
+      await tester.pumpAndSettle();
+      expect(find.text('未看 11 集'), findsOneWidget);
     },
   );
 
@@ -961,7 +1010,6 @@ void main() {
       entriesOf: _favorites,
     ),
     SettingsHubPage(),
-    SourceManagementPage(),
     RuleManagementPage(),
     RuleRepositoryPage(),
     AccountSettingsPage(),
@@ -1045,9 +1093,20 @@ void main() {
   testWidgets('source list still handles toggles, empty and load error', (
     tester,
   ) async {
-    final owner = await _mount(tester, const SourceManagementPage());
+    final owner = await _mount(tester, const RuleManagementPage());
+    owner.change(
+      (state) => state.copyWith(
+        sourceCatalog: state.sourceCatalog.copyWith(
+          playbackRuleCounts: const {'fixture-1': 1},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
     expect(find.text('示例一'), findsOneWidget);
-    final firstSwitch = find.byType(Switch).first;
+    final firstSwitch = find.byKey(
+      const ValueKey('automaticRulePackage:fixture-1'),
+    );
+    expect(find.text('还没有扩展来源'), findsNothing);
     expect(tester.widget<Switch>(firstSwitch).value, isTrue);
     owner.change(
       (state) => state.copyWith(
@@ -1061,12 +1120,17 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('示例一'), findsNothing);
+    expect(find.text('还没有扩展来源'), findsOneWidget);
     owner.change(
       (state) => state.copyWith(
-        sourceCatalog: const SourceCatalogState(loadError: '请检查测试数据'),
+        sourceCatalog: const SourceCatalogState(
+          loadError: 'private-catalog-diagnostic',
+        ),
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.textContaining('请检查测试数据'), findsOneWidget);
+    expect(find.textContaining('private-catalog-diagnostic'), findsNothing);
+    expect(find.textContaining('自动来源暂时无法加载'), findsOneWidget);
+    expect(find.text('还没有扩展来源'), findsNothing);
   });
 }

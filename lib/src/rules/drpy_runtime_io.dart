@@ -13,6 +13,8 @@ import 'package:http/http.dart' as http;
 import 'package:jsf/jsf.dart';
 
 import '../core/network/network_http_client_io.dart';
+import '../domain/anime_models.dart';
+import '../domain/episode_matching.dart';
 import 'drpy_runtime_models.dart';
 import 'rule_playback_cancellation.dart';
 
@@ -107,8 +109,18 @@ class DrpyRuntime {
         ruleSource: request.ruleSource,
         ruleUrl: request.ruleUrl,
         keyword: request.keyword,
-        episodeNumber: request.episodeNumber,
-        episodeTitle: request.episodeTitle,
+        episode: AnimeEpisode(
+          id: 0,
+          subjectId: 0,
+          number: request.episodeNumber,
+          title: request.episodeTitle,
+          airdate: null,
+          duration: '',
+          description: '',
+          seasonNumber: request.seasonNumber,
+          seasonEpisodeNumber: request.seasonEpisodeNumber,
+        ),
+        singleFeature: request.singleFeature,
         storage: Map.of(storage.snapshot(request.ruleId)),
       )).timeout(limits.overallTimeout, onTimeout: () => null);
     } finally {
@@ -141,8 +153,8 @@ typedef _DrpyJob = ({
   String ruleSource,
   String ruleUrl,
   String keyword,
-  int episodeNumber,
-  String episodeTitle,
+  AnimeEpisode episode,
+  bool singleFeature,
   Map<String, Object?> storage,
 });
 typedef _DrpyReply = ({DrpyRuntimeResult result, Map<String, Object?> storage});
@@ -286,14 +298,72 @@ DrpyRuntimeResult _runDrpyWorker(_DrpyJob job) {
           maxInputBytes: limits.maxResponseBytes,
         );
       });
+      final season =
+          chapterSeason(job.episode) ??
+          seasonNumberInLabel(job.keyword, animeTitle: true);
+      final names = _drpyNames(job.keyword).toSet();
+      js.registerFunction('__drpyTitleScope', (arguments) {
+        final hit = argument(arguments, 1);
+        if (hit.length > 512) return -1;
+        // Only the selected search row can supply another language's title.
+        return _drpyTitleScope(
+          argument(arguments),
+          hit.isEmpty ? names : {...names, ..._drpyNames(hit)},
+          season,
+        );
+      });
+      // Select before invoking lazy playback. A compacted or reordered
+      // script result cannot establish an episode's identity by position.
+      js.registerFunction('__drpyEpisodeIndex', (arguments) {
+        final labels = arguments.firstOrNull;
+        if (labels is! List ||
+            labels.length > 500 ||
+            labels.any((name) => name is! String || name.length > 256)) {
+          return -1;
+        }
+        final group = argument(arguments, 1);
+        if (group.length > 128) return -1;
+        final groupSeason = playbackGroupSeason(group);
+        if (groupSeason != null && groupSeason != (season ?? 1)) return -1;
+        final localNumbering =
+            groupSeason != null || arguments.length > 2 && arguments[2] == true;
+        // With no request metadata, a first-season row must still reject S02.
+        final targetSeason = season ?? (localNumbering ? 1 : null);
+        final target = targetSeason != null && job.episode.seasonNumber == null
+            ? job.episode.withSeasonMetadata(season: targetSeason)
+            : job.episode;
+        final matches = matchingEpisodes(
+          List.generate(labels.length, (i) => i),
+          target,
+          (i) => labels[i] as String,
+          ordered: false,
+          movie: job.singleFeature,
+          localNumbering: localNumbering,
+        );
+        if (matches.isNotEmpty) return matches.first;
+        // -1 leaves the result inconclusive. Only -2 certifies a numbered
+        // catalogue with no possible absolute or season-local match.
+        if (labels.isEmpty ||
+            job.singleFeature ||
+            !isMainEpisode(job.episode)) {
+          return -1;
+        }
+        for (final name in labels.cast<String>()) {
+          final n = episodeLabelNumber(normalizeOrdinalDigits(name.trim()));
+          if (n == null ||
+              n <= 0 ||
+              n == job.episode.number ||
+              n == job.episode.displayNumber) {
+            return -1;
+          }
+        }
+        return -2;
+      });
       js.execInitScript(_drpySubsetBootstrap);
       js.setGlobal('__drpyRuleSource', source);
       js.setGlobal('__drpyKeyword', job.keyword);
-      js.setGlobal('__drpyEpisodeNumber', job.episodeNumber);
-      js.setGlobal('__drpyEpisodeTitle', job.episodeTitle);
       final encoded = js.eval(
-        'JSON.stringify(__drpyResolveSafe(__drpyRuleSource, '
-        '__drpyKeyword, __drpyEpisodeNumber, __drpyEpisodeTitle))',
+        'JSON.stringify(__drpyResolveSafe(__drpyRuleSource, __drpyKeyword))',
         filename: 'drpy_subset_execute.js',
       );
       final decoded = jsonDecode(encoded?.toString() ?? '{}');
@@ -315,6 +385,11 @@ DrpyRuntimeResult _runDrpyWorker(_DrpyJob job) {
       }
       return DrpyRuntimeResult(
         candidates: candidates,
+        catalogueMiss: switch (decoded['miss']) {
+          'search' => DrpyCatalogueMiss.search,
+          'episode' => DrpyCatalogueMiss.episode,
+          _ => null,
+        },
         logs: logs.toList(growable: false),
       );
     } finally {
@@ -323,6 +398,52 @@ DrpyRuntimeResult _runDrpyWorker(_DrpyJob job) {
   } catch (error) {
     return failure(_friendlyRuntimeError(error));
   }
+}
+
+final _drpyAliasBoundary = RegExp(r'[/／|｜、]');
+final _drpyPunctuation = RegExp(r'[\s\-_:：，。！？·・.]+');
+final _drpyEdition = RegExp(
+  r'[\[【（(]?(?:中文|普通话|国配|国语|原声|日语|韩语|粤语|双语|英语|中文字幕|中字|高清|超清|4k|1080p|720p)(?:版)?[\]】）)]?$',
+  caseSensitive: false,
+);
+final _drpySeasonSuffix = RegExp(
+  r'(?:第[0-9一二三四五六七八九十两兩]+[季期]|シーズン[0-9一二三四五六七八九十两兩]+|(?:s|season)\d+)$',
+);
+
+Iterable<String> _drpyAliases(String title) => title
+    .split(_drpyAliasBoundary)
+    .map((part) => part.trim().replaceFirst(_drpyEdition, ''));
+
+String _drpyName(String title, int? season) {
+  final key = normalizeOrdinalDigits(
+    title,
+  ).toLowerCase().replaceAll(_drpyPunctuation, '');
+  return season == null ? key : key.replaceFirst(_drpySeasonSuffix, '');
+}
+
+Iterable<String> _drpyNames(String title) sync* {
+  for (final alias in _drpyAliases(title)) {
+    final key = _drpyName(alias, seasonNumberInLabel(alias, animeTitle: true));
+    if (key.isNotEmpty) yield key;
+  }
+}
+
+// -1 rejects the row. Only a matching alias can establish season-local
+// numbering (1). A series-wide title (0) keeps the original absolute index.
+int _drpyTitleScope(String title, Set<String> names, int? season) {
+  if (title.isEmpty || title.length > 512) return -1;
+  var matched = false, local = false, qualified = false;
+  for (final alias in _drpyAliases(title)) {
+    final declared = seasonNumberInLabel(alias, animeTitle: true);
+    if (declared != null && declared != (season ?? 1)) return -1;
+    qualified |= declared != null;
+    if (names.contains(_drpyName(alias, declared))) {
+      matched = true;
+      local |= declared != null;
+    }
+  }
+  if (!matched || qualified && !local) return -1;
+  return local ? 1 : 0;
 }
 
 const _maxDrpySelectorLength = 2048;
@@ -1334,17 +1455,20 @@ function __drpyNormalizedTitle(value) {
 function __drpyPickSearch(items, keyword) {
   if (!items.length) return null;
   const target = __drpyNormalizedTitle(keyword);
-  let best = items[0];
-  let bestScore = -1;
-  for (const item of items) {
-    const title = __drpyNormalizedTitle(item.vod_name || item.name || item.title);
-    let score = 0;
-    if (title === target) score = 100;
-    else if (title.includes(target)) score = 70;
-    else if (target.includes(title)) score = 55;
+  if (!target) return null;
+  let best = null;
+  let bestScore = 0;
+  for (const item of items.slice(0, __DRPY_MAX_SEARCH_ITEMS)) {
+    if (!item) continue;
+    const title = item.vod_name || item.name || item.title;
+    if (typeof title !== 'string' || !title || title.length > 512) continue;
+    const scope = __drpyTitleScope(title);
+    if (scope < 0) continue;
+    const score = __drpyNormalizedTitle(title) === target ? 100 : scope ? 90 : 70;
     if (score > bestScore) {
-      best = item;
+      best = {item, title, scope};
       bestScore = score;
+      if (score === 100) break;
     }
   }
   return best;
@@ -1416,10 +1540,7 @@ function __drpyStaticDetail(detailRule, hit) {
         pdfh(row, 'a&&Text') || pdfh(row, 'Text'),
         256,
       );
-      episodes.push({
-        name: name || `\u7b2c${episodeCount + episodes.length + 1}\u96c6`,
-        url,
-      });
+      episodes.push({name, url});
     }
     episodeCount += episodes.length;
     if (episodes.length) {
@@ -1503,8 +1624,7 @@ function __drpyPlayGroups(detail) {
         const url = __drpyBoundedString(rawEpisode.url, 4096);
         if (!url) continue;
         episodes.push({
-          name: __drpyBoundedString(rawEpisode.name, 256) ||
-            `\u7b2c${total + episodes.length + 1}\u96c6`,
+          name: __drpyBoundedString(rawEpisode.name, 256),
           url,
         });
       }
@@ -1526,10 +1646,10 @@ function __drpyPlayGroups(detail) {
   return text.split('$$$').slice(0, __DRPY_MAX_PLAY_LINES).map((group, index) => {
     const episodes = group.split('#').filter(Boolean)
       .slice(0, Math.max(0, __DRPY_MAX_EPISODES - total))
-      .map((entry, episodeIndex) => {
+      .map((entry) => {
         const separator = entry.indexOf('$');
         return separator < 0
-          ? {name: `\u7b2c${episodeIndex + 1}\u96c6`, url: entry}
+          ? {name: '', url: entry}
           : {name: entry.slice(0, separator), url: entry.slice(separator + 1)};
       });
     total += episodes.length;
@@ -1538,24 +1658,6 @@ function __drpyPlayGroups(detail) {
       episodes,
     };
   }).filter((group) => group.episodes.length);
-}
-
-function __drpyPickEpisode(episodes, number, title) {
-  if (!episodes.length) return null;
-  const wantedTitle = __drpyNormalizedTitle(title);
-  if (wantedTitle) {
-    const exact = episodes.find(
-      (episode) => __drpyNormalizedTitle(episode.name) === wantedTitle,
-    );
-    if (exact) return exact;
-  }
-  const wanted = Number(number) || 1;
-  const numeric = episodes.find((episode) => {
-    const match = String(episode.name || '').match(/\d+/);
-    return match && Number(match[0]) === wanted;
-  });
-  if (numeric) return numeric;
-  return episodes[Math.max(0, Math.min(episodes.length - 1, wanted - 1))];
 }
 
 function __drpyPlay(group, episode) {
@@ -1598,33 +1700,55 @@ function __drpyPlay(group, episode) {
   };
 }
 
-function __drpyResolve(source, keyword, episodeNumber, episodeTitle) {
+function __drpyResolve(source, keyword) {
   __drpyLoad(source);
-  const hit = __drpyPickSearch(
-    __drpySearch(String(keyword || '')),
-    String(keyword || ''),
-  );
-  if (!hit) return {candidates: []};
+  const items = __drpySearch(String(keyword || ''));
+  const selected = __drpyPickSearch(items, keyword);
+  const target = __drpyNormalizedTitle(keyword);
+  const validRow = item => {
+    if (!item) return false;
+    const title = item.vod_name || item.name || item.title;
+    const id = item.vod_id || item.id || item.url;
+    return typeof title === 'string' && __drpyNormalizedTitle(title) &&
+      ((typeof id === 'string' && id.trim()) || (typeof id === 'number' && id > 0));
+  };
+  if (!selected) {
+    // Empty VODS can also mean a broken selector or a blocked request.
+    // Array.every skips holes. Materialize the bounded list first.
+    const listed = target && items.length && items.length < __DRPY_MAX_SEARCH_ITEMS &&
+      Array.from(items).every(validRow);
+    return {candidates: [], miss: listed ? 'search' : null};
+  }
+  const hit = selected.item;
   const detail = __drpyDetail(hit);
+  const detailTitle = detail.vod_name || detail.name || detail.title;
+  const scope = detailTitle ? __drpyTitleScope(detailTitle, selected.title) : selected.scope;
+  if (scope < 0) return {candidates: [], miss: null};
   const groups = __drpyPlayGroups(detail);
   const candidates = [];
-  for (const group of groups.slice(0, 8)) {
-    const episode = __drpyPickEpisode(
-      group.episodes,
-      episodeNumber,
-      episodeTitle,
+  // At either cap the script may have truncated a later match.
+  let missing = validRow(hit) &&
+    __drpyNormalizedTitle(hit.vod_name || hit.name || hit.title) === target &&
+    (!detailTitle || __drpyNormalizedTitle(detailTitle) === target) &&
+    groups.length > 0 && groups.length < __DRPY_MAX_PLAY_LINES &&
+    groups.reduce((n, group) => n + group.episodes.length, 0) < __DRPY_MAX_EPISODES;
+  for (const group of groups.slice(0, __DRPY_MAX_PLAY_LINES)) {
+    const index = __drpyEpisodeIndex(
+      group.episodes.map(item => item.name), group.name, scope === 1 || selected.scope === 1,
     );
-    if (!episode) continue;
+    if (index !== -2 || group.episodes.some(item => !item.url.trim())) missing = false;
+    const episode = group.episodes[index];
+    if (!episode || !episode.url) continue;
     const candidate = __drpyPlay(group, episode);
     if (candidate.url) candidates.push(candidate);
   }
-  return {candidates};
+  return {candidates, miss: missing ? 'episode' : null};
 }
 
-function __drpyResolveSafe(source, keyword, episodeNumber, episodeTitle) {
+function __drpyResolveSafe(source, keyword) {
   try {
-    const resolved = __drpyResolve(source, keyword, episodeNumber, episodeTitle);
-    return {ok: true, candidates: resolved.candidates || []};
+    const resolved = __drpyResolve(source, keyword);
+    return {ok: true, candidates: resolved.candidates || [], miss: resolved.miss};
   } catch (error) {
     const message = error && error.message ? error.message : String(error || '');
     return {

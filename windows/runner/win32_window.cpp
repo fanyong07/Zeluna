@@ -180,8 +180,12 @@ Win32Window::MessageHandler(HWND hwnd,
                             LPARAM const lparam) noexcept {
   switch (message) {
     case WM_DESTROY:
+      // Destroying Flutter's child HWND can synchronously send more messages
+      // to the parent. Stop dispatching to the controller before releasing it.
+      SetWindowLongPtr(hwnd, GWLP_USERDATA, 0);
       window_handle_ = nullptr;
-      Destroy();
+      child_content_ = nullptr;
+      OnDestroy();
       if (quit_on_close_) {
         PostQuitMessage(0);
       }
@@ -222,11 +226,10 @@ Win32Window::MessageHandler(HWND hwnd,
 }
 
 void Win32Window::Destroy() {
-  OnDestroy();
-
+  // On the owning UI thread DestroyWindow sends WM_DESTROY synchronously.
+  // Both explicit shutdown and a normal close use that single release path.
   if (window_handle_) {
     DestroyWindow(window_handle_);
-    window_handle_ = nullptr;
   }
   if (g_active_window_count == 0) {
     WindowClassRegistrar::GetInstance()->UnregisterWindowClass();

@@ -1,4 +1,5 @@
 import '../domain/anime_models.dart';
+import 'live_action_routes.dart';
 
 /// Unlike a Range sample, only a measured *whole file* can rule out a feature.
 const catalogShortClipMessage = '疑似站点贴片广告或无效短片，已自动跳过';
@@ -54,6 +55,15 @@ bool catalogEditionConflict(
 }) {
   if (line.isLive || !line.acceptsPublicProbe) return false;
   if (line.reviewedHls?.conflictsWith(catalogKey) == true) return true;
+  final counts = !movie && line.managedLiveAction
+      ? line.seriesEpisodeCounts
+      : null;
+  if (counts != null && counts.release > counts.catalog) return true;
+  if (!movie &&
+      line.managedLiveAction &&
+      reviewedSeriesConflict(line, catalogKey, measuredSeconds)) {
+    return true;
+  }
   if (line.catalogRuntime.isEmpty) return false;
   final seconds = measuredSeconds ?? line.vodSeconds;
   if (movie) {
@@ -63,6 +73,13 @@ bool catalogEditionConflict(
     // or the synthetic two-field runtime is not evidence of another title.
     if (seconds == null || !seconds.isFinite || seconds < 2400) return false;
     final expected = longCatalogRuntimeSeconds(line.catalogRuntime);
+    if (counts != null &&
+        counts.release * 2 == counts.catalog &&
+        expected != null &&
+        seconds >= 1.6 * expected &&
+        seconds <= 2.4 * expected) {
+      return true;
+    }
     if (expected == null ||
         seconds <= 2 * expected ||
         seconds - expected < 1800) {

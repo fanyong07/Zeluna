@@ -194,6 +194,12 @@ class BangumiMetadataRepository {
 
   void close() => _client.close();
 
+  // A lookup and its subsequent mark must belong to the same binding.
+  int get credentialVersion => _credentialGeneration;
+
+  Future<bool> hasPersonalCredential() async =>
+      await _readAccessCredential() != null;
+
   void resetAccessTokenState() {
     _credentialGeneration++;
     _suppressAccessToken = false;
@@ -300,13 +306,22 @@ class BangumiMetadataRepository {
             row['subject'] is! Map<String, dynamic>) {
           throw const FormatException('Bangumi 在看条目缺少作品资料');
         }
-        final subject = _subjectFromJson(
-          row['subject'] as Map<String, dynamic>,
-        );
-        final watched = _intValue(row['ep_status']);
-        if (subject.id <= 0 || watched == null || watched < 0) {
+        final rawSubject = row['subject'] as Map<String, dynamic>;
+        final id = _exactInteger(rawSubject['id']);
+        final watched = _exactInteger(row['ep_status']);
+        if (id == null ||
+            id == 0 ||
+            watched == null ||
+            row['subject_id'] != null &&
+                _exactInteger(row['subject_id']) != id ||
+            row['subject_type'] != null &&
+                _exactInteger(row['subject_type']) != 2 ||
+            rawSubject['type'] != null &&
+                _exactInteger(rawSubject['type']) != 2 ||
+            row['type'] != null && _exactInteger(row['type']) != 3) {
           throw const FormatException('Bangumi 在看条目的编号或进度无效');
         }
+        final subject = _subjectFromJson(rawSubject);
         items.add(
           BangumiWatchingItem(
             subject: subject,
@@ -335,16 +350,25 @@ class BangumiMetadataRepository {
   Future<bool> markEpisodeWatched({
     required int subjectId,
     required int episodeId,
+    bool Function()? canContinue,
   }) async {
-    if (subjectId <= 0 || episodeId <= 0) return false;
+    if (subjectId <= 0 || episodeId <= 0 || canContinue?.call() == false) {
+      return false;
+    }
     final generation = _credentialGeneration;
     final credential = await _readAccessCredential();
     if (credential == null) return false;
     final episodeUri = Uri.parse(
       '$_baseUrl/v0/users/-/collections/-/episodes/$episodeId',
     );
-    Future<http.Response> mark() =>
-        _collectionRequest('PUT', episodeUri, credential, generation, type: 2);
+    Future<http.Response> mark() => _collectionRequest(
+      'PUT',
+      episodeUri,
+      credential,
+      generation,
+      type: 2,
+      canContinue: canContinue,
+    );
     try {
       var result = await mark();
       if (result.statusCode == 400 || result.statusCode == 404) {
@@ -354,11 +378,12 @@ class BangumiMetadataRepository {
           credential,
           generation,
           type: 3,
+          canContinue: canContinue,
         );
         if (follow.statusCode ~/ 100 != 2) return false;
         result = await mark();
       }
-      return result.statusCode ~/ 100 == 2;
+      return canContinue?.call() != false && result.statusCode ~/ 100 == 2;
     } on Exception {
       // A rejected token, cooldown or offline device must not interrupt playback.
       return false;
@@ -371,9 +396,10 @@ class BangumiMetadataRepository {
     BangumiAccessCredential credential,
     int generation, {
     int? type,
+    bool Function()? canContinue,
   }) async {
     void checkCredential() {
-      if (generation != _credentialGeneration) {
+      if (generation != _credentialGeneration || canContinue?.call() == false) {
         throw const FormatException('Bangumi 账号或令牌已变更，请重新操作');
       }
     }
@@ -951,10 +977,17 @@ class BangumiMetadataRepository {
   }
 
   /// Only regular episodes from the official API. Never synthesize air dates on error.
-  Future<List<AnimeEpisode>> episodesForSubject(AnimeSubject subject) async {
+  Future<List<AnimeEpisode>> episodesForSubject(
+    AnimeSubject subject, {
+    bool Function()? canContinue,
+  }) async {
     final rows = <dynamic>[];
     while (true) {
-      final page = await _episodePage(subject.id, rows.length);
+      final page = await _episodePage(
+        subject.id,
+        rows.length,
+        canContinue: canContinue,
+      );
       if (page == null) throw const FormatException('读取 Bangumi 分集列表失败');
       rows.addAll(page.data);
       if (page.data.isEmpty || rows.length >= page.total) break;
@@ -1026,21 +1059,68 @@ class BangumiMetadataRepository {
     );
   }
 
+  // Write targets and watched counts must be exact on both native and web.
+  // Keep the tolerant parser for unrelated display metadata.
+  static int? _exactInteger(Object? raw) {
+    final value = switch (raw) {
+      num n when n.isFinite && n == n.truncateToDouble() => n.toInt(),
+      String s => int.tryParse(s.trim(), radix: 10),
+      _ => null,
+    };
+    return value != null && value >= 0 && value <= 9007199254740991
+        ? value
+        : null;
+  }
+
   List<AnimeEpisode> _episodesFromRows(
     List<dynamic> rows,
     AnimeSubject subject,
-  ) =>
-      rows
-          .whereType<Map<String, dynamic>>()
-          .where(
-            (row) =>
-                row['subject_id'] == null ||
-                _intValue(row['subject_id']) == subject.id,
-          )
-          .map((row) => _episodeFromJson(row, subject))
-          .where((episode) => episode.number > 0)
-          .toList()
-        ..sort((a, b) => a.number.compareTo(b.number));
+  ) {
+    final byId = <int, AnimeEpisode>{};
+    final displayOnly = <int, AnimeEpisode>{};
+    final byNumber = <int, int>{};
+    final ambiguousIds = <int>{};
+    final ambiguousNumbers = <int>{};
+    for (final row in rows.whereType<Map<String, dynamic>>()) {
+      final id = row['id'] == null ? 0 : _exactInteger(row['id']);
+      if (id == null) continue;
+      // Never round a special to the next regular episode or replace a
+      // malformed series number with a part-local number. ep=0 means unknown.
+      if (row['subject_id'] != null &&
+              _exactInteger(row['subject_id']) != subject.id ||
+          row['type'] != null && _exactInteger(row['type']) != 0 ||
+          row['sort'] != null && (_exactInteger(row['sort']) ?? 0) == 0 ||
+          row['ep'] != null && _exactInteger(row['ep']) == null) {
+        ambiguousIds.add(id);
+        continue;
+      }
+      final episode = _episodeFromJson(row, subject);
+      if (episode.number <= 0) continue;
+      if (id == 0) {
+        // The following calendar only needs an airdate. Never invent a target.
+        displayOnly.putIfAbsent(episode.number, () => episode);
+        continue;
+      }
+      // Pagination can overlap. Collapse identical references but never let
+      // removing one conflict make a second one look unique.
+      final previous = byId.putIfAbsent(id, () => episode);
+      if (previous.number != episode.number ||
+          previous.seasonEpisodeNumber != episode.seasonEpisodeNumber) {
+        ambiguousIds.add(id);
+      }
+      if (byNumber.putIfAbsent(episode.number, () => id) != id) {
+        ambiguousNumbers.add(episode.number);
+      }
+    }
+    return [
+      for (final episode in byId.values)
+        if (!ambiguousIds.contains(episode.id) &&
+            !ambiguousNumbers.contains(episode.number))
+          episode,
+      for (final episode in displayOnly.values)
+        if (!byNumber.containsKey(episode.number)) episode,
+    ]..sort((a, b) => a.number.compareTo(b.number));
+  }
 
   Future<Map<String, dynamic>> _getObject(String path) async {
     final response = await _getWithOptionalAuth(Uri.parse('$_baseUrl$path'));
@@ -1068,16 +1148,17 @@ class BangumiMetadataRepository {
     final limit = first.limit > 0 ? first.limit : _episodePageSize;
     final pages = await Future.wait([
       for (var offset = limit; offset < first.total; offset += limit)
-        _episodePage(id, offset, limit).recover(null),
+        _episodePage(id, offset, limit: limit).recover(null),
     ]);
     return [...first.data, for (final page in pages.nonNulls) ...page.data];
   }
 
   Future<_EpisodePage?> _episodePage(
     int id,
-    int offset, [
+    int offset, {
     int limit = _episodePageSize,
-  ]) async {
+    bool Function()? canContinue,
+  }) async {
     final response = await _getWithOptionalAuth(
       Uri.parse('$_baseUrl/v0/episodes').replace(
         queryParameters: {
@@ -1087,6 +1168,7 @@ class BangumiMetadataRepository {
           'offset': '$offset',
         },
       ),
+      canContinue: canContinue,
     );
     if (response.statusCode != 200) return null;
     final json = decodeCatalogObject(response);
@@ -1144,7 +1226,15 @@ class BangumiMetadataRepository {
     throw BangumiRateLimitException(retryAt: until, uri: uri);
   }
 
-  Future<http.Response> _getWithOptionalAuth(Uri uri) async {
+  Future<http.Response> _getWithOptionalAuth(
+    Uri uri, {
+    bool Function()? canContinue,
+  }) async {
+    void checkActive() {
+      if (canContinue?.call() == false) throw const FormatException('已停止自动同步');
+    }
+
+    checkActive();
     final credentialGeneration = _credentialGeneration;
     final publicToken = _publicMetadataToken;
     final credential = publicToken == null
@@ -1152,6 +1242,7 @@ class BangumiMetadataRepository {
         : _publicTokenRejected
         ? null
         : BangumiAccessCredential(token: publicToken);
+    checkActive();
     if (credential == null || credentialGeneration != _credentialGeneration) {
       return _request(uri);
     }
@@ -1160,6 +1251,7 @@ class BangumiMetadataRepository {
       uri,
       headers: {..._headers, 'Authorization': 'Bearer ${credential.token}'},
     );
+    checkActive();
     if (credentialGeneration != _credentialGeneration) {
       return _request(uri);
     }
@@ -1169,6 +1261,7 @@ class BangumiMetadataRepository {
       } else {
         _publicTokenRejected = true;
       }
+      checkActive();
       return _request(uri);
     }
     if (response.statusCode == 403) {
@@ -1261,13 +1354,13 @@ class BangumiMetadataRepository {
     Map<String, dynamic> json,
     AnimeSubject subject,
   ) {
-    final ep = _intValue(json['ep']);
-    final sort = _intValue(json['sort']);
+    final ep = _exactInteger(json['ep']);
+    final sort = _exactInteger(json['sort']);
     // Bangumi uses `sort` as the series-wide number and `ep` as the
     // number within a part. Keep the stable source number for playback and
     // expose the part number only as display metadata.
     final number = sort ?? ep ?? 0;
-    final episodeId = _intValue(json['id']) ?? 0;
+    final episodeId = _exactInteger(json['id']) ?? 0;
     final title = _bestChineseTitle(json['name_cn']);
     final stableKey = episodeId > 0
         ? 'bangumi:${subject.id}:episode:$episodeId'

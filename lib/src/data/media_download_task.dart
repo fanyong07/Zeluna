@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import '../core/identity/stable_identity.dart';
 import '../domain/anime_models.dart';
+import 'media_download_result.dart' show legacyDownloadPath;
 
 enum MediaDownloadTaskStatus {
   queued('等待下载'),
@@ -303,8 +304,7 @@ class MediaDownloadTask {
   }
 
   factory MediaDownloadTask.fromLegacy(LibraryEntry entry) {
-    final lines = const LineSplitter().convert(entry.note);
-    final path = lines.length > 1 ? _blankToNull(lines.last) : null;
+    final path = legacyDownloadPath(entry.note);
     final completed = entry.note.startsWith('已下载') && path != null;
     final subjectKey = entry.subject.identityKey;
     final source = entry.episode;

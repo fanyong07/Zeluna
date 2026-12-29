@@ -165,7 +165,7 @@ final class PlaybackLineController {
         rememberFallback &&
         allowBurnedInFallback &&
         line.clientVerified &&
-        LocalRouteRanker.instance.adRisk(line) == RouteAdRisk.burnedIn;
+        LocalRouteRanker.instance.selectionRisk(line) == RouteAdRisk.burnedIn;
     if (_failures.isEmpty && !observe) return;
     final key = playbackMediaRequestKey(line);
     if (_failures[key] == 1 || (observe && !_failures.containsKey(key))) {
@@ -555,7 +555,7 @@ final class PlaybackLineController {
         best.isLive ||
         !playbackLineCanStartImmediately(best) ||
         _editRank(current.vodSeconds, best) == 2 ||
-        ranker.adRisk(best).index > RouteAdRisk.promotion.index ||
+        ranker.selectionRisk(best).index > RouteAdRisk.promotion.index ||
         ranker.needsStartupReserve(best)) {
       return null;
     }
@@ -568,6 +568,7 @@ final class PlaybackLineController {
     Duration currentDuration = Duration.zero,
     bool starting = false,
     bool excludeAds = false,
+    bool automaticReserve = false,
   }) {
     lines = reviewedLines(lines);
     final seconds = currentDuration > Duration.zero
@@ -580,8 +581,14 @@ final class PlaybackLineController {
               playbackRepeatsMediaRequest(currentLine, line))) {
         return null;
       }
-      final risk = ranker.adRisk(line);
-      if (excludeAds && risk != RouteAdRisk.unknown) return null;
+      // Reporting an ad explicitly requests a clean replacement. An
+      // automatic spare follows the same policy as normal playback.
+      final risk = excludeAds
+          ? ranker.adRisk(line)
+          : ranker.selectionRisk(line);
+      if ((excludeAds || automaticReserve) && risk != RouteAdRisk.unknown) {
+        return null;
+      }
       final edit = _editRank(seconds, line);
       // Before playback starts a reported runtime is a hint. A new server
       // row with matching metadata must not displace a usable device check.

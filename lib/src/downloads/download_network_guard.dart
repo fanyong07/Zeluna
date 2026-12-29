@@ -1,38 +1,36 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../shared_ui/app_navigation.dart';
 import '../data/anime_controller.dart';
+import '../shared_ui/app_navigation.dart';
+import 'download_network.dart';
 
-Future<bool> isUnmeteredNetwork({MethodChannel? channel}) async {
-  if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return true;
-  try {
-    final status =
-        channel ?? const MethodChannel('app.anime.anime/network-status');
-    return await status.invokeMethod<bool>('isUnmetered') ?? true;
-  } on MissingPluginException {
-    return true;
-  } on PlatformException {
-    return true;
+export 'download_network.dart'
+    show isUnmeteredNetwork, unmeteredNetworkCheckerProvider;
+
+enum DownloadPermit { standard, mobileOnce }
+
+Future<DownloadPermit?> confirmDownloadNetwork(
+  BuildContext context,
+  WidgetRef ref,
+) async {
+  if (!ref.read(animeControllerProvider).requireValue.misc.wifiOnlyCache) {
+    return DownloadPermit.standard;
   }
-}
-
-final unmeteredNetworkCheckerProvider = Provider<Future<bool> Function()>(
-  (ref) => isUnmeteredNetwork,
-);
-
-Future<bool> confirmDownloadNetwork(BuildContext context, WidgetRef ref) async {
-  if (!ref.read(animeControllerProvider).requireValue.misc.wifiOnlyCache ||
-      await ref.read(unmeteredNetworkCheckerProvider)()) {
-    return true;
+  final network = await ref.read(unmeteredNetworkCheckerProvider)();
+  if (!context.mounted) return null;
+  if (network == true) return DownloadPermit.standard;
+  if (network == null) {
+    ScaffoldMessenger.maybeOf(
+      context,
+    )?.showSnackBar(const SnackBar(content: Text('无法确认当前网络，请连接 Wi-Fi 后重试')));
+    return null;
   }
-  if (!context.mounted) return false;
-  return confirmAction(
+  final allowed = await confirmAction(
     context,
     title: '当前不是 Wi-Fi 网络',
-    message: '继续缓存可能消耗移动流量。仅本次允许，不会更改缓存设置。',
+    message: '本次选中的下载可能消耗移动流量。暂停后继续需重新确认，不影响其他下载。',
     confirm: '仅本次使用流量下载',
   );
+  return allowed ? DownloadPermit.mobileOnce : null;
 }

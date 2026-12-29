@@ -9,10 +9,12 @@ import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import '../app/anime_app.dart';
+import '../app/async_anime_gate.dart';
+import '../core/identity/stable_identity.dart' show stableEpisodeKey;
 import '../data/anime_controller.dart';
 import '../data/async_single_flight.dart';
 import '../data/episode_schedule_provider.dart';
+import '../data/media_download_task.dart';
 import '../data/playback_backend_endpoint.dart';
 import '../data/chinese_text.dart';
 import '../downloads/batch_download_sheet.dart';
@@ -22,7 +24,7 @@ import '../domain/episode_matching.dart';
 import '../domain/episode_schedule.dart';
 import '../domain/subject_content_type.dart';
 import '../library/following_update_tracker.dart';
-import '../profile/profile_page.dart' show playHistoryEntry;
+import '../accounts/local_account_repository.dart' show AccountException;
 import '../shared_ui/app_chrome.dart';
 import '../shared_ui/app_interactions.dart';
 import '../shared_ui/app_navigation.dart';
@@ -34,6 +36,7 @@ import 'subject_playability.dart';
 import 'search_ranking.dart';
 import '../shared_ui/skeleton.dart';
 
+part 'history_playback.dart';
 part 'windows_detail.dart';
 part 'windows_catalog.dart';
 
@@ -216,15 +219,27 @@ String _publicStatusLabel(String raw) {
 }
 
 extension _CatalogNavigation on BuildContext {
+  void _cancelResume() => ProviderScope.containerOf(
+    this,
+    listen: false,
+  ).read(_resumeGate.notifier).cancel();
+
   void openDetail(AnimeSubject subject) {
+    _cancelResume();
     Navigator.of(
       this,
     ).push(MaterialPageRoute(builder: (_) => DetailPage(subject: subject)));
   }
 
+  void openCatalogRoute(String path) {
+    _cancelResume();
+    push(path);
+  }
+
   void openSearch(String keyword, [SubjectContentType? scope]) {
     final query = keyword.trim();
     if (query.isEmpty) return;
+    _cancelResume();
     Navigator.of(this).push(
       MaterialPageRoute(
         builder: (_) => SearchPage(keyword: query, scope: scope),
@@ -283,7 +298,7 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
           icon: Icons.calendar_month_outlined,
           tooltip: '新番时间表',
           size: 40,
-          onPressed: () => context.push('/schedule'),
+          onPressed: () => context.openCatalogRoute('/schedule'),
         );
         return AppChrome(
           active: ChromeDestination.home,
@@ -308,6 +323,7 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
 
   void _selectTab(AnimeHomeTab tab) {
     if (tab == _tab) return;
+    ref.read(_resumeGate.notifier).cancel();
     zelunaSelectionHaptic();
     setState(() => _tab = tab);
   }
@@ -336,7 +352,7 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
             _HomeCategoryBar(
               selected: _tab,
               onChanged: _selectTab,
-              onSchedule: () => context.push('/schedule'),
+              onSchedule: () => context.openCatalogRoute('/schedule'),
             ),
             const SizedBox(height: 10),
           ],
@@ -623,6 +639,8 @@ class _CatalogListing {
   bool refreshing = false;
   bool loadingMore = false;
   bool retry = false;
+  int stagnantPages = 0;
+  bool get needsAction => retry || stagnantPages >= 3;
 
   bool get paged =>
       playable ||
@@ -636,6 +654,7 @@ class _CatalogListing {
       (!playable || hasCatalogPlaybackCandidate(subject));
 
   List<AnimeSubject> append(CatalogPageResult page, [String? cursor]) {
+    final previousCount = _rows.length;
     for (final subject in page.subjects) {
       if (accepts(subject)) {
         _rows[subject.identityKey] = subject;
@@ -643,6 +662,8 @@ class _CatalogListing {
         _rows.remove(subject.identityKey);
       }
     }
+    // Cursors can advance indefinitely without adding a visible result.
+    stagnantPages = _rows.length > previousCount ? 0 : stagnantPages + 1;
     if (cursor != null) _consumed.add(cursor);
     next = _consumed.contains(page.nextCursor) ? null : page.nextCursor;
     return _ordered();
@@ -691,6 +712,10 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
     _scrollController.addListener(_scheduleLoadMoreCheck);
     TabReselectBus.register(_active.route, _scrollToTop);
   }
+
+  bool _visible(BuildContext context) =>
+      TickerMode.valuesOf(context).enabled &&
+      ModalRoute.isCurrentOf(context) != false;
 
   @override
   void didUpdateWidget(covariant MetadataHubPage oldWidget) {
@@ -765,7 +790,9 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
               final showFilters =
                   _showWindowsFilters ??
                   (!compact && MediaQuery.sizeOf(context).height >= 600);
-              if (!loading && listing.next != null) _scheduleLoadMoreCheck();
+              if (!loading && listing.next != null && _visible(context)) {
+                _scheduleLoadMoreCheck();
+              }
               return NotificationListener<ScrollMetricsNotification>(
                 onNotification: (notification) {
                   if (notification.depth == 0 &&
@@ -860,9 +887,16 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
                               title: listing.next != null
                                   ? '继续查找匹配作品'
                                   : '${_active.label} 暂无结果',
-                              message: listing.next != null
+                              message:
+                                  listing.needsAction && listing.next != null
+                                  ? '本次没有找到新作品，可以继续查找或调整筛选。'
+                                  : listing.next != null
                                   ? '正在自动查找后面的结果，请稍候。'
                                   : _emptyMessage,
+                              action:
+                                  listing.next != null && listing.needsAction
+                                  ? _moreAction(listing)
+                                  : null,
                             ),
                           )
                         else
@@ -883,20 +917,14 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
                           ),
                         if (!loading &&
                             !snapshot.hasError &&
+                            subjects.isNotEmpty &&
                             listing.next != null)
                           SliverToBoxAdapter(
                             child: Padding(
                               padding: const EdgeInsets.all(20),
                               child: Center(
-                                child: listing.retry
-                                    ? TextButton.icon(
-                                        key: const ValueKey(
-                                          'catalog-retry-more',
-                                        ),
-                                        onPressed: () => _loadMore(listing),
-                                        icon: const Icon(Icons.refresh_rounded),
-                                        label: const Text('加载失败，点击重试'),
-                                      )
+                                child: listing.needsAction
+                                    ? _moreAction(listing)
                                     : listing.loadingMore
                                     ? const Row(
                                         key: ValueKey('catalog-loading-more'),
@@ -1014,6 +1042,15 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
     if (value != _sortMode) _changeFilters(() => _sortMode = value);
   }
 
+  Widget _moreAction(_CatalogListing listing) => TextButton.icon(
+    key: ValueKey(listing.retry ? 'catalog-retry-more' : 'catalog-continue'),
+    onPressed: () => _loadMore(listing),
+    icon: Icon(
+      listing.retry ? Icons.refresh_rounded : Icons.expand_more_rounded,
+    ),
+    label: Text(listing.retry ? '加载失败，点击重试' : '继续查找'),
+  );
+
   void _scheduleLoadMoreCheck() {
     if (_loadMoreCheckScheduled || _listing?.next == null) return;
     _loadMoreCheckScheduled = true;
@@ -1022,7 +1059,8 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
       final listing = _listing;
       if (!mounted ||
           listing == null ||
-          listing.retry ||
+          listing.needsAction ||
+          !_visible(context) ||
           !_scrollController.hasClients) {
         return;
       }
@@ -1038,6 +1076,7 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
     if (listing != _listing || cursor == null || listing.loadingMore) return;
     setState(() {
       listing.loadingMore = true;
+      if (listing.needsAction) listing.stagnantPages = 0;
       listing.retry = false;
     });
     try {
@@ -2198,7 +2237,7 @@ class _DetailPageState extends ConsumerState<DetailPage> {
   late Future<AnimeDetailBundle> _detailFuture;
   Timer? _retryTimer;
   int _attempt = 0;
-  CatalogDetailPending? _preview;
+  ProvisionalCatalogDetail? _preview;
 
   @override
   void initState() {
@@ -2222,9 +2261,14 @@ class _DetailPageState extends ConsumerState<DetailPage> {
     final controller = ref.read(animeControllerProvider.notifier);
     final account = controller.accountContextVersion;
     final detail = await controller.detail(widget.subject);
-    if (mounted && attempt == _attempt && detail is CatalogDetailPending) {
+    if (mounted &&
+        attempt == _attempt &&
+        !sameSubjectIdentity(widget.subject, detail.subject)) {
+      throw const CatalogDetailFormatException();
+    }
+    if (mounted && attempt == _attempt && detail is ProvisionalCatalogDetail) {
       _preview = detail;
-      if (autoRetry) {
+      if (autoRetry && detail is CatalogDetailPending) {
         _retryTimer = Timer(const Duration(seconds: 1), () {
           if (!mounted ||
               attempt != _attempt ||
@@ -2239,6 +2283,58 @@ class _DetailPageState extends ConsumerState<DetailPage> {
       }
     }
     return detail;
+  }
+
+  // The offline index contains display numbers only. Never open its synthetic
+  // ids, even briefly. A split broadcast can display 1 for absolute episode 39.
+  Future<void> _confirmNumber(
+    int number,
+    void Function(AnimeDetailBundle, AnimeEpisode) play,
+  ) async {
+    final owner = ref.read(animeControllerProvider.notifier);
+    final account = owner.accountContextVersion;
+    final gate = ref.read(_resumeGate.notifier);
+    final token = gate.begin(account);
+    if (token == null) return;
+    final request = _loadDetail(autoRetry: false);
+    final attempt = _attempt;
+    setState(() {
+      _detailFuture = request;
+    });
+    final AnimeDetailBundle? result;
+    final bool latest;
+    try {
+      result = await _whileOnPage(context, request);
+    } catch (_) {
+      // FutureBuilder owns the detail error and its retry action.
+      return;
+    } finally {
+      latest = gate.finish(token);
+    }
+    if (result == null ||
+        !latest ||
+        !mounted ||
+        _attempt != attempt ||
+        !identical(owner, ref.read(animeControllerProvider.notifier)) ||
+        !owner.isAccountViewCurrent ||
+        !owner.isAccountContextCurrent(account) ||
+        ModalRoute.isCurrentOf(context) == false ||
+        !TickerMode.valuesOf(context).enabled) {
+      return;
+    }
+    if (result is ProvisionalCatalogDetail) {
+      _showToast(context, '暂时无法确认分集，请检查网络或选择已下载的剧集');
+      return;
+    }
+    final rows = result.episodes.where(isMainEpisode);
+    final exact = rows.where((e) => e.displayNumber == number).singleOrNull;
+    if (exact == null ||
+        exact.subjectId != result.subject.id ||
+        rows.any((e) => e.seasonNumber != exact.seasonNumber)) {
+      _showToast(context, '无法确认对应的季和集，请在最新列表中重新选择');
+      return;
+    }
+    play(result, exact);
   }
 
   @override
@@ -2290,7 +2386,17 @@ class _DetailPageState extends ConsumerState<DetailPage> {
               staff: const [],
               recommendations: const [],
             );
+        final offline = bundle is CatalogOfflineDetail;
+        final local = offline
+            ? _downloadedEpisodes(
+                bundle.subject,
+                ref.watch(
+                  animeControllerProvider.select((s) => s.value?.offlineTasks),
+                ),
+              )
+            : const <AnimeEpisode, MediaDownloadTask>{};
         final showEpisodes =
+            (offline && (local.isNotEmpty || bundle.episodes.isNotEmpty)) ||
             subjectContentTypeOf(bundle.subject) != SubjectContentType.movie ||
             bundle.episodes.length > 1;
         final following = selected.following;
@@ -2305,54 +2411,83 @@ class _DetailPageState extends ConsumerState<DetailPage> {
         final downloadsSupported = owner.supportsOfflineDownloads;
         final live = bundle.subject.source.startsWith('m3u-channel:');
         final canBatch =
-            downloadsSupported && !live && bundle.episodes.any(isMainEpisode);
+            !offline &&
+            downloadsSupported &&
+            !live &&
+            bundle.episodes.any(isMainEpisode);
         final schedule = ref.watch(
           episodeScheduleProvider((bundle.subject, bundle.episodes)),
         );
-        void batchDownload() => showBatchDownloadSheet(
-          context,
-          ref,
-          bundle: bundle,
-          historyEntry: historyEntry,
-        );
+        bool currentView() =>
+            context.mounted &&
+            owner.isAccountViewCurrent &&
+            owner.isAccountContextCurrent(accountContextVersion) &&
+            identical(owner, ref.read(animeControllerProvider.notifier));
+        void batchDownload() {
+          if (!currentView()) return;
+          showBatchDownloadSheet(
+            context,
+            ref,
+            bundle: bundle,
+            historyEntry: historyEntry,
+          );
+        }
 
-        void play(AnimeEpisode episode) {
-          if (!context.mounted ||
-              !owner.isAccountContextCurrent(accountContextVersion)) {
+        final start = offline
+            ? _savedOfflineEpisode(historyEntry, local)
+            : episodeToStart(bundle.episodes, historyEntry);
+
+        void play(AnimeDetailBundle source, AnimeEpisode episode) {
+          if (!currentView()) return;
+          ref.read(_resumeGate.notifier).cancel();
+          final task = local[episode];
+          if (source is CatalogOfflineDetail &&
+              task == null &&
+              !identical(episode, start)) {
+            unawaited(_confirmNumber(episode.displayNumber, play));
             return;
           }
-          final resumePosition =
-              historyEntry?.resumePositionFor(episode) ?? Duration.zero;
+          if (task != null &&
+              !(ref
+                      .read(animeControllerProvider)
+                      .value
+                      ?.offlineTasks
+                      .contains(task) ??
+                  false)) {
+            return;
+          }
+          _attempt++;
+          final provisional = source is ProvisionalCatalogDetail;
           context.push(
             '/player',
             extra: PlaySessionRequest(
-              subject: bundle.subject,
-              episodes: bundle.episodes,
+              subject: task?.subject ?? source.subject,
+              episodes: provisional ? [episode] : source.episodes,
               episode: episode,
-              resumePosition: resumePosition,
+              resumePosition:
+                  historyEntry?.resumePositionFor(episode) ?? Duration.zero,
               inventoryScope: owner.playbackInventoryScope,
-              initialLine: owner.prefetchedLineForEpisode(
-                bundle.subject,
-                episode,
-              ),
+              offlineOnly: task != null,
+              initialLine: provisional
+                  ? task?.localPlaybackLine
+                  : owner.prefetchedLineForEpisode(source.subject, episode),
             ),
           );
         }
 
-        final start = episodeToStart(bundle.episodes, historyEntry);
-        final resume = windows && historyEntry?.episode != null ? start : null;
+        final resume = historyEntry?.episode != null ? start : null;
         // One ordered definition keeps tab counts, labels and bodies in sync.
         final tabs = <String, Widget>{
           '简介': _DetailInfo(bundle: bundle, loading: loading),
-          if (showEpisodes ||
-              (windows && start == null && bundle.episodes.isNotEmpty))
+          if (showEpisodes || (start == null && bundle.episodes.isNotEmpty))
             '选集': loading
                 ? const DetailTabsSkeleton()
                 : _EpisodeGrid(
                     bundle: bundle,
                     schedule: schedule,
                     selected: start,
-                    onPlay: play,
+                    local: local.keys.toList(growable: false),
+                    onPlay: (episode) => play(bundle, episode),
                     onBatch: canBatch ? batchDownload : null,
                   ),
           if (bundle.characters.isNotEmpty)
@@ -2392,6 +2527,11 @@ class _DetailPageState extends ConsumerState<DetailPage> {
         };
 
         return DefaultTabController(
+          key: ValueKey((
+            owner,
+            accountContextVersion,
+            bundle.subject.identityKey,
+          )),
           length: tabs.length,
           animationDuration: windows ? Duration.zero : null,
           child: AppChrome(
@@ -2408,11 +2548,17 @@ class _DetailPageState extends ConsumerState<DetailPage> {
               key: const ValueKey('detailUnifiedScroll'),
               headerSliverBuilder: (context, innerBoxIsScrolled) => [
                 if (!loading &&
-                    (detail is CatalogDetailPending ||
+                    (detail is ProvisionalCatalogDetail ||
                         (detail == null && snapshot.hasError)))
                   _retryNotice(
                     snapshot.error is FormatException
                         ? '作品或分集信息有误，暂时无法播放。'
+                        : offline
+                        ? snapshot.hasError
+                              ? '暂时无法确认分集，请重试。'
+                              : waiting
+                              ? '正在确认分集…'
+                              : '临时编号需联网确认。'
                         : detail is CatalogDetailPending
                         ? '分集资料还没准备好，请稍后重试。'
                         : '作品详情加载失败，请稍后重试。',
@@ -2422,17 +2568,29 @@ class _DetailPageState extends ConsumerState<DetailPage> {
                     label: '重新加载',
                   ),
                 SliverToBoxAdapter(
+                  key: _episodeActionKey(
+                    start,
+                    bundle,
+                    local.containsKey(start),
+                  ),
                   child: _DetailHero(
                     key: const ValueKey('detailHero'),
                     subject: bundle.subject,
                     following: following,
                     collected: collected,
                     loading: loading,
-                    onPlay: start == null ? null : () => play(start),
+                    offline: offline,
+                    onPlay: start != null
+                        ? () => play(bundle, start)
+                        : bundle.episodes.isNotEmpty || local.isNotEmpty
+                        ? () => DefaultTabController.of(context).animateTo(1)
+                        : null,
                     resume: resume,
                     nextRelease: schedule.next,
-                    missingHistory: start == null && bundle.episodes.isNotEmpty,
+                    missingHistory:
+                        !offline && start == null && bundle.episodes.isNotEmpty,
                     onFollowing: () async {
+                      if (!currentView()) return;
                       zelunaSelectionHaptic();
                       final selected = await ref
                           .read(animeControllerProvider.notifier)
@@ -2442,6 +2600,7 @@ class _DetailPageState extends ConsumerState<DetailPage> {
                       }
                     },
                     onCollect: () async {
+                      if (!currentView()) return;
                       zelunaSelectionHaptic();
                       final selected = await ref
                           .read(animeControllerProvider.notifier)
@@ -2451,6 +2610,12 @@ class _DetailPageState extends ConsumerState<DetailPage> {
                       }
                     },
                     onDownload: () async {
+                      if (!currentView()) return;
+                      if (offline && downloadsSupported) {
+                        _attempt++;
+                        context.openCatalogRoute('/profile/offline');
+                        return;
+                      }
                       final controller = ref.read(
                         animeControllerProvider.notifier,
                       );
@@ -2472,7 +2637,8 @@ class _DetailPageState extends ConsumerState<DetailPage> {
                         return;
                       }
                       final account = controller.accountContextVersion;
-                      if (!await confirmDownloadNetwork(context, ref) ||
+                      final permit = await confirmDownloadNetwork(context, ref);
+                      if (permit == null ||
                           !context.mounted ||
                           !controller.isAccountContextCurrent(account)) {
                         return;
@@ -2481,6 +2647,7 @@ class _DetailPageState extends ConsumerState<DetailPage> {
                       final message = await controller.queueOffline(
                         bundle.subject,
                         episode,
+                        allowMobile: permit == DownloadPermit.mobileOnce,
                       );
                       if (context.mounted) _showToast(context, message);
                     },
@@ -2631,90 +2798,7 @@ class _MiniNowPlaying extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final entry = current ?? ref.watch(_latestEntry);
     if (entry == null) return const SizedBox.shrink();
-    if (AppLayout.isWindows(context)) {
-      return _WindowsResumeTile(entry: entry);
-    }
-    final subject = entry.subject;
-    final progress = entry.playbackProgress;
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.all(8),
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainer,
-        borderRadius: BorderRadius.circular(AppRadius.md),
-        border: Border.all(
-          color: scheme.outlineVariant.withValues(alpha: 0.7),
-          width: 0.75,
-        ),
-      ),
-      child: Row(
-        children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(6),
-            child: SizedBox(
-              width: 44,
-              height: 44,
-              child: PosterArt(
-                coverUrl: subject.coverUrl,
-                fallbackCoverUrl: subject.bannerUrl,
-                title: subject.title,
-              ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  subject.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                    color: scheme.onSurface,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                if (progress != null)
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(2),
-                    child: LinearProgressIndicator(
-                      value: progress,
-                      minHeight: 3,
-                      backgroundColor: scheme.surfaceContainerHighest,
-                      color: scheme.primary,
-                    ),
-                  )
-                else
-                  Text(
-                    '继续播放',
-                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                      fontSize: 10.5,
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 6),
-          Container(
-            width: 28,
-            height: 28,
-            decoration: BoxDecoration(
-              color: scheme.primary,
-              shape: BoxShape.circle,
-            ),
-            child: Icon(
-              Icons.play_arrow_rounded,
-              size: 18,
-              color: scheme.onPrimary,
-            ),
-          ),
-        ],
-      ),
-    );
+    return _ResumeTile(entry: entry);
   }
 }
 
@@ -2897,6 +2981,10 @@ class _RecommendTabState extends State<_RecommendTab> {
                 ),
               ),
             ),
+          if (widget.hasHistory && !sidePanel) ...[
+            const SliverToBoxAdapter(child: _HomeContinueWatchingStrip()),
+            const SliverToBoxAdapter(child: SizedBox(height: 16)),
+          ],
           SliverToBoxAdapter(
             child: SectionTitle(
               title: '为你推荐',
@@ -2946,10 +3034,6 @@ class _RecommendTabState extends State<_RecommendTab> {
                   ? _markNotInterested
                   : null,
             ),
-          if (widget.hasHistory && !sidePanel) ...[
-            const SliverToBoxAdapter(child: SizedBox(height: 20)),
-            SliverToBoxAdapter(child: const _HomeContinueWatchingStrip()),
-          ],
           const SliverToBoxAdapter(child: SizedBox(height: 20)),
           const SliverToBoxAdapter(
             child: SectionTitle(title: '新番更新', icon: Icons.update),
@@ -3467,137 +3551,59 @@ class _HomeContinueWatchingStrip extends ConsumerWidget {
       ),
     );
     final compact = MediaQuery.sizeOf(context).width < 760;
+    final tiny = MediaQuery.sizeOf(context).height < 480;
+    void history() => context.openCatalogRoute('/history');
+
+    final row = SizedBox(
+      height: math.max(
+        tiny ? 64.0 : 84.0,
+        30 + MediaQuery.textScalerOf(context).scale(30),
+      ),
+      child: HorizontalScrollStrip(
+        builder: (context, controller) => ListView.separated(
+          controller: controller,
+          scrollDirection: Axis.horizontal,
+          itemCount: count,
+          separatorBuilder: (_, _) => const SizedBox(width: 12),
+          itemBuilder: (context, index) => Consumer(
+            builder: (context, ref, _) {
+              final entry = ref.watch(
+                animeControllerProvider.select(
+                  (state) => state.value?.history.elementAtOrNull(index),
+                ),
+              );
+              if (entry == null) return const SizedBox.shrink();
+              return SizedBox(
+                width: compact ? 218 : 254,
+                child: _ResumeTile(entry: entry, showDetail: true),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    if (tiny) {
+      return Row(
+        children: [
+          IconButton(
+            tooltip: '全部历史',
+            onPressed: history,
+            icon: const Icon(Icons.history_rounded),
+          ),
+          Expanded(child: row),
+        ],
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const SectionTitle(
+        SectionTitle(
           title: '继续观看',
           icon: Icons.play_circle_outline_rounded,
+          action: TextButton(onPressed: history, child: const Text('全部历史')),
         ),
         const SizedBox(height: 10),
-        SizedBox(
-          height: compact ? 112 : 124,
-          child: HorizontalScrollStrip(
-            builder: (context, controller) => ListView.separated(
-              controller: controller,
-              scrollDirection: Axis.horizontal,
-              itemCount: count,
-              separatorBuilder: (_, _) => const SizedBox(width: 12),
-              itemBuilder: (context, index) => Consumer(
-                builder: (context, ref, _) {
-                  final entry = ref.watch(
-                    animeControllerProvider.select(
-                      (state) => state.value?.history.elementAtOrNull(index),
-                    ),
-                  );
-                  if (entry == null) return const SizedBox.shrink();
-                  final duration = entry.durationSeconds;
-                  final progress = duration > 0
-                      ? (entry.positionSeconds / duration).clamp(0.0, 1.0)
-                      : null;
-                  return SizedBox(
-                    width: compact ? 196 : 226,
-                    child: Material(
-                      color: Colors.transparent,
-                      borderRadius: BorderRadius.circular(AppRadius.md),
-                      clipBehavior: Clip.antiAlias,
-                      child: InkWell(
-                        onTap: () => context.openDetail(entry.subject),
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(AppRadius.md),
-                            border: Border.all(
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .outlineVariant
-                                  .withValues(alpha: 0.55),
-                            ),
-                            boxShadow: AppShadows.poster,
-                          ),
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(AppRadius.md),
-                            child: Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                PosterArt(
-                                  coverUrl: entry.subject.bannerUrl,
-                                  fallbackCoverUrl: entry.subject.coverUrl,
-                                  title: entry.subject.title,
-                                ),
-                                const DecoratedBox(
-                                  decoration: BoxDecoration(
-                                    gradient: AppOverlays.mediaCaption,
-                                  ),
-                                ),
-                                Positioned(
-                                  left: 11,
-                                  right: 11,
-                                  bottom: 10,
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Text(
-                                        entry.subject.title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .labelLarge
-                                            ?.copyWith(
-                                              color: AppColors.theaterInk,
-                                              fontWeight: FontWeight.w800,
-                                            ),
-                                      ),
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        entry.episode?.displayTitle ??
-                                            (entry.note.isEmpty
-                                                ? '继续观看'
-                                                : entry.note),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .bodySmall
-                                            ?.copyWith(
-                                              color: AppColors.theaterMuted,
-                                              fontWeight: FontWeight.w600,
-                                            ),
-                                      ),
-                                      if (progress != null) ...[
-                                        const SizedBox(height: 6),
-                                        ClipRRect(
-                                          borderRadius: BorderRadius.circular(
-                                            2,
-                                          ),
-                                          child: LinearProgressIndicator(
-                                            value: progress,
-                                            minHeight: 3,
-                                            backgroundColor: Colors.white
-                                                .withValues(alpha: 0.24),
-                                            color: Theme.of(
-                                              context,
-                                            ).colorScheme.primary,
-                                          ),
-                                        ),
-                                      ],
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ),
-          ),
-        ),
+        row,
       ],
     );
   }
@@ -3704,7 +3710,7 @@ class _WindowsHomeQueueState extends ConsumerState<_WindowsHomeQueue> {
                     ],
                     if (history)
                       TextButton(
-                        onPressed: () => context.push('/history'),
+                        onPressed: () => context.openCatalogRoute('/history'),
                         child: const Text('全部'),
                       )
                     else
@@ -3747,19 +3753,17 @@ class _WindowsHomeQueueState extends ConsumerState<_WindowsHomeQueue> {
           ),
         );
         if (entry == null) return const SizedBox.shrink();
-        final episode = (entry.episode?.displayTitle ?? entry.note).trim();
-        final subtitle = [
-          if (episode.isNotEmpty && episode != entry.subject.title) episode,
-          if (entry.positionSeconds > 0 &&
-              !episode.contains(entry.positionLabel))
-            entry.positionLabel,
-        ].join(' · ');
+        final subtitle = _resumeCaption(entry);
+        final action = historyPlaybackAction(context, entry);
         return _WindowsQueueItem(
+          tapKey: action.key,
           subject: entry.subject,
           subtitle: subtitle.isEmpty ? entry.subject.heroMetadata : subtitle,
           progress: entry.playbackProgress,
           large: large,
-          onTap: () => context.openDetail(entry.subject),
+          onTap: action.play,
+          onDetail: action.details,
+          entry: entry,
         );
       },
     );
@@ -3768,17 +3772,23 @@ class _WindowsHomeQueueState extends ConsumerState<_WindowsHomeQueue> {
 
 class _WindowsQueueItem extends StatelessWidget {
   const _WindowsQueueItem({
+    this.tapKey,
+    this.onDetail,
     required this.subject,
     required this.subtitle,
     required this.large,
     required this.onTap,
+    this.entry,
     this.progress,
   });
 
   final AnimeSubject subject;
+  final Key? tapKey;
+  final VoidCallback? onDetail;
   final String subtitle;
   final bool large;
   final VoidCallback onTap;
+  final LibraryEntry? entry;
   final double? progress;
 
   @override
@@ -3788,9 +3798,10 @@ class _WindowsQueueItem extends StatelessWidget {
     final radius = BorderRadius.circular(AppRadius.sm);
     final portrait = large && (subject.coverUrl ?? '').isNotEmpty;
     return Tooltip(
-      message: '${subject.title}\n$subtitle',
+      message: '${entry == null ? '' : '继续播放 '}${subject.title}\n$subtitle',
       excludeFromSemantics: true,
       child: InkWell(
+        key: tapKey ?? ValueKey(subject.identityKey),
         onTap: onTap,
         borderRadius: radius,
         child: Padding(
@@ -3805,11 +3816,20 @@ class _WindowsQueueItem extends StatelessWidget {
                       : 16 / 9,
                   child: ClipRRect(
                     borderRadius: radius,
-                    child: PosterArt(
-                      coverUrl: portrait ? subject.coverUrl : subject.bannerUrl,
-                      fallbackCoverUrl: subject.coverUrl,
-                      retainOnResize: true,
-                      alignment: const Alignment(0, -0.4),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        PosterArt(
+                          coverUrl: portrait
+                              ? subject.coverUrl
+                              : subject.bannerUrl,
+                          fallbackCoverUrl: subject.coverUrl,
+                          retainOnResize: true,
+                          alignment: const Alignment(0, -0.4),
+                        ),
+                        if (entry != null)
+                          Center(child: _ResumeIcon(entry!, overlay: true)),
+                      ],
                     ),
                   ),
                 ),
@@ -3851,6 +3871,7 @@ class _WindowsQueueItem extends StatelessWidget {
                   ],
                 ),
               ),
+              if (onDetail != null) _HistoryDetailButton(onPressed: onDetail!),
             ],
           ),
         ),
@@ -3894,11 +3915,15 @@ class _HeroCarousel extends StatelessWidget {
                   controller: controller,
                   itemCount: items.length,
                   onPageChanged: (page) => currentPage.value = page,
-                  itemBuilder: (context, page) => _HeroBannerSlide(
-                    subject: items[page],
-                    hasControls: items.length > 1,
-                    onTap: () => context.openDetail(items[page]),
-                  ),
+                  itemBuilder: (context, page) {
+                    final subject = items[page];
+                    return _HeroBannerSlide(
+                      key: ValueKey((page, subject.identityKey)),
+                      subject: subject,
+                      hasControls: items.length > 1,
+                      onTap: () => context.openDetail(subject),
+                    );
+                  },
                 ),
                 if (items.length > 1)
                   Positioned(
@@ -4067,6 +4092,7 @@ extension _HeroArtwork on AnimeSubject {
 
 class _HeroBannerSlide extends StatelessWidget {
   const _HeroBannerSlide({
+    super.key,
     required this.subject,
     required this.onTap,
     this.hasControls = true,
@@ -4516,7 +4542,9 @@ class _DetailHero extends StatelessWidget {
     required this.onFollowing,
     required this.onCollect,
     required this.onDownload,
+    required this.offline,
   });
+  final bool offline;
   final AnimeSubject subject;
   final bool following;
   final bool collected;
@@ -4567,9 +4595,11 @@ class _DetailHero extends StatelessWidget {
       playLabel =
           contentType == SubjectContentType.movie && subject.totalEpisodes <= 1
           ? '继续播放'
+          : (episode.seasonNumber ?? 0) > 0
+          ? '继续第 ${episode.seasonNumber} 季 · 第 ${episode.displayNumber} 集'
           : '继续第 ${episode.displayNumber} 集';
     } else {
-      playLabel = '立即播放';
+      playLabel = offline ? (onPlay == null ? '分集待确认' : '选择集数') : '立即播放';
     }
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -4639,7 +4669,11 @@ class _DetailHero extends StatelessWidget {
             onCollect,
             active: collected,
           ),
-          secondaryAction(Icons.download_outlined, '下载', onDownload),
+          secondaryAction(
+            Icons.download_outlined,
+            offline ? '本地下载' : '下载',
+            onDownload,
+          ),
         ];
         Widget glassBadge(String text, {bool gold = false}) {
           return DecoratedBox(
@@ -4807,7 +4841,7 @@ class _DetailHero extends StatelessWidget {
                         ],
                       ),
                     ],
-                    if (!loading && onPlay == null) ...[
+                    if (!loading && (missingHistory || onPlay == null)) ...[
                       const SizedBox(height: 10),
                       Text(
                         missingHistory ? '上次观看的集数暂未找到，请手动选集' : '暂无可播放集数',
@@ -5004,14 +5038,31 @@ List<Widget> _detailFacets(AnimeSubject subject, {bool topGap = true}) => [
   ],
 ];
 
-class _EpisodeGrid extends StatelessWidget {
+// Index keys identify layout slots. Gestures instead belong to the actual
+// advertised episode, including whether a number is provisional or downloaded.
+Key _episodeActionKey(
+  AnimeEpisode? episode,
+  AnimeDetailBundle bundle,
+  bool local,
+) => ValueKey((
+  episode?.id,
+  episode?.scopedKey(subjectKey: bundle.subject.identityKey),
+  episode?.number,
+  episode?.displayNumber,
+  bundle is ProvisionalCatalogDetail,
+  local,
+));
+
+class _EpisodeGrid extends StatefulWidget {
   const _EpisodeGrid({
     required this.bundle,
     required this.schedule,
     required this.selected,
     required this.onPlay,
     required this.onBatch,
+    required this.local,
   });
+  final List<AnimeEpisode> local;
   final VoidCallback? onBatch;
 
   final AnimeDetailBundle bundle;
@@ -5020,23 +5071,86 @@ class _EpisodeGrid extends StatelessWidget {
   final ValueChanged<AnimeEpisode> onPlay;
 
   @override
+  State<_EpisodeGrid> createState() => _EpisodeGridState();
+}
+
+class _EpisodeGridState extends State<_EpisodeGrid> {
+  int? _season;
+
+  @override
   Widget build(BuildContext context) {
+    final episodes = widget.local.isEmpty
+        ? widget.bundle.episodes
+        : [...widget.local, ...widget.bundle.episodes];
+    final seasons = widget.bundle.episodes
+        .map((e) => e.seasonNumber ?? 0)
+        .toSet();
+    final filter = seasons.length > 1 && seasons.contains(_season)
+        ? _season
+        : null;
+    // Filtering is visual only. Preserve both the original rows and the
+    // complete playlist, including the seam between two seasons.
+    final rows = filter == null
+        ? null
+        : episodes.indexed
+              .where((row) => (row.$2.seasonNumber ?? 0) == filter)
+              .toList(growable: false);
+    final windows = AppLayout.isWindows(context);
+    final scale = MediaQuery.textScalerOf(context);
+    final scheme = Theme.of(context).colorScheme;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final windows = AppLayout.isWindows(context);
-        final columns = (constraints.maxWidth / 210).floor().clamp(1, 6);
+        final columns = (constraints.maxWidth / (windows ? 210 : 166))
+            .floor()
+            .clamp(1, 6);
         return CustomScrollView(
           key: const ValueKey('detailEpisodeGrid'),
           slivers: [
-            if (onBatch != null)
+            if (seasons.length > 1 || widget.onBatch != null)
               SliverToBoxAdapter(
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: TextButton.icon(
-                    key: const ValueKey('detailBatchDownloadButton'),
-                    onPressed: onBatch,
-                    icon: const Icon(Icons.download_outlined),
-                    label: const Text('批量缓存'),
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      if (seasons.length > 1)
+                        Expanded(
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                for (final value in [
+                                  null,
+                                  ...(seasons.toList()..sort()),
+                                ])
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 8),
+                                    child: ChoiceChip(
+                                      label: Text(
+                                        value == null
+                                            ? '全部'
+                                            : value == 0
+                                            ? '其他'
+                                            : '第 $value 季',
+                                      ),
+                                      selected: filter == value,
+                                      showCheckmark: false,
+                                      onSelected: (_) =>
+                                          setState(() => _season = value),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      if (widget.onBatch != null)
+                        TextButton.icon(
+                          key: const ValueKey('detailBatchDownloadButton'),
+                          onPressed: widget.onBatch,
+                          icon: const Icon(Icons.download_outlined),
+                          label: const Text('批量缓存'),
+                        ),
+                    ],
                   ),
                 ),
               ),
@@ -5047,106 +5161,128 @@ class _EpisodeGrid extends StatelessWidget {
                   crossAxisCount: columns,
                   mainAxisSpacing: 10,
                   crossAxisSpacing: 10,
-                  mainAxisExtent: schedule.next == null
-                      ? 58
-                      : math.max(
-                          60.0,
-                          12 + 3.2 * MediaQuery.textScalerOf(context).scale(13),
-                        ),
+                  mainAxisExtent: math.max(
+                    58,
+                    16 +
+                        scale.scale(14) *
+                            (widget.schedule.next == null ? 3 : 4.5),
+                  ),
                 ),
-                itemCount: bundle.episodes.length,
-                itemBuilder: (context, index) {
-                  final episode = bundle.episodes[index];
-                  final scheme = Theme.of(context).colorScheme;
-                  final release = schedule[episode];
-                  // Follow the same exact row as the desktop resume button.
-                  final active = windows
-                      ? identical(episode, selected)
-                      : index == 0;
-                  final tile = InkWell(
-                    borderRadius: BorderRadius.circular(AppRadius.md),
-                    onTap: () => onPlay(episode),
-                    child: AppPanel(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: release == null ? 10 : 4,
-                      ),
-                      color: active
-                          ? scheme.primaryContainer
-                          : scheme.surfaceContainer,
-                      borderColor: active
-                          ? scheme.primary
-                          : scheme.outlineVariant,
-                      child: Row(
-                        children: [
-                          Text(
-                            '${episode.displayNumber}',
-                            style: Theme.of(context).textTheme.titleLarge
-                                ?.copyWith(
-                                  color: active
-                                      ? scheme.primary
-                                      : scheme.onSurfaceVariant,
-                                  fontWeight: FontWeight.w900,
-                                ),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  episode.title.trim().isEmpty
-                                      ? '第${episode.displayNumber}集'
-                                      : episode.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Theme.of(context).textTheme.titleSmall
-                                      ?.copyWith(
-                                        color: scheme.onSurface,
-                                        fontWeight: FontWeight.w800,
-                                      ),
-                                ),
-                                if (release != null)
-                                  FittedBox(
-                                    fit: BoxFit.scaleDown,
-                                    child: Text(
-                                      release.label,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .bodySmall
-                                          ?.copyWith(
-                                            color: scheme.onSurfaceVariant,
-                                          ),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                          Icon(
-                            Icons.play_arrow_rounded,
-                            color: Theme.of(context).colorScheme.primary,
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                  if (!windows) return tile;
+                itemCount: rows?.length ?? episodes.length,
+                itemBuilder: (context, position) {
+                  final (index, episode) =
+                      rows?[position] ?? (position, episodes[position]);
+                  final release = widget.schedule[episode];
+                  final active = identical(episode, widget.selected);
+                  final local = index < widget.local.length;
+                  final onPlay = widget.onPlay;
+                  final temporary =
+                      !local && widget.bundle is CatalogOfflineDetail;
                   final season = episode.seasonNumber;
                   final number = episode.displayNumber;
-                  final title = episode.title.trim();
+                  final title = local ? '已下载' : episode.title.trim();
+                  final caption = [
+                    if (season != null && season > 0) '第$season季',
+                    '第$number集',
+                  ].join(' · ');
                   return Tooltip(
-                    key: ValueKey('windowsEpisode-$index'),
+                    key: ValueKey(
+                      windows ? 'windowsEpisode-$index' : 'episode-$index',
+                    ),
                     message: [
-                      if (season != null && season > 0) '第$season季',
-                      if (!title.startsWith('第$number集')) '第$number集',
+                      caption,
+                      if (temporary) '联网确认分集',
                       if (title.isNotEmpty) title,
                       if (release != null) release.label,
                     ].join('  '),
                     child: Semantics(
                       selected: active,
                       button: true,
-                      child: tile,
+                      child: InkWell(
+                        key: _episodeActionKey(episode, widget.bundle, local),
+                        borderRadius: BorderRadius.circular(AppRadius.md),
+                        onTap: () => onPlay(episode),
+                        child: AppPanel(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 4,
+                          ),
+                          color: active
+                              ? scheme.primaryContainer
+                              : scheme.surfaceContainer,
+                          borderColor: active
+                              ? scheme.primary
+                              : scheme.outlineVariant,
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    FittedBox(
+                                      fit: BoxFit.scaleDown,
+                                      child: Text(
+                                        caption,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .titleSmall
+                                            ?.copyWith(
+                                              color: active
+                                                  ? scheme.primary
+                                                  : scheme.onSurface,
+                                              fontWeight: FontWeight.w800,
+                                            ),
+                                      ),
+                                    ),
+                                    if (title.isNotEmpty &&
+                                        title != '第$number集')
+                                      Text(
+                                        title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall
+                                            ?.copyWith(
+                                              color: scheme.onSurfaceVariant,
+                                            ),
+                                      ),
+                                    if (release != null)
+                                      FittedBox(
+                                        fit: BoxFit.scaleDown,
+                                        child: Text(
+                                          release.label,
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .bodySmall
+                                              ?.copyWith(
+                                                color: scheme.onSurfaceVariant,
+                                              ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                              DecoratedBox(
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: active ? scheme.primary : null,
+                                ),
+                                child: Icon(
+                                  temporary
+                                      ? Icons.refresh_rounded
+                                      : Icons.play_arrow_rounded,
+                                  color: active
+                                      ? scheme.onPrimary
+                                      : scheme.onSurfaceVariant,
+                                  size: 20,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   );
                 },

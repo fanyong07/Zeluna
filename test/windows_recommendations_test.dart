@@ -33,13 +33,6 @@ void main() {
       final area = tester.getRect(_spotlight);
       final columns = WindowsPosterGrid.columns(area.width);
       final cards = find.byType(PosterCard);
-      expect(tester.getRect(cards.first).left, closeTo(area.left, 0.1));
-      expect(
-        tester.getRect(cards.at(columns - 1)).right,
-        closeTo(area.right, 0.1),
-      );
-      final grid = tester.widget<SliverGrid>(find.byType(SliverGrid).first);
-      expect(grid.delegate.estimatedChildCount! % columns, 0);
       final art = tester.getSize(
         find.byKey(const ValueKey('windows-home-artwork')).first,
       );
@@ -54,6 +47,30 @@ void main() {
         expect(tester.getSize(poster).aspectRatio, closeTo(2 / 3, 0.01));
       }
       expect(find.byTooltip('下一张'), findsOneWidget);
+      // On short windows the resume strip is on the first screen. Scroll to
+      // the lazily built grid before measuring it, then reset for the resize.
+      final viewport = Scrollable.of(tester.element(_spotlight));
+      if (cards.evaluate().isEmpty) {
+        expect(area.width, lessThan(900), reason: '$size');
+        final firstPoster = find.byWidgetPredicate(
+          (w) => w is PosterCard && w.subject.id == 1,
+        );
+        await tester.scrollUntilVisible(
+          firstPoster,
+          120,
+          scrollable: find.byElementPredicate((e) => e == viewport.context),
+          maxScrolls: 6,
+        );
+        await tester.pumpAndSettle();
+        expect(firstPoster.hitTestable(), findsOneWidget);
+      }
+      expect(tester.getRect(cards.first).left, closeTo(area.left, 0.1));
+      expect(
+        tester.getRect(cards.at(columns - 1)).right,
+        closeTo(area.right, 0.1),
+      );
+      final grid = tester.widget<SliverGrid>(find.byType(SliverGrid).first);
+      expect(grid.delegate.estimatedChildCount! % columns, 0);
       if (area.width < 900) {
         expect(_queue, findsNothing);
       } else {
@@ -62,6 +79,10 @@ void main() {
         expect(panel.bottom, closeTo(area.bottom, 0.1));
         final first = columns - (columns / 3).round();
         expect(tester.getRect(cards.at(first)).left, closeTo(panel.left, 0.1));
+      }
+      if (viewport.position.pixels != 0) {
+        viewport.position.jumpTo(0);
+        await tester.pumpAndSettle();
       }
     }
   });

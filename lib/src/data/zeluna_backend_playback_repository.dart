@@ -10,6 +10,7 @@ import '../domain/anime_models.dart';
 import '../domain/reviewed_hls.dart';
 import '../domain/episode_matching.dart';
 import '../playback/catalog_short_clip.dart';
+import '../playback/live_action_routes.dart';
 import '../domain/client_media_resolver.dart';
 import '../domain/subject_content_type.dart';
 import '../rules/rule_playback_resolver.dart';
@@ -242,6 +243,7 @@ class ZelunaBackendPlaybackRepository extends PlaybackSourceRepository {
           runtime: runtime,
           pendingScan: pendingScan,
           acceptEarly: snapshot != null && pendingScan,
+          subject: subject,
         );
         if (line == null) continue;
         lines.add(line);
@@ -348,6 +350,7 @@ PlaybackLine? _decodeLine(
   required String? runtime,
   required bool pendingScan,
   required bool acceptEarly,
+  required AnimeSubject subject,
 }) {
   // The backend aggregates hosted rules and may still contain a
   // specialty/adult provider while its inventory is being rolled over.
@@ -562,6 +565,10 @@ PlaybackLine? _decodeLine(
         : lineId,
     episodeId: episode.id,
     catalogRuntime: runtime ?? '',
+    managedLiveAction: !animeMirror && usesLiveActionRoutes(subject),
+    seriesEpisodeCounts: animeMirror
+        ? null
+        : seriesEpisodeCounts(subject, json['series_episode_count']),
     providerId: providerId,
     providerName: animeMirror && PlaybackLine.isPublicRouteTag(tag)
         ? tag

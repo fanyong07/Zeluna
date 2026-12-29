@@ -217,6 +217,87 @@ void main() {
     },
   );
   test(
+    'episode skip entries keep recent hits and discard cold results',
+    () async {
+      var reads = 0;
+      final repo = EpisodeSkipRepository(
+        client: MockClient((r) async {
+          reads++;
+          return json({
+            'found': true,
+            'segments': [
+              {'type': 'op', 'start': 10, 'end': 100},
+            ],
+          });
+        }),
+      );
+      addTearDown(repo.dispose);
+      Future<List<SkipSegment>> load(int number) => repo.load(
+        subject: subject,
+        episodeNumber: number,
+        duration: duration,
+        services: services,
+      );
+
+      await Future.wait([load(1), load(1)]);
+      expect(reads, 1);
+      for (var i = 2; i <= 300; i++) {
+        await load(i);
+        await load(1);
+      }
+      await load(300);
+      expect(reads, 300);
+      expect(await load(2), hasLength(1));
+      expect(reads, 301);
+    },
+  );
+
+  test(
+    'a late failed title lookup cannot evict a newer successful retry',
+    () async {
+      final pending = Completer<http.Response>();
+      final started = Completer<void>();
+      var requests = 0;
+      final repo = EpisodeSkipRepository(
+        client: MockClient((r) async {
+          requests++;
+          if (requests == 1) {
+            started.complete();
+            return pending.future;
+          }
+          return json({
+            'data': {
+              'Page': {'media': []},
+            },
+          });
+        }),
+      );
+      addTearDown(repo.dispose);
+      Future<List<SkipSegment>> load(int id, int episode) => repo.load(
+        subject: AnimeSubject.fromJson({'id': id, 'title': 'Title $id'}),
+        episodeNumber: episode,
+        duration: duration,
+        services: const ExternalServiceSettings(playbackBackendEnabled: false),
+      );
+
+      final old = load(1, 1);
+      await started.future;
+      for (var i = 2; i <= 301; i++) {
+        await load(i, 1);
+      }
+      expect(requests, 301);
+      final fresh = load(1, 1);
+      await Future<void>.delayed(Duration.zero);
+      pending.complete(http.Response('', 503));
+      await Future.wait([old, fresh]);
+      expect(requests, 302);
+      await load(1, 1);
+      await load(1, 2);
+      await load(301, 2);
+      expect(requests, 302);
+    },
+  );
+  test(
     'official aggregate receives episode identity and fractional times; no direct queries on hit',
     () async {
       var calls = 0;
@@ -398,6 +479,113 @@ void main() {
       expect(calls, hasLength(5));
     },
   );
+  test(
+    'an unavailable provider cannot turn an empty fallback into a permanent miss',
+    () async {
+      var calls = 0;
+      final repo = EpisodeSkipRepository(
+        client: MockClient((r) async {
+          if (r.method == 'POST') {
+            return json({
+              'data': {
+                'Page': {'media': []},
+              },
+            });
+          }
+          if (++calls == 1) return http.Response('', 503);
+          return json({
+            'found': true,
+            'segments': [
+              {'type': 'op', 'start': 45, 'end': 135},
+            ],
+          });
+        }),
+      );
+      addTearDown(repo.dispose);
+      Future<List<SkipSegment>> load() => repo.load(
+        subject: subject,
+        episodeNumber: 3,
+        duration: duration,
+        services: services,
+      );
+      expect(await load(), isEmpty);
+      expect((await load()).single.start, sec(45));
+      expect(calls, 2);
+    },
+  );
+
+  test(
+    'an older cut cannot replace the active opening time after a duration change',
+    () async {
+      final slow = Completer<http.Response>();
+      final started = Completer<void>();
+      http.Response opening(int start) => json({
+        'found': true,
+        'segments': [
+          {'type': 'op', 'start': start, 'end': start + 90},
+        ],
+      });
+      final repo = EpisodeSkipRepository(
+        client: MockClient((req) async {
+          if (req.url.queryParameters['episode_length'] == '1500') {
+            started.complete();
+            return slow.future;
+          }
+          return opening(125);
+        }),
+      );
+      addTearDown(repo.dispose);
+      final controller = EpisodeSkipController()..updateDuration(duration);
+      addTearDown(controller.dispose);
+      final earlier = controller.loadOnline(repo, subject, 3, services);
+      await started.future;
+      controller.updateDuration(sec(1800));
+      await controller.loadOnline(repo, subject, 3, services);
+      slow.complete(opening(10));
+      await earlier;
+      expect(controller.segments.single.start, sec(125));
+      controller.resetForLine();
+      expect(controller.segments, isEmpty);
+    },
+  );
+
+  test(
+    'ambiguous season numbers retain manual markers without online lookup',
+    () async {
+      var calls = 0;
+      final repo = EpisodeSkipRepository(
+        client: MockClient((r) async {
+          calls++;
+          return json({'found': false});
+        }),
+      );
+      addTearDown(repo.dispose);
+      final custom = mark(op, 65, 155, manual);
+      final controller = EpisodeSkipController()
+        ..updateDuration(duration)
+        ..updateManual([custom]);
+      addTearDown(controller.dispose);
+      await controller.loadOnline(
+        repo,
+        subject,
+        3,
+        services,
+        catalogue: [
+          for (final season in [1, 2])
+            AnimeEpisode.fromJson({
+              'id': 3,
+              'number': 3,
+              'subjectId': subject.id,
+              'seasonNumber': season,
+              'seasonEpisodeNumber': 3,
+            }),
+        ],
+      );
+      expect(controller.segments, [custom]);
+      expect(calls, 0);
+    },
+  );
+
   test(
     'episode change rejects late metadata and recomputes duration-dependent last chapter',
     () async {

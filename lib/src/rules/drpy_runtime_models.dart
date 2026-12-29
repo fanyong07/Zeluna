@@ -28,6 +28,9 @@ class DrpyRuntimeRequest {
     required this.keyword,
     required this.episodeNumber,
     required this.episodeTitle,
+    this.seasonNumber,
+    this.seasonEpisodeNumber,
+    this.singleFeature = false,
     this.ruleSource = '',
     this.ruleUrl = '',
     this.requestHeaders = const {},
@@ -38,6 +41,9 @@ class DrpyRuntimeRequest {
   final String keyword;
   final int episodeNumber;
   final String episodeTitle;
+  final int? seasonNumber;
+  final int? seasonEpisodeNumber;
+  final bool singleFeature;
   final String ruleSource;
   final String ruleUrl;
   final Map<String, String> requestHeaders;
@@ -78,15 +84,21 @@ class DrpyPlaybackCandidate {
   }
 }
 
+/// Only set when the script returned a usable catalogue, never inferred from
+/// an empty candidate list or a failed playback script.
+enum DrpyCatalogueMiss { search, episode }
+
 class DrpyRuntimeResult {
   const DrpyRuntimeResult({
     required this.candidates,
+    this.catalogueMiss,
     this.error,
     this.logs = const [],
     this.proceduralSubset = true,
   });
 
   final List<DrpyPlaybackCandidate> candidates;
+  final DrpyCatalogueMiss? catalogueMiss;
   final String? error;
   final List<String> logs;
   final bool proceduralSubset;

@@ -66,10 +66,12 @@ String normalizeOrdinalDigits(String text) => text.replaceAllMapped(
 );
 
 bool isMainEpisode(AnimeEpisode episode) =>
-    episode.number > 0 &&
-    !_promoLabel.hasMatch(episode.title) &&
-    !_specialLabel.hasMatch(episode.title) &&
-    !_collectionLabel.hasMatch(episode.title);
+    episode.number > 0 && isMainEpisodeLabel(episode.title);
+
+bool isMainEpisodeLabel(String label) =>
+    !_promoLabel.hasMatch(label) &&
+    !_specialLabel.hasMatch(label) &&
+    !_collectionLabel.hasMatch(label);
 
 /// Detail and background discovery must agree on the catalogue row to open.
 /// A history gap is actionable by the viewer, never an implicit restart.
@@ -240,6 +242,8 @@ List<T> matchingEpisodes<T>(
   final slots = split ? <int>{} : null;
   final exact = <T>[], global = <T>[], relative = <T>[];
   var positional = ordered && items.length > 1;
+  var hasAbsoluteRange = false;
+  var hasBareTitle = false;
   int? named;
   for (final item in items) {
     final title = normalizeOrdinalDigits(label(item).trim());
@@ -247,11 +251,14 @@ List<T> matchingEpisodes<T>(
     if (season != null) {
       if (targetSeason == null && named != null && named != season) return [];
       named = season;
+    } else {
+      hasBareTitle = true;
     }
     if (season != null &&
             targetSeason != null &&
             (disputed || season != targetSeason) ||
         _promoLabel.hasMatch(title) ||
+        _collectionLabel.hasMatch(title) ||
         _specialLabel.hasMatch(title) != special) {
       positional = false;
       continue;
@@ -261,14 +268,16 @@ List<T> matchingEpisodes<T>(
     if (movie && items.length == 1 && absolute == 1 && slot == null) {
       return [item];
     }
-    if (_collectionLabel.hasMatch(title)) {
-      positional = false;
-      continue;
-    }
     if (slot == null) continue;
     positional = false;
-    if (slot < 1) continue;
+    // A film's synthetic slot one cannot identify S02E01.
+    if (slot < 1 || (movie && targetSeason == null && (season ?? 0) > 1)) {
+      continue;
+    }
     slots?.add(slot);
+    // E27 with local number 2 implies an offset of 25. A bare E26 is
+    // already in that absolute range, even if E27 is still missing.
+    if (season == null && slot > absolute - local) hasAbsoluteRange = true;
     // S02E39 can never be a global alias for S02E01. A named part
     // may restart its numbering within one season.
     if (!split && season != null && targetSeason != null) {
@@ -285,14 +294,29 @@ List<T> matchingEpisodes<T>(
     return slot == absolute ? global : relative;
   }
   if (exact.isNotEmpty) return exact;
-  if (!positional) return global.isNotEmpty ? global : relative;
+  if (!positional) {
+    if (global.isNotEmpty) return global;
+    // Bare numbers in a multi-season list are absolute. A source scoped
+    // to this season declares localNumbering above. Legacy split catalogues
+    // without a season may supply local slots, but cannot fill a known gap.
+    return targetSeason == null && !hasAbsoluteRange ? relative : [];
+  }
 
-  // Position is evidence only in a fully unnumbered, ordinary ordered list.
-  final target =
-      (targetSeason == null || named == null) && absolute <= items.length
-      ? absolute
-      : local;
-  return target <= items.length ? [items[target - 1]] : [];
+  // One season label cannot renumber unrelated, unscoped rows.
+  final scoped = targetSeason != null && named != null;
+  if (scoped && hasBareTitle && local != absolute) return [];
+  final target = scoped ? local : absolute;
+  if (target < 1 || target > items.length) return [];
+  final selected = items[target - 1];
+  // An exact title elsewhere contradicts an inferred slot. Do not redirect
+  // to that row either; two episodes can legitimately share a title.
+  final wanted = episode.title.trim();
+  if (wanted.isNotEmpty &&
+      label(selected).trim() != wanted &&
+      items.any((item) => label(item).trim() == wanted)) {
+    return [];
+  }
+  return [selected];
 }
 
 // Zero is explicit evidence against positional fallback. Unknown text
@@ -380,6 +404,30 @@ AnimeEpisode playbackChapterTarget(AnimeSubject subject, AnimeEpisode episode) {
 /// Explicit season labels can occur in a catalogue title or an episode label.
 int? seasonNumberInLabel(String title, {bool animeTitle = false}) =>
     _seasonNumber(normalizeOrdinalDigits(title), animeTitle: animeTitle);
+
+final _shortGroupSeason = RegExp(
+  r'(?:^|[/／|｜、,，\[【(（])\s*s\d',
+  caseSensitive: false,
+);
+
+/// Null denotes an ordinary provider name. Zero denotes conflicting seasons.
+/// An S-number following a provider (备用S2, VIP S1) is a line identifier.
+int? playbackGroupSeason(String label) {
+  final name = normalizeOrdinalDigits(label);
+  final seasons = <int>{
+    for (final match in _seasonChineseLabel.allMatches(name))
+      _ordinal(match[1]!) ?? 0,
+  };
+  for (final match in _seasonAsciiLabel.allMatches(name)) {
+    if (match[2] != null &&
+        seasons.isEmpty &&
+        !_shortGroupSeason.hasMatch(name)) {
+      continue;
+    }
+    seasons.add(_ordinal(match[1] ?? match[2]!) ?? 0);
+  }
+  return seasons.length > 1 ? 0 : seasons.firstOrNull;
+}
 
 int? _seasonNumber(String title, {bool animeTitle = false}) {
   final ascii = _seasonAsciiLabel.firstMatch(title);

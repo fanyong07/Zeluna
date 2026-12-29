@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:anime/src/core/identity/stable_identity.dart';
+import 'package:anime/src/accounts/local_account_repository.dart';
+import 'package:anime/src/core/local_store.dart';
+import 'package:anime/src/library/library_controller.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/bangumi_metadata_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
@@ -54,7 +57,7 @@ LibraryEntry _entry(int id, {AnimeEpisode? ep, int pos = 0}) => LibraryEntry(
 ProviderContainer _container(BangumiMetadataRepository repo) {
   final container = ProviderContainer(
     overrides: [
-      animeControllerProvider.overrideWith(_TestLibrary.new),
+      animeControllerProvider.overrideWith(() => _TestLibrary(autoSync: true)),
       bangumiMetadataRepositoryProvider.overrideWithValue(repo),
     ],
   );
@@ -349,6 +352,571 @@ void main() {
     },
   );
 
+  group('watching import ownership', () {
+    for (final (label, id, watched, override) in [
+      ('fractional subject', 3.2, 3, <String, Object>{}),
+      ('fractional progress', 3, 2.5, <String, Object>{}),
+      ('hexadecimal subject', '0x03', 3, <String, Object>{}),
+      ('hexadecimal progress', 3, '0x03', <String, Object>{}),
+      ('inconsistent reference', 3, 3, {'subject_id': 4}),
+      ('wrong subject type', 3, 3, {'subject_type': 1}),
+      ('not watching', 3, 3, {'type': 2}),
+    ]) {
+      test('reject $label before applying any rows', () async {
+        final container = _container(
+          _repo((req) async {
+            if (req.url.path == '/v0/me') return _json({'username': 'sample'});
+            final first = req.url.queryParameters['offset'] == '0';
+            return _json({
+              'total': 2,
+              'data': [
+                if (first)
+                  _watching(4, 1)
+                else
+                  {
+                    'subject': {'id': id, 'name_cn': '作品3'},
+                    'ep_status': watched,
+                    ...override,
+                  },
+              ],
+            });
+          }),
+        );
+        await container.read(animeControllerProvider.future);
+        Object? error;
+        try {
+          await container
+              .read(bangumiSyncServiceProvider)
+              .importWatchingToLibrary();
+        } on FormatException catch (e) {
+          error = e;
+        }
+        final state = container.read(animeControllerProvider).requireValue;
+        expect(state.following.map((e) => e.subject.id), [1]);
+        expect(
+          state.history.singleWhere((e) => e.subject.id == 3).positionSeconds,
+          50,
+        );
+        expect(error, isA<FormatException>());
+      });
+    }
+    test('whole identifiers and progress including zero are valid', () async {
+      final repo = _repo(
+        (_) async => _json({
+          'data': [
+            {
+              'subject': {'id': 3.0, 'name_cn': '作品3'},
+              'subject_id': '3',
+              'ep_status': '3',
+              'type': 3,
+              'subject_type': 2,
+            },
+            {
+              'subject': {'id': '4', 'name_cn': '作品4'},
+              'ep_status': 0.0,
+            },
+          ],
+        }),
+      );
+      final items = await repo.fetchWatchingCollection(username: 'sample');
+      expect(items.map((item) => (item.subject.id, item.watchedEpisodes)), [
+        (3, 3),
+        (4, 0),
+      ]);
+    });
+  });
+
+  group('watched sync ownership', () {
+    const enabled = MiscSettings(bangumiAutoSyncProgress: true);
+    final local = _ep(1004, 4);
+    final part = _ep(1027, 27).withSeasonMetadata(season: 2, local: 2);
+    for (final (label, target, row, valid) in [
+      ('fractional sort', local, {'id': 72, 'sort': 3.5, 'ep': 3.5}, false),
+      ('fractional episode id', local, {'id': 72.2, 'ep': 4}, false),
+      (
+        'fractional subject id',
+        local,
+        {'id': 72, 'subject_id': 1.2, 'ep': 4},
+        false,
+      ),
+      (
+        'fractional local number',
+        part,
+        {'id': 72, 'sort': 27, 'ep': 1.5},
+        false,
+      ),
+      ('special', local, {'id': 72, 'sort': 4, 'type': 1}, false),
+      ('non-decimal id', local, {'id': '0x48', 'ep': 4}, false),
+      ('broken sort', local, {'id': 72, 'sort': '3.5', 'ep': 4}, false),
+      (
+        'broken subject',
+        local,
+        {'id': 72, 'subject_id': '0x01', 'ep': 4},
+        false,
+      ),
+      ('foreign subject', local, {'id': 72, 'subject_id': 2, 'ep': 4}, false),
+      ('wrong part number', part, {'id': 72, 'sort': 27, 'ep': 1}, false),
+      ('local is not absolute', part, {'id': 72, 'sort': 2, 'ep': 2}, false),
+      (
+        'whole doubles',
+        local,
+        {'id': 72.0, 'subject_id': 1.0, 'sort': 4.0, 'ep': 4.0},
+        true,
+      ),
+      ('unspecified local zero', local, {'id': 72, 'sort': 4, 'ep': 0}, true),
+      ('whole strings', local, {'id': '72', 'ep': '4'}, true),
+      ('absolute and local', part, {'id': 72, 'sort': 27, 'ep': 2}, true),
+    ]) {
+      test('resolve $label', () async {
+        final calls = <String>[];
+        final container = _container(
+          _repo((request) async {
+            calls.add('${request.method} ${request.url.path}');
+            if (request.method == 'GET') {
+              return _json({
+                'data': [row],
+              });
+            }
+            return http.Response('', 204);
+          }),
+        );
+        await container.read(animeControllerProvider.future);
+        await container
+            .read(animeControllerProvider.notifier)
+            .updateMisc(enabled);
+        final sent = await container
+            .read(bangumiSyncServiceProvider)
+            .syncEpisodeWatchedIfEnabled(
+              enabled: true,
+              subject: _subject(1),
+              episode: target,
+            );
+        expect(calls, [
+          'GET /v0/episodes',
+          if (valid) 'PUT /v0/users/-/collections/-/episodes/72',
+        ]);
+        expect(sent, valid);
+      });
+    }
+
+    test('air dates without an ID are readable but never writable', () async {
+      final calls = <String>[];
+      final repo = _repo((req) async {
+        calls.add(req.method);
+        if (req.method != 'GET') return http.Response('', 204);
+        return _json({
+          'data': [
+            {'ep': 4, 'airdate': '2026-03-03'},
+            {'id': 0, 'sort': 5, 'ep': 0, 'airdate': '2026-03-04'},
+            {'id': 72.2, 'sort': 6},
+          ],
+        });
+      });
+      final episodes = await repo.episodesForSubject(_subject(1));
+      expect(episodes.map((e) => (e.id, e.number, e.airdate)), [
+        (0, 4, '2026-03-03'),
+        (0, 5, '2026-03-04'),
+      ]);
+      final container = _container(repo);
+      await container.read(animeControllerProvider.future);
+      for (final episode in [...episodes, local]) {
+        expect(
+          await container
+              .read(bangumiSyncServiceProvider)
+              .syncEpisodeWatchedIfEnabled(
+                enabled: true,
+                subject: _subject(1),
+                episode: episode,
+              ),
+          isFalse,
+        );
+      }
+      expect(calls, ['GET', 'GET']);
+    });
+
+    for (final (label, subject, episode) in [
+      ('subject', _subject(1).copyWith(stableKey: 'bangumi:2'), _ep(72, 4)),
+      (
+        'episode',
+        _subject(1),
+        AnimeEpisode.fromJson({
+          ..._ep(72, 4).toJson(),
+          'stableKey': 'bangumi:1:episode:73',
+        }),
+      ),
+      (
+        'episode owner',
+        _subject(1),
+        AnimeEpisode.fromJson({
+          ..._ep(72, 4).toJson(),
+          'stableKey': 'bangumi:2:episode:72',
+        }),
+      ),
+    ]) {
+      test('ignore contradictory official $label keys', () async {
+        final calls = <String>[];
+        final container = _container(
+          _repo((req) async {
+            calls.add(req.method);
+            return req.method == 'GET'
+                ? _json({
+                    'data': [
+                      {'id': 72, 'ep': 4},
+                    ],
+                  })
+                : http.Response('', 204);
+          }),
+        );
+        await container.read(animeControllerProvider.future);
+        final sent = await container
+            .read(bangumiSyncServiceProvider)
+            .syncEpisodeWatchedIfEnabled(
+              enabled: true,
+              subject: subject,
+              episode: episode,
+            );
+        expect(calls, isEmpty);
+        expect(sent, isFalse);
+      });
+    }
+
+    test('the real switch overrides a stale enabled argument', () async {
+      var requests = 0;
+      final container = _container(
+        _repo((_) async {
+          requests++;
+          return _json({'data': []});
+        }),
+      );
+      await container.read(animeControllerProvider.future);
+      await container
+          .read(animeControllerProvider.notifier)
+          .updateMisc(const MiscSettings());
+      expect(
+        await container
+            .read(bangumiSyncServiceProvider)
+            .syncEpisodeWatchedIfEnabled(
+              enabled: true,
+              subject: _subject(1),
+              episode: local,
+            ),
+        isFalse,
+      );
+      expect(requests, 0);
+    });
+
+    test('no personal credential means no automatic lookups', () async {
+      var requests = 0;
+      final repo = BangumiMetadataRepository(
+        publicMetadataToken: 'mock-public',
+        accessCredentialProvider: () async => null,
+        client: MockClient((_) async {
+          requests++;
+          return _json({'data': []});
+        }),
+      );
+      final container = _container(repo);
+      await container.read(animeControllerProvider.future);
+      expect(
+        await container
+            .read(bangumiSyncServiceProvider)
+            .syncEpisodeWatchedIfEnabled(
+              enabled: true,
+              subject: _subject(1),
+              episode: local,
+            ),
+        isFalse,
+      );
+      expect(requests, 0);
+    });
+
+    for (final (id, number) in [(72, 5), (73, 4)]) {
+      test('refuse conflicting alternatives $id/$number', () async {
+        final requests = <String>[];
+        final container = _container(
+          _repo((request) async {
+            requests.add(request.method);
+            if (request.method != 'GET') return http.Response('', 204);
+            return _json({
+              'data': [
+                {'id': 72, 'ep': 4},
+                {'id': id, 'ep': number},
+              ],
+            });
+          }),
+        );
+        await container.read(animeControllerProvider.future);
+        expect(
+          await container
+              .read(bangumiSyncServiceProvider)
+              .syncEpisodeWatchedIfEnabled(
+                enabled: true,
+                subject: _subject(1),
+                episode: local,
+              ),
+          isFalse,
+        );
+        expect(requests, ['GET']);
+      });
+    }
+
+    for (final (label, others, valid) in [
+      (
+        'exact repeated row',
+        [
+          {'id': 72, 'ep': 4},
+        ],
+        true,
+      ),
+      (
+        'subject collision',
+        [
+          {'id': 72, 'subject_id': 2, 'ep': 5},
+        ],
+        false,
+      ),
+      (
+        'ambiguous chain',
+        [
+          {'id': 73, 'ep': 4},
+          {'id': 73, 'ep': 5},
+        ],
+        false,
+      ),
+    ]) {
+      test('across pages $label', () async {
+        final calls = <String>[];
+        final container = _container(
+          _repo((req) async {
+            calls.add(req.method);
+            if (req.method != 'GET') return http.Response('', 204);
+            return _json({
+              'total': 1 + others.length,
+              'data': req.url.queryParameters['offset'] == '0'
+                  ? [
+                      {'id': 72, 'ep': 4},
+                    ]
+                  : others,
+            });
+          }),
+        );
+        await container.read(animeControllerProvider.future);
+        final sent = await container
+            .read(bangumiSyncServiceProvider)
+            .syncEpisodeWatchedIfEnabled(
+              enabled: true,
+              subject: _subject(1),
+              episode: local,
+            );
+        expect(calls, ['GET', 'GET', if (valid) 'PUT']);
+        expect(sent, valid);
+      });
+    }
+
+    for (final change in ['reset token', 're-enable']) {
+      test(
+        'new intent can finish before old lookup returns after $change',
+        () async {
+          final waiting = Completer<void>();
+          final release = Completer<void>();
+          final calls = <String>[];
+          final repo = _repo((req) async {
+            calls.add(req.method);
+            if (req.method != 'GET') return http.Response('', 204);
+            if (!waiting.isCompleted) {
+              waiting.complete();
+              await release.future;
+            }
+            return _json({
+              'data': [
+                {'id': 72, 'ep': 4},
+              ],
+            });
+          });
+          final container = _container(repo);
+          await container.read(animeControllerProvider.future);
+          Future<bool> sync() => container
+              .read(bangumiSyncServiceProvider)
+              .syncEpisodeWatchedIfEnabled(
+                enabled: true,
+                subject: _subject(1),
+                episode: local,
+              );
+          final old = sync();
+          await waiting.future.timeout(const Duration(seconds: 3));
+          if (change == 'reset token') {
+            repo.resetAccessTokenState();
+          } else {
+            final owner = container.read(animeControllerProvider.notifier);
+            await owner.updateMisc(const MiscSettings());
+            await owner.updateMisc(enabled);
+          }
+          final fresh = await sync().timeout(const Duration(seconds: 3));
+          release.complete();
+          expect(await old, isFalse);
+          expect(fresh, isTrue);
+          expect(calls, ['GET', 'GET', 'PUT']);
+          expect(await sync(), isFalse);
+          repo.resetAccessTokenState();
+          expect(await sync(), isTrue);
+        },
+      );
+    }
+
+    for (final change in [
+      'disable',
+      'switch',
+      're-enable',
+      'switch back',
+      'reset token',
+    ]) {
+      for (final stage in [
+        'lookup',
+        'next page',
+        'credential',
+        'mark',
+        'follow',
+      ]) {
+        test('$change during $stage', () async {
+          final waiting = Completer<void>();
+          final release = Completer<void>();
+          final requests = <String>[];
+          Future<void> pause() {
+            waiting.complete();
+            return release.future;
+          }
+
+          final lookup = stage == 'lookup' || stage == 'next page';
+          final repo = BangumiMetadataRepository(
+            accessCredentialProvider: () async {
+              if (stage == 'credential' && !waiting.isCompleted) await pause();
+              return _credential;
+            },
+            client: MockClient((request) async {
+              requests.add(request.method);
+              if (request.method == 'GET') {
+                if (!waiting.isCompleted) await pause();
+                final next = request.url.queryParameters['offset'] != '0';
+                return _json({
+                  'total': stage == 'next page' ? 2 : 1,
+                  'data': [
+                    {'id': next ? 73 : 72, 'ep': next ? 5 : 4},
+                  ],
+                });
+              }
+              if (request.method == 'PUT' &&
+                  requests.length == 1 &&
+                  (stage == 'mark' || stage == 'follow')) {
+                if (stage == 'mark') await pause();
+                return http.Response('', 404);
+              }
+              if (request.method == 'POST' && stage == 'follow') {
+                await pause();
+              }
+              return http.Response('', 204);
+            }),
+          );
+          final container = _container(repo);
+          await container.read(animeControllerProvider.future);
+          final owner =
+              container.read(animeControllerProvider.notifier) as _TestLibrary;
+          await owner.updateMisc(enabled);
+          final work = container
+              .read(bangumiSyncServiceProvider)
+              .syncEpisodeWatchedIfEnabled(
+                enabled: true,
+                subject: _subject(1),
+                episode: lookup ? local : _ep(72, 4),
+              );
+          await waiting.future.timeout(const Duration(seconds: 3));
+          final before = requests.toList();
+          await container.pump();
+          if (change.startsWith('switch')) {
+            owner.switchAccount();
+            if (change == 'switch back') owner.switchAccount(toGuest: true);
+          } else if (change == 'reset token') {
+            repo.resetAccessTokenState();
+          } else {
+            await owner.updateMisc(const MiscSettings());
+            if (change == 're-enable') await owner.updateMisc(enabled);
+          }
+          release.complete();
+          final sent = await work;
+          expect(
+            requests,
+            before,
+            reason: 'no follow-up after the owner or permission changes',
+          );
+          expect(sent, isFalse);
+          if (change == 're-enable' || change == 'switch back') {
+            final fresh = await container
+                .read(bangumiSyncServiceProvider)
+                .syncEpisodeWatchedIfEnabled(
+                  enabled: true,
+                  subject: _subject(1),
+                  episode: lookup ? local : _ep(72, 4),
+                );
+            expect(fresh, isTrue);
+            expect(requests.last, 'PUT');
+          }
+        });
+      }
+    }
+  });
+
+  test(
+    'an unpublished account cannot import from the visible account',
+    () async {
+      var requests = 0;
+      final container = _container(
+        _repo((req) async {
+          requests++;
+          return req.url.path == '/v0/me'
+              ? _json({'username': 'sample'})
+              : _json({
+                  'data': [_watching(4, 1)],
+                });
+        }),
+      );
+      await container.read(animeControllerProvider.future);
+      final controller =
+          container.read(animeControllerProvider.notifier) as _TestLibrary;
+      controller.isAccountViewCurrent = false;
+      await expectLater(
+        container.read(bangumiSyncServiceProvider).importWatchingToLibrary(),
+        throwsA(isA<AccountException>()),
+      );
+      expect(requests, 0);
+      expect(
+        container.read(animeControllerProvider).requireValue.following,
+        hasLength(1),
+      );
+    },
+  );
+
+  test('unpublished accounts cannot send automatic watched progress', () async {
+    var requests = 0;
+    final container = _container(
+      _repo((req) async {
+        requests++;
+        return http.Response('', 204);
+      }),
+    );
+    await container.read(animeControllerProvider.future);
+    final controller =
+        container.read(animeControllerProvider.notifier) as _TestLibrary;
+    controller.isAccountViewCurrent = false;
+    final sent = await container
+        .read(bangumiSyncServiceProvider)
+        .syncEpisodeWatchedIfEnabled(
+          enabled: true,
+          subject: _subject(1),
+          episode: _ep(72, 1),
+        );
+    expect(sent, isFalse);
+    expect(requests, 0);
+  });
+
   test(
     'import is idempotent, completes a partial episode, and never rewinds local history',
     () async {
@@ -381,7 +949,10 @@ void main() {
       final history = {
         for (final entry in state.history) entry.subject.id: entry,
       };
-      expect((history[1]!.episode!.number, history[1]!.episode!.id), (4, -4));
+      expect(history.containsKey(1), false);
+      final progress = state.following.singleWhere((e) => e.subject.id == 1);
+      expect((progress.episode!.number, progress.episode!.id), (4, -4));
+      expect(history[3]!.updatedAt, DateTime(2026));
       expect(
         (history[2]!.episode!.number, history[2]!.positionSeconds),
         (9, 43),
@@ -453,60 +1024,86 @@ void main() {
 }
 
 class _TestLibrary extends AnimeController {
+  _TestLibrary({this.autoSync = false});
+  final bool autoSync;
   @override
-  Future<AnimeState> build() async => AnimeState(
-    homeFeed: AnimeHomeFeed.fromJson({'hero': _subject(1).toJson()}),
-    following: [_entry(1)],
-    history: [
-      _entry(2, ep: _ep(92, 9, subject: 2), pos: 43),
-      _entry(3, ep: _ep(93, 3, subject: 3), pos: 50),
-    ],
-  );
-  @override
-  Future<bool> toggleFollowing(AnimeSubject subject) async {
-    final s = state.requireValue;
-    expect(
-      s.following.any((e) => sameSubjectIdentity(e.subject, subject)),
-      false,
-      reason: 'import must never toggle off a local follow',
-    );
-    state = AsyncData(
-      s.copyWith(following: [...s.following, _entry(subject.id)]),
-    );
-    return true;
-  }
+  int accountContextVersion = 0;
 
   @override
-  Future<bool> addHistory(
-    AnimeSubject subject,
-    AnimeEpisode? episode, {
-    int? expectedAccountContextVersion,
-  }) async {
-    final s = state.requireValue;
+  bool isAccountContextCurrent(int version) => version == accountContextVersion;
+
+  void switchAccount({bool toGuest = false}) {
+    ref.read(bangumiMetadataRepositoryProvider).resetAccessTokenState();
+    accountContextVersion++;
     state = AsyncData(
-      s.copyWith(
-        history: [
-          _entry(subject.id, ep: episode),
-          ...s.history.where((e) => !sameSubjectIdentity(e.subject, subject)),
-        ],
+      state.requireValue.copyWith(
+        accountSession: LocalAccountSession(
+          current: toGuest
+              ? null
+              : LocalAccount(
+                  id: 'next',
+                  email: '',
+                  nickname: 'next',
+                  createdAt: DateTime(2026),
+                  lastLoginAt: DateTime(2026),
+                ),
+        ),
       ),
     );
-    return true;
   }
 
   @override
-  Future<void> updatePlaybackProgress(
-    AnimeSubject subject,
-    AnimeEpisode episode, {
-    required Duration position,
-    required Duration duration,
-    int? expectedAccountContextVersion,
-  }) async {
-    expect(position, duration);
-    await addHistory(subject, episode);
+  bool isAccountViewCurrent = true;
+  @override
+  Future<AnimeState> build() async {
+    final store = _TestStore();
+    await store.putAll({
+      'following': [_entry(1).toJson()],
+      'history': [
+        _entry(2, ep: _ep(92, 9, subject: 2), pos: 43).toJson(),
+        _entry(3, ep: _ep(93, 3, subject: 3), pos: 50).toJson(),
+      ],
+    });
+    _library = LibraryController(
+      storage: store,
+      publishSnapshot: (snapshot) => state = AsyncData(
+        state.requireValue.copyWith(
+          following: snapshot.following,
+          history: snapshot.history,
+        ),
+      ),
+    );
+    ref.onDispose(_library.dispose);
+    final initial = await _library.loadForAccount(
+      accountId: null,
+      contextVersion: 0,
+    );
+    return AnimeState(
+      homeFeed: AnimeHomeFeed.fromJson({'hero': _subject(1).toJson()}),
+      misc: MiscSettings(bangumiAutoSyncProgress: autoSync),
+      following: initial.following,
+      history: initial.history,
+    );
   }
+
+  late final LibraryController _library;
+
+  @override
+  Future<(int, int)> importWatching(
+    Iterable<(AnimeSubject, int)> rows,
+    int version,
+  ) => _library.importWatching(rows, version);
 
   @override
   Future<void> updateMisc(MiscSettings settings) async =>
       state = AsyncData(state.requireValue.copyWith(misc: settings));
+}
+
+class _TestStore implements BatchStore {
+  final _rows = <String, Object?>{};
+  @override
+  Object? get(String key) => _rows[key];
+  @override
+  Future<void> putAll(Map<String, Object?> values) async =>
+      _rows.addAll(values);
 }

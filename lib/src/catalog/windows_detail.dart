@@ -169,7 +169,7 @@ extension on _DetailHero {
                     ],
                   ),
                   if (narrow) ...[const SizedBox(height: 12), actions],
-                  if (!loading && onPlay == null) ...[
+                  if (!loading && (missingHistory || onPlay == null)) ...[
                     const SizedBox(height: 8),
                     Text(
                       missingHistory ? '上次观看的集数暂未找到，请手动选集' : '暂无可播放集数',

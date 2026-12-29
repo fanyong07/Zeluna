@@ -217,11 +217,16 @@ void main() {
       expect(summary.playableSources, 1);
       final groups = groupPlaybackLinesForDiagnostics(lines);
       expect([...groups.primary, ...groups.other], hasLength(58));
-      final preserved = preservePlaybackLineProbeMetadata(
-        incoming: lines.first,
-        previous: lines.first,
+      final refreshed = mergePlaybackLineSnapshot(
+        currentLines: lines,
+        snapshotLines: lines,
+        authoritative: true,
       );
-      expect(preserved.sourceInventoryId, _inventoryId(1));
+      expect(refreshed, hasLength(58));
+      expect(
+        refreshed.map((l) => l.sourceInventoryId),
+        everyElement(_inventoryId(1)),
+      );
     },
   );
 

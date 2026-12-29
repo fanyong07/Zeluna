@@ -55,6 +55,166 @@ void main() {
 
   for (final format in ['json', 'xml']) {
     group('TVBox $format', () {
+      for (final candidate in [
+        '进击银河 / 番外 第二季',
+        '进击银河 / 其他作品 第二季',
+        '进击银河 第二季 / 进击银河 第三季',
+        '进击银河 第二季 / 其他作品 第一季',
+      ]) {
+        test(
+          'unrelated or conflicting alias cannot lend a season $candidate',
+          () async {
+            final result = await _resolve(
+              format,
+              title: candidate,
+              season: 2,
+              groups: ['第2集\$$_wrong#第3集\$$_wrong'],
+            );
+            expect(result.paths, isEmpty);
+            expect(result.lines.where((l) => l.available), isEmpty);
+          },
+        );
+      }
+      test('misleading alias on detail cannot lend a season', () async {
+        final result = await _resolve(
+          format,
+          title: '进击银河',
+          detailId: 7,
+          detailTitle: '进击银河 / 其他作品 第二季',
+          season: 2,
+          groups: ['第2集\$$_wrong'],
+        );
+        expect(result.paths, isEmpty);
+        expect(result.lines.where((l) => l.available), isEmpty);
+      });
+      for (final candidate in ['进击银河 / 番外 第2部分', '进击银河 第3部分 / 进击银河 第2部分']) {
+        test(
+          'unrelated or conflicting alias cannot lend a part $candidate',
+          () async {
+            final result = await _resolve(
+              format,
+              title: candidate,
+              partEpisode: 14,
+              groups: ['第2集\$$_wrong#第3集\$$_wrong'],
+            );
+            expect(result.paths, isEmpty);
+            expect(result.lines.where((l) => l.available), isEmpty);
+          },
+        );
+      }
+      test('matching season and matching part aliases are retained', () async {
+        _expectEpisode(
+          await _resolve(
+            format,
+            title: '进击银河 / 进击银河 第二季',
+            season: 2,
+            groups: ['第2集\$$_right#第3集\$$_wrong'],
+          ),
+        );
+        _expectEpisode(
+          await _resolve(
+            format,
+            title: '进击银河 / 进击银河 第2部分',
+            partEpisode: 14,
+            groups: ['第2集\$$_right#第3集\$$_wrong'],
+          ),
+        );
+      });
+      test(
+        'empty middle slot cannot shift third chapter into second',
+        () async {
+          for (final blank in ['', '   ', '相遇\$']) {
+            final result = await _resolve(
+              format,
+              groups: ['启程\$$_wrong#$blank#终章\$$_wrong'],
+            );
+            expect(result.paths, isEmpty, reason: blank);
+            expect(result.lines.where((l) => l.available), isEmpty);
+          }
+          _expectEpisode(
+            await _resolve(format, groups: ['第3集\$$_wrong##第2集\$$_right']),
+          );
+        },
+      );
+      test(
+        'a named slot without a URL keeps the existing missing-episode status',
+        () async {
+          final result = await _resolve(format, groups: [r'第2集$']);
+          expect(result.paths, isEmpty);
+          expect(result.lines, isNotEmpty);
+          expect(
+            result.lines.map((line) => line.diagnosticStatus),
+            everyElement(PlaybackDiscoveryStatus.matchedNoEpisode),
+          );
+        },
+      );
+      test(
+        'rejects contradictory season groups before touching media',
+        () async {
+          _expectEpisode(
+            await _resolve(
+              format,
+              title: '进击银河 第二季',
+              season: 2,
+              groups: ['第2集\$$_wrong', '第2集\$$_wrong', '第2集\$$_right'],
+              groupNames: ['第一季', '第二季 / 第一季', '第二季'],
+            ),
+          );
+        },
+      );
+      test(
+        'an explicit first season cannot borrow S02E02 from the list',
+        () async {
+          for (final (title, group) in [('进击银河 第一季', '线路'), ('进击银河', '第一季')]) {
+            final miss = await _resolve(
+              format,
+              title: title,
+              groupNames: [group],
+              groups: ['S02E02\$$_wrong'],
+            );
+            expect(miss.paths, isEmpty);
+            expect(miss.lines.where((line) => line.available), isEmpty);
+            _expectEpisode(
+              await _resolve(
+                format,
+                title: title,
+                groupNames: [group],
+                groups: ['S02E02\$$_wrong#S01E02\$$_right'],
+              ),
+            );
+          }
+        },
+      );
+      test(
+        'a labelled group can scope a local chapter without renumbering the work',
+        () async {
+          _expectEpisode(
+            await _resolve(
+              format,
+              season: 2,
+              groups: ['第2集\$$_right#第42集\$$_wrong'],
+              groupNames: ['第二季'],
+            ),
+          );
+        },
+      );
+
+      test(
+        'provider names containing S-numbers preserve absolute numbering',
+        () async {
+          for (final name in ['备用S2', 'VIP S1', 'm3u8-s1', '线路S1']) {
+            _expectEpisode(
+              await _resolve(
+                format,
+                season: 2,
+                groups: ['第2集\$$_wrong#第42集\$$_right'],
+                groupNames: [name],
+              ),
+            );
+          }
+        },
+      );
+
       test('split catalog proves which episode 13 before probing', () async {
         for (final start in [1, 13]) {
           for (final n in [13, 18, 25]) {
@@ -201,6 +361,7 @@ Future<_Result> _resolve(
   String format, {
   String title = '进击银河',
   List<String> groups = const ['第2集\$$_right'],
+  List<String> groupNames = const [],
   int? partEpisode,
   int? detailId,
   String detailTitle = '',
@@ -219,15 +380,22 @@ Future<_Result> _resolve(
       final name = detail ? detailTitle : title;
       final episodes = detailId == null || detail ? groups : <String>[];
       final xml = format == 'xml';
+      String groupName(int index) =>
+          index < groupNames.length ? groupNames[index] : '';
+      final downloads = [
+        for (final (i, value) in episodes.indexed)
+          '<dd flag="${groupName(i)}">$value</dd>',
+      ];
       final body = xml
           ? '<rss><list><video><id>${id == 0 ? '' : id}</id><name>$name</name>'
-                '<dl>${episodes.map((g) => '<dd>$g</dd>').join()}</dl>'
+                '<dl>${downloads.join()}</dl>'
                 '</video></list></rss>'
           : jsonEncode({
               'list': [
                 {
                   if (id != 0) 'vod_id': id,
                   if (name.isNotEmpty) 'vod_name': name,
+                  'vod_play_from': groupNames.join(r'$$$'),
                   'vod_play_url': episodes.join(r'$$$'),
                 },
               ],

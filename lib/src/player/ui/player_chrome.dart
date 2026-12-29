@@ -147,8 +147,10 @@ class _PlayerHeader extends StatelessWidget {
         fontSize: portrait ? 11 : null,
       ),
     );
-    return SizedBox(
-      height: compact ? (portrait ? 46 : 58) : 52,
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        minHeight: compact ? (portrait ? 46 : 58) : 52,
+      ),
       child: Row(
         children: [
           button(
@@ -161,6 +163,7 @@ class _PlayerHeader extends StatelessWidget {
           Expanded(
             child: compact
                 ? Column(
+                    mainAxisSize: MainAxisSize.min,
                     mainAxisAlignment: MainAxisAlignment.center,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [title, const SizedBox(height: 1), episode],
@@ -255,6 +258,7 @@ class PlayerBottomBar extends StatelessWidget {
   const PlayerBottomBar({
     super.key,
     this.liveTimeline,
+    this.seekGeneration,
     List<SkipSegment> skipSegments = const [],
     required this.line,
     required this.settings,
@@ -290,6 +294,7 @@ class PlayerBottomBar extends StatelessWidget {
        _buffer = buffer;
 
   final PlayerTimeline? liveTimeline;
+  final int? seekGeneration;
   final List<SkipSegment> _skipSegments;
   List<SkipSegment> get skipSegments =>
       liveTimeline?.segments() ?? _skipSegments;
@@ -401,6 +406,7 @@ class PlayerBottomBar extends StatelessWidget {
               vertical: compact && !mobileLandscape ? 2 : 6,
             ),
             child: _BufferedSeekBar(
+              key: ValueKey(seekGeneration),
               skipSegments: skipSegments,
               progress: progress,
               buffered: bufferProgress,
@@ -873,6 +879,7 @@ class _MobilePlayerControls extends StatelessWidget {
 
 class _BufferedSeekBar extends StatefulWidget {
   const _BufferedSeekBar({
+    super.key,
     required this.progress,
     required this.buffered,
     required this.enabled,

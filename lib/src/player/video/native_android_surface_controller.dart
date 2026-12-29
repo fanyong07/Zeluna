@@ -52,6 +52,10 @@ final class NativeSurfaceFrame {
       );
 }
 
+// A failed attach or detach can leave mpv holding the native reference
+// without a usable video output. Retry detaching before reuse or release.
+enum _Attachment { detached, pending, ready }
+
 /// Keep one SurfaceTexture for the current open. The GPU can resize its buffer
 /// queue without recreating the video output or seeking the network stream.
 /// The emulator workaround renders directly from MediaCodec instead.
@@ -111,10 +115,12 @@ final class NativeAndroidSurfaceController
   var _height = 1;
   final bool gpu;
   var _software = false;
-  var _surfaceAttached = false;
+  var _attachment = _Attachment.detached;
   var _failure = 'awaiting_image';
   NativeSurfaceFrame? _lastFrame;
   ValueChanged<int>? onOutputFailure;
+  ValueChanged<bool>? onSuspensionChanged;
+  bool get suspended => _suspended;
 
   bool get directOutput => !gpu && !_software;
   bool get softwareOutput => _software;
@@ -147,7 +153,11 @@ final class NativeAndroidSurfaceController
         ),
       );
     });
-    WidgetsBinding.instance.addObserver(this);
+    final binding = WidgetsBinding.instance;
+    final state = binding.lifecycleState;
+    _suspended =
+        state == AppLifecycleState.hidden || state == AppLifecycleState.paused;
+    binding.addObserver(this);
   }
 
   Future<void> _resizeSurface({
@@ -155,7 +165,10 @@ final class NativeAndroidSurfaceController
     required int width,
     required int height,
   }) => _surfaces.run(() async {
-    if (_disposed || _suspended || serial != _openSerial || !_surfaceAttached) {
+    if (_disposed ||
+        _suspended ||
+        serial != _openSerial ||
+        _attachment != _Attachment.ready) {
       return;
     }
     if (_width == width && _height == height) return;
@@ -187,36 +200,35 @@ final class NativeAndroidSurfaceController
     }
   });
 
-  Future<void> beginOpen(int serial) => _surfaces.run(() async {
-    if (_disposed) return;
-    await _waitForPlayer();
-    _openSerial = serial;
-    _width = 1;
-    _height = 1;
-    _lastFrame = null;
-    _failure = 'awaiting_image';
-    if (!_suspended) await _replaceSurface();
-  });
-
-  Future<void> useSoftwareOutput() => _surfaces.run(() async {
-    if (_disposed) return;
-    _software = true;
-    _lastFrame = null;
-    if (!_suspended) await _replaceSurface();
-  });
+  Future<void> beginOpen(int serial, {bool softwareRetry = false}) =>
+      _surfaces.run(() async {
+        if (_disposed) return;
+        await _waitForPlayer();
+        if (_disposed) return;
+        _openSerial = serial;
+        // Retain this choice across background/resume, never across opens.
+        _software = softwareRetry;
+        _width = 1;
+        _height = 1;
+        _lastFrame = null;
+        _failure = 'awaiting_image';
+        if (!_suspended) await _replaceSurface();
+      });
 
   Future<void> _detach() async {
-    if (!_surfaceAttached) return;
+    if (_attachment == _Attachment.detached) return;
+    _attachment = _Attachment.pending;
     // Finish detaching mpv before deleting the Surface global reference or
     // releasing its Flutter-owned SurfaceTexture and BufferQueue.
     await _setProperty('vid', 'no');
     await _setProperty('vo', 'null');
     await _setProperty('wid', '0');
-    _surfaceAttached = false;
+    _attachment = _Attachment.detached;
   }
 
   Future<void> _replaceSurface() async {
     await _detach();
+    if (_disposed || _suspended) return;
     final epoch = ++_epoch;
     _lastFrame = null;
     final raw = await _channel.invokeMapMethod<Object?, Object?>('create', {
@@ -232,7 +244,11 @@ final class NativeAndroidSurfaceController
       _failure = 'surface_create_failed';
       throw PlatformException(code: 'surface_create_failed');
     }
-    _view.id.value = id.value = texture;
+    // Keep the late handle for the queued dispose, never bind it to a
+    // retiring player or present it as the next visible surface.
+    id.value = texture;
+    if (_disposed || _suspended) return;
+    _view.id.value = texture;
     _view.rect.value = rect.value = Rect.fromLTWH(
       0,
       0,
@@ -259,10 +275,16 @@ final class NativeAndroidSurfaceController
       await _setProperty('gpu-context', 'android');
       await _setProperty('force-window', 'yes');
       await _setProperty('android-surface-size', '${_width}x$_height');
+      if (_disposed || _suspended) return;
+      // An interrupted reply does not prove the native side rejected the wid.
+      // From this point the decoder may be using its JNI global reference.
+      _attachment = _Attachment.pending;
       await _setProperty('wid', '$wid');
-      _surfaceAttached = true;
+      if (_disposed || _suspended) return;
       await _setProperty('vo', directOutput ? 'mediacodec_embed' : 'gpu');
+      if (_disposed || _suspended) return;
       await _setProperty('vid', 'auto');
+      _attachment = _Attachment.ready;
     } catch (_) {
       _failure = 'surface_attach_failed';
       rethrow;
@@ -270,7 +292,12 @@ final class NativeAndroidSurfaceController
   }
 
   Future<bool> readFrame({required int serial}) async {
-    if (_disposed || _suspended || serial != _openSerial) return false;
+    if (_disposed ||
+        _suspended ||
+        serial != _openSerial ||
+        _attachment != _Attachment.ready) {
+      return false;
+    }
     // A resize/open may be queued. Do not attribute an image from its previous
     // texture to a replacement surface, even if the asynchronous call finishes.
     final epoch = _epoch;
@@ -281,6 +308,7 @@ final class NativeAndroidSurfaceController
     });
     if (_disposed ||
         _suspended ||
+        _attachment != _Attachment.ready ||
         serial != _openSerial ||
         epoch != _epoch ||
         raw == null) {
@@ -309,16 +337,17 @@ final class NativeAndroidSurfaceController
     // A visible PiP or split-screen window can resume without taking focus.
     final suspend =
         state != AppLifecycleState.resumed &&
-        !(gpu && state == AppLifecycleState.inactive);
+        state != AppLifecycleState.inactive;
     if (_disposed || suspend == _suspended) return;
     _suspended = suspend;
+    onSuspensionChanged?.call(suspend);
     final serial = _openSerial;
     unawaited(
       _surfaces
           .run(() async {
             if (_disposed || suspend != _suspended || _openSerial < 0) return;
             if (!suspend) {
-              if (!_surfaceAttached) await _replaceSurface();
+              if (_attachment != _Attachment.ready) await _replaceSurface();
               return;
             }
             await _detach();
@@ -340,24 +369,38 @@ final class NativeAndroidSurfaceController
     );
   }
 
-  Future<void> dispose() async {
+  Future<void> dispose({bool replacing = false}) async {
     if (_disposed) return;
     _disposed = true;
     WidgetsBinding.instance.removeObserver(this);
-    await _params?.cancel();
-    await _waitForPlayer();
-    await _surfaces.run(() async {
-      await _detach();
-      if (id.value != null) {
-        await _channel.invokeMethod<void>('dispose', {
-          'owner': identityHashCode(this),
-        });
-      }
-      _view.dispose();
-      id.dispose();
-      rect.dispose();
-      notifier.dispose();
-    });
+    try {
+      await _params?.cancel();
+    } finally {
+      // beginOpen already waits for initialization on this same queue. With
+      // no open there is no reason to wait for an unavailable decoder.
+      await _surfaces.run(() async {
+        final owner = identityHashCode(this);
+        Future<void> release() =>
+            _channel.invokeMethod<void>('dispose', {'owner': owner});
+        try {
+          await _detach();
+          if (id.value != null) await release();
+        } catch (_) {
+          // Only an acknowledged detach or actual destruction makes freeing
+          // a borrowed Surface safe, even if the player has timed out.
+          final native = player.platform;
+          if (native is! NativePlayer) rethrow;
+          native.afterNativeDestroy(release);
+          // Do not attach another output to a decoder still using this one.
+          if (replacing) rethrow;
+        } finally {
+          _view.dispose();
+          id.dispose();
+          rect.dispose();
+          notifier.dispose();
+        }
+      });
+    }
   }
 }
 

@@ -165,10 +165,18 @@ API35 x86_64 Profile validation (null VO, locally generated raw AVI) passed
 races; see `docs/android-stability-20261106.md` in the application. This checks
 real libmpv ownership but not physical ARM GPU output. Further physical-device
 validation remains required. API35 direct-surface behavior is not evidence that the physical
-ARM screenshot path is safe. The unrelated upstream generated `size_t` alias
-is fixed at `Uint64`; this patch leaves it unchanged, so full 32-bit binding/ABI
-validation is a separate concern rather than a claim made by the argv tests.
+ARM screenshot path is safe. The separate native buffer length patch below
+addresses the ABI of the screenshot byte array.
 
+## Byte array length on 32-bit devices
+
+The generated libmpv bindings use ffi.Size for the C size_t field of
+mpv_byte_array. Retain this local correction when regenerating the bindings.
+The Android NDK Clang layout check for ARMv7 puts the length at byte 4 in an
+8-byte structure. The previous fixed unsigned 64-bit field started at byte 8
+in a 16-byte structure. The length remains at byte 8 in a 16-byte structure
+on Android ARM64, Android x86-64 and Windows x64. The native bridge test
+checks the actual host Dart layout. ARM device playback is a separate check.
 
 ## Native event lifetime during player teardown
 
@@ -202,3 +210,105 @@ hook tolerates a missing path while a file is being replaced. Property reads
 and writes recheck disposal after awaiting initialization. Exercise these
 paths with the Windows live switching and continuity tests, including a
 backward change while an episode is still opening.
+
+## Native command and frame lifetime
+
+The local bridge writes and reads MPV_FORMAT_FLAG as a C int. Borrowed node
+decoders in utils/native_nodes.dart check format tags, collection bounds and
+nullable buffers before accessing the matching union member.
+
+core/native_requests.dart tracks work per handle, with up to 128 in-flight
+requests and workers. Synchronous results and immediate submission failures
+never wait for replies. An accepted command retains its terminated argument
+array until the matching reply. Property setters copy their input on entry.
+After 15 seconds without a result, the caller receives a timeout and further
+work on that handle is rejected. Aborting an asynchronous command is best
+effort. A timeout or abort does not authorize freeing the handle.
+
+The first timeout on an initialized player also submits a best-effort
+asynchronous `playlist-pos = -1`. This stops playback even when a frame
+worker still holds the handle, provided that libmpv accepts and processes
+the request. A raw load can play while the public playlist is empty, so
+the request does not depend on the public state. The reserved reply ID
+zero has no waiting caller. Its result
+cannot retire any command or worker. A failed submission or a blocked
+libmpv event loop can still prevent the stop from taking effect.
+
+Raw property, observation and command calls that skip initialization fail
+before entering libmpv if the handle is null. A negative seek submission
+or reply fails the seek and preserves the previous completion state.
+Replay from the end waits for a successful rewind and explicitly resumes
+playback. Toggling pause after the rewind could leave the first frame paused.
+For a bounded clip, the rewind targets the clip's start. Zeluna uses an
+open-ended start offset for episode resume, so replaying that episode still
+starts at zero. If the first entry is a different file it loads its own range.
+
+Disposal blocks new commands under the command lock. Once replies have arrived
+and workers have finished, video output callbacks can read the existing
+handle during disposal. The lock stays available for other players while
+outputs are released. External owners that could not detach may register
+afterNativeDestroy to release a platform resource once native destruction
+has returned. A permanently lost reply, worker or output acknowledgment
+can keep its own resources alive. An optional isolate-wide allocation limit
+covers these resources as well as active and starting players.
+
+Zeluna enables PlayerConfiguration.nativeHandleLimit with a value of 16.
+Use the same limit for all participating players. The default is unrestricted.
+Before queuing for native startup each participant reserves a slot with an
+opaque identity. A full pool fails that attempt through the existing error
+stream and isCapacityExceeded, without allocating or holding the command lock.
+A null allocation or confirmed mpv_destroy returns its slot. All other allocated
+players retain their slots until mpv_terminate_destroy returns successfully.
+A delayed success allows new players again. Failing to acknowledge all 16
+releases can require a restart. The pool covers one UI isolate, excludes
+nonparticipants and bounds handle count only, not the bytes used per handle.
+
+On Windows with an attached video controller, a failed release callback
+quarantines the player. Its output might still reference the render context.
+Each overdue callback permits the next one to run after 15 seconds. Native
+destruction still requires all callbacks to succeed, the event loop to drain
+and the grace period to elapse. A late success can satisfy this requirement.
+Failure clears callback registrations and detaches the event pump while
+leaving the unconfirmed native handle intact. The callbacks are untyped, so
+a failure in unrelated cleanup for the same video player can also retain it.
+Only the active release callback may look up its handle during teardown.
+
+The host-side test/media_kit_native_bridge_test.dart uses a recording mpv
+backend and controlled time. Pair it with the existing lifetime and screenshot
+tests and with device-level playback and retirement checks before release.
+
+## Startup failure handling
+
+Both native backends use core/native_handle.dart. A null handle cannot reach
+an option setter. A failed initialization releases the handle before callback
+registration. Failure to observe idle-active fails startup immediately. If
+registration succeeded but no event arrives, the 15-second readiness deadline
+starts once creation has finished, so another player's queue time does not
+count. Attachment of the video controller uses the same ownership rules as
+frame workers.
+
+The tests in test/media_kit_native_startup_test.dart exercise the production
+startup path through a fake C backend. They cover these four failure cases
+and a delayed but valid initialization after waiting for the command lock.
+
+## Media addresses
+
+Native and web media finalizers drop the reference-count key together with
+the metadata when the last reference is released. The cache shares only
+`extras`. Each `Media` snapshots its own HTTP headers. Creating a new
+`Media(uri)` does not inherit headers from another instance. Use
+`copyWith` to retain existing headers when adjusting a playback range.
+Platform-specific descriptor and file cleanup remain unchanged.
+
+On native platforms the load hook matches the current player's playlist
+position and path, then checks the same entry after any asynchronous load
+callbacks. During shuffle, libmpv playlist entry IDs preserve the original
+media objects even for identical paths. HTTP headers, start and end are
+file-local options and expire on unload. This prevents one play request
+from supplying options to another request for the same address. A successful
+stop clears the matching list so a later raw load cannot reuse old headers.
+
+The native bitrate history remembers the first sample per normalized URI
+for up to 128 distinct addresses in insertion order. An evicted URI can
+receive a fresh sample on its next event. The limit does not apply to
+live playback metadata.

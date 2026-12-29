@@ -30,6 +30,162 @@ void main() {
     200,
   );
 
+  for (final (number, keyword, matched) in const [
+    (2, 'Qing Yu Nian', false),
+    (12, 'Qing Yu Nian', false),
+    (1, 'Unrelated Show', false),
+    (3, 'Qing Yu Nian', true),
+  ]) {
+    test('drpy strict match $keyword episode $number', () async {
+      final result = await _testRuntime().resolve(
+        DrpyRuntimeRequest(
+          ruleId: 'inline:sparse',
+          keyword: keyword,
+          episodeNumber: number,
+          episodeTitle: '',
+          ruleSource: _proceduralRule.replaceFirst('episode 2', 'episode 3'),
+        ),
+        client: MockClient((_) async => searchResult()),
+      );
+      expect(result.error, isNull);
+      expect(result.candidates.map((e) => e.episodeName), [
+        if (matched) 'episode 3',
+      ]);
+    });
+  }
+
+  for (final (first, second, expected) in const [
+    ('S01E01', 'S02E01', 'S02E01'),
+    ('episode 1', 'episode 3', null),
+    ('S02E13', 'episode 13', 'episode 13'),
+    ('S02E01 trailer', 'S02E02', null),
+  ]) {
+    test('drpy strict match season 2 from $first and $second', () async {
+      final result = await _testRuntime().resolve(
+        DrpyRuntimeRequest(
+          ruleId: 'inline:seasons',
+          keyword: 'Qing Yu Nian',
+          episodeNumber: 13,
+          seasonNumber: 2,
+          seasonEpisodeNumber: 1,
+          episodeTitle: 'episode 1',
+          ruleSource: _proceduralRule
+              .replaceFirst('episode 1', first)
+              .replaceFirst('episode 2', second),
+        ),
+        client: MockClient((_) async => searchResult()),
+      );
+      expect(result.error, isNull);
+      expect(result.candidates.map((e) => e.episodeName), [?expected]);
+    });
+  }
+
+  for (final label in ['S01E02', 'S02E02']) {
+    test(
+      'drpy checks $label against a first-season group without metadata',
+      () async {
+        final client = MockClient((_) async => searchResult());
+        addTearDown(client.close);
+        final result = await _testRuntime().resolve(
+          DrpyRuntimeRequest(
+            ruleId: 'inline:implicit',
+            keyword: 'Qing Yu Nian',
+            episodeNumber: 2,
+            episodeTitle: '',
+            ruleSource: _proceduralRule
+                .replaceFirst("vod_play_from: 'direct'", "vod_play_from: '第一季'")
+                .replaceFirst('episode 2', label),
+          ),
+          client: client,
+        );
+        expect(result.error, isNull);
+        expect(result.candidates.map((entry) => entry.episodeName), [
+          if (label == 'S01E02') label,
+        ]);
+      },
+    );
+  }
+
+  // The same series can use absolute 14 or local 2. Verify what the runtime
+  // gives the lazy script, not just the episode id attached to its output.
+  for (final (hit, detail, group, expected) in const [
+    ('Sun', 'Sun', 'main', '第14集'),
+    ('Sun', 'Sun', '第二季', '第2集'),
+    ('Sun', 'Sun', '第一季', null),
+    ('Sun', 'Sun', 'S02', '第2集'),
+    ('Sun', 'Sun', '备用S2', '第14集'),
+    ('Sun', 'Sun', 'm3u8-s1', '第14集'),
+    ('Sun', 'Sun', '第二季 / 第一季', null),
+    ('Sun', 'Sun', '第一季 S02', null),
+    ('Sun S02', 'Sun S02', 'main', '第2集'),
+    ('Sun S02', '', 'main', '第2集'),
+    ('Sun S02', 'Sun', 'main', '第2集'),
+    ('Sun S02（国语版）', 'Sun 第二季', 'main', '第2集'),
+    ('Sun シーズン二', 'Sun S02', 'main', '第2集'),
+    ('Sun', 'Sun （1080P）', 'main', '第14集'),
+    ('Sun S02', 'Rain S02', 'main', null),
+    ('Sun S02', 'Sun S01', 'main', null),
+    ('Sun S02', 'Sun S02', '第一季', null),
+    ('Sun S01', 'Sun S01', 'main', null),
+    ('Sunrise', 'Sunrise', 'main', null),
+    ('Sun / Rain 第二季', 'Sun / Rain 第二季', 'main', null),
+    ('太阳 / Sun S02', '太阳 / Sun S02', 'main', '第2集'),
+    ('Sun S02 / 太阳 第二季', '太阳 第二季', 'main', '第2集'),
+    ('Sun S02 / Sun S01', 'Sun S02 / Sun S01', 'main', null),
+  ]) {
+    test(
+      'drpy selects the same work and season for $hit → $detail ($group)',
+      () async {
+        final runtime = _testRuntime();
+        final source = _proceduralRule
+            .replaceFirst('Qing Yu Nian', detail)
+            .replaceFirst("vod_play_from: 'direct'", "vod_play_from: '$group'")
+            .replaceFirst('episode 1', '第14集')
+            .replaceFirst('/1.m3u8', '/14.m3u8')
+            .replaceFirst('episode 2', '第2集')
+            .replaceFirst('input = {', "setItem('opened', input); input = {");
+        final client = MockClient(
+          (_) async => http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'list': [
+                  {'vod_id': '/detail/sun', 'vod_name': hit},
+                ],
+              }),
+            ),
+            200,
+            headers: const {'content-type': 'application/json; charset=utf-8'},
+          ),
+        );
+        addTearDown(client.close);
+        final result = await runtime.resolve(
+          DrpyRuntimeRequest(
+            ruleId: 'inline:identity',
+            keyword: 'Sun',
+            episodeNumber: 14,
+            seasonNumber: 2,
+            seasonEpisodeNumber: 2,
+            episodeTitle: '第2集',
+            ruleSource: source,
+          ),
+          client: client,
+        );
+        expect(result.error, isNull);
+        expect(result.candidates.map((entry) => entry.episodeName), [
+          ?expected,
+        ]);
+        expect(
+          runtime.storage.snapshot('inline:identity')['opened'],
+          switch (expected) {
+            '第14集' => 'https://media.example.com/14.m3u8',
+            '第2集' => 'https://media.example.com/2.m3u8',
+            _ => null,
+          },
+        );
+      },
+    );
+  }
+
   for (final (label, limits) in const [
     ('script', DrpyRuntimeLimits(maxScriptBytes: 8)),
     ('response', DrpyRuntimeLimits(maxResponseBytes: 8)),
@@ -538,6 +694,7 @@ void main() {
           keyword: 'Target Show',
           episodeNumber: 1,
           episodeTitle: '',
+          singleFeature: true,
           ruleSource: _declarativeHtmlRule,
         ),
         client: client,
@@ -592,6 +749,7 @@ void main() {
           keyword: 'JSON Show',
           episodeNumber: 1,
           episodeTitle: '',
+          singleFeature: true,
           ruleSource: _declarativeJsonRule,
         ),
         client: client,

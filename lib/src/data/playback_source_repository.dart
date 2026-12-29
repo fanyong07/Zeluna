@@ -5,13 +5,11 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
-import 'package:http/http.dart' as http;
 
-import '../core/network/network_http_client.dart';
-import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
 import '../domain/episode_matching.dart';
 import '../domain/subject_content_type.dart';
+import '../playback/live_action_routes.dart';
 import '../playback/local_route_ranker.dart';
 import '../playback/playback_request_identity.dart';
 import '../playback/verified_vod_manifests.dart';
@@ -44,6 +42,26 @@ const _ruleHealthSettingsKey = 'playback.ruleHealth';
 
 enum PlaybackLineLookupPhase { discovery, verification, complete }
 
+/// Discard foreign rows before a cache, verifier or shortlist can use them.
+List<PlaybackLine> linesMatchingEpisode(
+  List<PlaybackLine> lines,
+  int episodeId,
+) => lines.every((line) => line.episodeId == episodeId)
+    ? lines
+    : List.unmodifiable(lines.where((line) => line.episodeId == episodeId));
+
+/// Only the rule producer knows its authorized candidate pool. A completed
+/// attempt (including a miss or timeout) counts once, even after verification.
+final class PlaybackRuleCoverage {
+  PlaybackRuleCoverage._(this._scope, Set<String> checked, this.remaining)
+    : _checked = Set.unmodifiable(checked);
+
+  final Object _scope;
+  final Set<String> _checked;
+  int get checked => _checked.length;
+  final int remaining;
+}
+
 class PlaybackLineLookupUpdate {
   const PlaybackLineLookupUpdate({
     required this.lines,
@@ -52,6 +70,7 @@ class PlaybackLineLookupUpdate {
     required this.phase,
     this.timedOut = false,
     this.resolvedProviderId,
+    this.ruleCoverage,
     this.withdrawn = const [],
   });
 
@@ -61,6 +80,7 @@ class PlaybackLineLookupUpdate {
   final PlaybackLineLookupPhase phase;
   final bool timedOut;
   final String? resolvedProviderId;
+  final PlaybackRuleCoverage? ruleCoverage;
   final List<PlaybackLine> withdrawn;
 
   bool get isComplete => phase == PlaybackLineLookupPhase.complete;
@@ -143,112 +163,6 @@ abstract interface class ProviderAwarePlaybackSourceRepository {
   });
 }
 
-class InternetArchivePlaybackSourceRepository {
-  InternetArchivePlaybackSourceRepository({http.Client? client})
-    : _client =
-          client ??
-          createNetworkHttpClient(
-            NetworkRequestPolicy.forService(NetworkServiceKind.metadataApi),
-          );
-
-  final http.Client _client;
-
-  Future<List<PlaybackLine>> linesForEpisode(
-    AnimeSubject subject,
-    AnimeEpisode episode,
-  ) async {
-    if (!subject.source.startsWith('archive:')) return const [];
-    final identifier = subject.source.substring('archive:'.length).trim();
-    if (identifier.isEmpty) return const [];
-    final response = await _client
-        .get(
-          Uri.parse(
-            'https://archive.org/metadata/${Uri.encodeComponent(identifier)}',
-          ),
-          headers: const {'Accept': 'application/json'},
-        )
-        .timeout(const Duration(seconds: 18));
-    if (response.statusCode != 200) return const [];
-    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-    final files = decoded is Map ? decoded['files'] : null;
-    if (files is! List) return const [];
-    final metadata = decoded is Map && decoded['metadata'] is Map
-        ? decoded['metadata'] as Map
-        : const {};
-    if (!_archiveRightsAllowed(metadata)) return const [];
-    final candidates =
-        files.whereType<Map>().where((item) {
-          final name = item['name']?.toString().toLowerCase() ?? '';
-          final format = item['format']?.toString().toLowerCase() ?? '';
-          final size = int.tryParse(item['size']?.toString() ?? '') ?? 0;
-          final excluded = _containsAny(name, const [
-            '_thumb',
-            'thumbnail',
-            'sample',
-            'preview',
-            'trailer',
-          ]);
-          return !excluded &&
-              size > 1024 * 1024 &&
-              (name.endsWith('.mp4') ||
-                  name.endsWith('.webm') ||
-                  format.contains('mpeg4') ||
-                  format.contains('h.264'));
-        }).toList()..sort((a, b) {
-          return _archiveFileScore(b).compareTo(_archiveFileScore(a));
-        });
-    final lines = await Future.wait(
-      candidates.take(8).map((item) async {
-        final name = item['name']?.toString() ?? '';
-        final size = int.tryParse(item['size']?.toString() ?? '');
-        final url =
-            'https://archive.org/download/${Uri.encodeComponent(identifier)}/${Uri.encodeComponent(name)}';
-        if (!await _probeVideo(Uri.parse(url))) return null;
-        return PlaybackLine(
-          id: 'archive:$identifier:$name',
-          episodeId: episode.id,
-          providerId: 'internet_archive',
-          providerName: 'Internet Archive',
-          title: name,
-          quality: _archiveQuality(name),
-          format: name.toLowerCase().endsWith('.webm') ? 'WebM' : 'MP4',
-          url: url,
-          sizeLabel: size == null
-              ? null
-              : '${(size / 1024 / 1024).toStringAsFixed(1)} MB',
-          available: true,
-          message: 'Internet Archive 已验证公开媒体文件',
-        );
-      }),
-    );
-    return lines.whereType<PlaybackLine>().take(6).toList(growable: false);
-  }
-
-  Future<bool> _probeVideo(Uri uri) async {
-    try {
-      final request = http.Request('GET', uri)
-        ..headers['Range'] = 'bytes=0-1023';
-      final response = await _client
-          .send(request)
-          .timeout(const Duration(seconds: 10));
-      if (response.statusCode != 200 && response.statusCode != 206) {
-        return false;
-      }
-      final contentType = response.headers['content-type']?.toLowerCase() ?? '';
-      final typeLooksPlayable =
-          contentType.startsWith('video/') ||
-          contentType.contains('octet-stream') ||
-          contentType.contains('mp4') ||
-          contentType.contains('webm');
-      if (!typeLooksPlayable) return false;
-      await response.stream.take(1).drain<void>();
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-}
-
 class EmptyPlaybackSourceRepository extends PlaybackSourceRepository {
   const EmptyPlaybackSourceRepository();
 
@@ -323,6 +237,8 @@ List<Object?> playbackLookupContext(
       animeBroadcastPart(subject.title)?.part,
     type.name,
     if (type == SubjectContentType.movie) usesAnimationSources(subject),
+    // A detail page can confirm a final episode count missing on a card.
+    if (type == SubjectContentType.series) hasFinishedSeriesCount(subject),
     subject.date,
     subject.region,
     subject.totalEpisodes,
@@ -339,6 +255,7 @@ List<Object?> playbackLookupContext(
 
 typedef _RuleScore = ({
   int penalty,
+  int feedOrder,
   int health,
   int latency,
   bool cooling,
@@ -412,17 +329,13 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
   static final RulePlaybackResolver _sharedResolver = RulePlaybackResolver();
   static final _resolverKeys = Expando<Object>();
   static final _ruleLookupCache = <_RuleLookupKey, _CachedRuleLookup>{};
-  static final _inFlightRuleLookups = <(_RuleLookupKey, int), _RuleFlight>{};
+  static final _inFlightRuleLookups = <_RuleLookupKey, _RuleFlight>{};
   static final LinkedHashMap<String, _RuleHealth> _ruleHealth =
       LinkedHashMap<String, _RuleHealth>();
-  static int _runtimeCacheGeneration = 0;
-  static int _ruleForceRefreshGeneration = 0;
   static Box<dynamic>? _ruleHealthSettings;
-  final Expando<int> _preparedForceRefreshOperations = Expando<int>();
+  final _preparedForceRefreshOperations = Expando<String>();
 
   static void clearRuntimeCaches() {
-    _runtimeCacheGeneration++;
-    _ruleForceRefreshGeneration++;
     _ruleLookupCache.clear();
     _inFlightRuleLookups.clear();
     // The durable Hive snapshot is kept. A newly created repository reloads it
@@ -510,9 +423,19 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     final provider = providerId.trim();
     if (provider.isEmpty) return false;
     final type = _contentTypeFor(subject);
-    return _repository
-        .playbackRulesFor(_ruleState, type)
-        .any((rule) => rule.id == provider);
+    return _rulesForSubject(subject, type).any((rule) => rule.id == provider);
+  }
+
+  List<RulePlugin> _rulesForSubject(
+    AnimeSubject subject,
+    RuleContentType type,
+  ) {
+    final rules = _repository.playbackRulesFor(_ruleState, type);
+    if (usesLiveActionRoutes(subject) ||
+        !rules.any((rule) => rule.liveActionOnly)) {
+      return rules;
+    }
+    return rules.where((rule) => !rule.liveActionOnly).toList(growable: false);
   }
 
   @override
@@ -546,7 +469,8 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     if (cancellationToken?.isCancelled ?? false) return const [];
     final type = _contentTypeFor(subject);
     final rules = _selectLookupRules(
-      _repository.playbackRulesFor(_ruleState, type),
+      subject,
+      _rulesForSubject(subject, type),
       expandAll: expandAll,
       preferredProviderId: preferredProviderId,
       contentType: type,
@@ -565,10 +489,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
       episode,
       expandAll: expandAll,
       startup: startup,
-      forceRefreshGeneration: _prepareForceRefresh(
-        forceRefresh,
-        cancellationToken,
-      ),
+      forceRefresh: forceRefresh,
       cancellationToken: cancellationToken,
     );
   }
@@ -618,7 +539,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
       return const [];
     }
     final type = _contentTypeFor(subject);
-    final enabled = _repository.playbackRulesFor(_ruleState, type);
+    final enabled = _rulesForSubject(subject, type);
     bool matches(String id) =>
         fallback ? provider.isEmpty || id != provider : id == provider;
     final requested = enabled.where((r) => matches(r.id)).toList();
@@ -630,6 +551,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
       return const [];
     }
     final rules = _selectLookupRules(
+      subject,
       requested,
       expandAll: false,
       contentType: type,
@@ -647,10 +569,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
       subject,
       episode,
       usable: usable,
-      forceRefreshGeneration: _prepareForceRefresh(
-        forceRefresh,
-        cancellationToken,
-      ),
+      forceRefresh: forceRefresh,
       cancellationToken: cancellationToken,
     );
     if (cancellationToken?.isCancelled == true) return const [];
@@ -666,6 +585,8 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     AnimeEpisode episode, {
     RulePlaybackCancellationToken? cancellationToken,
     RuleStartupProgress? startup,
+    Object? inventoryScope,
+    PlaybackRuleCoverage? continueFrom,
   }) {
     // A producer owns its child cancellation. StreamController invokes onCancel
     // even after normal close: using the caller's token there would cancel the
@@ -678,16 +599,32 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     Future<void> run() async {
       try {
         if (sessionToken.isCancelled) return;
+        final scope = (
+          inventoryScope ?? this,
+          _cacheNamespace,
+          jsonEncode(playbackLookupContext(subject, episode)),
+        );
+        if (continueFrom != null &&
+            (continueFrom._scope != scope || continueFrom.remaining <= 0)) {
+          return;
+        }
         final type = _contentTypeFor(subject);
-        final enabledRules = _repository.playbackRulesFor(_ruleState, type);
-        final scores = _scoresFor(enabledRules, type);
+        final enabledRules = _rulesForSubject(subject, type);
+        final scores = _scoresFor(subject, enabledRules, type);
+        final eligible = _selectLookupRules(
+          subject,
+          enabledRules,
+          expandAll: true,
+          contentType: type,
+          scores: scores,
+        );
+        final checked = continueFrom?._checked ?? const <String>{};
+        final remaining = eligible
+            .where((r) => !checked.contains(r.id))
+            .toList();
         final allRules = _boundProgressiveLookupRules(
-          _selectLookupRules(
-            enabledRules,
-            expandAll: true,
-            contentType: type,
-            scores: scores,
-          ),
+          remaining,
+          continuing: continueFrom != null,
           contentType: type,
           scores: scores,
         );
@@ -706,6 +643,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
         }
 
         final quickRules = _selectLookupRules(
+          subject,
           enabledRules,
           scores: scores,
           expandAll: false,
@@ -748,6 +686,15 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
             totalRules: orderedRules.length,
             phase: PlaybackLineLookupPhase.complete,
             timedOut: timedOut,
+            ruleCoverage: PlaybackRuleCoverage._(
+              scope,
+              {...checked, ...allowedRuleIds},
+              remaining
+                  .map((rule) => rule.id)
+                  .toSet()
+                  .difference(allowedRuleIds)
+                  .length,
+            ),
           ),
         );
       } catch (error, stackTrace) {
@@ -829,6 +776,9 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     final revisits = Queue<int>();
     final revisitUnmatched =
         rules.length <= _maxVerificationUnmatchedRevisitRules;
+    // A verification retry can clear an earlier failure, but must not count
+    // the same failed attempt twice toward the provider cooldown.
+    final failedDiscovery = <int>{};
     final slice = Stopwatch()..start();
     var nextRule = 0;
     var discovered = 0;
@@ -864,6 +814,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
           subject,
           episode,
           verifyPlayable: verify,
+          countFailure: !failedDiscovery.contains(index),
           reportTimeout: true,
           timeout: verify
               ? _progressiveVerificationRuleTimeout
@@ -911,11 +862,18 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
           (line) =>
               line.available ||
               (line.url?.trim().isNotEmpty ?? false) ||
-              line.requiresClientProbe,
+              line.requiresClientProbe ||
+              _deferredSeriesCut(line),
         );
+        final missing = _catalogueMiss(resolution.lines);
+        if (!missing &&
+            !resolution.timedOut &&
+            !resolution.lines.any((line) => line.available)) {
+          failedDiscovery.add(index);
+        }
         if (hasCandidate) {
           candidates.add(index);
-        } else if (revisitUnmatched) {
+        } else if (revisitUnmatched && !missing) {
           revisits.add(index);
         }
       }
@@ -961,7 +919,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     required Duration timeout,
     required RulePlaybackCancellationToken cancellationToken,
     bool reportTimeout = false,
-    int? forceRefreshGeneration,
+    bool countFailure = true,
   }) async {
     final token = RulePlaybackCancellationToken();
     final unlink = cancellationToken.register(token.cancel);
@@ -972,7 +930,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
           subject,
           episode,
           verifyPlayable: verifyPlayable,
-          forceRefreshGeneration: forceRefreshGeneration,
+          countFailure: countFailure,
           cancellationToken: token,
         ),
         timeout,
@@ -1003,14 +961,16 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     bool expandAll = false,
     bool Function(PlaybackLine)? usable,
     RuleStartupProgress? startup,
-    int? forceRefreshGeneration,
+    required bool forceRefresh,
     RulePlaybackCancellationToken? cancellationToken,
   }) async {
     final budget = expandAll ? expandedLookupBudget : _quickLookupBudget;
     if (budget <= Duration.zero || cancellationToken?.isCancelled == true) {
       return const [];
     }
-    if (startup != null && !expandAll && forceRefreshGeneration == null) {
+    if (forceRefresh) {
+      _prepareForceRefresh(subject, episode, cancellationToken);
+    } else if (startup != null && !expandAll) {
       final hit = _verifiedPeerHit(rules, subject, episode);
       if (hit != null) return hit;
     }
@@ -1038,7 +998,6 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
           timeout: expandAll
               ? _expandedRuleTimeout
               : RulePlaybackResolver.quickRuleTimeout,
-          forceRefreshGeneration: forceRefreshGeneration,
           cancellationToken: token,
         );
         if (token.isCancelled) return;
@@ -1110,18 +1069,20 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
       return null;
     }
     final first = rules.first;
+    final liveAction = usesLiveActionRoutes(subject);
     final minimum = DateTime.now().add(const Duration(minutes: 1));
     for (final rule in rules) {
       if (!rule.managedInternal ||
           !rule.quickSearch ||
-          rule.adFallback ||
           rule.engine != 'tvbox-json-api' ||
           rule.groupId != first.groupId ||
           rule.priority != first.priority ||
           rule.qualityScore != first.qualityScore ||
+          (!liveAction &&
+              (rule.adFallback ||
+                  LocalRouteRanker.deprioritizeManagedFeed(rule.name))) ||
           rule.requestHeaders.isNotEmpty ||
-          _ruleContainsPrivateCredentials(rule) ||
-          LocalRouteRanker.deprioritizeManagedFeed(rule.name)) {
+          _ruleContainsPrivateCredentials(rule)) {
         return null;
       }
       final hit =
@@ -1150,28 +1111,48 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     return null;
   }
 
+  bool _deferredSeriesCut(PlaybackLine line) {
+    final counts = line.seriesEpisodeCounts;
+    return line.diagnosticStatus == PlaybackDiscoveryStatus.matched &&
+        !line.available &&
+        line.url == null &&
+        counts != null &&
+        counts.release > counts.catalog;
+  }
+
+  bool _catalogueMiss(List<PlaybackLine> lines) =>
+      lines.isNotEmpty &&
+      lines.every(
+        (line) =>
+            line.diagnosticStatus == PlaybackDiscoveryStatus.searchMiss ||
+            line.diagnosticStatus == PlaybackDiscoveryStatus.matchedNoEpisode ||
+            _deferredSeriesCut(line),
+      );
+
   Future<List<PlaybackLine>> _resolveRuleCached(
     RulePlugin rule,
     AnimeSubject subject,
     AnimeEpisode episode, {
     required bool verifyPlayable,
+    required bool countFailure,
     required RulePlaybackCancellationToken cancellationToken,
-    int? forceRefreshGeneration,
   }) {
     if (cancellationToken.isCancelled) return Future.value(const []);
     Future<List<PlaybackLine>> resolve(
       RulePlaybackCancellationToken token,
-    ) async => _resolver.resolveRule(
-      rule: rule,
-      subject: subject,
-      episode: episode,
-      verifyPlayable: verifyPlayable,
-      cancellationToken: token,
+    ) async => linesMatchingEpisode(
+      await _resolver.resolveRule(
+        rule: rule,
+        subject: subject,
+        episode: episode,
+        verifyPlayable: verifyPlayable,
+        cancellationToken: token,
+      ),
+      episode.id,
     );
     if (_ruleContainsPrivateCredentials(rule)) {
       return resolve(cancellationToken).onError((_, _) => const []);
     }
-    final cacheGeneration = _runtimeCacheGeneration;
     final now = DateTime.now();
     final scope = _cacheScope(
       rule,
@@ -1181,19 +1162,13 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     // response obtained with the same verification policy.
     _RuleLookupKey keyFor(String? title) =>
         (scope: scope, title: title, verified: verifyPlayable);
-    final cacheKey = keyFor(subject.title);
+    final key = keyFor(subject.title);
     final successfulCacheKey = keyFor(null);
-    final lookupRefreshGeneration =
-        forceRefreshGeneration ?? _ruleForceRefreshGeneration;
-    if (forceRefreshGeneration != null) {
-      _ruleLookupCache.removeWhere((key, _) => key.scope == scope);
-    } else {
-      for (final key in <_RuleLookupKey>[successfulCacheKey, cacheKey]) {
-        final cached = _ruleLookupCache.remove(key);
-        if (cached != null && cached.expiresAt.isAfter(now)) {
-          _ruleLookupCache[key] = cached;
-          return Future.value(cached.lines);
-        }
+    for (final candidate in [successfulCacheKey, key]) {
+      final cached = _ruleLookupCache.remove(candidate);
+      if (cached != null && cached.expiresAt.isAfter(now)) {
+        _ruleLookupCache[candidate] = cached;
+        return Future.value(cached.lines);
       }
     }
 
@@ -1201,7 +1176,6 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     // a matching progressive discovery running and vice versa. The last
     // reader retires the entry before cancelling even a non-cooperative
     // transport, so a new lookup can never inherit an abandoned request.
-    final key = (cacheKey, lookupRefreshGeneration);
     final flight = _inFlightRuleLookups.putIfAbsent(key, _RuleFlight.new);
     final first = ++flight.readers == 1;
     cancellationToken.register(() {
@@ -1215,8 +1189,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
 
     bool current() =>
         !flight.token.isCancelled &&
-        cacheGeneration == _runtimeCacheGeneration &&
-        lookupRefreshGeneration == _ruleForceRefreshGeneration;
+        identical(_inFlightRuleLookups[key], flight);
 
     Future<List<PlaybackLine>> run() async {
       final stopwatch = Stopwatch()..start();
@@ -1226,9 +1199,15 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
         final immutable = List<PlaybackLine>.unmodifiable(
           _withFallbackLatency(lines, stopwatch.elapsed),
         );
-        if (!current()) return immutable;
+        // Refresh retires the shared cache write, not a different reader's
+        // original response. Each reader owns its cancellation and deadline.
+        if (!current()) return flight.readers == 0 ? const [] : immutable;
         final available = immutable.any((line) => line.available);
-        _rememberRuleHealth(rule, available, stopwatch.elapsed);
+        // A missing title or episode belongs to this lookup, not to the
+        // provider. Keep the short negative cache, but do not cool it down.
+        if (available || (countFailure && !_catalogueMiss(immutable))) {
+          _rememberRuleHealth(rule, available, stopwatch.elapsed);
+        }
         final completedAt = DateTime.now();
         final expiresAt = _boundedRuleCacheExpiry(
           immutable,
@@ -1238,14 +1217,14 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
         );
         if (expiresAt.isAfter(completedAt)) {
           _storeCachedRuleLookup(
-            available ? successfulCacheKey : cacheKey,
+            available ? successfulCacheKey : key,
             immutable,
             expiresAt,
           );
         }
         return immutable;
       } catch (error) {
-        if (current() && error is! TimeoutException) {
+        if (countFailure && current() && error is! TimeoutException) {
           _rememberRuleHealth(rule, false, stopwatch.elapsed);
         }
         return const [];
@@ -1256,21 +1235,27 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     return flight.result.future;
   }
 
-  int? _prepareForceRefresh(
-    bool forceRefresh,
+  void _prepareForceRefresh(
+    AnimeSubject subject,
+    AnimeEpisode episode,
     RulePlaybackCancellationToken? cancellationToken,
   ) {
-    if (!forceRefresh) return null;
+    final media = jsonEncode(playbackLookupContext(subject, episode));
     if (cancellationToken != null) {
-      final prepared = _preparedForceRefreshOperations[cancellationToken];
-      if (prepared == _ruleForceRefreshGeneration) return prepared;
+      // Preferred and fallback passes share one operation.
+      if (_preparedForceRefreshOperations[cancellationToken] == media) return;
+      _preparedForceRefreshOperations[cancellationToken] = media;
     }
-    final generation = ++_ruleForceRefreshGeneration;
+    final resolver = _resolverKeys[_resolver];
+    bool matches(_RuleLookupKey key) =>
+        key.scope.resolver == resolver &&
+        key.scope.namespace == _cacheNamespace &&
+        key.scope.media == media;
+    _ruleLookupCache.removeWhere((key, _) => matches(key));
+    // Unlink old flights before the next lookup. Only readers can cancel
+    // their transport. Another active caller may still need its own result.
+    _inFlightRuleLookups.removeWhere((key, _) => matches(key));
     _resolver.clearCaches();
-    if (cancellationToken != null) {
-      _preparedForceRefreshOperations[cancellationToken] = generation;
-    }
-    return generation;
   }
 
   DateTime _boundedRuleCacheExpiry(
@@ -1328,6 +1313,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
   }
 
   List<RulePlugin> _selectLookupRules(
+    AnimeSubject subject,
     List<RulePlugin> rules, {
     required bool expandAll,
     String? preferredProviderId,
@@ -1337,7 +1323,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
   }) {
     if (rules.isEmpty) return const [];
     var candidates = rules.where(_isValidLookupRule).toList();
-    final ranked = scores ?? _scoresFor(candidates, contentType);
+    final ranked = scores ?? _scoresFor(subject, candidates, contentType);
     if (!expandAll && !forceRefresh) {
       // Retain a fallback when all providers are cooling.
       final ready = candidates.where((r) => !ranked[r]!.cooling).toList();
@@ -1362,8 +1348,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
         if (!expandAll && a.quickSearch != b.quickSearch) {
           return a.quickSearch ? -1 : 1;
         }
-        // Expanded lookup still visits every rule, but a repeatedly failed
-        // source should remain behind a healthy sibling for deterministic
+        // Keep repeatedly failed sources behind healthy siblings for deterministic
         // progressive ordering and the legacy health-demotion contract.
         final health = left.health.compareTo(right.health);
         if (health != 0) return health;
@@ -1371,7 +1356,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
           final latency = left.latency.compareTo(right.latency);
           if (latency != 0) return latency;
         }
-        return _compareRulePriority(a, b);
+        return _compareRulePriority(a, b, left, right);
       });
     if (expandAll) return sorted;
 
@@ -1457,16 +1442,29 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
   // A comparator may run hundreds of times. Read mutable health and
   // serialize each rule at most once for this entire scheduling decision.
   Map<RulePlugin, _RuleScore> _scoresFor(
+    AnimeSubject subject,
     Iterable<RulePlugin> rules,
     RuleContentType? type,
   ) {
     final ranker = LocalRouteRanker.instance;
     final scores = <RulePlugin, _RuleScore>{};
+    final liveAction = usesLiveActionRoutes(subject);
     for (final rule in rules) {
       final health = _activeRuleHealth(rule);
+      final managedVideo = liveAction && rule.managedInternal;
       scores[rule] = (
+        feedOrder: !rule.managedInternal
+            ? 0
+            : managedVideo
+            ? LocalRouteRanker.liveActionFeedTieBreak(
+                rule.name,
+                supplement: rule.liveActionOnly,
+              )
+            : LocalRouteRanker.managedFeedTieBreak(rule.name),
         penalty: ranker.preferredProvider(rule.id) == null
             ? 3
+            : managedVideo
+            ? 0
             : rule.adFallback
             ? 2
             : rule.managedInternal &&
@@ -1484,15 +1482,17 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     return scores;
   }
 
-  int _compareRulePriority(RulePlugin a, RulePlugin b) {
+  int _compareRulePriority(
+    RulePlugin a,
+    RulePlugin b,
+    _RuleScore left,
+    _RuleScore right,
+  ) {
     final priority = a.priority.compareTo(b.priority);
     if (priority != 0) return priority;
     final quality = b.qualityScore.compareTo(a.qualityScore);
     if (quality != 0) return quality;
-    int hint(RulePlugin rule) => rule.managedInternal
-        ? LocalRouteRanker.managedFeedTieBreak(rule.name)
-        : 0;
-    final tieBreak = hint(a).compareTo(hint(b));
+    final tieBreak = left.feedOrder.compareTo(right.feedOrder);
     return tieBreak == 0 ? a.name.compareTo(b.name) : tieBreak;
   }
 
@@ -1517,10 +1517,13 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
 
   List<RulePlugin> _boundProgressiveLookupRules(
     List<RulePlugin> sorted, {
+    required bool continuing,
     required Map<RulePlugin, _RuleScore> scores,
     RuleContentType? contentType,
   }) {
-    if (sorted.length <= _maxRulesPerExpandedLookup) return sorted;
+    if (!continuing && sorted.length <= _maxRulesPerExpandedLookup) {
+      return sorted;
+    }
     int compareRules(RulePlugin a, RulePlugin b) {
       final left = scores[a]!;
       final right = scores[b]!;
@@ -1530,7 +1533,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
       if (health != 0) return health;
       final latency = left.latency.compareTo(right.latency);
       if (latency != 0) return latency;
-      return _compareRulePriority(a, b);
+      return _compareRulePriority(a, b, left, right);
     }
 
     List<RulePlugin> selectBoundedPool(List<RulePlugin> pool, int limit) {
@@ -1576,6 +1579,21 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
       return <RulePlugin>[...pickedDedicated, ...alternates, ...pickedFallback];
     }
 
+    // Keep every slot previously available to the viewer's own rules.
+    // Explicit provider selection has its own lookup and remains available.
+    if (sorted.any((rule) => rule.liveActionOnly)) {
+      final prior = selectBoundedPool(
+        sorted.where((r) => !r.liveActionOnly).toList(),
+        _maxRulesPerExpandedLookup,
+      );
+      return [
+        ...prior,
+        ...selectBoundedPool(
+          sorted.where((r) => r.liveActionOnly).toList(),
+          _maxRulesPerExpandedLookup - prior.length,
+        ),
+      ];
+    }
     return selectBoundedPool(sorted, _maxRulesPerExpandedLookup);
   }
 
@@ -1823,53 +1841,4 @@ class _RuleHealth {
   final DateTime? lastFailureAt;
   final Duration? latency;
   final int consecutiveFailures;
-}
-
-bool _containsAny(String text, List<String> patterns) {
-  return patterns.any(text.contains);
-}
-
-String _archiveQuality(String name) {
-  final lower = name.toLowerCase();
-  final match = RegExp(r'(2160|1440|1080|720|480)p').firstMatch(lower);
-  return match?.group(0)?.toUpperCase() ?? '原画';
-}
-
-bool _archiveRightsAllowed(Map metadata) {
-  final license = [
-    metadata['licenseurl'],
-    metadata['rights'],
-    metadata['usage'],
-  ].whereType<Object>().map((item) => item.toString()).join(' ').toLowerCase();
-  if (_containsAny(license, const [
-    'creativecommons.org',
-    'public domain',
-    'cc0',
-    'cc by',
-  ])) {
-    return true;
-  }
-  final collection = metadata['collection'];
-  final collections = collection is List
-      ? collection.map((item) => item.toString().toLowerCase())
-      : [collection?.toString().toLowerCase() ?? ''];
-  return collections.any(
-    (item) => _containsAny(item, const [
-      'feature_films',
-      'prelinger',
-      'classic_tv',
-      'animationandcartoons',
-    ]),
-  );
-}
-
-int _archiveFileScore(Map item) {
-  final name = item['name']?.toString().toLowerCase() ?? '';
-  final format = item['format']?.toString().toLowerCase() ?? '';
-  var score = 0;
-  if (name.endsWith('.mp4')) score += 20;
-  if (format.contains('h.264') || format.contains('mpeg4')) score += 12;
-  if (RegExp(r'(2160|1440|1080|720)p').hasMatch(name)) score += 8;
-  if (item['source']?.toString() == 'derivative') score += 2;
-  return score;
 }

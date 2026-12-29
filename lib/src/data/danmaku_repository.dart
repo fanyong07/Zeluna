@@ -888,37 +888,24 @@ List<DanmakuComment> parseBilibiliDanmakuXml(String source) {
   return List.unmodifiable(comments..sort(_compareComments));
 }
 
-List<DanmakuComment> parseDandanplayDanmaku(Object? source) =>
-    _parseJsonComments(source, custom: false);
-
-List<DanmakuComment> parseCustomDanmaku(Object? source) =>
-    _parseJsonComments(source, custom: true);
-
-List<DanmakuComment> _parseJsonComments(
-  Object? source, {
-  required bool custom,
-}) {
+List<DanmakuComment> parseCustomDanmaku(Object? source) {
   final rawComments = source is Map
       ? source['comments'] ?? source['data']
-      : custom
-      ? source
-      : null;
+      : source;
   if (rawComments is! List) return const [];
-  final provider = custom ? '自建弹幕库' : '弹弹play';
+  const provider = '自建弹幕库';
   final comments = <DanmakuComment>[];
   var index = 0;
   for (final item in rawComments.whereType<Map>()) {
     final packed = item['p']?.toString();
     final text = _firstText([item['m'], item['text'], item['content']]);
     DanmakuComment? comment;
-    if (!custom || (packed != null && packed.isNotEmpty)) {
+    if (packed != null && packed.isNotEmpty) {
       comment = _parsePackedDanmaku(
         packed,
         text,
         provider: provider,
-        fallbackId: custom
-            ? item['id']?.toString() ?? 'custom-${index++}'
-            : item['cid']?.toString() ?? 'dandanplay-${index++}',
+        fallbackId: item['id']?.toString() ?? 'custom-${index++}',
       );
     } else {
       final seconds = _doubleValue(item['time'] ?? item['timeSeconds']);
@@ -929,7 +916,7 @@ List<DanmakuComment> _parseJsonComments(
       if (time != null && text.isNotEmpty) {
         comment = DanmakuComment(
           id: item['id']?.toString() ?? 'custom-${index++}',
-          provider: '自建弹幕库',
+          provider: provider,
           time: time,
           mode: _danmakuMode(_intValue(item['mode']) ?? 1),
           color: _colorValue(item['color']) ?? 0xFFFFFF,

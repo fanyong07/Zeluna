@@ -10,10 +10,11 @@ import '../data/search_history_store.dart';
 import '../data/tmdb_credential_store.dart';
 import '../domain/anime_models.dart';
 import '../player/subtitles/subtitle_store.dart';
-import '../recommendations/recommendation_home_composer.dart'
-    show recommendationDailyRotationStorageKey;
 import '../recommendations/recommendation_models.dart'
-    show recommendationBehaviorStorageKey, recommendationServedStorageKey;
+    show
+        recommendationBehaviorStorageKey,
+        recommendationDailyRotationStorageKey,
+        recommendationServedStorageKey;
 import 'cloud_account_repository.dart';
 import 'local_account_repository.dart';
 
@@ -96,6 +97,7 @@ final class AccountController {
     required AccountContextSelector selectCredentialContext,
     required AccountSessionPublisher publishSession,
     required AccountProfilePublisher publishProfile,
+    this.onActivationFailure,
     SearchHistoryStore? searchHistoryStore,
     Future<void> Function(String accountId)? clearSubtitleAccount,
   }) : _cloudService = cloudService,
@@ -133,6 +135,10 @@ final class AccountController {
     (_library, _accountLibraryKeys),
   ];
 
+  // This device-only marker spans Hive and platform secure storage. A
+  // partial switch must never authorize use of the offline account cache.
+  static const _handoffKey = 'account.handoff.v1';
+
   static const _accountSettingKeys = [
     'playback',
     'profile',
@@ -168,6 +174,7 @@ final class AccountController {
   final BangumiCredentialStore _bangumiCredentialStore;
   final TmdbCredentialStore _tmdbCredentialStore;
   final AccountScopeActivator _activateScope;
+  final void Function(StackTrace)? onActivationFailure;
   final AccountDownloadQuiescer _quiesceDownloads;
   final AccountOwnedDownloadsReader _readOwnedDownloads;
   final AccountDownloadCanceller _cancelDownload;
@@ -180,12 +187,28 @@ final class AccountController {
 
   LocalAccount? _activeAccount;
   var _contextVersion = 0;
+  var _publishedVersion = 0;
   var _initialized = false;
   final _operationQueue = SerialQueue();
 
   LocalAccount? get activeAccount => _activeAccount;
   int get contextVersion => _contextVersion;
   bool get isInitialized => _initialized;
+  bool get isViewCurrent =>
+      _initialized && _publishedVersion == _contextVersion;
+
+  Future<String?> officialDanmakuToken() async {
+    final account = _activeAccount;
+    final service = _cloudService;
+    if (!isViewCurrent ||
+        account == null ||
+        service is! CloudAccountRepository) {
+      return null;
+    }
+    final version = _contextVersion;
+    final token = await service.officialDanmakuToken(account.id);
+    return isViewCurrent && isContextCurrent(version) ? token : null;
+  }
 
   LocalAccountSession get session => LocalAccountSession(
     current: _activeAccount,
@@ -226,10 +249,16 @@ final class AccountController {
     }
     await _migrateCredentials();
 
-    final pending = _localRepository.pendingRegistration();
-    if (pending != null) await _resumePendingRegistration(pending);
-    final cachedAccount =
-        pending?.account ?? _localRepository.currentCloudAccount();
+    var pending = _localRepository.pendingRegistration();
+    if (pending != null && !pending.awaitingCredential) {
+      await _resumeRegistration(pending);
+    }
+    final interrupted =
+        _settings.get(_handoffKey) == true ||
+        pending?.awaitingCredential == true;
+    final cachedAccount = interrupted
+        ? null
+        : _localRepository.currentCloudAccount() ?? pending?.account;
     LocalAccount? restoredAccount;
     try {
       restoredAccount = await _cloudService
@@ -241,6 +270,18 @@ final class AccountController {
     } on Object {
       // Never let secure-storage or network startup errors crash app launch.
       restoredAccount = cachedAccount;
+    }
+    if (pending != null && pending.awaitingCredential) {
+      if (restoredAccount?.id == pending.account.id) {
+        await _resumeRegistration(pending, verifiedOwner: restoredAccount?.id);
+      } else {
+        // No guest row can have moved before credential confirmation.
+        await _localRepository.cancelUnverifiedRegistration(
+          pending.account.id,
+          dropStagedRecord: true,
+        );
+        pending = null;
+      }
     }
     // Finish the imported data under its original owner. A different restored
     // identity may replace a stale record with the same email.
@@ -258,7 +299,8 @@ final class AccountController {
     } else if (pending == null) {
       await _localRepository.signOut();
     }
-    _activeAccount = restoredAccount;
+    if (interrupted) await _finishHandoff();
+    _selectAccount(restoredAccount);
     _selectCredentialContext(_activeAccount?.id, resetCredentialState: false);
     _initialized = true;
     return AccountBootstrap(activeAccount: _activeAccount, session: session);
@@ -270,27 +312,49 @@ final class AccountController {
     required String password,
     required String verificationCode,
   }) => _runOperation(() async {
-    final account = await _cloudService.register(
+    await _cloudService.register(
+      handoff: (account, commit) => _signIn(account, commit, register: true),
       email: email,
       nickname: nickname,
       password: password,
       verificationCode: verificationCode,
     );
-    await _quiesceDownloads();
-    await _settings.flush();
-    await _library.flush();
-    final shouldImportGuestData =
-        _activeAccount == null && _localRepository.listCloudAccounts().isEmpty;
-    await _localRepository.beginCloudRegistration(
-      account: account,
-      importGuestData: shouldImportGuestData,
-    );
-    final pending = _localRepository.pendingRegistration();
-    if (pending == null) throw const AccountException('账号创建没有完成，请重试');
-    await _resumePendingRegistration(pending);
-    await _activate(pending.account);
-    await _localRepository.finalizeRegistration(pending.account.id);
   });
+
+  Future<void> _signIn(
+    LocalAccount account,
+    Future<void> Function() commit, {
+    bool register = false,
+  }) async {
+    if (_localRepository.pendingDeletion()?.accountId == account.id) {
+      throw const AccountException('该账号仍在清理中，请稍后重试');
+    }
+    await _quiesceDownloads();
+    final importGuestData =
+        register &&
+        _activeAccount == null &&
+        _localRepository.listCloudAccounts().isEmpty;
+    if (importGuestData) await _library.flush();
+    // Until both stores agree, a cold start needs a verified identity.
+    await _settings.put(_handoffKey, true);
+    await _settings.flush();
+    await _localRepository.activateCloudAccount(
+      account,
+      commit,
+      importGuestData: importGuestData,
+    );
+    await _activate(account, importGuestData: importGuestData);
+    await _finishHandoff();
+  }
+
+  Future<void> _finishHandoff() async {
+    try {
+      await _settings.put(_handoffKey, false);
+    } catch (_) {
+      // The next restart will require a confirmed identity again. Local
+      // guest use must remain possible even when the device is out of space.
+    }
+  }
 
   Future<void> requestRegistrationCode(String email) =>
       _cloudService.requestRegistrationCode(email);
@@ -317,16 +381,14 @@ final class AccountController {
 
   Future<void> login({required String email, required String password}) =>
       _runOperation(() async {
-        final account = await _cloudService.login(
+        await _cloudService.login(
           email: email,
           password: password,
+          handoff: _signIn,
         );
-        await _localRepository.rememberCloudAccount(account);
-        await _quiesceDownloads();
-        await _activate(account);
       });
 
-  Future<void> signOut() => _runOperation(() async {
+  Future<void> signOut() => _forCurrentAccount(() async {
     await _cloudService.logout();
     await _quiesceDownloads();
     await _activate(null);
@@ -335,7 +397,7 @@ final class AccountController {
   Future<void> changePassword({
     required String currentPassword,
     required String newPassword,
-  }) => _runOperation(() async {
+  }) => _forCurrentAccount(() async {
     if (_activeAccount == null) throw const AccountException('请先登录账号');
     await _cloudService.changePassword(
       currentPassword: currentPassword,
@@ -345,11 +407,14 @@ final class AccountController {
 
   Future<void> updateProfile(
     UserProfileSettings profile,
-  ) => _runOperation(() async {
+  ) => _forCurrentAccount(() async {
     var normalized = profile;
     final account = _activeAccount;
     if (account != null) {
       final cloudUpdated = await _cloudService.updateNickname(profile.nickname);
+      if (cloudUpdated.id != account.id) {
+        throw const AccountException('账号信息不一致，请重新登录');
+      }
       final updated = await _localRepository.rememberCloudAccount(cloudUpdated);
       if (_activeAccount?.id != account.id) return;
       _activeAccount = updated;
@@ -372,7 +437,7 @@ final class AccountController {
   });
 
   Future<void> deleteCurrent({required String password}) =>
-      _runOperation(() async {
+      _forCurrentAccount(() async {
         final account = _activeAccount;
         if (account == null) throw const AccountException('请先登录账号');
         await _cloudService.verifyPassword(password);
@@ -394,17 +459,16 @@ final class AccountController {
         }
       });
 
-  Future<Uint8List> exportAccountData() {
-    _requireInitialized();
+  Future<Uint8List> exportAccountData() => _forCurrentAccount(() {
     if (_activeAccount == null) {
       throw const AccountException('请先登录账号');
     }
     return _cloudService.exportAccountData();
-  }
+  });
 
   Future<AccountDeletionSchedule> requestCloudAccountDeletion({
     required String password,
-  }) => _runOperation(() async {
+  }) => _forCurrentAccount(() async {
     if (_activeAccount == null) throw const AccountException('请先登录账号');
     await _quiesceDownloads();
     final schedule = await _cloudService.requestAccountDeletion(password);
@@ -417,16 +481,23 @@ final class AccountController {
     required String password,
   }) => _runOperation(() async {
     await _cloudService.cancelAccountDeletion(email: email, password: password);
-    final account = await _cloudService.login(email: email, password: password);
-    await _localRepository.rememberCloudAccount(account);
-    await _quiesceDownloads();
-    await _activate(account);
+    await _cloudService.login(
+      email: email,
+      password: password,
+      handoff: _signIn,
+    );
   });
 
   Future<void> retryPendingCleanup() => _runOperation(() async {
     final pending = _localRepository.pendingDeletion();
     if (pending != null) await _resumePendingDeletion(pending);
-    _publishSession(session);
+    if (isViewCurrent) _publishSession(session);
+  });
+
+  Future<void> retryActivation() => _runOperation(() async {
+    if (isViewCurrent) return;
+    await _activate(_activeAccount);
+    await _finishHandoff();
   });
 
   static UserProfileSettings profileFromJson(
@@ -453,12 +524,34 @@ final class AccountController {
     return profile;
   }
 
-  Future<void> _activate(LocalAccount? account) async {
-    final accountId = account?.id;
-    await _localRepository.setActiveAccount(accountId);
+  void _selectAccount(LocalAccount? account) {
     _activeAccount = account;
-    _selectCredentialContext(accountId, resetCredentialState: true);
+    final service = _cloudService;
+    if (service is CloudAccountRepository) {
+      service.selectLocalAccount(account?.id);
+    }
+  }
+
+  Future<void> _activate(
+    LocalAccount? account, {
+    bool importGuestData = false,
+  }) async {
+    if (account == null) await _localRepository.signOut();
+    _selectAccount(account);
+    // Revoke the old view before any further await, including guest migration.
     _contextVersion++;
+    if (account != null) {
+      if (importGuestData) {
+        await _localRepository.completeRegistration(
+          account.id,
+          verifiedOwner: account.id,
+        );
+        await _importGuestData(account.id);
+        await _localRepository.finalizeRegistration(account.id);
+      }
+      await _localRepository.removeReplacedCloudAliases(account);
+    }
+    _selectCredentialContext(account?.id, resetCredentialState: true);
     await _activateScope(
       AccountScopeActivation(
         account: account,
@@ -466,34 +559,39 @@ final class AccountController {
         contextVersion: _contextVersion,
       ),
     );
+    _publishedVersion = _contextVersion;
   }
 
-  Future<void> _resumePendingRegistration(
-    PendingLocalAccountRegistration pending,
-  ) async {
-    final accountId = pending.account.id;
-    if (pending.importGuestData) {
-      await _migrateCredentials(accountId);
-      await _searchHistoryStore.migrateGuestToAccount(accountId);
-      // Do not retire any guest data until both boxes have been copied.
-      // Finish both copies before consuming any guest rows. The durable
-      // registration marker makes an interrupted batch safe to replay.
-      for (final (box, keys) in _accountBoxes) {
-        final missing = <String, Object>{};
-        for (final key in keys) {
-          if (key == 'profile') continue;
-          final target = settingsKeyFor(accountId, key);
-          if (box.containsKey(target)) continue;
-          final value = box.get(key);
-          if (value != null) missing[target] = value;
-        }
-        if (missing.isNotEmpty) await box.putAll(missing);
+  Future<void> _resumeRegistration(
+    PendingLocalAccountRegistration pending, {
+    String? verifiedOwner,
+  }) async {
+    await _localRepository.completeRegistration(
+      pending.account.id,
+      verifiedOwner: verifiedOwner,
+    );
+    if (pending.importGuestData) await _importGuestData(pending.account.id);
+  }
+
+  Future<void> _importGuestData(String accountId) async {
+    await _migrateCredentials(accountId);
+    await _searchHistoryStore.migrateGuestToAccount(accountId);
+    // Finish both copies before consuming any guest rows. The durable
+    // registration marker makes an interrupted batch safe to replay.
+    for (final (box, keys) in _accountBoxes) {
+      final missing = <String, Object>{};
+      for (final key in keys) {
+        if (key == 'profile') continue;
+        final target = settingsKeyFor(accountId, key);
+        if (box.containsKey(target)) continue;
+        final value = box.get(key);
+        if (value != null) missing[target] = value;
       }
-      for (final (box, keys) in _accountBoxes) {
-        await box.deleteAll(keys);
-      }
+      if (missing.isNotEmpty) await box.putAll(missing);
     }
-    await _localRepository.completeRegistration(accountId);
+    for (final (box, keys) in _accountBoxes) {
+      await box.deleteAll(keys);
+    }
   }
 
   Future<void> _migrateCredentials([String? registration]) async {
@@ -548,7 +646,7 @@ final class AccountController {
         owner: owner,
       );
       for (final path in pending.paths) {
-        if (!retained.contains(downloadStorageKey(path))) {
+        if (!downloadStorageOverlaps(path, retained)) {
           await attempt(() => _deleteDownloadFile(path));
         }
       }
@@ -575,10 +673,38 @@ final class AccountController {
     throw const AccountException('账号已退出，但部分本机文件仍在清理；下次启动会自动继续');
   }
 
-  Future<T> _runOperation<T>(Future<T> Function() action) {
-    return _operationQueue.run(() {
-      _requireInitialized();
+  // An action belongs to the account the user saw when pressing the button.
+  // A login ahead of it in the queue can change that account before it runs.
+  Future<T> _forCurrentAccount<T>(Future<T> Function() action) {
+    final submitted = _contextVersion;
+    final visible = isViewCurrent;
+    return _runOperation(() {
+      if (!visible || !isViewCurrent || !isContextCurrent(submitted)) {
+        throw const AccountException('账号已切换，请重新打开当前内容');
+      }
       return action();
+    });
+  }
+
+  Future<T> _runOperation<T>(Future<T> Function() action) {
+    return _operationQueue.run(() async {
+      _requireInitialized();
+      final previous = _contextVersion;
+      try {
+        // Finish the original import before a later login or logout can
+        // establish a new guest session and put unrelated rows in its place.
+        final pending = _localRepository.pendingRegistration();
+        if (pending != null) {
+          await _resumeRegistration(pending, verifiedOwner: _activeAccount?.id);
+          await _localRepository.finalizeRegistration(pending.account.id);
+        }
+        return await action();
+      } catch (_, stack) {
+        if (previous != _contextVersion && !isViewCurrent) {
+          onActivationFailure?.call(stack);
+        }
+        rethrow;
+      }
     });
   }
 

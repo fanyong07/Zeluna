@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'app_chrome.dart';
 
 /// Both the profile and the settings hub present a title and current value.
-/// Profile entries on phones sit in one group, while hub entries keep a card.
+/// The profile groups its entries on Windows and compact phone screens.
 class SettingsShortcut extends StatelessWidget {
   const SettingsShortcut({
     super.key,
@@ -28,7 +28,7 @@ class SettingsShortcut extends StatelessWidget {
     final scheme = theme.colorScheme;
     final dark = context.isDarkMode;
     final compact = MediaQuery.sizeOf(context).width < 760;
-    final grouped = !hub && compact;
+    final grouped = !hub && (compact || AppLayout.isWindows(context));
     final padding = hub
         ? EdgeInsets.symmetric(
             horizontal: compact ? 12 : 16,
@@ -129,36 +129,6 @@ Widget settingsGrid(List<SettingsShortcut> tiles) => LayoutBuilder(
   builder: (context, constraints) {
     final width = constraints.maxWidth;
     final hub = tiles.firstOrNull?.hub ?? false;
-    if (!hub && tiles.isNotEmpty && AppLayout.isWindows(context)) {
-      // Each profile group fills its own rows. Split four as 2+2, not 3+1.
-      const gap = 8.0;
-      final scale = MediaQuery.textScalerOf(context).scale(14);
-      final minWidth = 192 + (scale - 14).clamp(0.0, 14.0) * 7;
-      final capacity = ((width + gap) / (minWidth + gap)).floor().clamp(
-        1,
-        tiles.length,
-      );
-      final rows = (tiles.length / capacity).ceil();
-      final columns = (tiles.length / rows).ceil();
-      return Column(
-        spacing: gap,
-        children: [
-          for (var i = 0; i < tiles.length; i += columns)
-            Row(
-              spacing: gap,
-              children: [
-                for (final tile in tiles.skip(i).take(columns))
-                  Expanded(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 76),
-                      child: tile,
-                    ),
-                  ),
-              ],
-            ),
-        ],
-      );
-    }
     final columns = hub
         ? (width >= 1080
               ? 4

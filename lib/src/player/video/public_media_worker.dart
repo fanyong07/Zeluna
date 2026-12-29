@@ -33,7 +33,8 @@ final class _PublicMediaWorker {
     _commands.send(ahead);
   }
 
-  final Future<void> _exit;
+  final Completer<void> _exit;
+  bool get hasExited => _exit.isCompleted;
   final ReceivePort _port;
   final _SegmentStats stats;
 
@@ -137,15 +138,10 @@ final class _PublicMediaWorker {
         debugName: 'Zeluna public media',
       );
       final info = await ready.future.timeout(const Duration(seconds: 2));
-      if (info == null) throw StateError('Cannot start media reader');
-      return _PublicMediaWorker(
-        info.$1,
-        worker,
-        info.$2,
-        exit.future,
-        inbox,
-        stats,
-      );
+      if (info == null || exit.isCompleted) {
+        throw StateError('Cannot start media reader');
+      }
+      return _PublicMediaWorker(info.$1, worker, info.$2, exit, inbox, stats);
     } catch (_) {
       inbox.close();
       worker?.kill(priority: Isolate.immediate);
@@ -187,6 +183,7 @@ final class _PublicMediaWorker {
         headers: headers,
         manifestOnly: !mp4,
         readAheadPublicHls: !mp4,
+        liveActionReader: Platform.isAndroid && !mp4 && !prime,
         resumePosition: resumePosition,
         recoverPublicMp4: mp4,
         primeMp4: prime && mp4,
@@ -218,7 +215,7 @@ final class _PublicMediaWorker {
   Future<void> dispose() async {
     _commands.send(null);
     try {
-      await _exit.timeout(const Duration(milliseconds: 350));
+      await _exit.future.timeout(const Duration(milliseconds: 350));
     } on TimeoutException {
       _worker.kill(priority: Isolate.immediate);
     } finally {

@@ -1287,9 +1287,13 @@ namespace flutter_inappwebview_plugin
       return;
     }
 
+    const auto alive = alive_;
     userContentController->createContentWorld(contentWorld,
       [=](const int& contextId)
       {
+        if (!alive->load()) {
+          return;
+        }
         nlohmann::json parameters = {
           {"expression", source},
           { "returnByValue", true }
@@ -1300,8 +1304,11 @@ namespace flutter_inappwebview_plugin
         }
 
         auto hr = webView->CallDevToolsProtocolMethod(L"Runtime.evaluate", utf8_to_wide(parameters.dump()).c_str(), Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-          [this, completionHandler](HRESULT errorCode, LPCWSTR returnObjectAsJson)
+          [this, alive, completionHandler](HRESULT errorCode, LPCWSTR returnObjectAsJson)
           {
+            if (!alive->load()) {
+              return S_OK;
+            }
             nlohmann::json result;
             if (succeededOrLog(errorCode)) {
               nlohmann::json json = nlohmann::json::parse(wide_to_utf8(returnObjectAsJson));
@@ -1340,9 +1347,13 @@ namespace flutter_inappwebview_plugin
       return;
     }
 
+    const auto alive = alive_;
     userContentController->createContentWorld(contentWorld,
       [=](const int& contextId)
       {
+        if (!alive->load()) {
+          return;
+        }
         std::vector<std::string> functionArgumentNamesList;
         std::vector<std::string> functionArgumentValuesList;
 
@@ -1367,8 +1378,11 @@ namespace flutter_inappwebview_plugin
         }
 
         auto hr = webView->CallDevToolsProtocolMethod(L"Runtime.evaluate", utf8_to_wide(parameters.dump()).c_str(), Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-          [this, completionHandler](HRESULT errorCode, LPCWSTR returnObjectAsJson)
+          [this, alive, completionHandler](HRESULT errorCode, LPCWSTR returnObjectAsJson)
           {
+            if (!alive->load()) {
+              return S_OK;
+            }
             nlohmann::json result = {
               {"value", nlohmann::json{}},
               {"error", nlohmann::json{}}

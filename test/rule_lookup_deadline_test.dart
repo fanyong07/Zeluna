@@ -22,6 +22,263 @@ void main() {
   });
 
   setUp(RulePlaybackSourceRepository.clearRuntimeCaches);
+
+  testWidgets('another batch covers only remaining rule sources', (
+    tester,
+  ) async {
+    final providers = _PendingSources();
+    final controller = _controller(_source(providers, count: 37));
+    Future<List<PlaybackLineLookupUpdate>> lookup({
+      PlaybackRuleCoverage? coverage,
+      AnimeEpisode episode = _episode,
+    }) async {
+      List<PlaybackLineLookupUpdate>? updates;
+      controller
+          .lineUpdatesForEpisode(_subject, episode, continueFrom: coverage)
+          .toList()
+          .then((result) => updates = result);
+      for (var i = 0; i < 100 && updates == null; i++) {
+        await tester.pump(Duration.zero);
+        expect(providers.active, lessThanOrEqualTo(6));
+        for (var n = 0; n < providers.calls.length; n++) {
+          if (!providers.calls[n].result.isCompleted) providers.succeed(n);
+        }
+        if (providers.active == 0) {
+          await tester.runAsync(() => Future<void>.value());
+        }
+      }
+      return updates!;
+    }
+
+    Set<String> ids(List<PlaybackLineLookupUpdate> updates) =>
+        updates.map((u) => u.resolvedProviderId).whereType<String>().toSet();
+    final first = await lookup();
+    expect(ids(first), hasLength(24));
+    expect(
+      first.where((u) => !u.isComplete).every((u) => u.ruleCoverage == null),
+      isTrue,
+    );
+    final progress = first.last.ruleCoverage!;
+    expect(progress.checked, 24);
+    expect(progress.remaining, 13);
+    final otherSeason = AnimeEpisode.fromJson({
+      ..._episode.toJson(),
+      'seasonNumber': 8,
+    });
+    expect(await lookup(coverage: progress, episode: otherSeason), isEmpty);
+    final tail = await lookup(coverage: progress);
+    expect(tail.last.ruleCoverage!.checked, 37);
+    expect(tail.last.ruleCoverage!.remaining, 0);
+    expect(await lookup(coverage: tail.last.ruleCoverage), isEmpty);
+    controller.applyRuleState(_enabled([_fixture(1)]), contextVersion: 1);
+    expect(await lookup(coverage: progress), isEmpty);
+    controller.loadForAccount(
+      accountId: 'another-account',
+      contextVersion: 1,
+      services: const ExternalServiceSettings(),
+      ruleState: _enabled([_rule]),
+      history: const [],
+    );
+    expect(await lookup(coverage: progress), isEmpty);
+    expect(ids(first).intersection(ids(tail)), isEmpty);
+    expect(ids(tail), hasLength(13));
+    expect(
+      ids(first).union(ids(tail)),
+      List.generate(37, _fixture).map((r) => r.id).toSet(),
+    );
+  });
+
+  test('a single outage counts once even if verification retries', () async {
+    var recover = false;
+    var calls = 0;
+    final resolver = RulePlaybackResolver(
+      client: MockClient((request) async {
+        if (request.url.host == 'media.example.org') return _mp4();
+        calls++;
+        if (!recover) return http.Response('down', 503);
+        return http.Response(
+          jsonEncode({
+            'list': [
+              {
+                'vod_id': 10,
+                'vod_name': _subject.title,
+                'vod_play_from': 'original',
+                'vod_play_url': r'第1集$https://media.example.org/1.mp4',
+              },
+            ],
+          }),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      }),
+    );
+    final source = _source(resolver);
+    final updates = await source
+        .lineUpdatesForEpisode(_subject, _episode)
+        .toList();
+    expect(calls, greaterThan(0));
+    expect(
+      updates.where((u) => u.phase == PlaybackLineLookupPhase.verification),
+      hasLength(1),
+    );
+    expect(updates.last.lines.any((l) => l.available), isFalse);
+    recover = true;
+    resolver.clearCaches();
+    final first = AnimeEpisode.fromJson({
+      ..._episode.toJson(),
+      'id': 101,
+      'number': 1,
+      'title': '第一集',
+    });
+    final ready = await _source(
+      resolver,
+      count: 2,
+    ).verifiedLinesForProvider(_subject, first, providerId: _rule.id);
+    expect(ready, hasLength(1));
+  });
+
+  for (final outcome in ['missing episode', 'empty search', 'outage']) {
+    test('catalogue misses do not disable the supplier: $outcome', () async {
+      var recover = false;
+      final resolver = RulePlaybackResolver(
+        client: MockClient((request) async {
+          if (request.url.host == 'media.example.org') return _mp4();
+          if (!recover && outcome == 'outage') {
+            return http.Response('down', 503);
+          }
+          return http.Response(
+            jsonEncode({
+              'list': [
+                if (recover || outcome != 'empty search')
+                  {
+                    'vod_id': 10,
+                    'vod_name': _subject.title,
+                    'vod_play_from': 'original',
+                    'vod_play_url': r'第1集$https://media.example.org/1.mp4',
+                  },
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }),
+      );
+      final source = _source(resolver);
+      final misses = [
+        for (final full in [false, true])
+          (await source.linesForEpisodeMode(
+            _subject,
+            _episode,
+            expandAll: full,
+          )).single,
+      ];
+      expect(misses.any((line) => line.available), isFalse);
+      recover = true;
+      resolver.clearCaches();
+      final first = AnimeEpisode.fromJson({
+        ..._episode.toJson(),
+        'id': 101,
+        'number': 1,
+        'title': '第一集',
+      });
+      final ready = await _source(
+        resolver,
+        count: 2,
+      ).verifiedLinesForProvider(_subject, first, providerId: _rule.id);
+      if (outcome == 'outage') {
+        expect(ready, isEmpty);
+      } else {
+        expect(ready, hasLength(1));
+        expect(ready.single.episodeId, first.id);
+        expect(
+          misses.map((l) => l.diagnosticStatus),
+          everyElement(
+            outcome == 'empty search'
+                ? PlaybackDiscoveryStatus.searchMiss
+                : PlaybackDiscoveryStatus.matchedNoEpisode,
+          ),
+        );
+      }
+    });
+  }
+
+  testWidgets(
+    'retiring a cache write keeps only live readers of the original result',
+    (tester) async {
+      final providers = _PendingSources();
+      final source = _source(providers);
+      final token = RulePlaybackCancellationToken();
+      Future<List<PlaybackLine>> request({
+        bool refresh = false,
+        RulePlaybackCancellationToken? reader,
+      }) => source.verifiedLinesForProvider(
+        _subject,
+        _episode,
+        providerId: _rule.id,
+        forceRefresh: refresh,
+        cancellationToken: reader,
+      );
+      final cancelled = request(reader: token);
+      final live = request();
+      await tester.pump();
+      expect(providers.calls, hasLength(1));
+      final refreshed = request(refresh: true);
+      await tester.pump();
+      expect(providers.calls, hasLength(2));
+      token.cancel();
+      await tester.pump();
+      expect(await cancelled, isEmpty);
+      expect(providers.calls.first.token.isCancelled, isFalse);
+      providers.succeed(1);
+      await tester.pump();
+      expect((await refreshed).single.id, 'line-1');
+      providers.succeed(0);
+      await tester.pump();
+      expect((await live).map((l) => l.id), ['line-0']);
+      final cached = request();
+      await tester.pump();
+      expect((await cached).single.id, 'line-1');
+      expect(providers.calls, hasLength(2));
+    },
+  );
+
+  testWidgets('refresh preserves an unrelated pending rule lookup', (
+    tester,
+  ) async {
+    final providers = _PendingSources();
+    final source = _source(providers);
+    final other = AnimeEpisode.fromJson({
+      ..._episode.toJson(),
+      'seasonNumber': 2,
+      'seasonEpisodeNumber': 1,
+    });
+    final pending = source.linesForEpisode(_subject, _episode);
+    await tester.pump();
+    final refresh = source.linesForEpisodeMode(
+      _subject,
+      other,
+      forceRefresh: true,
+    );
+    await tester.pump();
+    final joined = source.linesForEpisode(_subject, _episode);
+    await tester.pump();
+    final calls = providers.calls.length;
+    for (var i = 0; i < calls; i++) {
+      providers.succeed(i);
+    }
+    await tester.pump();
+    final result = await Future.wait([pending, refresh, joined]);
+    expect(calls, 2);
+    expect(result.map((lines) => lines.single.id), [
+      'line-0',
+      'line-1',
+      'line-0',
+    ]);
+    expect(
+      (await source.linesForEpisode(_subject, _episode)).single.id,
+      'line-0',
+    );
+  });
   tearDown(RulePlaybackSourceRepository.clearRuntimeCaches);
 
   testWidgets('full inventory keeps a real rule verified at second 13', (
@@ -132,7 +389,7 @@ void main() {
     'preferred provider',
     'custom rules',
     'anime',
-    'higher risk tail',
+    'series tail with an ad hint',
     'lower quality tail',
     'only one timeout',
   ]) {
@@ -151,7 +408,7 @@ void main() {
           groupId: 'same-subscription',
           qualityScore: mode == 'lower quality tail' && index >= 12 ? 40 : 80,
           managedInternal: mode != 'custom rules',
-          rawConfig: index >= 12 && mode == 'higher risk tail'
+          rawConfig: index >= 12 && mode == 'series tail with an ad hint'
               ? const {
                   'curation': {'adFallback': true},
                 }
@@ -215,12 +472,16 @@ void main() {
       expect(started, hasLength(6));
       expect(started, contains(rules[0].id));
       if (mode != 'only one timeout') expect(started, contains(rules[2].id));
+      // Equally healthy series feeds get the same retry opportunity even
+      // with an embedded-ad hint. The full 24-source scan must still finish.
+      final lend =
+          mode == 'same attempt' || mode == 'series tail with an ad hint';
       expect(
         started.where((id) => rules.skip(12).any((r) => r.id == id)),
-        hasLength(mode == 'same attempt' ? 1 : 0),
+        lend ? [rules[18].id] : isEmpty,
         reason: 'Only a matching, stalled public scan lends one retry slot.',
       );
-      if (mode != 'same attempt') {
+      if (!lend) {
         token.cancel();
         await tester.pump(Duration.zero);
         await tester.pump(Duration.zero);

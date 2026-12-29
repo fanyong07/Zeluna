@@ -14,6 +14,7 @@ import '../domain/subject_content_type.dart';
 import '../recommendations/recommendation_models.dart';
 import '../settings/settings_controller.dart';
 import 'catalog_detail.dart';
+import 'catalog_fallback.dart';
 import 'catalog_query.dart';
 import 'subject_playability.dart';
 export 'catalog_detail.dart';
@@ -221,8 +222,8 @@ final class CatalogController {
     required CatalogDetailLoader loadDetail,
     required CatalogDetailEnricher enrichDetail,
     required CatalogPlaybackPrefetcher prefetchPlayback,
-    required List<AnimeSubject> fallbackSeries,
-    required List<AnimeSubject> fallbackMovies,
+    List<AnimeSubject> fallbackSeries = fallbackExternalSeries,
+    List<AnimeSubject> fallbackMovies = fallbackExternalMovies,
     DateTime Function()? now,
   }) : _storage = storage,
        _publishSnapshot = publishSnapshot,
@@ -670,7 +671,9 @@ final class CatalogController {
       }
       if (saved == null) _saveDetail(scope, card, base);
       _publish(scope, _snapshot.copyWith(selectedSubjects: details));
-      if (base is CatalogDetailPending) return base;
+      // Presentation enrichment returns a plain bundle. Never promote a
+      // provisional episode list to an authoritative cache hit via that path.
+      if (base is ProvisionalCatalogDetail) return base;
       _prefetchPlayback(base.subject, base.episodes);
 
       // Clearing or evicting a detail revokes its token, even if the next

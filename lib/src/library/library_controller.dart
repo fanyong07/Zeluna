@@ -20,12 +20,6 @@ final class LibraryMutationContext {
 }
 
 typedef LibrarySnapshotPublisher = void Function(LibrarySnapshot snapshot);
-typedef LibraryHistorySynchronizer =
-    Future<void> Function(
-      LibraryMutationContext context,
-      AnimeSubject subject,
-      AnimeEpisode? episode,
-    );
 typedef LibraryCloudMutationWriter =
     Future<bool> Function(
       LibraryMutationContext context,
@@ -33,6 +27,13 @@ typedef LibraryCloudMutationWriter =
       LibraryEntry entry, {
       required bool deleted,
     });
+typedef PendingFollowingReader =
+    Future<Map<String, int>> Function(LibraryMutationContext);
+typedef LibraryFollowingWriter =
+    Future<bool> Function(
+      LibraryMutationContext,
+      ({Iterable<LibraryEntry> follows, Iterable<LibraryEntry> completions}),
+    );
 typedef LibraryHistoryClearWriter =
     Future<bool> Function(LibraryMutationContext, List<LibraryEntry>);
 typedef LibraryPlaybackMutationWriter =
@@ -83,25 +84,29 @@ final class LibraryController {
   LibraryController({
     required BatchStore storage,
     required LibrarySnapshotPublisher publishSnapshot,
-    required LibraryHistorySynchronizer syncHistory,
     LibraryCloudMutationWriter? writeCloudMutation,
     LibraryPlaybackMutationWriter? writePlaybackMutation,
     LibraryHistoryClearWriter? writeHistoryClear,
+    PendingFollowingReader? readPendingFollowing,
+    LibraryFollowingWriter? writeFollowing,
     DateTime Function()? now,
   }) : _storage = storage,
        _publishSnapshot = publishSnapshot,
-       _syncHistory = syncHistory,
        _writeCloudMutation = writeCloudMutation,
        _writePlaybackMutation = writePlaybackMutation,
        _writeHistoryClear = writeHistoryClear,
+       _readPendingFollowing = readPendingFollowing,
+       _writeFollowing = writeFollowing,
        _now = now ?? DateTime.now;
 
   final BatchStore _storage;
   final LibrarySnapshotPublisher _publishSnapshot;
-  final LibraryHistorySynchronizer _syncHistory;
   final LibraryCloudMutationWriter? _writeCloudMutation;
   final LibraryPlaybackMutationWriter? _writePlaybackMutation;
   final LibraryHistoryClearWriter? _writeHistoryClear;
+  final PendingFollowingReader? _readPendingFollowing;
+  final LibraryFollowingWriter? _writeFollowing;
+  static const _maxHistoryWorks = 160;
   final DateTime Function() _now;
 
   LibrarySnapshot _snapshot = const LibrarySnapshot();
@@ -112,6 +117,9 @@ final class LibraryController {
     stale: () => const AccountException('账号已切换，请在当前账号下重新操作'),
   );
   final _mutationQueue = SerialQueue();
+  // Only a failed first frame can authorize a missing row to be created by a
+  // progress tick. A late tick after a clear or a different open must not.
+  LibraryEntry? _failedFirstFrame;
 
   LibrarySnapshot get snapshot => _snapshot;
   String? get accountId => _scope.accountId;
@@ -125,6 +133,7 @@ final class LibraryController {
     final scope = _scope.begin(accountId, contextVersion);
     await _mutationQueue.settled;
     _scope.ensureConfigured(scope);
+    _failedFirstFrame = null;
     _snapshot = const LibrarySnapshot().copyWith(
       favorites: _readEntries(scope, 'favorites'),
       history: _readHistory(scope),
@@ -168,6 +177,104 @@ final class LibraryController {
     return previous == null;
   });
 
+  /// Bangumi's watched count belongs to the follow, not to playback recency.
+  /// Keep old imported history readable. No new synthetic playback is created.
+  Future<(int, int)> importWatching(
+    Iterable<(AnimeSubject, int)> rows,
+    int expectedVersion,
+  ) => _mutate((scope) async {
+    if (expectedVersion != scope.contextVersion) {
+      throw const AccountException('账号已变更，已停止导入');
+    }
+    final incoming = <String, (AnimeSubject, int)>{};
+    for (final row in rows) {
+      final key = row.$1.identityKey;
+      if ((incoming[key]?.$2 ?? -1) < row.$2) incoming[key] = row;
+    }
+    // A previous import may have reached the account journal just before the
+    // local box failed or the account changed. Honor it even while offline.
+    final readPending = _readPendingFollowing;
+    final pending = scope.accountId == null || readPending == null
+        ? const <String, int>{}
+        : await readPending(_context(scope));
+    _scope.ensureCurrent(scope);
+    final follows = _snapshot.following;
+    final changes = <String, LibraryEntry>{};
+    final toJournal = <LibraryEntry>[];
+    final additions = <LibraryEntry>[];
+    final completions = <LibraryEntry, LibraryEntry>{};
+    var updated = 0;
+    for (final (subject, watched) in incoming.values) {
+      final previous = _entryForSubject(follows, subject);
+      final base =
+          previous ?? LibraryEntry(subject: subject, updatedAt: _now());
+      final key = base.subject.identityKey;
+      final seen = changes[key] ?? previous;
+      final imported = seen?.watchStage == EpisodeWatchStage.imported
+          ? seen?.episode?.number ?? 0
+          : 0;
+      final accepted = pending[key] ?? -1;
+      if (seen != null && watched <= imported && accepted <= imported) continue;
+      if (seen == null) additions.add(base);
+      final count = accepted > watched ? accepted : watched;
+      final next = count == 0 ? base : _withWatchedCount(base, count);
+      changes[key] = next;
+      if (accepted >= watched) continue;
+      toJournal.add(next);
+      if (count == 0) continue;
+      final local = _entryForSubject(_snapshot.history, subject);
+      final episode = local?.episode;
+      final number = episode?.displayNumber ?? 0;
+      if (number > watched ||
+          number == watched && local?.checkpoint.watched == true) {
+        continue;
+      }
+      updated++;
+      // Preserve the existing exact partial-completion rule. The count alone
+      // cannot disambiguate seasons or manufacture a missing duration.
+      if (local != null &&
+          episode != null &&
+          episode.number == watched &&
+          episode.seasonNumber == null &&
+          local.durationSeconds > 0) {
+        completions[local] = local.copyWith(
+          positionSeconds: 0,
+          watchStage: EpisodeWatchStage.completed,
+        );
+      }
+    }
+    if (changes.isEmpty) return (0, 0);
+    final next = _snapshot.copyWith(
+      following: [
+        for (final entry in [...additions.reversed, ...follows])
+          changes[entry.subject.identityKey] ?? entry,
+      ],
+      history: completions.isEmpty
+          ? null
+          : _snapshot.history.map((e) => completions[e] ?? e),
+    );
+    final queued =
+        toJournal.isEmpty ||
+        await _requireJournal(scope, _writeFollowing, (
+          follows: toJournal,
+          completions: completions.values,
+        ));
+    await _commit(scope, next, queued: queued);
+    return (additions.length, updated);
+  });
+
+  // v1 serializes a synthetic episode ID as zero. Restore its local sentinel
+  // only on a Bangumi follow, never as an official playable episode.
+  static LibraryEntry _withWatchedCount(LibraryEntry entry, int count) =>
+      entry.copyWith(
+        episode: AnimeEpisode.fromJson({
+          'id': -count,
+          'subjectId': entry.subject.id,
+          'number': count,
+        }),
+        watchStage: EpisodeWatchStage.imported,
+      );
+
   Future<bool> addHistory(
     AnimeSubject subject,
     AnimeEpisode? episode, {
@@ -177,6 +284,7 @@ final class LibraryController {
         expectedContextVersion != scope.contextVersion) {
       return false;
     }
+    _failedFirstFrame = null;
     final previous = _entryForSubject(_snapshot.history, subject);
     final saved = episode == null ? null : previous?.checkpointFor(episode);
     final entry = LibraryEntry(
@@ -199,10 +307,14 @@ final class LibraryController {
       ..._snapshot.history.where(
         (item) => !sameSubjectIdentity(item.subject, subject),
       ),
-    ].take(80);
+    ].take(_maxHistoryWorks);
     await _recordCloudLibrary(scope, CloudSyncRecordType.history, entry);
-    await _commit(scope, _snapshot.copyWith(history: next));
-    await _syncHistory(_context(scope), subject, episode);
+    try {
+      await _commit(scope, _snapshot.copyWith(history: next));
+    } catch (_) {
+      if (episode != null && _scope.isCurrent(scope)) _failedFirstFrame = entry;
+      rethrow;
+    }
     return _scope.isCurrent(scope);
   });
 
@@ -232,15 +344,19 @@ final class LibraryController {
         ? 0
         : (duration.inMicroseconds / Duration.microsecondsPerSecond).ceil();
     final rows = _snapshot.history;
-    final index = rows.indexWhere(
-      (item) =>
-          sameSubjectIdentity(item.subject, subject) &&
-          item.matchesEpisode(episode),
-    );
-    if (index < 0) return;
-    final current = rows[index];
+    final target = episode.scopedKey(subjectKey: subject.identityKey);
+    bool matches(LibraryEntry row) =>
+        sameSubjectIdentity(row.subject, subject) &&
+        row.episode != null &&
+        row.checkpointKey(row.episode!) == target;
+    final index = rows.indexWhere(matches);
+    final failed = _failedFirstFrame;
+    final recover = failed != null && matches(failed);
+    if (index < 0 && !recover) return;
+    final current = recover ? failed : rows[index];
     final stage = _stage(positionSeconds, durationSeconds);
-    if (current.positionSeconds == positionSeconds &&
+    if (!recover &&
+        current.positionSeconds == positionSeconds &&
         current.durationSeconds == durationSeconds &&
         current.watchStage == stage) {
       return;
@@ -251,9 +367,19 @@ final class LibraryController {
       watchStage: stage,
       updatedAt: _now(),
     );
-    final next = rows.toList(growable: false)..[index] = updated;
-    // Suppress identical ticks only after the local checkpoint is durable.
-    await _commit(scope, _snapshot.copyWith(history: next), progress: updated);
+    final next = recover
+        ? [
+            updated,
+            ...rows.where((e) => !sameSubjectIdentity(e.subject, subject)),
+          ].take(_maxHistoryWorks)
+        : (rows.toList(growable: false)..[index] = updated);
+    // A recovered row needs a durable base before compact writes are safe.
+    await _commit(
+      scope,
+      _snapshot.copyWith(history: next),
+      progress: recover ? null : updated,
+    );
+    if (recover) _failedFirstFrame = null;
     await _journal(
       scope,
       (context) => _writePlaybackMutation?.call(context, updated),
@@ -270,31 +396,40 @@ final class LibraryController {
     await _commit(scope, _snapshot.copyWith(imageFavorites: next));
   });
 
-  Future<void> clear(String key) => _mutate((scope) async {
-    final next = switch (key) {
-      'history' => _snapshot.copyWith(history: []),
-      'imageFavorites' => _snapshot.copyWith(imageFavorites: []),
-      'feedbacks' => _snapshot.copyWith(feedbacks: []),
-      _ => null,
-    };
-    if (next == null) return;
-    if (key == 'history' && scope.accountId != null) {
-      final clear = _writeHistoryClear;
-      if (clear != null) {
-        await _journal(scope, (context) => clear(context, _snapshot.history));
-      } else {
-        for (final entry in _snapshot.history) {
-          await _recordCloudLibrary(
-            scope,
-            CloudSyncRecordType.history,
-            entry,
-            deleted: true,
-          );
+  Future<void> clear(String key, {List<LibraryEntry>? expectedHistory}) =>
+      _mutate((scope) async {
+        if (key == 'history' &&
+            expectedHistory != null &&
+            !identical(_snapshot.history, expectedHistory)) {
+          throw const AccountException('观看记录已变化，请重新确认');
         }
-      }
-    }
-    await _commit(scope, next);
-  });
+        final next = switch (key) {
+          'history' => _snapshot.copyWith(history: []),
+          'imageFavorites' => _snapshot.copyWith(imageFavorites: []),
+          'feedbacks' => _snapshot.copyWith(feedbacks: []),
+          _ => null,
+        };
+        if (next == null) return;
+        var queued = false;
+        if (key == 'history' && scope.accountId != null) {
+          final clear = _writeHistoryClear;
+          if (clear != null) {
+            queued = await _requireJournal(scope, clear, _snapshot.history);
+            if (queued) _failedFirstFrame = null;
+          } else {
+            for (final entry in _snapshot.history) {
+              await _recordCloudLibrary(
+                scope,
+                CloudSyncRecordType.history,
+                entry,
+                deleted: true,
+              );
+            }
+          }
+        }
+        await _commit(scope, next, queued: queued);
+        if (key == 'history') _failedFirstFrame = null;
+      });
 
   Future<void> submitFeedback({
     required String title,
@@ -343,6 +478,11 @@ final class LibraryController {
         _ => throw ArgumentError.value(record.type, 'record'),
       };
       final position = record.type == CloudSyncRecordType.playbackPosition;
+      if (identical(items, history) &&
+          record.deleted &&
+          _failedFirstFrame?.subject.identityKey == record.recordId) {
+        _failedFirstFrame = null;
+      }
       if (record.deleted && !position) {
         final current = items[record.recordId];
         final cutoff = DateTime.tryParse(
@@ -376,10 +516,38 @@ final class LibraryController {
         final result = _mergeHistory(items[subjectKey], entry, record);
         if (result != null) items[subjectKey] = result;
       } else {
+        final previous = items[subjectKey];
+        var next = entry;
+        if (record.type == CloudSyncRecordType.following &&
+            entry.subject.source == 'bangumi') {
+          final imported = entry.episode?.id == 0 ? entry.episode!.number : 0;
+          final saved = previous?.watchStage == EpisodeWatchStage.imported
+              ? previous?.episode?.number ?? 0
+              : 0;
+          if (saved > 0 && saved >= imported) continue;
+          if (previous != null &&
+              previous.episode == null &&
+              entry.episode == null &&
+              previous.updatedAt.isAtSameMomentAs(entry.updatedAt) &&
+              previous.subject.title == entry.subject.title) {
+            // An echo of an unwatched follow must not promote it to the top.
+            continue;
+          }
+          if (imported > 0) next = _withWatchedCount(entry, imported);
+        }
         items.remove(subjectKey);
-        items[subjectKey] = entry;
+        items[subjectKey] = next;
       }
     }
+    bool unchanged(
+      Map<String, LibraryEntry>? merged,
+      List<LibraryEntry> rows,
+    ) =>
+        merged != null &&
+        merged.length == rows.length &&
+        rows.every((row) => identical(merged[row.subject.identityKey], row));
+    if (unchanged(following, _snapshot.following)) following = null;
+    if (unchanged(history, _snapshot.history)) history = null;
     if (favorites == null && following == null && history == null) return;
     final recent = history?.values.toList()
       ?..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
@@ -388,7 +556,7 @@ final class LibraryController {
       _snapshot.copyWith(
         favorites: favorites?.values.toList().reversed,
         following: following?.values.toList().reversed,
-        history: recent?.take(80),
+        history: recent?.take(_maxHistoryWorks),
       ),
     );
   });
@@ -483,6 +651,7 @@ final class LibraryController {
     LibrarySnapshot next, {
     LibraryEntry? progress,
     bool flush = false,
+    bool queued = false,
   }) async {
     _scope.ensureCurrent(scope);
     String key(String name) => _storageKey(scope.accountId, name);
@@ -499,7 +668,9 @@ final class LibraryController {
     final replaceHistory =
         overlay == null &&
         (flush || !identical(next.history, _snapshot.history));
-    final writes = {
+    // Prepare inside the guarded write. Reading the old checkpoint can also
+    // fail after the account journal has already accepted this operation.
+    late final writes = {
       if (!identical(next.favorites, _snapshot.favorites))
         key('favorites'): encode(next.favorites),
       if (!identical(next.following, _snapshot.following))
@@ -515,7 +686,20 @@ final class LibraryController {
           replaceHistory && _storage.get(_checkpointKey(scope)) != null)
         _checkpointKey(scope): overlay,
     };
-    await _storage.putAll(writes);
+    try {
+      await _storage.putAll(writes);
+    } catch (_) {
+      if (!queued) rethrow;
+      // The journal can already be in flight. Retry this exact local write
+      // once. Do not issue a second operation or promise a rollback.
+      _scope.ensureCurrent(scope);
+      try {
+        await _storage.putAll(writes);
+      } catch (_) {
+        _scope.ensureCurrent(scope);
+        throw const AccountException('操作已加入同步队列，本机暂未更新。请检查存储并稍后刷新。');
+      }
+    }
     _scope.ensureCurrent(scope);
     if (replaceHistory) _historyBase = _baseFor(next.history.firstOrNull);
     if (!flush) {
@@ -545,6 +729,25 @@ final class LibraryController {
       deleted: deleted,
     ),
   );
+
+  // A repeated import is a no-op. A cleared list has no retry button.
+  // Both therefore need a durable account journal before publishing locally.
+  Future<bool> _requireJournal<T>(
+    _LibraryScope scope,
+    Future<bool> Function(LibraryMutationContext, T)? write,
+    T entries,
+  ) async {
+    if (scope.accountId == null || write == null) return false;
+    var saved = false;
+    try {
+      saved = await write(_context(scope), entries);
+    } catch (_) {
+      // Surface the same actionable message for rejected and failed writes.
+    }
+    _scope.ensureCurrent(scope);
+    if (!saved) throw const AccountException('无法保存同步记录，请检查本机存储后重试');
+    return true;
+  }
 
   Future<void> _journal(
     _LibraryScope scope,
@@ -577,20 +780,38 @@ final class LibraryController {
     LibraryEntry incoming,
     CloudSyncRecord record,
   ) {
+    // One local season does not prove a shared v1 key belongs to it. A
+    // legacy common position with its own qualified archive is merged below.
+    final active = current?.episode;
+    final remote = incoming.episode;
+    if (active != null &&
+        active.seasonNumber != null &&
+        remote != null &&
+        incoming.previousEpisodes.isEmpty &&
+        (remote.seasonNumber == null ||
+            (remote.seasonNumber == active.seasonNumber &&
+                active.seasonEpisodeNumber != null &&
+                remote.seasonEpisodeNumber == null)) &&
+        active.identityKey(subjectKey: incoming.subject.identityKey) ==
+            remote.identityKey(subjectKey: incoming.subject.identityKey)) {
+      return current;
+    }
     final next = _mergePoint(current, incoming, record);
     if (next == null || incoming.previousEpisodes.isEmpty) return next;
     final activeKey = next.episode == null
         ? null
         : next.checkpointKey(next.episode!);
-    final previous = {...next.previousEpisodes};
+    Map<String, EpisodeCheckpoint>? previous;
     for (final MapEntry(:key, :value) in incoming.previousEpisodes.entries) {
       if (key == activeKey) continue;
-      final saved = previous[key];
+      final saved = next.previousEpisodes[key];
       if (saved == null || value.time.isAfter(saved.time)) {
-        previous[key] = value;
+        (previous ??= {...next.previousEpisodes})[key] = value;
       }
     }
-    return next.copyWith(previousEpisodes: Map.unmodifiable(previous));
+    return previous == null
+        ? next
+        : next.copyWith(previousEpisodes: Map.unmodifiable(previous));
   }
 
   LibraryEntry? _mergePoint(
@@ -599,10 +820,7 @@ final class LibraryController {
     CloudSyncRecord record,
   ) {
     final episode = incoming.episode;
-    final same =
-        episode != null &&
-        (episode.seasonNumber != null || incoming.previousEpisodes.isEmpty) &&
-        current?.matchesEpisode(episode) == true;
+    final same = episode != null && current?.matchesEpisode(episode) == true;
     final saved = episode == null ? null : current?.checkpointFor(episode);
     // A first frame is a navigation event, not a newer playback position.
     // A slow initial pull may still carry the only actual resume point.
@@ -660,12 +878,17 @@ final class LibraryController {
           current.watchStage != null) {
         return current;
       }
+      final enrich =
+          current.episode?.seasonNumber == null && episode.seasonNumber != null;
+      if (!enrich &&
+          current.updatedAt.isAtSameMomentAs(entry.updatedAt) &&
+          current.positionSeconds == entry.positionSeconds &&
+          current.durationSeconds == entry.durationSeconds &&
+          current.watchStage == stage) {
+        return current;
+      }
       return current.copyWith(
-        episode:
-            current.episode?.seasonNumber == null &&
-                episode.seasonNumber != null
-            ? episode
-            : null,
+        episode: enrich ? episode : null,
         positionSeconds: entry.positionSeconds,
         durationSeconds: entry.durationSeconds,
         updatedAt: entry.updatedAt,

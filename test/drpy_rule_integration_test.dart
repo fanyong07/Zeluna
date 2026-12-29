@@ -3,11 +3,13 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:anime/src/data/playback_source_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/rules/drpy_runtime.dart';
 import 'package:anime/src/rules/rule_importer.dart';
 import 'package:anime/src/rules/rule_models.dart';
 import 'package:anime/src/rules/rule_playback_resolver.dart';
+import 'package:anime/src/rules/rule_plugin_repository.dart';
 import 'package:anime/src/rules/rule_security.dart';
 import 'package:anime/src/sources/source_catalog_models.dart';
 import 'package:anime/src/sources/source_rule_bridge.dart';
@@ -19,6 +21,150 @@ import 'support/windows_jsf.dart';
 
 void main() {
   setUpAll(preloadJsfForWindowsTests);
+
+  group('drpy health', () {
+    const hit = {'vod_id': '/detail', 'vod_name': 'Probe Show'};
+    final gap = _integrationRule.replaceAll('episode 2', 'episode 3');
+
+    test('only authorized scripts run in both discovery batches', () async {
+      RulePlaybackSourceRepository.clearRuntimeCaches();
+      addTearDown(RulePlaybackSourceRepository.clearRuntimeCaches);
+      final rules = [
+        for (var i = 0; i < 40; i++)
+          _importDrpyRule(
+            'probe-$i.js',
+          ).copyWith(baseUrl: 'https://content.example.com'),
+      ];
+      final source = RulePlaybackSourceRepository(
+        repository: RulePluginRepository(extraRules: rules),
+        ruleState: RulePluginState(
+          customRules: rules,
+          installedIds: {for (final r in rules.skip(1)) r.id},
+          enabledIds: {
+            for (final r in rules)
+              if (r != rules[1]) r.id,
+          },
+          approvedPermissionDigests: {
+            for (final r in rules)
+              r.id: r == rules[2]
+                  ? 'stale'
+                  : r.effectiveManifest.permissionDigest,
+          },
+        ),
+        resolver: RulePlaybackResolver(
+          drpyRuntime: _FixedDrpyRuntime(
+            const [],
+            miss: DrpyCatalogueMiss.search,
+          ),
+          drpyPublicClient: MockClient(
+            (_) async => throw StateError('unexpected request'),
+          ),
+        ),
+        cacheNamespace: 'authorized-drpy',
+      );
+      final first = await source
+          .lineUpdatesForEpisode(_subject, _episode)
+          .toList();
+      final coverage = first.last.ruleCoverage!;
+      expect((coverage.checked, coverage.remaining), (24, 13));
+      final tail = await source
+          .lineUpdatesForEpisode(_subject, _episode, continueFrom: coverage)
+          .toList();
+      expect(tail.last.ruleCoverage!.remaining, 0);
+      expect(tail.last.lines, hasLength(13));
+      final seen = [
+        for (final u in [...first, ...tail])
+          if (u.resolvedProviderId != null) u.resolvedProviderId!,
+      ];
+      expect(seen, unorderedEquals(rules.skip(3).map((r) => r.id)));
+      expect(
+        tail.last.lines.every(
+          (line) => line.diagnosticStatus == PlaybackDiscoveryStatus.searchMiss,
+        ),
+        isTrue,
+      );
+    });
+
+    Future<List<String>> resolve(
+      List<Map<String, String>> rows, {
+      String source = _integrationRule,
+    }) async {
+      final paths = <String>[];
+      final resolver = RulePlaybackResolver(
+        drpyRuntime: _testDrpyRuntime(),
+        drpyPublicClient: MockClient((request) async {
+          paths.add(request.url.path);
+          return http.Response(jsonEncode({'list': rows}), 200);
+        }),
+      );
+      final rule = _importDrpyRule('catalogue.js');
+      final lines = await resolver.resolveRule(
+        rule: rule.copyWith(
+          rawConfig: {...rule.rawConfig, 'inlineSource': source},
+        ),
+        subject: _subject,
+        episode: _episode,
+      );
+      expect(paths, ['/api/search']);
+      expect(lines.any((line) => line.available), isFalse);
+      return lines.map((line) => line.diagnosticStatus).toList();
+    }
+
+    test('other valid works establish a search miss', () async {
+      expect(
+        await resolve([
+          {...hit, 'vod_name': 'Another Work'},
+        ]),
+        [PlaybackDiscoveryStatus.searchMiss],
+      );
+    });
+
+    test('all numbered groups omit the requested episode', () async {
+      expect(await resolve([hit], source: gap), [
+        PlaybackDiscoveryStatus.matchedNoEpisode,
+      ]);
+    });
+
+    test('sparse result arrays cannot prove a search miss', () async {
+      final sparse = _integrationRule.replaceFirst(
+        ')).list;',
+        ')).list; VODS = new Array(3);',
+      );
+      expect(await resolve([], source: sparse), isEmpty);
+    });
+
+    test('a mismatched detail title cannot establish an episode gap', () async {
+      final unrelated = gap.replaceFirst(
+        "vod_name: 'Probe Show'",
+        "vod_name: 'Other'",
+      );
+      expect(await resolve([hit], source: unrelated), isEmpty);
+    });
+
+    test('empty or malformed searches remain inconclusive', () async {
+      expect(await resolve([]), isEmpty);
+      expect(
+        await resolve([
+          {'vod_name': 'No id'},
+        ]),
+        isEmpty,
+      );
+    });
+
+    test(
+      'invalid detail, ambiguous numbers and script errors stay failures',
+      () async {
+        for (final source in [
+          gap.replaceFirst('vod_play_url:', 'ignored:'),
+          gap.replaceFirst('episode 3', 'unknown'),
+          gap.replaceFirst('/media/dead-2.mp4', ''),
+          gap.replaceFirst('VOD = {', 'throw Error("broken"); VOD = {'),
+        ]) {
+          expect(await resolve([hit], source: source), isEmpty);
+        }
+      },
+    );
+  });
 
   test(
     'CORE-001 DRPY public denial cancels redirect before address validation',
@@ -742,17 +888,19 @@ String? _headerValueFromMap(Map<String, String> headers, String name) {
 }
 
 class _FixedDrpyRuntime extends DrpyRuntime {
-  _FixedDrpyRuntime(this.fixedCandidates)
+  _FixedDrpyRuntime(this.fixedCandidates, {this.miss})
     : super(addressLookup: _publicTestAddressLookup);
 
   final List<DrpyPlaybackCandidate> fixedCandidates;
+  final DrpyCatalogueMiss? miss;
 
   @override
   Future<DrpyRuntimeResult> resolve(
     DrpyRuntimeRequest request, {
     http.Client? client,
     RulePlaybackCancellationToken? cancellationToken,
-  }) async => DrpyRuntimeResult(candidates: fixedCandidates);
+  }) async =>
+      DrpyRuntimeResult(candidates: fixedCandidates, catalogueMiss: miss);
 }
 
 const _integrationRule = r'''

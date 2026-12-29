@@ -168,11 +168,25 @@ class _SupplementalSubtitlePanelState extends State<SupplementalSubtitlePanel> {
   String? _message;
   List<SupplementalSubtitleCandidate> _candidates = [];
   List<SubtitleDocument> _imports = [];
-  Map<int, int?> _bindings = {};
+  Map<int, String?> _bindings = {};
+
+  String _episodeKey(AnimeEpisode episode) =>
+      episode.scopedKey(subjectKey: widget.subject.identityKey);
+
+  Map<String, AnimeEpisode> get _episodesByKey => {
+    for (final episode in widget.episodes) _episodeKey(episode): episode,
+  };
+
   int? _importGeneration;
   bool _clearConfirmation = false;
   SupplementalSubtitleController get c => widget.controller;
   bool _current(int generation) => mounted && c.isCurrent(generation);
+
+  // A manual file or URL can be shown on top of a catalogue page. Only an
+  // actual match authorizes searches or assignments to its other episodes.
+  bool get _catalogueBound =>
+      c.subjectKey == widget.subject.identityKey &&
+      c.episodeKey == _episodeKey(widget.episode);
 
   Future<void> _guard(Future<void> Function() action) async {
     if (_busy) return;
@@ -192,11 +206,15 @@ class _SupplementalSubtitlePanelState extends State<SupplementalSubtitlePanel> {
   }
 
   Future<void> _search() => _guard(() async {
+    if (!_catalogueBound) return;
     _imports = [];
     _bindings = {};
     _candidates = [];
-    await c.setEnabled(true);
+    // Capture the new owner before storage can yield to a line retry.
+    final enabling = c.setEnabled(true);
     final generation = c.generation;
+    await enabling;
+    if (!_current(generation)) return;
     final repository = widget.createRepository();
     try {
       final result = await repository.search(
@@ -257,7 +275,7 @@ class _SupplementalSubtitlePanelState extends State<SupplementalSubtitlePanel> {
 
   Future<void> _chooseCandidate(SupplementalSubtitleCandidate candidate) =>
       _guard(() async {
-        final generation = c.generation;
+        final generation = c.beginSelection();
         final repository = widget.createRepository();
         try {
           await _download(candidate, repository, generation);
@@ -271,7 +289,7 @@ class _SupplementalSubtitlePanelState extends State<SupplementalSubtitlePanel> {
     final result = await FilePicker.pickFiles(
       type: FileType.custom,
       allowedExtensions: subtitleExtensions,
-      allowMultiple: true,
+      allowMultiple: _catalogueBound,
     );
     if (result == null) return [];
     if (result.files.length > 40) {
@@ -295,18 +313,24 @@ class _SupplementalSubtitlePanelState extends State<SupplementalSubtitlePanel> {
     final language = c.language;
     final files = await _pickFiles();
     if (!_current(generation) || files.isEmpty) return;
+    if (!_catalogueBound && files.length > 1) {
+      throw const SubtitleFileException('请为当前视频选择一个字幕文件');
+    }
     final documents = files
         .map((f) => parseSubtitle(f.bytes, f.name, language))
         .toList();
     if (documents.length == 1) {
+      final selection = c.beginSelection();
       if (await c.selectDocument(
             documents.single,
-            expectedGeneration: generation,
+            expectedGeneration: selection,
           ) &&
-          _current(generation)) {
+          _current(selection)) {
         setState(() {
           _imports = [];
-          _message = '已绑定当前集，原有中文字幕保持不变；请检查时间轴';
+          _message = _catalogueBound
+              ? '已绑定当前集，原有中文字幕保持不变；请检查时间轴'
+              : '已加载当前视频的字幕，原有中文字幕保持不变';
         });
       }
       return;
@@ -319,52 +343,54 @@ class _SupplementalSubtitlePanelState extends State<SupplementalSubtitlePanel> {
           i: matchSubtitleFile(
             documents[i].fileName,
             widget.episodes,
-          ).episode?.id,
+          ).episode?.scopedKey(subjectKey: widget.subject.identityKey),
       };
       _message = '请核对作品、分集和字幕版本。未指定的文件将跳过，不会自动覆盖其他集。';
     });
   });
 
   Future<void> _confirmImports() => _guard(() async {
-    final generation = _importGeneration;
-    if (generation == null || !_current(generation)) {
+    final pending = _importGeneration;
+    if (pending == null || !_current(pending) || !_catalogueBound) {
       setState(() {
         _imports = [];
         _message = '播放内容已改变，请重新选择文件';
       });
       return;
     }
-    final selected = _bindings.values.whereType<int>().toList();
+    final selected = _bindings.values.whereType<String>().toList();
     if (selected.isEmpty || selected.toSet().length != selected.length) {
       throw const SubtitleFileException('请指定至少一个分集，同一集只能选择一个字幕文件');
     }
+    final generation = c.beginSelection();
+    _importGeneration = generation;
+    final episodes = _episodesByKey;
     var count = 0;
     for (var i = 0; i < _imports.length; i++) {
-      final episode = widget.episodes
-          .where((e) => e.id == _bindings[i])
-          .firstOrNull;
-      if (episode == null) continue;
+      final key = _bindings[i];
+      if (key == null || !episodes.containsKey(key)) continue;
       if (!_current(generation)) return;
-      await c.store.bindDocument(
-        episode.identityKey(subjectKey: widget.subject.identityKey),
-        _imports[i],
-      );
+      await c.store.bindDocument(key, _imports[i]);
       count++;
     }
     if (!_current(generation)) return;
     final current = c.store.documentFor(c.episodeKey, c.language);
     if (current != null) {
-      await c.selectDocument(current, expectedGeneration: generation);
+      if (!await c.selectDocument(current, expectedGeneration: generation)) {
+        return;
+      }
+      if (!_current(generation)) return;
     } else {
-      await c.setEnabled(true);
+      final enabling = c.setEnabled(true);
+      final enabledGeneration = c.generation;
+      await enabling;
+      if (!_current(enabledGeneration)) return;
     }
-    if (mounted) {
-      setState(() {
-        _imports = [];
-        _bindings = {};
-        _message = '已保存 $count 集字幕，仅保存在当前账号本地';
-      });
-    }
+    setState(() {
+      _imports = [];
+      _bindings = {};
+      _message = '已保存 $count 集字幕，仅保存在当前账号本地';
+    });
   });
 
   @override
@@ -419,9 +445,13 @@ class _SupplementalSubtitlePanelState extends State<SupplementalSubtitlePanel> {
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('显示外挂字幕'),
-          subtitle: const Text('关闭后，片源自带字幕仍会保留'),
+          subtitle: Text(
+            !_catalogueBound && c.document == null
+                ? '请先为当前视频导入字幕'
+                : '关闭后，片源自带字幕仍会保留',
+          ),
           value: c.enabled && !c.bilingual,
-          onChanged: _busy
+          onChanged: _busy || (!_catalogueBound && c.document == null)
               ? null
               : (v) => v && c.document == null
                     ? _search()
@@ -445,17 +475,20 @@ class _SupplementalSubtitlePanelState extends State<SupplementalSubtitlePanel> {
               icon: const Icon(Icons.file_open_outlined),
               label: const Text('导入字幕'),
             ),
-            OutlinedButton.icon(
-              onPressed: _busy || c.language == 'zh-Hans' ? null : _search,
-              icon: const Icon(Icons.search),
-              label: Text(c.language == 'en' ? '查找内置英文' : '查找内置日语'),
-            ),
+            if (_catalogueBound)
+              OutlinedButton.icon(
+                onPressed: _busy || c.language == 'zh-Hans' ? null : _search,
+                icon: const Icon(Icons.search),
+                label: Text(c.language == 'en' ? '查找内置英文' : '查找内置日语'),
+              ),
           ],
         ),
         const SizedBox(height: 8),
-        const Text(
-          'SRT · ASS/SSA · VTT｜压缩包请先解压\n优先使用服务器内置字幕；未收录时不影响播放，也可手动导入。',
-          style: TextStyle(color: AppColors.theaterMuted, height: 1.5),
+        Text(
+          _catalogueBound
+              ? 'SRT · ASS/SSA · VTT｜压缩包请先解压\n优先使用服务器内置字幕；未收录时不影响播放，也可手动导入。'
+              : 'SRT · ASS/SSA · VTT｜压缩包请先解压\n一次为当前视频导入一个字幕文件。切回作品线路后可查找或批量导入分集字幕。',
+          style: const TextStyle(color: AppColors.theaterMuted, height: 1.5),
         ),
         if (_busy)
           const Padding(
@@ -504,19 +537,21 @@ class _SupplementalSubtitlePanelState extends State<SupplementalSubtitlePanel> {
                     ).reason,
                     style: const TextStyle(color: AppColors.theaterMuted),
                   ),
-                  DropdownButton<int>(
+                  DropdownButton<String>(
                     isExpanded: true,
-                    value: _bindings[i] ?? -1,
+                    value: _bindings[i] ?? '',
                     items: [
                       const DropdownMenuItem(
-                        value: -1,
+                        value: '',
                         child: Text('跳过 / 尚未指定'),
                       ),
-                      for (final episode in widget.episodes)
+                      for (final entry in _episodesByKey.entries)
                         DropdownMenuItem(
-                          value: episode.id,
+                          value: entry.key,
                           child: Text(
-                            episode.displayTitle,
+                            (entry.value.seasonNumber ?? 0) > 0
+                                ? '第${entry.value.seasonNumber}季 · ${entry.value.displayTitle}'
+                                : entry.value.displayTitle,
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
@@ -524,7 +559,7 @@ class _SupplementalSubtitlePanelState extends State<SupplementalSubtitlePanel> {
                     onChanged: _busy
                         ? null
                         : (v) =>
-                              setState(() => _bindings[i] = v == -1 ? null : v),
+                              setState(() => _bindings[i] = v == '' ? null : v),
                   ),
                 ],
               ),

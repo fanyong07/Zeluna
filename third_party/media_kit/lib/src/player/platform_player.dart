@@ -117,6 +117,10 @@ abstract class PlatformPlayer {
     errorController.stream,
   );
 
+  /// Native output owners may need to confirm release before destroying a player.
+  @protected
+  Future<void> releaseResource(Future<void> Function() callback) => callback();
+
   @mustCallSuper
   Future<void> dispose() async {
     await Future.wait(
@@ -150,7 +154,7 @@ abstract class PlatformPlayer {
     );
     for (final callback in release) {
       try {
-        await callback.call();
+        await releaseResource(callback);
       } catch (exception, stacktrace) {
         print(exception.toString());
         print(stacktrace.toString());
@@ -479,6 +483,11 @@ class PlayerConfiguration {
   /// Default: `true`.
   final bool async;
 
+  /// Optional maximum for native players sharing the current isolate.
+  /// Use the same positive limit on participating players. The default leaves
+  /// the player independent of this budget. Web players ignore this option.
+  final int? nativeHandleLimit;
+
   /// Whether to use [libass](https://github.com/libass/libass) based subtitle rendering for native backend.
   ///
   /// By default, subtitles rendering is Flutter `Widget` based.
@@ -523,6 +532,7 @@ class PlayerConfiguration {
     this.ready,
     this.muted = false,
     this.async = true,
+    this.nativeHandleLimit,
     this.libass = false,
     this.libassAndroidFont,
     this.libassAndroidFontName,

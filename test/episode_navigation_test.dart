@@ -183,6 +183,31 @@ void main() {
     },
   );
   group('identity before position', () {
+    test('only a feature can fill the single movie slot', () {
+      List<String> film(String label) =>
+          matchingEpisodes([label], ep(1, title: '正片'), (x) => x, movie: true);
+      for (final label in ['全集', '电影合集', '合辑', '合輯', 'S02E01', '第二季 第1集']) {
+        expect(film(label), isEmpty, reason: label);
+      }
+      for (final label in ['正片', '1080P', '第01集', '007 皇家赌场', '12 Angry Men']) {
+        expect(film(label), [label]);
+      }
+    });
+
+    test('a position cannot contradict an exact title or a mixed season', () {
+      final target = ep(2, title: '归途');
+      expect(matchingEpisodes(['归途', '终点'], target, (s) => s), isEmpty);
+      expect(matchingEpisodes(['启航', '归途'], target, (s) => s), ['归途']);
+      final second = ep(3, season: 2, local: 1);
+      expect(
+        matchingEpisodes(['启航', '过渡', '第二季 归途'], second, (s) => s),
+        isEmpty,
+      );
+      expect(matchingEpisodes(['第二季 归途', '第二季 终点'], second, (s) => s), [
+        '第二季 归途',
+      ]);
+    });
+
     test('chapter labels cannot donate missing episodes by position', () {
       for (final list in [
         ['第1集', '番组原名'],
@@ -236,6 +261,40 @@ void main() {
         ]);
       },
     );
+    test('missing global episode cannot silently restart another season', () {
+      final target = ep(39, season: 2, local: 1);
+      for (final labels in [
+        ['第1集', '第38集', '第40集'],
+        ['第1集', '第2集'],
+        ['开端', '相遇'],
+        ['S01E01', '第1集'],
+      ]) {
+        expect(
+          matchingEpisodes(labels, target, (s) => s),
+          isEmpty,
+          reason: labels.join(','),
+        );
+      }
+      final legacy = ep(27, local: 2);
+      expect(
+        matchingEpisodes(['第2集', '第26集', '第28集'], legacy, (s) => s),
+        isEmpty,
+      );
+      expect(matchingEpisodes(['第2集', '第26集'], legacy, (s) => s), isEmpty);
+      expect(matchingEpisodes(['第2集', '第1集'], legacy, (s) => s), ['第2集']);
+      expect(
+        matchingEpisodes(
+          ['第1集', '第2集'],
+          target,
+          (s) => s,
+          localNumbering: true,
+        ),
+        ['第1集'],
+      );
+      expect(matchingEpisodes(['S02E01', '第39集'], target, (s) => s), [
+        'S02E01',
+      ]);
+    });
     test('a season label never borrows a different global ordinal', () {
       final target = ep(27, local: 2);
       List<String> match(List<String> labels) =>

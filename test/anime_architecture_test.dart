@@ -2,9 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:anime/src/data/external_service_repository.dart';
+import 'package:anime/src/data/danmaku_repository.dart';
 import 'package:anime/src/data/playback_source_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
+import 'package:anime/src/player/subtitles/subtitle_repository.dart';
 import 'package:anime/src/rules/rule_models.dart';
 import 'package:anime/src/rules/rule_importer.dart';
 import 'package:anime/src/rules/rule_playback_resolver.dart';
@@ -94,105 +95,99 @@ void main() {
     expect(playerSource, contains('warmupFallbackReadyForImmediateRecovery('));
   });
 
-  test(
-    'player lifecycle wires the two-stage warmup and cancellation gates',
-    () {
-      final playerSource = File(
-        'lib/src/player/player_page.dart',
-      ).readAsStringSync();
+  test('player lifecycle wires the two-stage warmup and cancellation gates', () {
+    final playerSource = File(
+      'lib/src/player/player_page.dart',
+    ).readAsStringSync();
 
-      String section(String start, String end) {
-        final startIndex = playerSource.indexOf(start);
-        final endIndex = playerSource.indexOf(end, startIndex + start.length);
-        expect(startIndex, isNonNegative, reason: 'missing $start');
-        expect(endIndex, greaterThan(startIndex), reason: 'missing $end');
-        return playerSource.substring(startIndex, endIndex);
-      }
+    String section(String start, String end) {
+      final startIndex = playerSource.indexOf(start);
+      final endIndex = playerSource.indexOf(end, startIndex + start.length);
+      expect(startIndex, isNonNegative, reason: 'missing $start');
+      expect(endIndex, greaterThan(startIndex), reason: 'missing $end');
+      return playerSource.substring(startIndex, endIndex);
+    }
 
-      final firstFrame = section(
-        'void _recordFirstFrame(',
-        'void _clearWarmupTransitionState()',
-      ).replaceAll(RegExp(r'\s+'), ' ');
-      expect(
-        firstFrame,
-        contains(
-          'current = !_retiredOpen && _inventoryCurrent && !_differentWork;',
-        ),
-      );
-      expect(
-        firstFrame,
-        contains(
-          'if (current && _currentSettings.rememberLine && '
-          '!_lineController.hasEditionConflict(line))',
-        ),
-      );
-      expect(firstFrame, contains('_scheduleNextEpisodePrefetch();'));
+    final firstFrame = section(
+      'void _recordFirstFrame(',
+      'void _clearWarmupTransitionState()',
+    ).replaceAll(RegExp(r'\s+'), ' ');
+    expect(
+      firstFrame,
+      contains(
+        'current = !_retiredOpen && _inventoryCurrent && _creditsCurrentEpisode;',
+      ),
+    );
+    expect(
+      firstFrame,
+      contains(
+        'if (current && _currentSettings.rememberLine && '
+        '!_lineController.hasEditionConflict(line))',
+      ),
+    );
+    expect(firstFrame, contains('_scheduleNextEpisodePrefetch();'));
 
-      final schedule = section(
-        'void _scheduleNextEpisodePrefetch()',
-        'void _startNextEpisodePrefetch(',
-      );
-      expect(
-        schedule,
-        contains('_nextEpisodeWarmupCoordinator.scheduleInitial('),
-      );
-      expect(schedule, contains('_currentSettings.rememberLine &&'));
-      expect(schedule, contains('_playing &&'));
-      expect(schedule, contains('!_buffering &&'));
+    final schedule = section(
+      'void _scheduleNextEpisodePrefetch()',
+      'void _startNextEpisodePrefetch(',
+    );
+    expect(
+      schedule,
+      contains('_nextEpisodeWarmupCoordinator.scheduleInitial('),
+    );
+    expect(schedule, contains('_currentSettings.rememberLine &&'));
+    expect(schedule, contains('_playing &&'));
+    expect(schedule, contains('!_buffering &&'));
 
-      final refresh = section(
-        'void _maybeRefreshNextEpisodePrefetch()',
-        'void _cancelNextEpisodePrefetch(',
-      );
-      expect(
-        refresh,
-        contains('_nextEpisodeWarmupCoordinator.requestNearTransitionRefresh('),
-      );
-      expect(
-        refresh,
-        contains('_startNextEpisodePrefetch(forceRefresh: true)'),
-      );
+    final refresh = section(
+      'void _maybeRefreshNextEpisodePrefetch()',
+      'void _cancelNextEpisodePrefetch(',
+    );
+    expect(
+      refresh,
+      contains('_nextEpisodeWarmupCoordinator.requestNearTransitionRefresh('),
+    );
+    expect(refresh, contains('_startNextEpisodePrefetch(forceRefresh: true)'));
 
-      final recovery = section(
-        'void _beginPlaybackRecovery(',
-        'void dispose()',
-      );
-      expect(recovery, contains('_resetNextEpisodePrefetch();'));
+    final recovery = section('void _beginPlaybackRecovery(', 'void dispose()');
+    expect(recovery, contains('_resetNextEpisodePrefetch();'));
 
-      final episodeChange = section(
-        'void _selectEpisode(',
-        'Future<void> _stopAndResolveSelectedEpisode(',
-      );
-      expect(episodeChange, contains('_resetNextEpisodePrefetch('));
-      expect(
-        episodeChange,
-        contains('keepOpening: mayReuse && episode.id == _nextEpisode?.id'),
-      );
-      final reset = section(
-        'void _cancelNextEpisodePrefetch(',
-        'void _beginPlaybackRecovery(',
-      );
-      expect(
-        reset,
-        contains('if (!keepOpening) _nativeVideo.cancelNextOpening();'),
-      );
-      expect(reset, contains('_nativeVideo.cancelNextIndex();'));
-      expect(reset, contains('token.cancel();'));
-      expect(reset, contains('_nextEpisodeWarmupCoordinator.reset();'));
+    final episodeChange = section(
+      'void _selectEpisode(',
+      'Future<void> _stopAndResolveSelectedEpisode(',
+    );
+    expect(episodeChange, contains('_resetNextEpisodePrefetch('));
+    expect(
+      episodeChange.replaceAll(RegExp(r'\s+'), ' '),
+      contains(
+        'keepOpening: mayReuse && next != null && '
+        '_episodeKeyFor(episode) == _episodeKeyFor(next)',
+      ),
+    );
+    final reset = section(
+      'void _cancelNextEpisodePrefetch(',
+      'void _beginPlaybackRecovery(',
+    );
+    expect(
+      reset,
+      contains('if (!keepOpening) _nativeVideo.cancelNextOpening();'),
+    );
+    expect(reset, contains('_nativeVideo.cancelNextIndex();'));
+    expect(reset, contains('token.cancel();'));
+    expect(reset, contains('_nextEpisodeWarmupCoordinator.reset();'));
 
-      final lineChange = section(
-        'void _selectLine(',
-        'Future<void> _pickLocalPlaybackFile()',
-      );
-      expect(lineChange, contains('_resetNextEpisodePrefetch();'));
+    final lineChange = section(
+      'void _selectLine(',
+      'Future<void> _pickLocalPlaybackFile()',
+    );
+    expect(lineChange, contains('_resetNextEpisodePrefetch();'));
 
-      final dispose = section(
-        'void dispose()',
-        'void didChangeAppLifecycleState(',
-      );
-      expect(dispose, contains('_cancelNextEpisodePrefetch();'));
-    },
-  );
+    final dispose = section(
+      'void dispose()',
+      'void didChangeAppLifecycleState(',
+    );
+    expect(dispose, contains('_cancelNextEpisodePrefetch();'));
+  });
 
   test('continuity telemetry uses the constrained event registry', () {
     final playerSource = File(
@@ -264,7 +259,7 @@ void main() {
   );
 
   test(
-    'subtitle and danmaku frameworks use public sources without keys',
+    'subtitle and danmaku repositories handle unavailable sources without keys',
     () async {
       const subject = AnimeSubject(
         id: 1,
@@ -292,22 +287,49 @@ void main() {
         description: '第一集',
       );
 
-      final repo = ExternalServiceRepository();
-      final subtitles = await repo.searchSubtitles(
+      const settings = ExternalServiceSettings(
+        playbackBackendEnabled: true,
+        dandanplayDanmakuEnabled: false,
+      );
+      final paths = <String>[];
+      var authenticated = false;
+      final client = MockClient((request) async {
+        paths.add(request.url.path);
+        authenticated |= request.headers.containsKey('authorization');
+        if (request.url.path.endsWith('/subtitles/search')) {
+          return http.Response('', 503);
+        }
+        if (request.url.path.endsWith('/nav')) {
+          return http.Response('{"code":-101}', 200);
+        }
+        return http.Response('{"code":0,"data":{"result":[]}}', 200);
+      });
+      final subtitles = SubtitleRepository(settings, client: client);
+      final danmaku = DanmakuRepository(
+        client: client,
+        officialClient: MockClient(
+          (_) async => http.Response('{"comments":[]}', 200),
+        ),
+      );
+      addTearDown(subtitles.dispose);
+      addTearDown(danmaku.close);
+      final search = await subtitles.search(subject, episode, 'ja');
+      final timeline = await danmaku.timelineForEpisode(
         subject,
         episode,
-        const ExternalServiceSettings(),
+        settings,
       );
-      final danmaku = await repo.matchDanmaku(
-        subject,
-        episode,
-        const ExternalServiceSettings(dandanplayDanmakuEnabled: false),
+      expect(paths, contains(endsWith('/subtitles/search')));
+      expect(paths, contains(endsWith('/search/type')));
+      expect(authenticated, isFalse);
+      expect(search.status, 'provider_unavailable');
+      expect(search.candidates, isEmpty);
+      final source = timeline.sources.singleWhere(
+        (s) => s.provider == 'Bilibili',
       );
-
-      expect(subtitles.single.provider, 'Bilibili');
-      expect(subtitles.single.message, contains('B 站'));
-      expect(danmaku.single.provider, 'Bilibili');
-      expect(danmaku.single.message, contains('B 站'));
+      expect(source.available, isFalse);
+      expect(source.message, isNotEmpty);
+      expect(timeline.comments, isEmpty);
     },
   );
 

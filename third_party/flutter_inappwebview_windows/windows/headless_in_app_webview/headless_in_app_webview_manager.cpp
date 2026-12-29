@@ -95,6 +95,10 @@ namespace flutter_inappwebview_plugin
       plugin->registrar->GetView()->GetNativeWindow(),
       nullptr,
       windowClass_.hInstance, nullptr);
+    if (!hwnd) {
+      result_->Error("0", "Cannot create the headless WebView window!");
+      return;
+    }
 
     auto webViewEnvironment = webViewEnvironmentId.has_value() && map_contains(plugin->webViewEnvironmentManager->webViewEnvironments, webViewEnvironmentId.value())
       ? plugin->webViewEnvironmentManager->webViewEnvironments.at(webViewEnvironmentId.value()).get() : nullptr;
@@ -153,6 +157,8 @@ namespace flutter_inappwebview_plugin
           result_->Success(true);
         }
         else {
+          // No HeadlessInAppWebView took ownership of this hidden window.
+          DestroyWindow(hwnd);
           result_->Error("0", "Cannot create the HeadlessInAppWebView instance!");
         }
       }

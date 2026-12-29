@@ -232,6 +232,7 @@ void main() {
       await spy.finishDesktop(id);
       expect(await task, isNull);
       expect(spy.loads, isEmpty);
+      await spy.waitFor(() => spy.disposed.contains(id));
       expect(spy.disposed, [id]);
     });
   }
@@ -258,11 +259,39 @@ void main() {
         final response = await spy.requestResource(id);
         spy.resume.complete();
         await spy.finishDesktop(id);
+        await spy.waitFor(() => spy.disposed.contains(id));
         expect(await task, isNull);
         expect(response, containsPair('statusCode', 403));
       },
     );
   }
+
+  test('desktop retires queued work during blocked native setup', () async {
+    spy.block = 'getSettings';
+    final sniffer = createWindowsAnimekoWebViewSnifferForTesting();
+    final active = RulePlaybackCancellationToken();
+    final first = sniffer.sniff(_request(token: active));
+    final id = await spy.nextCreated();
+    await spy.created(id);
+    await spy.waitFor(() => spy.blocked);
+    final waiting = RulePlaybackCancellationToken();
+    final next = sniffer.sniff(_request(token: waiting));
+    waiting.cancel();
+    var released = false;
+    final retired = next.then((_) => released = true);
+    await Future<void>.delayed(Duration.zero);
+    final dequeued = released;
+    active.cancel();
+    spy.resume.complete();
+    await spy.finishDesktop(id);
+    await spy.waitFor(() => spy.disposed.contains(id));
+    await retired;
+    expect(await first, isNull);
+    expect(await next, isNull);
+    expect(dequeued, isTrue);
+    expect(spy.maxActive, 1);
+    expect(spy.loads, isEmpty);
+  });
 
   test('late DOM read cannot revive a failed desktop load', () async {
     spy.block = 'loadUrl';
@@ -283,7 +312,11 @@ void main() {
     await spy.waitFor(() => spy.domStarted);
     spy.resume.complete();
     await spy.finishDesktop(id);
+    // Keep the DOM call pending past the old 500 ms disposal grace.
+    await Future<void>.delayed(const Duration(milliseconds: 700));
+    final releasedBeforeReply = spy.disposed.contains(id);
     spy.domResult.complete();
+    expect(releasedBeforeReply, isFalse);
     expect(await task, isNull);
     expect(lateMatches, 0);
     expect(spy.disposed, [id]);

@@ -29,13 +29,45 @@ final class PlaybackRecoveryController {
   DateTime? _stallSuppressedUntil;
   DateTime? _timelineResetAt;
   bool _readFailure = false;
+  ({Duration position, DateTime since})? _stationaryTail;
+
+  static bool atTerminalFrames(Duration position, Duration duration) {
+    final left = duration - position;
+    return duration >= const Duration(seconds: 30) &&
+        !left.isNegative &&
+        left <= const Duration(milliseconds: 150);
+  }
+
+  /// Only a stopped clock at the last video frames is eligible for a short
+  /// same-media replay. This observation is never an end-of-episode signal.
+  bool terminalFrameStalled({
+    required bool eligible,
+    required Duration position,
+    required Duration duration,
+  }) {
+    if (_disposed ||
+        !eligible ||
+        _readFailure ||
+        hasTimelineReset ||
+        !atTerminalFrames(position, duration)) {
+      _stationaryTail = null;
+      return false;
+    }
+    final previous = _stationaryTail;
+    if (previous == null || previous.position != position) {
+      _stationaryTail = (position: position, since: _now());
+      return false;
+    }
+    return _now().difference(previous.since) >= const Duration(seconds: 6);
+  }
+
   Duration? _lastDrainBuffer;
   DateTime? _lastUnavailable;
   bool _repeatedUnavailable = false;
   Duration? _starvedAt;
   bool _backupRefreshClaimed = false;
   bool _backupSearchClaimed = false;
-  ({Duration target, DateTime until})? _nativeSeek;
+  ({Duration target, DateTime until, bool automatic})? _nativeSeek;
   DateTime? _lastSeekAt;
   final _bufferSamples = Queue<({DateTime end, Duration blocked})>();
   final _bufferEpisodes = Queue<DateTime>();
@@ -82,11 +114,7 @@ final class PlaybackRecoveryController {
     if (_pendingDrain != null) return false;
     final previous = _drain;
     final frame = _nativeFrameAt;
-    if (_disposed ||
-        frame == null ||
-        _nativeSeek != null ||
-        _seekEcho != null ||
-        hasTimelineReset) {
+    if (_disposed || frame == null || seekInProgress || hasTimelineReset) {
       clearNativeUnderrun();
       return false;
     }
@@ -141,11 +169,24 @@ final class PlaybackRecoveryController {
   bool get isAutoSwitching => _autoSwitching;
   bool get hasTimelineReset => _timelineResetAt != null;
 
+  // A queued command can outlive keyboard auto-repeat and the tail timer.
+  // Never let a recovery replace it before the new clock has taken over.
+  bool get seekInProgress => _nativeSeek != null || _seekEcho != null;
+
+  // An end notification can belong to the old clock while a manual seek
+  // is queued. A seek to the exact end and our own retry still allow EOF.
+  bool awaitingUserSeek(Duration duration) {
+    final seek = _nativeSeek;
+    return seek != null &&
+        !seek.automatic &&
+        (duration <= Duration.zero || seek.target < duration);
+  }
+
   // An unacknowledged seek can outlive a key repeat. Stop accumulating
   // once playback advances or the input burst goes quiet.
   bool get hasRecentNativeSeek {
     final started = _lastSeekAt;
-    return (_nativeSeek != null || _seekEcho != null) &&
+    return seekInProgress &&
         started != null &&
         _now().difference(started).abs() < const Duration(seconds: 1);
   }
@@ -158,11 +199,15 @@ final class PlaybackRecoveryController {
     clearMediaLoss();
   }
 
-  void expectNativeSeek(Duration target) {
+  void expectNativeSeek(Duration target, {bool automatic = false}) {
     resetNativeTimeline();
     final now = _now();
     _lastSeekAt = now;
-    _nativeSeek = (target: target, until: now.add(const Duration(seconds: 15)));
+    _nativeSeek = (
+      target: target,
+      until: now.add(const Duration(seconds: 15)),
+      automatic: automatic,
+    );
   }
 
   void noteReadFailure({bool unavailable = false, bool blocked = false}) {
@@ -280,6 +325,7 @@ final class PlaybackRecoveryController {
   }) {
     if (_disposed) return;
     final now = _now();
+    _stationaryTail = null;
     _lastProgressPosition = position;
     _lastProgressAt = now;
     _stallSuppressedUntil = grace > Duration.zero ? now.add(grace) : null;
@@ -288,6 +334,7 @@ final class PlaybackRecoveryController {
 
   void notePlaybackProgress(Duration value) {
     if (_disposed) return;
+    if (_stationaryTail?.position != value) _stationaryTail = null;
     // A starved decoder can still emit tiny timestamp advances. Accumulate
     // them instead of restarting a five-second watchdog on every clock tick.
     final movedForward =

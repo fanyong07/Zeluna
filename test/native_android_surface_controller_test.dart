@@ -97,6 +97,136 @@ void main() {
   }
 
   test(
+    'unacknowledged wid must be detached before releasing the owner',
+    () async {
+      await surface.dispose();
+      surface = NativeAndroidSurfaceController.forTesting(
+        player: player,
+        waitForPlayer: () async {},
+        setProperty: (name, value) async {
+          order.add('$name=$value');
+          if (name == 'wid' && value != '0') {
+            throw StateError('unknown bind outcome');
+          }
+        },
+      );
+      await expectLater(surface.beginOpen(5), throwsStateError);
+      order.clear();
+      await surface.dispose();
+      expect(order, ['vid=no', 'vo=null', 'wid=0', 'dispose']);
+    },
+  );
+
+  test('decoder teardown runs even when detaching the output fails', () async {
+    await surface.dispose();
+    surface = NativeAndroidSurfaceController.forTesting(
+      player: player,
+      waitForPlayer: () async {},
+      setProperty: (name, value) async {
+        if (name == 'wid' && value == '0') {
+          throw StateError('missing acknowledgement');
+        }
+      },
+    );
+    await surface.beginOpen(7);
+    video = NativeVideoController.forTesting(
+      player: player,
+      surfaceController: surface,
+      readOpenSerial: () => 7,
+    );
+    order.clear();
+    try {
+      await video!.dispose();
+    } on StateError {
+      /* observe owner below */
+    }
+    expect(engine.disposals, 1);
+    expect(order, isNot(contains('dispose')));
+  });
+
+  test(
+    'resume retries an unconfirmed detach before reusing a surface',
+    () async {
+      await surface.dispose();
+      var reject = true;
+      surface = NativeAndroidSurfaceController.forTesting(
+        player: player,
+        waitForPlayer: () async {},
+        setProperty: (key, value) async {
+          order.add('$key=$value');
+          if (reject && key == 'vo' && value == 'null') {
+            reject = false;
+            throw StateError('missing detach acknowledgement');
+          }
+        },
+      );
+      await surface.beginOpen(3, softwareRetry: true);
+      order.clear();
+      surface.didChangeAppLifecycleState(AppLifecycleState.paused);
+      await Future<void>.delayed(Duration.zero);
+      expect(order, ['vid=no', 'vo=null']);
+      surface.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        order.skip(2),
+        containsAllInOrder([
+          'vid=no',
+          'vo=null',
+          'wid=0',
+          'create',
+          'hwdec=no',
+          'vo=gpu',
+          'vid=auto',
+        ]),
+      );
+      expect(order, isNot(contains('dispose')));
+    },
+  );
+
+  test(
+    'a failed resume of the direct renderer reaches the current page',
+    () async {
+      final failures = <int>[];
+      video = NativeVideoController.forTesting(
+        player: player,
+        surfaceController: surface,
+        readOpenSerial: () => 4,
+      )..onSurfaceUnavailable = failures.add;
+      video!.events.beginOpen(openSerial: 4, mediaUri: 'file:///fixture.mp4');
+      await surface.beginOpen(4, softwareRetry: true);
+      surface.didChangeAppLifecycleState(AppLifecycleState.paused);
+      await Future<void>.delayed(Duration.zero);
+      failMethod = 'create';
+      surface.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      await Future<void>.delayed(Duration.zero);
+      expect(failures, [4]);
+      expect(await surface.readFrame(serial: 4), isFalse);
+    },
+  );
+
+  test('dispose during create never binds a retired Android surface', () async {
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      order.add(call.method);
+      if (call.method == 'create') {
+        entered.complete();
+        await release.future;
+        return {'texture_id': 1, 'wid': 10};
+      }
+      return null;
+    });
+    final opening = surface.beginOpen(4);
+    await entered.future;
+    final closing = surface.dispose();
+    release.complete();
+    await Future.wait([opening, closing]);
+    expect(order.where((c) => c == 'dispose'), hasLength(1));
+    expect(order, isNot(contains('wid=10')));
+    expect(order, isNot(contains('vid=auto')));
+  });
+
+  test(
     'an outstanding GPU image cannot arrive after the window hides',
     () async {
       await useGpu();
@@ -119,25 +249,35 @@ void main() {
     },
   );
 
-  test('GPU resumes in a visible but unfocused window exactly once', () async {
-    await useGpu();
-    await surface.beginOpen(7);
-    order.clear();
-    surface.didChangeAppLifecycleState(AppLifecycleState.hidden);
-    surface.didChangeAppLifecycleState(AppLifecycleState.paused);
-    await Future<void>.delayed(Duration.zero);
-    expect(order.where((e) => e == 'dispose'), hasLength(1));
-    surface.didChangeAppLifecycleState(AppLifecycleState.hidden);
-    surface.didChangeAppLifecycleState(AppLifecycleState.inactive);
-    await Future<void>.delayed(Duration.zero);
-    expect(order.where((e) => e == 'create'), hasLength(1));
-    order.clear();
-    surface.didChangeAppLifecycleState(AppLifecycleState.resumed);
-    await Future<void>.delayed(Duration.zero);
-    expect(order, isEmpty);
-    expect(active['open_serial'], 7);
-    expect(active['frame_count'], 0);
-  });
+  for (final output in ['gpu', 'direct', 'software']) {
+    test(
+      '$output resumes in a visible but unfocused window exactly once',
+      () async {
+        if (output == 'gpu') await useGpu();
+        await surface.beginOpen(7, softwareRetry: output == 'software');
+        order.clear();
+        surface.didChangeAppLifecycleState(AppLifecycleState.inactive);
+        await Future<void>.delayed(Duration.zero);
+        expect(order, isEmpty);
+        surface.didChangeAppLifecycleState(AppLifecycleState.hidden);
+        surface.didChangeAppLifecycleState(AppLifecycleState.paused);
+        await Future<void>.delayed(Duration.zero);
+        expect(order.where((e) => e == 'dispose'), hasLength(1));
+        surface.didChangeAppLifecycleState(AppLifecycleState.hidden);
+        surface.didChangeAppLifecycleState(AppLifecycleState.inactive);
+        await Future<void>.delayed(Duration.zero);
+        expect(order.where((e) => e == 'create'), hasLength(1));
+        order.clear();
+        surface.didChangeAppLifecycleState(AppLifecycleState.resumed);
+        await Future<void>.delayed(Duration.zero);
+        expect(order, isEmpty);
+        expect(active['open_serial'], 7);
+        expect(active['frame_count'], 0);
+        expect(surface.directOutput, output == 'direct');
+        expect(surface.softwareOutput, output == 'software');
+      },
+    );
+  }
 
   Future<bool> open(int serial) => video!.openRequest(
     NativePlaybackRequest(
@@ -151,6 +291,23 @@ void main() {
     isCurrent: () => true,
     canPlay: () => true,
     onDispatched: () => order.add('dispatch'),
+  );
+
+  test(
+    'a direct surface failure never dispatches or blames the media',
+    () async {
+      failMethod = 'create';
+      final unavailable = <int>[];
+      video = NativeVideoController.forTesting(
+        player: player,
+        surfaceController: surface,
+        readOpenSerial: () => 7,
+      )..onSurfaceUnavailable = unavailable.add;
+      expect(await open(7), isFalse);
+      expect(unavailable, [7]);
+      expect(order, isNot(contains('dispatch')));
+      expect(engine.opened, isEmpty);
+    },
   );
 
   for (final fails in [false, true]) {
@@ -251,7 +408,7 @@ void main() {
       await surface.beginOpen(8);
       expect(surface.id.value, isNot(texture));
       expect(await surface.readFrame(serial: 7), isFalse);
-      await surface.useSoftwareOutput();
+      await surface.beginOpen(9, softwareRetry: true);
       expect(order, contains('hwdec=no'));
     },
   );
@@ -369,8 +526,7 @@ void main() {
   test(
     'software output resizes its existing queue instead of recreating it',
     () async {
-      await surface.beginOpen(1);
-      await surface.useSoftwareOutput();
+      await surface.beginOpen(1, softwareRetry: true);
       final texture = surface.id.value;
       final epoch = active['epoch'];
       order.clear();
@@ -460,7 +616,7 @@ void main() {
       });
       expect(await surface.readFrame(serial: 1), isTrue);
       order.clear();
-      await surface.useSoftwareOutput();
+      await surface.beginOpen(2, softwareRetry: true);
       expect(surface.directOutput, isFalse);
       expect(surface.lastFrame, isNull);
       expect(active['frame_count'], 0);
@@ -476,6 +632,27 @@ void main() {
       );
     },
   );
+
+  test('a failed software retry cannot change the next episode', () async {
+    await surface.beginOpen(1, softwareRetry: true);
+    expect(surface.softwareOutput, isTrue);
+    order.clear();
+    await surface.beginOpen(2);
+    expect(surface.directOutput, isTrue);
+    expect(
+      order,
+      containsAllInOrder([
+        'vid=no',
+        'vo=null',
+        'wid=0',
+        'create',
+        'hwdec=mediacodec',
+        'vo=mediacodec_embed',
+        'vid=auto',
+      ]),
+    );
+    expect(await surface.readFrame(serial: 1), isFalse);
+  });
 
   test(
     'background teardown and resume preserve the user pause intent',
@@ -541,6 +718,13 @@ void main() {
 }
 
 class _Player extends PlatformPlayer {
+  int disposals = 0;
+  @override
+  Future<void> dispose() async {
+    disposals++;
+    await super.dispose();
+  }
+
   _Player() : super(configuration: const PlayerConfiguration());
   final opened = <Media>[];
   int playCalls = 0;

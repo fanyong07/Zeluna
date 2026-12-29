@@ -1,3 +1,4 @@
+import 'package:anime/src/app/app_theme.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/domain/client_media_resolver.dart';
 import 'package:anime/src/playback/local_route_ranker.dart';
@@ -9,6 +10,53 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('route text and actions stay legible on the selected surface', (
+    tester,
+  ) async {
+    for (final theme in [AnimeTheme.dark(), AnimeTheme.light()]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: theme,
+          home: Scaffold(
+            body: PlaybackLineTile(
+              line: _line(),
+              selected: true,
+              onReportAd: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final card = tester.widget<Material>(
+        find.byKey(const ValueKey('line-surface-line')),
+      );
+      final background = Color.alphaBlend(
+        card.color!,
+        theme.scaffoldBackgroundColor,
+      ).computeLuminance();
+      final report = tester.widget<TextButton>(
+        find.byKey(const ValueKey('report-ad-line')),
+      );
+      final colors = [
+        _textColor(tester, 'line-resolution-line')!,
+        _textColor(tester, 'line-url-line')!,
+        _textColor(tester, 'line-size-line')!,
+        report.style!.foregroundColor!.resolve({})!,
+        for (final band in PlaybackLineLatencyBand.values)
+          PlaybackLineTileColors.latency(band, theme.brightness),
+      ];
+      for (final color in colors) {
+        final ink = color.computeLuminance();
+        final ratio = (ink + 0.05) / (background + 0.05);
+        expect(
+          ratio < 1 ? 1 / ratio : ratio,
+          greaterThanOrEqualTo(4.5),
+          reason: '${theme.brightness} $color',
+        );
+      }
+    }
+  });
+
   testWidgets('route tiles keep ad risk internal at both layout sizes', (
     tester,
   ) async {
@@ -224,6 +272,51 @@ void main() {
     },
   );
 
+  testWidgets('URL paths and labels cannot echo private stream credentials', (
+    tester,
+  ) async {
+    const stream = 'https://cdn.example/live/demo-name/demo-key/118.ts';
+    final line = _line(
+      url: stream,
+      providerName: stream,
+      sourceName: stream,
+      title: '高清 $stream',
+    );
+    await tester.pumpWidget(_host(PlaybackLineTile(line: line)));
+    expect(find.textContaining('私密'), findsOneWidget);
+    for (final label in tester.widgetList<Text>(find.byType(Text))) {
+      expect(label.data, isNot(contains('demo-')));
+      expect(label.semanticsLabel, isNot(contains('demo-')));
+    }
+  });
+  testWidgets(
+    'a verified line with no timing cannot show available after failure',
+    (tester) async {
+      final line = _line(clientVerified: true);
+      await tester.pumpWidget(
+        _host(PlaybackLineTile(line: line, runtimeFailed: true, onTap: () {})),
+      );
+      expect(find.text('可用'), findsNothing);
+      expect(find.text('速度未知'), findsOneWidget);
+      expect(find.text('播放失败 · 可重试'), findsOneWidget);
+    },
+  );
+  testWidgets('row preview omits credentials, query and fragment', (
+    tester,
+  ) async {
+    const raw = 'https://user:pass@cdn.example/video.mp4?sig=test#part';
+    await tester.pumpWidget(_host(PlaybackLineTile(line: _line(url: raw))));
+    final preview = tester.widget<Text>(
+      find.byKey(const ValueKey('line-url-line')),
+    );
+    expect(preview.data, contains('cdn.example/video.mp4'));
+    for (final private in ['user', 'pass', 'sig=', 'part']) {
+      expect(preview.data, isNot(contains(private)));
+      expect(preview.semanticsLabel, isNot(contains(private)));
+    }
+    expect(find.textContaining('私密'), findsOneWidget);
+  });
+
   testWidgets('copy and full selectable URL do not select the route', (
     tester,
   ) async {
@@ -255,10 +348,13 @@ void main() {
         ),
       ),
     );
-    expect(
-      tester.widget<Text>(find.byKey(const ValueKey('line-url-line'))).data,
-      fullUrl,
+    final preview = tester.widget<Text>(
+      find.byKey(const ValueKey('line-url-line')),
     );
+    expect(preview.data, contains('/index.m3u8'));
+    expect(preview.data, isNot(contains('unmodified')));
+    expect(preview.semanticsLabel, isNot(contains('unmodified')));
+    expect(find.textContaining('私密'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('copy-line-url-line')));
     await tester.pump();
     expect(copied, [fullUrl]);
@@ -302,7 +398,8 @@ void main() {
           ),
         ),
       );
-      expect(find.text('播放失败 · 可重试'), findsOneWidget);
+      expect(find.text('播放失败'), findsOneWidget);
+      expect(find.textContaining('可重试'), findsNothing);
       expect(find.byKey(const ValueKey('line-url-line')), findsOneWidget);
       expect(find.byKey(const ValueKey('copy-line-url-line')), findsOneWidget);
       expect(
@@ -649,6 +746,7 @@ PlaybackLine _line({
   bool adFallback = false,
   bool available = true,
   bool requiresClientProbe = false,
+  bool clientVerified = false,
   String diagnosticStatus = '',
   ClientMediaResolverDescriptor? clientResolver,
 }) => PlaybackLine(
@@ -672,5 +770,6 @@ PlaybackLine _line({
   videoHeight: height,
   available: available,
   requiresClientProbe: requiresClientProbe,
+  clientVerified: clientVerified,
   diagnosticStatus: diagnosticStatus,
 );

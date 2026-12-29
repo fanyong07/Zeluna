@@ -86,10 +86,12 @@ class PendingLocalAccountRegistration {
   const PendingLocalAccountRegistration({
     required this.account,
     required this.importGuestData,
+    this.awaitingCredential = false,
   });
 
   final LocalAccount account;
   final bool importGuestData;
+  final bool awaitingCredential;
 }
 
 class PendingLocalAccountDeletion {
@@ -190,6 +192,7 @@ class LocalAccountRepository {
   Future<LocalAccount> beginCloudRegistration({
     required LocalAccount account,
     required bool importGuestData,
+    bool awaitingCredential = false,
   }) async {
     if (!account.cloudAuthenticated ||
         account.id.isEmpty ||
@@ -204,14 +207,69 @@ class LocalAccountRepository {
     await _box.put(_pendingRegistrationKey, {
       ...stored.toJson(),
       'importGuestData': importGuestData,
+      if (awaitingCredential) 'awaitingCredential': true,
     });
     return account;
   }
 
-  Future<LocalAccount> rememberCloudAccount(LocalAccount account) async {
-    if (!account.cloudAuthenticated) {
+  Future<void> _storeCloudAccount(LocalAccount account) {
+    if (!account.cloudAuthenticated || account.id.isEmpty) {
       throw const AccountException('账号保存失败，请重新登录');
     }
+    return _box.put(
+      _recordKey(account.id),
+      _StoredLocalAccount.cloud(account).toJson(),
+    );
+  }
+
+  /// Stage the local account before replacing the credential. A failed
+  /// secure write must not move guest data or remove the old email mapping.
+  Future<void> activateCloudAccount(
+    LocalAccount account,
+    Future<void> Function() commit, {
+    bool importGuestData = false,
+  }) async {
+    final key = _recordKey(account.id);
+    final priorRecord = _box.get(key);
+    final priorActive = _box.get(_activeAccountKey);
+    Future<void> restore(String slot, dynamic previous) =>
+        previous == null ? _box.delete(slot) : _box.put(slot, previous);
+
+    if (importGuestData) {
+      // Before committing either store, reserve the very first import.
+      // A staged marker alone must never authorize a guest data move.
+      if (priorRecord != null) throw const AccountException('该账号已存在，请重新登录');
+      await beginCloudRegistration(
+        account: account,
+        importGuestData: true,
+        awaitingCredential: true,
+      );
+    }
+    try {
+      await _storeCloudAccount(account);
+      await setActiveAccount(account.id);
+      await _box.flush();
+      await commit();
+    } catch (_) {
+      try {
+        if (_box.get(_activeAccountKey) != priorActive) {
+          await restore(_activeAccountKey, priorActive);
+        }
+      } finally {
+        if (_box.get(key) != priorRecord) await restore(key, priorRecord);
+        if (importGuestData) await cancelUnverifiedRegistration(account.id);
+      }
+      rethrow;
+    }
+  }
+
+  Future<LocalAccount> rememberCloudAccount(LocalAccount account) async {
+    await _storeCloudAccount(account);
+    await removeReplacedCloudAliases(account);
+    return account;
+  }
+
+  Future<void> removeReplacedCloudAliases(LocalAccount account) async {
     for (final stored in _storedAccounts().toList(growable: false)) {
       if (stored.account.cloudAuthenticated &&
           stored.account.email.toLowerCase() == account.email.toLowerCase() &&
@@ -219,11 +277,6 @@ class LocalAccountRepository {
         await _box.delete(_recordKey(stored.account.id));
       }
     }
-    await _box.put(
-      _recordKey(account.id),
-      _StoredLocalAccount.cloud(account).toJson(),
-    );
-    return account;
   }
 
   PendingLocalAccountRegistration? pendingRegistration() {
@@ -235,6 +288,7 @@ class LocalAccountRepository {
       return PendingLocalAccountRegistration(
         account: stored.account,
         importGuestData: json['importGuestData'] as bool? ?? false,
+        awaitingCredential: json['awaitingCredential'] == true,
       );
     } catch (_) {
       return null;
@@ -309,14 +363,45 @@ class LocalAccountRepository {
     }
   }
 
-  Future<void> completeRegistration(String accountId) async {
+  Future<void> cancelUnverifiedRegistration(
+    String accountId, {
+    bool dropStagedRecord = false,
+  }) async {
+    final pending = pendingRegistration();
+    if (pending != null &&
+        pending.awaitingCredential &&
+        pending.account.id == accountId) {
+      if (dropStagedRecord) {
+        if (_box.get(_activeAccountKey) == accountId) await signOut();
+        await _box.delete(_recordKey(accountId));
+      }
+      await _box.delete(_pendingRegistrationKey);
+    }
+  }
+
+  Future<void> completeRegistration(
+    String accountId, {
+    String? verifiedOwner,
+  }) async {
     final raw = _box.get(_pendingRegistrationKey);
     if (raw is! Map) throw const AccountException('账号创建流程已中断，请重新创建');
     final stored = _StoredLocalAccount.fromJson(raw.cast<String, dynamic>());
     if (stored.account.id != accountId) {
       throw const AccountException('账号创建没有完成，请重新创建');
     }
-    await _box.put(_recordKey(accountId), stored.toJson());
+    if (raw['awaitingCredential'] == true) {
+      if (verifiedOwner != accountId) throw const AccountException('请重新确认账号');
+      if (_readStored(accountId)?.account.cloudAuthenticated != true) {
+        await _box.put(_recordKey(accountId), stored.toJson());
+      }
+      await _box.put(
+        _pendingRegistrationKey,
+        {...raw}..remove('awaitingCredential'),
+      );
+      await _box.flush();
+    } else {
+      await _box.put(_recordKey(accountId), stored.toJson());
+    }
   }
 
   Future<void> finalizeRegistration(String accountId) async {
@@ -326,7 +411,7 @@ class LocalAccountRepository {
     if (stored.account.id != accountId) {
       throw const AccountException('账号创建没有完成，请重新创建');
     }
-    if (_readStored(accountId) == null) {
+    if (raw['awaitingCredential'] == true || _readStored(accountId) == null) {
       throw const AccountException('账号还没创建完成，请重试');
     }
     await _box.delete(_pendingRegistrationKey);

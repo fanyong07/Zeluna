@@ -18,6 +18,137 @@ import 'package:http/testing.dart';
 void main() {
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
 
+  for (final kind in [MediaLibraryKind.alist, MediaLibraryKind.webdav]) {
+    Future<(List<PlaybackLine>, List<String>)> lookupFixture(
+      List<String> names, {
+      String title = '进击银河',
+      int? season = 2,
+      String folder = '/',
+    }) async {
+      final loaded = <String>[];
+      final adapter = MediaLibraryAdapter(
+        createClient: () => MockClient((request) async {
+          if (kind == MediaLibraryKind.webdav) {
+            return _dav([
+              for (final name in names)
+                _davEntry(
+                  Uri(
+                    pathSegments: [
+                      '',
+                      ...folder.split('/').where((part) => part.isNotEmpty),
+                      name,
+                    ],
+                  ).toString(),
+                ),
+            ]);
+          }
+          if (request.url.path.endsWith('/search')) {
+            return http.Response.bytes(
+              utf8.encode(
+                jsonEncode({
+                  'data': {
+                    'items': [
+                      for (final file in names)
+                        {'name': file, 'parent': folder},
+                    ],
+                  },
+                }),
+              ),
+              200,
+              headers: const {
+                'Content-Type': 'application/json; charset=utf-8',
+              },
+            );
+          }
+          loaded.add(jsonDecode(request.body)['path'] as String);
+          return http.Response(jsonEncode({'raw_url': '/episode.mkv'}), 200);
+        }),
+      );
+      await adapter.saveLibrary(
+        name: 'Fixture',
+        kind: kind,
+        endpoint: 'https://example.invalid/',
+        secret: '',
+      );
+      final subject = _subject(title, source: 'bangumi', originalTitle: '进击银河');
+      final lines = await adapter
+          .lookup(
+            subject,
+            _episode(number: 2, season: season, seasonEpisode: 2),
+          )
+          .toList();
+      return (lines, loaded);
+    }
+
+    for (final suffix in ['第二季', '第２季', '第2季']) {
+      test(
+        '$kind resolves $suffix from a title without explicit episode season',
+        () async {
+          final (lines, paths) = await lookupFixture(
+            ['进击银河.S01E02.mkv', '进击银河.S02E02.mkv'],
+            title: '进击银河 $suffix',
+            season: null,
+          );
+          expect(lines, hasLength(1));
+          if (kind == MediaLibraryKind.alist) {
+            expect(paths, ['/进击银河.S02E02.mkv']);
+          } else {
+            expect(
+              Uri.parse(lines.single.url!).pathSegments.last,
+              '进击银河.S02E02.mkv',
+            );
+          }
+        },
+      );
+    }
+
+    for (final file in [
+      '进击银河外传.S02E02.mkv',
+      '进击银河.S02E02.5.mkv',
+      '进击银河.S02E02-E04.mkv',
+      '进击银河.S02E02.预告版.mkv',
+      '进击银河 第2季 第2集预告片.mkv',
+      '进击银河.S02E02.SP.mkv',
+      '进击银河.S02E02.[EP03].mkv',
+      '进击银河 第2季 - 02.5.mkv',
+      '进击银河 第2季 - 02-04.mkv',
+    ]) {
+      test('$kind cannot substitute $file for a main episode', () async {
+        final (lines, paths) = await lookupFixture([file]);
+        expect(paths, isEmpty);
+        expect(lines, isEmpty);
+      });
+    }
+    for (final resolution in ['480p', '1080i', '1080p', '2160p', '4K']) {
+      test(
+        '$kind accepts a numeric title and $resolution after the episode',
+        () async {
+          final (lines, _) = await lookupFixture([
+            '86 不存在的战区.S02E02.$resolution.mkv',
+          ], title: '86 不存在的战区');
+          expect(lines, hasLength(1));
+        },
+      );
+    }
+
+    const folder = '/进击银河 第二季';
+    test('$kind rejects a conflicting season folder', () async {
+      final (lines, paths) = await lookupFixture(
+        ['进击银河.S01E02.mkv', '进击银河 E02.mkv'],
+        folder: folder,
+        season: 1,
+      );
+      expect(paths, isEmpty);
+      expect(lines, isEmpty);
+    });
+    test('$kind recognizes a season from the matching series folder', () async {
+      final (correct, _) = await lookupFixture([
+        '进击银河 E02.mkv',
+      ], folder: folder);
+      expect(correct, hasLength(1));
+    });
+  }
+
   test(
     'Emby prefers TMDB identity and opens an original stream without persisting headers on the line',
     () async {
@@ -991,6 +1122,8 @@ void main() {
                   'items': [
                     for (final file in ['[03][1080p].mkv', '[05][1080p].mkv'])
                       {'name': file, 'parent': '/anime/Frieren/Season 2'},
+                    // Bare 04 cannot stand for season 2 episode 4.
+                    {'name': '[04][1080p].mkv', 'parent': '/anime/Frieren'},
                   ],
                 },
               }),

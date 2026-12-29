@@ -20,6 +20,7 @@ void main() {
     for (final (abs, local, labels, hit) in <(int, int?, List<String>, int?)>[
       (27, null, ['第1集', '第2集'], null),
       (27, 2, ['第2集', '第1集'], 0),
+      (27, 2, ['第2集', '第26集'], null),
       (27, 2, ['第2集', '第27集'], 1),
       (27, 2, ['全集'], null),
       (1, null, ['第10集', '第11集'], null),
@@ -3159,6 +3160,8 @@ segment-1.ts
       bool useOrder = false,
       bool entryMatches = true,
       bool race = false,
+      int? regularNumber,
+      String? middleLink,
       String? soraniAlias,
     }) async {
       final seen = <int>{};
@@ -3207,7 +3210,9 @@ segment-1.ts
           }
           final rows = [
             for (final (i, name) in labels.indexed)
-              '<li><a class="goto-chapter" href="/watch/$i?chapter_id=$i"><span>$name</span></a></li>',
+              '<li><a class="goto-chapter" '
+                  '${i == 1 && middleLink != null ? middleLink : 'href="/watch/$i?chapter_id=$i"'}>'
+                  '<span>$name</span></a></li>',
           ].join();
           return _html(
             '<div class="scroll-content"><div class="playlist"><ul class="line">$rows</ul></div></div>',
@@ -3275,8 +3280,8 @@ segment-1.ts
         }),
         episode: AnimeEpisode.fromJson({
           ..._episode.toJson(),
-          'number': 13,
-          'seasonEpisodeNumber': 1,
+          'number': regularNumber ?? 13,
+          'seasonEpisodeNumber': regularNumber ?? 1,
           'seasonNumber': season,
         }),
         verifyPlayable: false,
@@ -3291,10 +3296,95 @@ segment-1.ts
       expect(searches, race ? 2 : greaterThan(0));
       expect(details, entryMatches ? 1 : 0);
       expect(seen, <int>{?first});
+      if (!entryMatches) {
+        expect(lines, isNotEmpty);
+        expect(
+          lines.map((line) => line.diagnosticStatus),
+          everyElement(
+            candidate.isEmpty
+                ? isNot(PlaybackDiscoveryStatus.searchMiss)
+                : equals(PlaybackDiscoveryStatus.searchMiss),
+          ),
+        );
+      }
+      if (season == 2 && candidate == '作品 第二季' && first == null) {
+        expect(lines, isNotEmpty);
+        expect(
+          lines.map((line) => line.diagnosticStatus),
+          everyElement(PlaybackDiscoveryStatus.matchedNoEpisode),
+        );
+      }
     }
+
+    for (final rule in [_animekoRule, xg]) {
+      test(
+        '${rule.engine} keeps empty episode slots before resolving links',
+        () async {
+          const titles = ['启航', '归途', '终点'];
+          for (final middle in [
+            '',
+            'href=""',
+            if (rule == xg) 'href="/watch?chapter_id=!"',
+          ]) {
+            await check(
+              rule,
+              series,
+              titles,
+              regularNumber: 2,
+              split: false,
+              middleLink: middle,
+            );
+            await check(
+              rule,
+              series,
+              titles,
+              regularNumber: 3,
+              split: false,
+              middleLink: middle,
+              first: 2,
+            );
+          }
+          await check(
+            rule,
+            series,
+            titles,
+            regularNumber: 2,
+            split: false,
+            first: 1,
+          );
+        },
+      );
+    }
+    test('a repeated chapter id cannot turn episode three into two', () async {
+      const repeated = 'href="/watch?chapter_id=0"';
+      await check(
+        xg,
+        series,
+        ['启航', '归途', '终点'],
+        regularNumber: 2,
+        split: false,
+        middleLink: repeated,
+      );
+      await check(
+        xg,
+        series,
+        ['第1集', '第2集', '第3集'],
+        regularNumber: 3,
+        split: false,
+        middleLink: repeated,
+        first: 2,
+      );
+    });
 
     for (final rule in routes) {
       group(rule == api ? 'chapter API' : rule.engine, () {
+        test(
+          'a returned unrelated title is a search miss, not a supplier outage',
+          () async {
+            await check(rule, '其他作品', ['第1集'], entryMatches: false);
+            await check(rule, '', ['第1集'], entryMatches: false);
+          },
+        );
         test('an alias cannot lend another title its part number', () async {
           await check(rule, '作品 / 番外 第2部分', ['第1集'], entryMatches: false);
           await check(rule, '作品 / 作品 第2部分', ['第1集'], first: 0);
@@ -3308,6 +3398,29 @@ segment-1.ts
             await check(rule, series, ['第1集'], race: true);
           });
         }
+        test(
+          'only a matched season detail may use bare local chapter numbers',
+          () async {
+            const labels = ['第1集', '第2集'];
+            await check(rule, series, labels, season: 2, split: false);
+            await check(rule, '作品 / 番外 第二季', labels, season: 2, split: false);
+            await check(
+              rule,
+              '作品 第二季',
+              labels,
+              season: 2,
+              split: false,
+              first: 0,
+            );
+            await check(
+              rule,
+              '作品 第二季',
+              ['第2集', '第13集'],
+              season: 2,
+              split: false,
+            );
+          },
+        );
         test('named part with season-wide chapters', () async {
           final rows = [for (var n = 13; n <= 25; n++) 'S01E$n'];
           await check(rule, part, rows, first: 0);

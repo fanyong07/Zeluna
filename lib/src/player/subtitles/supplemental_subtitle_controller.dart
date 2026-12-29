@@ -65,6 +65,10 @@ class SupplementalSubtitleController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// A manual choice supersedes even an in-flight restore on this same line.
+  /// Keep the current text visible until the replacement is ready.
+  int beginSelection() => ++_generation;
+
   Future<bool> selectDocument(
     SubtitleDocument value, {
     required int expectedGeneration,

@@ -670,6 +670,7 @@ class _PlayerGestureSurfaceState extends State<PlayerGestureSurface> {
   double _horizontalDragDx = 0;
   Duration _seekTarget = Duration.zero;
   bool _hasPendingSeek = false;
+  Future<void> Function(Duration)? _dragSeek;
 
   bool get _supportsMobileGestures =>
       widget.mobileGesturesEnabled ??
@@ -818,15 +819,15 @@ class _PlayerGestureSurfaceState extends State<PlayerGestureSurface> {
 
   void _handleHorizontalEnd(DragEndDetails details) {
     if (_gestureKind != _PlayerGestureKind.seek) return;
-    final shouldCommit = _hasPendingSeek;
+    final seek = _dragSeek;
+    _dragSeek = null;
+    if (_hasPendingSeek && seek != null) unawaited(seek(_seekTarget));
     _hasPendingSeek = false;
-    if (shouldCommit && widget.onSeek != null) {
-      unawaited(widget.onSeek!(_seekTarget));
-    }
     _scheduleOverlayHide();
   }
 
   void _handleHorizontalCancel() {
+    _dragSeek = null;
     if (_gestureKind != _PlayerGestureKind.seek) return;
     _hasPendingSeek = false;
     _scheduleOverlayHide();
@@ -926,6 +927,11 @@ class _PlayerGestureSurfaceState extends State<PlayerGestureSurface> {
         onVerticalDragEnd: _supportsMobileGestures ? _handleVerticalEnd : null,
         onVerticalDragCancel: _supportsMobileGestures
             ? _handleVerticalCancel
+            : null,
+        // The surface outlives the media. Keep the original guarded seek
+        // until this finger lifts, even if a different episode starts.
+        onHorizontalDragDown: _canSeekHorizontally
+            ? (_) => _dragSeek = widget.onSeek
             : null,
         onHorizontalDragStart: _canSeekHorizontally
             ? _handleHorizontalStart

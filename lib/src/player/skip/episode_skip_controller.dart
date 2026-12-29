@@ -6,6 +6,7 @@ import 'skip_segment.dart';
 
 class EpisodeSkipController extends ChangeNotifier {
   int _generation = 0;
+  bool _requestedOnline = false;
   Duration _duration = Duration.zero;
   List<SkipSegment> _manual = const [],
       _chapters = const [],
@@ -18,10 +19,21 @@ class EpisodeSkipController extends ChangeNotifier {
   SkipSegment? activeSegmentAt(Duration position) =>
       _segments.where((s) => s.contains(position)).firstOrNull;
 
-  void resetForEpisode() {
+  void _invalidateOnline() {
     _generation++;
+    _requestedOnline = false;
+    _online = const [];
+  }
+
+  void resetForLine() {
+    _invalidateOnline();
+    updateChapters(null);
+  }
+
+  void resetForEpisode() {
+    _invalidateOnline();
     _duration = Duration.zero;
-    _manual = _chapters = _online = _danmaku = const [];
+    _manual = _chapters = _danmaku = const [];
     _chapterJson = null;
     _comments = const [];
     _merge();
@@ -29,6 +41,8 @@ class EpisodeSkipController extends ChangeNotifier {
 
   void updateDuration(Duration value) {
     if (value == _duration) return;
+    // The provider indexes cuts by their length in whole seconds.
+    if (value.inSeconds != _duration.inSeconds) _invalidateOnline();
     _duration = value;
     _chapters = parseMpvChapterSkipSegments(_chapterJson, duration: value);
     _danmaku = analyzeDanmakuSkipSegments(_comments, duration: value);
@@ -57,8 +71,20 @@ class EpisodeSkipController extends ChangeNotifier {
     EpisodeSkipRepository repository,
     AnimeSubject subject,
     int episodeNumber,
-    ExternalServiceSettings services,
-  ) async {
+    ExternalServiceSettings services, {
+    Iterable<AnimeEpisode> catalogue = const [],
+  }) async {
+    if (_requestedOnline) return;
+    _requestedOnline = true;
+    // Online timestamps identify an episode only by its absolute number.
+    // A season-local collision cannot safely be resolved by that service.
+    String? firstKey;
+    for (final entry in catalogue) {
+      if (entry.number != episodeNumber) continue;
+      final key = entry.scopedKey(subjectKey: subject.identityKey);
+      if (firstKey != null && firstKey != key) return;
+      firstKey = key;
+    }
     final generation = _generation;
     final result = await repository.load(
       subject: subject,

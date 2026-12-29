@@ -14,14 +14,17 @@ abstract final class PlaybackLineTileColors {
     final dark = brightness == Brightness.dark;
     return switch (band) {
       PlaybackLineLatencyBand.fast =>
-        dark ? AppColors.success : const Color(0xFF0E7A50),
+        dark ? AppColors.success : const Color(0xFF0B7148),
       PlaybackLineLatencyBand.moderate =>
-        dark ? AppColors.warning : const Color(0xFFA16207),
-      PlaybackLineLatencyBand.slow =>
-        dark ? AppColors.danger : const Color(0xFFC81E42),
+        dark ? AppColors.warning : const Color(0xFF905607),
+      PlaybackLineLatencyBand.slow => danger(brightness),
       PlaybackLineLatencyBand.unknown => unknown(brightness),
     };
   }
+
+  static Color danger(Brightness brightness) => brightness == Brightness.dark
+      ? const Color(0xFFFF8D97)
+      : const Color(0xFFC81E42);
 
   static Color size(Brightness brightness) => brightness == Brightness.dark
       ? AppColors.primary2
@@ -29,11 +32,12 @@ abstract final class PlaybackLineTileColors {
 
   static Color resolution(Brightness brightness) =>
       brightness == Brightness.dark
-      ? AppColors.violet
+      ? const Color(0xFFB69BFF)
       : const Color(0xFF6D28D9);
 
-  static Color unknown(Brightness brightness) =>
-      brightness == Brightness.dark ? AppColors.muted : AppColors.lightMuted;
+  static Color unknown(Brightness brightness) => brightness == Brightness.dark
+      ? const Color(0xFFAAAAB6)
+      : AppColors.lightMuted;
 }
 
 /// A later probe may select another HLS child. Use the decoded rendition
@@ -83,6 +87,32 @@ class PlaybackMetricScope extends InheritedWidget {
   }
 }
 
+/// Use the same readiness check as the player. A diagnostic label alone
+/// does not make a stale or unverified candidate ready to play.
+bool playbackRowNeedsCheck(PlaybackLine line) =>
+    line.hasRouteUrl &&
+    !line.isChapterResolution &&
+    (line.available
+        ? playbackLineNeedsPreDisplayVerification(line)
+        : line.requiresClientProbe ||
+              line.diagnosticStatus ==
+                  PlaybackDiscoveryStatus.clientProbeRequired);
+
+// IPTV paths can contain account details even without a query string.
+final _publicFilename = RegExp(
+  r'^(?:index|master|video|playlist|stream|main|[0-9]{1,6})\.(?:m3u8|mpd|mp4|mkv|webm|mov|flv|ts)$',
+  caseSensitive: false,
+);
+
+String _urlPreview(String value) {
+  final uri = Uri.parse(value);
+  if (uri.scheme == 'file' || uri.scheme == 'content') return '本地媒体';
+  final slash = uri.path.lastIndexOf('/');
+  final filename = uri.path.substring(slash + 1);
+  if (!_publicFilename.hasMatch(filename)) return '${uri.origin}/…';
+  return '${uri.origin}${slash > 0 ? '/…' : ''}/$filename';
+}
+
 /// Shared flat route row for detail pages and both player layouts.
 ///
 /// [onTap] is the route-selection action. URL inspection/copy have their own
@@ -116,30 +146,46 @@ class PlaybackLineTile extends StatelessWidget {
     final metrics = selected
         ? PlaybackMetricScope._metricsFor(context, line)!
         : line;
-    final provider = playbackLineProviderLabel(line);
+    final source = playbackLineProviderLabel(line);
+    final provider = source.contains('://') ? '线路' : source;
     final title = playbackLineTitleLabel(line);
     final url = playbackLineMediaUrl(line);
+    final preview = url == null ? null : _urlPreview(url);
     final pendingResolver = line.isChapterResolution;
     // Do not let a pending chapter task masquerade as a playable media route.
     final routeTap = pendingResolver ? null : onTap;
+    final pending = playbackRowNeedsCheck(line);
     final failed =
         runtimeFailed ||
         (!line.available &&
-            !line.requiresClientProbe &&
+            !pending &&
             !pendingResolver &&
+            !inactivePlaybackSources.contains(line.diagnosticStatus) &&
             line.diagnosticStatus != PlaybackDiscoveryStatus.searching &&
             line.diagnosticStatus != PlaybackDiscoveryStatus.matched);
     final status = runtimeFailed
-        ? '播放失败 · 可重试'
+        ? (routeTap == null ? '播放失败' : '播放失败 · 可重试')
+        : pendingResolver
+        ? '本机解析中'
+        : pending
+        ? (routeTap == null ? '待验证' : '待验证 · 点按尝试')
         : !line.available
         ? playbackLineFailureLabel(line)
         : null;
+    final latency =
+        status != null &&
+            !pendingResolver &&
+            playbackLineLatencyBand(line) == PlaybackLineLatencyBand.unknown
+        ? '速度未知'
+        : playbackLineLatencyLabel(line);
     final textStyle =
         theme.textTheme.bodySmall ?? const TextStyle(fontSize: 12);
     final metricStyle = textStyle.copyWith(fontWeight: FontWeight.w700);
+    final largeLabels = MediaQuery.textScalerOf(context).scale(12) > 16;
     final showTitle =
         title.isNotEmpty &&
         title != provider &&
+        !title.contains('://') &&
         title != line.url?.trim() &&
         !RegExp(r'^(?:聚合)?线路\s*\d*$').hasMatch(title);
 
@@ -247,10 +293,9 @@ class PlaybackLineTile extends StatelessWidget {
                     _PlaybackLineMetrics(
                       children: [
                         Text(
-                          playbackLineLatencyLabel(line),
+                          latency,
                           key: ValueKey('line-latency-${line.id}'),
-                          semanticsLabel:
-                              '延迟：${playbackLineLatencyLabel(line)}',
+                          semanticsLabel: '延迟：$latency',
                           style: metricStyle.copyWith(
                             color: PlaybackLineTileColors.latency(
                               playbackLineLatencyBand(line),
@@ -275,6 +320,8 @@ class PlaybackLineTile extends StatelessWidget {
                           semanticsLabel:
                               '分辨率：${playbackLineResolutionLabel(metrics)}',
                           style: metricStyle.copyWith(
+                            // Keep four-digit dimensions together at larger text sizes.
+                            letterSpacing: largeLabels ? -0.5 : null,
                             color: playbackLineHasKnownResolution(metrics)
                                 ? PlaybackLineTileColors.resolution(brightness)
                                 : muted,
@@ -287,8 +334,7 @@ class PlaybackLineTile extends StatelessWidget {
                         ),
                       ],
                     ),
-                    if (status != null &&
-                        status != playbackLineLatencyLabel(line))
+                    if (status != null && status != latency)
                       Padding(
                         padding: const EdgeInsets.only(top: 4),
                         child: Text(
@@ -305,7 +351,7 @@ class PlaybackLineTile extends StatelessWidget {
                           ),
                         ),
                       ),
-                    if (url == null)
+                    if (url == null || preview == null)
                       Padding(
                         padding: const EdgeInsets.only(top: 4),
                         child: Text(
@@ -317,39 +363,47 @@ class PlaybackLineTile extends StatelessWidget {
                     else ...[
                       const SizedBox(height: 4),
                       Text(
-                        url,
+                        preview,
                         key: ValueKey('line-url-${line.id}'),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: textStyle.copyWith(color: muted),
-                        semanticsLabel: '视频 URL：$url',
+                        semanticsLabel: '视频 URL：$preview',
                       ),
+                      if (preview != url)
+                        Text(
+                          '完整地址可能含私密信息',
+                          style: textStyle.copyWith(color: muted),
+                        ),
                       Wrap(
-                        spacing: 4,
-                        runSpacing: 0,
+                        spacing: largeLabels ? 2 : 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           TextButton.icon(
                             key: ValueKey('view-line-url-${line.id}'),
                             onPressed: () => _showUrl(context, url),
-                            style: _urlButtonStyle(muted),
-                            icon: const Icon(Icons.link_rounded, size: 16),
-                            label: const Text('完整 URL'),
+                            style: _urlButtonStyle(theme, muted),
+                            icon: largeLabels
+                                ? null
+                                : const Icon(Icons.link_rounded, size: 16),
+                            label: const Text('查看', semanticsLabel: '查看完整 URL'),
                           ),
                           TextButton.icon(
                             key: ValueKey('copy-line-url-${line.id}'),
                             onPressed: () => _copyUrl(context, url),
-                            style: _urlButtonStyle(muted),
-                            icon: const Icon(Icons.copy_rounded, size: 15),
-                            label: const Text('复制 URL'),
+                            style: _urlButtonStyle(theme, muted),
+                            icon: largeLabels
+                                ? null
+                                : const Icon(Icons.copy_rounded, size: 15),
+                            label: const Text('复制', semanticsLabel: '复制完整 URL'),
                           ),
                           if (onReportAd != null)
                             TextButton.icon(
                               key: ValueKey('report-ad-${line.id}'),
                               onPressed: onReportAd,
                               style: _urlButtonStyle(
-                                brightness == Brightness.dark
-                                    ? AppColors.danger
-                                    : const Color(0xFFC81E42),
+                                theme,
+                                PlaybackLineTileColors.danger(brightness),
                               ),
                               icon: const Icon(Icons.block_outlined, size: 15),
                               label: Text(selected ? '有广告换线' : '标记有广告'),
@@ -377,13 +431,14 @@ class PlaybackLineTile extends StatelessWidget {
     );
   }
 
-  ButtonStyle _urlButtonStyle(Color color) => TextButton.styleFrom(
-    foregroundColor: color,
-    padding: const EdgeInsets.symmetric(vertical: 4),
-    minimumSize: const Size(48, 40),
-    tapTargetSize: MaterialTapTargetSize.padded,
-    textStyle: const TextStyle(fontSize: 12),
-  );
+  ButtonStyle _urlButtonStyle(ThemeData theme, Color color) =>
+      TextButton.styleFrom(
+        foregroundColor: color,
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        minimumSize: const Size(48, 40),
+        tapTargetSize: MaterialTapTargetSize.padded,
+        textStyle: theme.textTheme.labelMedium?.copyWith(fontSize: 12),
+      );
 
   Future<void> _copyUrl(BuildContext context, String url) async {
     await Clipboard.setData(ClipboardData(text: url));
@@ -444,9 +499,10 @@ class _PlaybackLineMetrics extends StatelessWidget {
         final columns = constraints.maxWidth >= scaler.scale(4 * 112) + 3 * 12
             ? 4
             : 2;
-        final width = (constraints.maxWidth - (columns - 1) * 12) / columns;
+        final gap = constraints.maxWidth < scaler.scale(2 * 100) ? 8.0 : 12.0;
+        final width = (constraints.maxWidth - (columns - 1) * gap) / columns;
         return Wrap(
-          spacing: 12,
+          spacing: gap,
           runSpacing: 5,
           children: [
             for (final child in children) SizedBox(width: width, child: child),

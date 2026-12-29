@@ -23,7 +23,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 
 void main() {
   testWidgets(
-    'Windows profile cards and rail open immediately and return in place',
+    'Windows library and tools open immediately and return in place',
     (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(2048, 1080);
@@ -66,11 +66,10 @@ void main() {
       Finder tile(String title) => find.byWidgetPredicate(
         (w) => w is SettingsShortcut && w.title == title,
       );
-      Finder rail(String title) => find.byWidgetPredicate(
-        (w) => w is SettingsRailRow && w.title == title,
-      );
-      expect(tile('观看记录'), findsNothing);
-      expect(find.byType(SettingsShortcut), findsNWidgets(12));
+      expect(tile('观看记录'), findsOneWidget);
+      expect(find.byType(SettingsShortcut), findsNWidgets(13));
+      expect(find.byType(SettingsRailRow), findsNothing);
+      expect(find.text('登录 / 注册'), findsOneWidget);
       expect(
         find.descendant(
           of: find.byKey(AppChrome.profileHistorySectionKey),
@@ -78,22 +77,24 @@ void main() {
         ),
         findsOneWidget,
       );
-      final right = tester.getRect(tile('版本信息')).right;
-      for (final title in ['打开媒体', '下载管理']) {
-        expect(tester.getRect(tile(title)).right, closeTo(right, 0.01));
+      final top = tester.getTopLeft(tile('扩展来源')).dy;
+      expect(tester.getTopLeft(find.text('最近观看')).dy, lessThan(top));
+      for (final title in ['播放设置', '系统设置']) {
+        expect(tester.getTopLeft(tile(title)).dy, closeTo(top, 0.01));
       }
+      tester.view.physicalSize = const Size(2048, 580);
+      await tester.pumpAndSettle();
       final profile = find.byType(ProfilePage);
       final element = tester.element(profile);
-      final scroll = Scrollable.of(tester.element(tile('账号管理'))).position;
-      await tester.drag(tile('账号管理'), const Offset(0, -100));
+      final scroll = Scrollable.of(tester.element(tile('观看记录'))).position;
+      await tester.drag(tile('观看记录'), const Offset(0, -100));
       await tester.pumpAndSettle();
       expect(scroll.pixels, greaterThan(0));
-      final offset = scroll.pixels;
       for (final (target, path) in [
         (tile('扩展来源'), '/profile/rules'),
         (tile('私有媒体库'), '/settings/media-sources'),
         (tile('打开媒体'), '/player/open'),
-        (tile('账号管理'), '/profile/account'),
+        (find.text('登录 / 注册'), '/profile/account'),
         (tile('追番列表'), '/profile/following'),
         (tile('全部收藏'), '/profile/favorites'),
         (tile('下载管理'), '/profile/offline'),
@@ -102,11 +103,13 @@ void main() {
         (tile('弹幕设置'), '/profile/danmaku'),
         (tile('系统设置'), '/settings'),
         (tile('版本信息'), '/profile/version'),
-        (rail('观看记录'), '/history'),
-        (rail('追番列表'), '/profile/following'),
-        (rail('收藏列表'), '/profile/favorites'),
-        (rail('反馈记录'), '/profile/feedback'),
+        (tile('观看记录'), '/history'),
+        (tile('反馈记录'), '/profile/feedback'),
       ]) {
+        await tester.ensureVisible(target);
+        await tester.pumpAndSettle();
+        final offset = scroll.pixels;
+        expect(target.hitTestable(), findsOneWidget, reason: path);
         await tester.tap(target);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 16));
@@ -125,13 +128,15 @@ void main() {
         expect(scroll.pixels, closeTo(offset, 0.01), reason: path);
         expect(tester.takeException(), isNull, reason: path);
       }
-      await tester.tap(find.text('全部历史 ›'));
+      await tester.ensureVisible(find.text('全部历史'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('全部历史'));
       await tester.pumpAndSettle();
       expect(find.text('收起历史'), findsOneWidget);
       tester.view.physicalSize = const Size(900, 800);
       await tester.pumpAndSettle();
       expect(
-        tester.getRect(tile('账号管理')).left,
+        tester.getRect(tile('观看记录')).left,
         tester.getRect(tile('全部收藏')).left,
       );
       expect(

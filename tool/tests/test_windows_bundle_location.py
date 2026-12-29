@@ -21,6 +21,11 @@ class TestWindowsBundleLocation(unittest.TestCase):
             child = self.root / name
             child.mkdir()
             (child / "CMakeLists.txt").touch()
+        # Use the real overlay include. The fixture has no video plugin target,
+        # so CMake can validate the rules without a compiler or plugin files.
+        overlay = Path("video_output/overlay.cmake")
+        (self.root / overlay.parent).mkdir()
+        shutil.copyfile(WINDOWS / overlay, self.root / overlay)
         self.plugin = self.root / "flutter/generated_plugins.cmake"
         self.plugin.touch()
         # No compiler, plugin code, install rules or actual removal in this fixture.

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -122,7 +123,11 @@ std::wstring Utf16FromUtf8(const std::string& value) {
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
-FlutterWindow::~FlutterWindow() {}
+FlutterWindow::~FlutterWindow() {
+  // AppExitType::required can end the message loop without WM_CLOSE. Destroy
+  // the host while the derived handler and the caption data are still alive.
+  Destroy();
+}
 
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
@@ -133,12 +138,14 @@ bool FlutterWindow::OnCreate() {
 
   // The size here must match the window dimensions to avoid unnecessary surface
   // creation / destruction in the startup path.
-  flutter_controller_ = std::make_unique<flutter::FlutterViewController>(
+  auto controller = std::make_unique<flutter::FlutterViewController>(
       frame.right - frame.left, frame.bottom - frame.top, project_);
-  // Ensure that basic setup of the controller was successful.
-  if (!flutter_controller_->engine() || !flutter_controller_->view()) {
+  // A failed creation still tears down the host. Never forward its window
+  // messages to a controller without a native view.
+  if (!controller->engine() || !controller->view()) {
     return false;
   }
+  flutter_controller_ = std::move(controller);
   RegisterPlugins(flutter_controller_->engine());
   storage_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
@@ -244,8 +251,10 @@ bool FlutterWindow::OnCreate() {
       });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
-  flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
+  flutter_controller_->engine()->SetNextFrameCallback([this]() {
+    if (GetHandle()) {
+      Show();
+    }
   });
 
   // Flutter can complete the first frame before the "show window" callback is
@@ -265,9 +274,13 @@ void FlutterWindow::OnDestroy() {
     storage_channel_->SetMethodCallHandler(nullptr);
     storage_channel_.reset();
   }
-  if (flutter_controller_) {
-    flutter_controller_ = nullptr;
+  if (integrated_title_bar_ && flutter_controller_) {
+    // The subclass borrows caption_areas_ until the child is destroyed.
+    ::RemoveWindowSubclass(flutter_controller_->view()->GetNativeWindow(),
+                           FlutterFrameProc, 1);
+    integrated_title_bar_ = false;
   }
+  flutter_controller_.reset();
 
   Win32Window::OnDestroy();
 }
@@ -507,7 +520,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     std::optional<LRESULT> result =
         flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,
                                                       lparam);
-    if (result) {
+    // A delegate may consume a close request. Actual destruction still has
+    // to detach the host and release its resources.
+    if (result && message != WM_DESTROY) {
       return *result;
     }
   }
@@ -519,7 +534,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       }
       break;
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      if (flutter_controller_) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
       break;
   }
 

@@ -193,6 +193,7 @@ extension _MediaProbe on _MediaRequest {
         live: live,
         handoff: handoff,
       ),
+      cancellationToken: cancellationToken,
     );
     pending.active[scope] = (id: id, work: request);
     try {
@@ -1105,17 +1106,30 @@ class _AsyncLimiter {
 
   final int limit;
   var _active = 0;
-  final List<Completer<void>> _waiters = [];
+  final _waiters = <Completer<bool>>{};
 
-  Future<T> run<T>(Future<T> Function() action) async {
+  Future<T> run<T>(
+    Future<T> Function() action, {
+    required RulePlaybackCancellationToken? cancellationToken,
+  }) async {
     if (_active >= limit) {
-      final waiter = Completer<void>();
+      final waiter = Completer<bool>();
       _waiters.add(waiter);
-      await waiter.future;
+      final detach = cancellationToken?.register(() {
+        if (_waiters.remove(waiter)) waiter.complete(false);
+      });
+      final admitted = await waiter.future;
+      detach?.call();
+      if (!admitted) throw http.RequestAbortedException();
     } else {
       _active++;
     }
     try {
+      // Cancellation can race the handoff of a slot. Its new owner must
+      // release it even when no HTTP request has been dispatched.
+      if (cancellationToken?.isCancelled == true) {
+        throw http.RequestAbortedException();
+      }
       return await action();
     } finally {
       _release();
@@ -1138,7 +1152,9 @@ class _AsyncLimiter {
     if (_waiters.isNotEmpty) {
       // Transfer the active slot directly to the oldest waiter so a newly
       // arriving task cannot overtake it or briefly exceed the limit.
-      _waiters.removeAt(0).complete();
+      final next = _waiters.first;
+      _waiters.remove(next);
+      next.complete(true);
       return;
     }
     _active--;

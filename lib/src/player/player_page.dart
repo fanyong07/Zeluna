@@ -12,7 +12,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:screen_brightness/screen_brightness.dart';
 
-import '../app/anime_app.dart';
+import '../app/async_anime_gate.dart';
 import '../app/app_theme.dart';
 import '../accounts/local_account_repository.dart';
 import '../data/anime_controller.dart';
@@ -51,6 +51,7 @@ import 'local_media.dart';
 import 'external_player_launcher.dart';
 import 'ui/external_playback_sheet.dart';
 import 'playback_continuity.dart';
+import 'playback_journal.dart';
 import 'player_pip_controller.dart';
 import 'sleep_timer_controller.dart';
 import 'skip/episode_skip_controller.dart';
@@ -153,6 +154,7 @@ final class _OpenAttempt {
   bool readError = false;
   bool adBackupSearched = false;
   bool stallHintShown = false;
+  bool tailReplayed = false;
   bool? interruptOnly;
   int transportFailures = 0;
   Timer? nativeErrorGuard;
@@ -170,16 +172,23 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     with WidgetsBindingObserver {
   late AnimeEpisode _episode;
   late String _currentEpisodeKey;
+  late int _episodeAccount;
+
+  String _episodeKeyFor(AnimeEpisode episode) =>
+      episode.scopedKey(subjectKey: widget.request.subject.identityKey);
 
   void _setEpisode(AnimeEpisode episode) {
     _episode = episode;
-    _currentEpisodeKey = episode.scopedKey(
-      subjectKey: widget.request.subject.identityKey,
-    );
+    // Changing routes can renew inventory ownership, never the viewer who
+    // selected this episode and supplied its resume position.
+    _episodeAccount = _accountContextVersion;
+    _catalogPositionBeforeExternal = null;
+    _currentEpisodeKey = _episodeKeyFor(episode);
   }
 
   late final _sequence = EpisodeSequence(widget.request.episodes);
   final _episodeSelection = EpisodeSelectionGate();
+  Future<bool>? _stoppingEpisode;
   late final NativeVideoController _nativeVideo;
   late final WebVideoController _webVideo;
   late final PlayerGestureController _gestureController;
@@ -213,8 +222,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   final _skipController = EpisodeSkipController();
   final _autoSkippedSegmentKeys = <(String, SkipSegmentType)>{};
   final _ignoredSegmentKeys = <(String, SkipSegmentType)>{};
-  bool _requestedOnlineSkips = false;
   Duration _lineResumePosition = Duration.zero;
+  Duration? _catalogPositionBeforeExternal;
   final _appFullscreen = AppFullscreenController();
   final _subscriptions = <StreamSubscription<dynamic>>[];
   PlaybackLine? _line;
@@ -250,19 +259,28 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   var _loadingLine = false;
   var _playbackFailed = false;
   var _fullscreen = false;
+  var _initialFullscreenChecked = false;
   var _muted = false;
   var _leaving = false;
+  var _engineRetired = false;
+  final _journalPage = PlaybackJournal.newPage();
   var _attempt = _OpenAttempt();
   int get _openLineSerial => _sessionController.state.generation;
   var _automaticRecoveryEpoch = 0;
   ({int epoch, int openSerial})? _expandedRecoveryOwner;
-  bool get _hasFrame => _sessionController.state.hasFrame;
+  bool get _hasFrame =>
+      _sessionController.state.hasFrame &&
+      (_usesWebPlayer || !_nativeVideo.awaitingRestoredFrame);
   bool get _wantsPlay =>
       _sessionController.state.userIntent == PlaybackIntent.playing;
+  // EOF already stopped the previous episode. Until the switch settles,
+  // the playback button controls the pending intent, not that old decoder.
+  bool get _showPause => _playing || (_stoppingEpisode != null && _wantsPlay);
   bool get _ended =>
       _sessionController.state.mediaPhase == PlaybackSessionPhase.ended;
+  bool get _canControlPlayer => mounted && !_leaving && !_engineRetired;
   bool get _acceptsMedia =>
-      mounted && !_leaving && _sessionController.state.acceptsMedia;
+      _canControlPlayer && _sessionController.state.acceptsMedia;
   ({PlaybackLine target, String strategy, String? from})? _pendingRecovery;
   var _finalFailureTraceRecorded = false;
   PlaybackSettings _currentSettings = const PlaybackSettings();
@@ -335,9 +353,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     unawaited(_initializePip());
     _gestureController = PlayerGestureController();
     _nextEpisodeWarmupCoordinator = NextEpisodeWarmupCoordinator();
-    _setEpisode(widget.request.episode);
     final owner = ref.read(animeControllerProvider.notifier);
     _accountContextVersion = owner.accountContextVersion;
+    _setEpisode(widget.request.episode);
     final onlineCatalog =
         !widget.request.offlineOnly &&
         _usesProgressiveRuleLookup(widget.request.subject);
@@ -497,7 +515,15 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     await nativePlayer.setProperty(property, value);
   }
 
+  void _note(PlaybackStep step) => PlaybackJournal.note(
+    step,
+    page: _journalPage,
+    episode: _episode.number.toInt(),
+    serial: _openLineSerial,
+  );
+
   void _startPlaybackTrace() {
+    _note(PlaybackStep.requested);
     _playbackTrace = PlaybackPerformanceTrace();
     _pendingRecovery = null;
     _finalFailureTraceRecorded = false;
@@ -531,16 +557,21 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     )) {
       return;
     }
+    _note(PlaybackStep.firstFrame);
     _checkedSpares.clear();
     if (!_usesWebPlayer) _recoveryController.noteNativeFrame();
-    final current = !_retiredOpen && _inventoryCurrent && !_differentWork;
+    final current =
+        !_retiredOpen && _inventoryCurrent && _creditsCurrentEpisode;
     if (current) _lineController.rememberDecodedLine(line);
     _lineController.onFirstFrame(
       line,
       _position,
       rememberFallback: current && _currentSettings.rememberLine,
     );
-    if (_creditsCurrentEpisode) _recordRecommendationFirstFrame();
+    if (_creditsCurrentEpisode) {
+      _catalogPositionBeforeExternal = null;
+      _recordRecommendationFirstFrame();
+    }
     _playbackTrace.record('first_frame', fields: _lineTraceFields(line));
     _syncSkipDuration();
     if (!_usesWebPlayer && _player.platform is NativePlayer) {
@@ -704,6 +735,22 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     return _duration;
   }
 
+  // A provider can reuse the episode id and even the complete media request
+  // across seasons. Check the catalogue identity before warming native bytes.
+  NextEpisodeWarmupBundle? _prefetchedFor(
+    AnimeEpisode episode,
+    Duration minValidity,
+  ) {
+    final bundle = ref
+        .read(animeControllerProvider.notifier)
+        .prefetchedWarmupBundleForEpisode(
+          widget.request.subject,
+          episode,
+          minValidity: minValidity,
+        );
+    return bundle?.episodeIdentity == _episodeKeyFor(episode) ? bundle : null;
+  }
+
   bool _hasUsableNextEpisodePrefetch() {
     final next = _nextEpisode;
     if (next == null) return false;
@@ -715,13 +762,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           rate: _currentSettings.speed,
         ) ??
         const Duration(seconds: 60);
-    final bundle = ref
-        .read(animeControllerProvider.notifier)
-        .prefetchedWarmupBundleForEpisode(
-          widget.request.subject,
-          next,
-          minValidity: requiredValidity,
-        );
+    final bundle = _prefetchedFor(next, requiredValidity);
     if (bundle == null) return false;
     final now = DateTime.now();
     if (!bundle.cacheUntil.isAfter(now.add(requiredValidity))) return false;
@@ -818,11 +859,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         cancellationToken: token,
       );
       if (token.isCancelled) return;
-      final bundle = controller.prefetchedWarmupBundleForEpisode(
-        widget.request.subject,
-        next,
-        minValidity: Duration.zero,
-      );
+      final bundle = _prefetchedFor(next, Duration.zero);
       if (bundle == null) {
         _playbackTrace.recordContinuity(
           PlaybackContinuityTraceEvent.nextWarmupFailed,
@@ -903,14 +940,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     // Read the current scope again when a reserve finally arrives. No signed
     // URL, stale account, or previous episode is retained in a callback.
     final next = _nextEpisode!;
-    final primary = ref
-        .read(animeControllerProvider.notifier)
-        .prefetchedWarmupBundleForEpisode(
-          widget.request.subject,
-          next,
-          minValidity: _episodeTransitionSafetyMargin,
-        )
-        ?.primary;
+    final primary = _prefetchedFor(
+      next,
+      _episodeTransitionSafetyMargin,
+    )?.primary;
     if (primary != null &&
         primary is! MediaLibraryPlaybackLine &&
         primary.clientVerified &&
@@ -1041,6 +1074,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   @override
   void dispose() {
+    _note(PlaybackStep.disposed);
     _inventoryRetry?.cancel();
     _episodeSelection.dispose();
     _attempt.retire();
@@ -1066,7 +1100,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (_fullscreen) unawaited(_appFullscreen.setEnabled(false));
     _appFullscreen.dispose();
     _cancelNextEpisodePrefetch();
-    unawaited(_nativeVideo.dispose());
+    unawaited(_releaseNativeOnce());
     _webVideo.dispose();
     _recoveryController.dispose();
     unawaited(_lineRepository.dispose());
@@ -1083,8 +1117,52 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     super.dispose();
   }
 
+  // A quarantined player can finish disposal before its native handle drains.
+  // Only record the controller's result; never retain the page or an error.
+  Future<void>? _nativeRelease;
+  Future<void> _releaseNativeOnce() => _nativeRelease ??= _recordRelease(
+    Future<void>.sync(_nativeVideo.dispose),
+    _player.platform,
+    _journalPage,
+    _episode.number.toInt(),
+    _openLineSerial,
+  );
+
+  static Future<void> _recordRelease(
+    Future<void> release,
+    Object? platform,
+    int page,
+    int episode,
+    int serial,
+  ) async {
+    PlaybackStep result;
+    try {
+      await release;
+      result = platform is NativePlayer && platform.isQuarantined
+          ? PlaybackStep.controllerQuarantined
+          : PlaybackStep.controllerReturned;
+    } catch (_) {
+      result = PlaybackStep.releaseFailed;
+    }
+    PlaybackJournal.note(result, page: page, episode: episode, serial: serial);
+  }
+
+  bool get _handlesAndroidPause =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // The video widget used to pause just the decoder. The pending startup
+    // could still penalize this line or start a different one on return.
+    if (_handlesAndroidPause &&
+        (state == AppLifecycleState.paused ||
+            state == AppLifecycleState.detached) &&
+        !_inPipMode &&
+        !_usesWebPlayer &&
+        _wantsPlay &&
+        !_ended) {
+      unawaited(_pausePlayback());
+    }
     final inForeground = playbackWindowIsVisible(
       state,
       nativeWindows: !kIsWeb && defaultTargetPlatform == TargetPlatform.windows,
@@ -1171,7 +1249,18 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             ? state.settings
             : state.settings.copyWith(speed: _temporaryPlaybackRate);
         _applyPlaybackSettings(effectiveSettings);
+        if (!_initialFullscreenChecked) {
+          _initialFullscreenChecked = true;
+          if (effectiveSettings.autoFullscreen) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && !_leaving && !_fullscreen && !_pipActive) {
+                unawaited(_setFullscreen(true));
+              }
+            });
+          }
+        }
         _requestOnlineSkips(state.services);
+        final controlAccount = _accountContextVersion;
         final danmakuOwner = _danmakuController;
         final localComments = danmakuOwner.localComments;
         final superResolutionStatus = _anime4kController.displayStatus;
@@ -1186,6 +1275,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         // Bind commands once per page build. The playback clock updates
         // the timeline, subtitles and comments without recreating the header
         // or changing the account and open generation captured here.
+        final controlsSerial = _openLineSerial;
         final header = _PlayerHeader((
           subject: widget.request.subject,
           episode: _episode,
@@ -1196,13 +1286,15 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           onPip: _pipSupported ? _togglePip : null,
           onBack: _handleBack,
           onReload: _reloadCurrentLine,
-          onScreenshot: _captureScreenshot,
+          onScreenshot: () => _captureScreenshot(controlsSerial),
           onTheaterMode: _toggleTheaterMode,
           onCast: _showExternalPlayback,
           onSubtitlePanel: () => _togglePanel(_PanelKind.subtitle),
           onSettingsPanel: () => _togglePanel(_PanelKind.settings),
         ));
         final ticks = Listenable.merge([_timelineRevision, _skipController]);
+        // A tap can reach a still-painted bar after EOF selected the next
+        // episode. Only that bar's episode may handle its navigation actions.
         final bar = PlayerBottomBar(
           line: _line,
           settings: effectiveSettings,
@@ -1219,26 +1311,47 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           ),
           volume: _volume,
           muted: _muted,
-          playing: _playing,
+          playing: _showPause,
           buffering: _buffering,
           loadingLine: _loadingLine || _lineLookupInProgress,
           fullscreen: _fullscreen,
           danmakuInput: danmakuOwner.input,
           danmakuInputFocus: _danmakuInputFocus,
-          onPlayPause: _playing ? _pausePlayback : _resumePlayback,
+          onPlayPause: _showPause
+              ? _pausePlayback
+              : () async {
+                  if (_ownsOpen(controlsSerial)) await _resumePlayback();
+                },
           onPreviousEpisode: _canPlayPreviousEpisode
-              ? _playPreviousEpisode
+              ? () async {
+                  if (_ownsOpen(controlsSerial)) await _playPreviousEpisode();
+                }
               : null,
-          onNextEpisode: _canPlayNextEpisode ? _playNextEpisode : null,
-          onSeek: _seekTo,
+          onNextEpisode: _canPlayNextEpisode
+              ? () async {
+                  if (_ownsOpen(controlsSerial)) await _playNextEpisode();
+                }
+              : null,
+          seekGeneration: controlsSerial,
+          onSeek: (position) async {
+            if (_ownsOpen(controlsSerial)) {
+              await _seekTo(position, userScrub: true);
+            }
+          },
           onMute: _toggleMute,
           onVolumeChanged: _setVolume,
-          onSpeedSelected: _selectSpeed,
+          onSpeedSelected: (value) {
+            if (_ownsSettings(controlAccount)) unawaited(_selectSpeed(value));
+          },
           onFullscreen: () => _setFullscreen(!_fullscreen),
           onEpisodePanel: () => _togglePanel(_PanelKind.episode),
           onLinePanel: () => _togglePanel(_PanelKind.line),
           onDanmakuPanel: () => _togglePanel(_PanelKind.danmaku),
-          onDanmakuEnabledChanged: _setDanmakuEnabled,
+          onDanmakuEnabledChanged: (value) {
+            if (_ownsSettings(controlAccount)) {
+              unawaited(_setDanmakuEnabled(value));
+            }
+          },
           onSendDanmaku: (text) => unawaited(
             _sendDanmaku(
               danmakuOwner,
@@ -1275,10 +1388,15 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           child: _buildMedia(effectiveSettings),
         );
         final _CanvasActions actions = (
-          onSkip: _skipManually,
-          onIgnoreSkip: (segment) => setState(
-            () => _ignoredSegmentKeys.add((_currentEpisodeKey, segment.type)),
-          ),
+          onSkip: (segment) {
+            if (_ownsOpen(controlsSerial)) _skipManually(segment);
+          },
+          onIgnoreSkip: (segment) {
+            if (!_ownsOpen(controlsSerial)) return;
+            setState(
+              () => _ignoredSegmentKeys.add((_currentEpisodeKey, segment.type)),
+            );
+          },
           onPointerActivity: _revealPlayerControls,
           onVideoViewportSize: _anime4kController.updateViewport,
           onChromeHotZoneChanged: _handlePlayerChromeHotZoneChanged,
@@ -1322,8 +1440,14 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                           onEpisodePanel: bar.onEpisodePanel,
                           onEpisodeSelected: _selectEpisode,
                           onLinePanel: bar.onLinePanel,
-                          onLineSelected: _selectLine,
-                          onReportAd: _reportAdAndSwitchLine,
+                          onLineSelected: (line) {
+                            if (_ownsOpen(controlsSerial)) _selectLine(line);
+                          },
+                          onReportAd: (line) {
+                            if (_ownsOpen(controlsSerial)) {
+                              _reportAdAndSwitchLine(line);
+                            }
+                          },
                           player: AnimatedBuilder(
                             animation: ticks,
                             builder: (context, _) => _PlayerCanvas(
@@ -1331,8 +1455,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                               header: header,
                               video: video,
                               actions: actions,
-                              remoteDanmaku: danmakuOwner.remoteComments,
-                              localDanmaku: localComments,
+                              remoteDanmaku: _isExternalLine(_openedLine)
+                                  ? const []
+                                  : danmakuOwner.remoteComments,
+                              localDanmaku: _isExternalLine(_openedLine)
+                                  ? const []
+                                  : localComments,
                               loadingLine: _loadingLine,
                               lineLookupInProgress: _lineLookupInProgress,
                               playbackFailed:
@@ -1431,7 +1559,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       key: ObjectKey(_nativeVideo.surfaceController),
       controller: _nativeVideo.surfaceController,
       controls: null,
-      pauseUponEnteringBackgroundMode: !_inPipMode,
+      // One owner applies the user's screen and pause preferences.
+      wakelock: false,
+      pauseUponEnteringBackgroundMode: !_handlesAndroidPause && !_inPipMode,
       fit: _fitForVideoScale(settings.videoScale),
       filterQuality: _anime4kController.isActive
           ? FilterQuality.high
@@ -1488,6 +1618,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             scanning: _lineScanInProgress,
             completedRules: _lineRepository.scanCompletedRules,
             totalRules: _lineRepository.scanTotalRules,
+            ruleCoverage: _inventoryCurrent
+                ? _lineRepository.ruleCoverage
+                : null,
+            onContinue: select<PlaybackRuleCoverage>(
+              (coverage) => _startExpandedLineLookup(continueFrom: coverage),
+            ),
             onSelected: select(_selectLine),
             onPickLocal: run(_pickLocalPlaybackFile),
             onOpenNetwork: (url, headers) async {
@@ -1505,7 +1641,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         final danmakuOwner = _danmakuController;
         return page(
           _DanmakuPanel(
-            key: ValueKey((_accountContextVersion, _episode.id)),
+            key: ValueKey((_accountContextVersion, _currentEpisodeKey)),
             subject: widget.request.subject,
             episode: _episode,
             onMatched: (id, timeline) {
@@ -1548,9 +1684,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                   ],
                 )
               : SupplementalSubtitlePanel(
-                  key: ValueKey(
-                    '$_subtitleStoreEpoch:${_episode.id}:${_line?.id}',
-                  ),
+                  key: ValueKey((
+                    _subtitleStoreEpoch,
+                    _currentEpisodeKey,
+                    _line?.id,
+                  )),
                   controller: _supplementalSubtitles!,
                   subject: widget.request.subject,
                   episode: _episode,
@@ -1576,11 +1714,14 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
               readPosition: () => _position,
               sleepTimer: _sleepTimerController,
               settings: state.settings,
-              onChanged: select(
-                (settings) => ref
-                    .read(animeControllerProvider.notifier)
-                    .updateSettings(settings),
-              ),
+              onChanged: select((settings) {
+                if (!_ownsSettings(visit.$2)) return;
+                unawaited(
+                  ref
+                      .read(animeControllerProvider.notifier)
+                      .updateSettings(settings),
+                );
+              }),
               onBack: close,
             ),
           ),
@@ -1591,6 +1732,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   // Transport failures require a reopen on play. Keep any decoded,
   // paused picture visible until the viewer asks to resume.
   bool get _holdingPausedFrame =>
+      !_engineRetired &&
       !_usesWebPlayer &&
       !_wantsPlay &&
       _hasFrame &&
@@ -1599,6 +1741,18 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       !_player.state.playing;
 
   String? get _surfaceMessage {
+    if (_engineRetired) {
+      if (_attempt.outputFailed) {
+        return '视频画面暂时无法显示，请退出播放页后重新打开。';
+      }
+      if (_player.platform case NativePlayer(isCapacityExceeded: true)) {
+        return '播放器正在释放资源，请退出播放页，稍后再试。若仍无法播放，请重启应用。';
+      }
+      if (_player.platform case NativePlayer(isQuarantined: true)) {
+        return '播放器响应超时，请退出播放页后重新打开。';
+      }
+      return '播放控制失败，请退出播放页后重新打开。';
+    }
     if (_holdingPausedFrame) return null;
     if (_lineLookupInProgress) return '正在查找可播放线路…';
     if (_loadingLine) {
@@ -1851,6 +2005,77 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _scheduleNextEpisodePrefetch();
   }
 
+  void _applyNativePosition(Duration value) {
+    if (_nativeVideo.awaitingRestoredFrame) {
+      // Audio can advance on a detached surface. Keep the last confirmed
+      // position for pause, exit and any user-requested route change.
+      if (value != _position) _checkRestoredFrame();
+      return;
+    }
+    // Keep the programme timestamp through a mid-stream PTS reset.
+    // A real seek, initial resume, live stream or new open owns its
+    // own timeline and must be able to move backwards.
+    if (_hasFrame &&
+        _line?.isLive == false &&
+        !_nativeVideo.resumeSeek.isPending &&
+        !_nativeVideo.resumeSeek.isSeeking &&
+        !_recoveryController.acceptNativePosition(
+          previous: _position,
+          incoming: value,
+        )) {
+      return;
+    }
+    _nativeVideo.resumeSeek.handleProgress(value);
+    if (_nativeVideo.resumeSeek.correctingOvershoot) return;
+    if (_position != value && _buffering) {
+      _recoveryController.clearNativeUnderrun();
+    }
+    _notePlaybackProgress(value);
+    final previousPosition = _position;
+    final reachedFirstFrame = _nativeVideo.handlePlaybackProgress(
+      previousPosition: previousPosition,
+      currentPosition: value,
+    );
+    _position = value;
+    _timelineRevision.value++;
+    if (reachedFirstFrame) _confirmNativeFirstFrame();
+    _applyEpisodeSkips();
+    _maybeRefreshNextEpisodePrefetch();
+  }
+
+  void _checkResumedTail() {
+    if (!_usesWebPlayer &&
+        _wantsPlay &&
+        _nativeVideo.awaitingRestoredFrame &&
+        !_player.state.buffering &&
+        PlaybackRecoveryController.atTerminalFrames(_position, _duration)) {
+      _checkRestoredFrame();
+    }
+  }
+
+  void _checkRestoredFrame() {
+    final epoch = _automaticRecoveryEpoch;
+    _nativeVideo.checkRestoredFrame((serial) {
+      if (!_canRecoverAutomatically(epoch, open: serial) ||
+          !_appInForeground ||
+          !_hasFrame ||
+          _recoveryController.awaitingUserSeek(_duration)) {
+        return;
+      }
+      // The sole position or EOF notification can arrive before the new
+      // picture. Re-read only the engine bound to this still-current open.
+      final state = _player.state;
+      if (!_acceptsNativeMedia(state)) return;
+      if (state.position != _position) _applyNativePosition(state.position);
+      if (state.completed &&
+          _canRecoverAutomatically(epoch, open: serial) &&
+          !_recoveryController.awaitingUserSeek(_duration) &&
+          _player.state.completed) {
+        _handleMediaEnd();
+      }
+    });
+  }
+
   void _bindPlayer() {
     // Media-kit shares streams across opens. Compare each delayed event
     // with the same engine snapshot that establishes ownership of the URI.
@@ -1884,37 +2109,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     listen(_player.stream.tracks, (s) => s.tracks, tracksChanged);
     listen(_player.stream.track, (s) => s.track, tracksChanged);
     listen(_player.stream.playing, (s) => s.playing, _applyPlaying);
-    listen(_player.stream.position, (s) => s.position, (value) {
-      // Keep the programme timestamp through a mid-stream PTS reset.
-      // A real seek, initial resume, live stream or new open owns its
-      // own timeline and must be able to move backwards.
-      if (_hasFrame &&
-          _line?.isLive == false &&
-          !_nativeVideo.resumeSeek.isPending &&
-          !_nativeVideo.resumeSeek.isSeeking &&
-          !_recoveryController.acceptNativePosition(
-            previous: _position,
-            incoming: value,
-          )) {
-        return;
-      }
-      _nativeVideo.resumeSeek.handleProgress(value);
-      if (_nativeVideo.resumeSeek.correctingOvershoot) return;
-      if (_position != value && _buffering) {
-        _recoveryController.clearNativeUnderrun();
-      }
-      _notePlaybackProgress(value);
-      final previousPosition = _position;
-      final reachedFirstFrame = _nativeVideo.handlePlaybackProgress(
-        previousPosition: previousPosition,
-        currentPosition: value,
-      );
-      _position = value;
-      _timelineRevision.value++;
-      if (reachedFirstFrame) _confirmNativeFirstFrame();
-      _applyEpisodeSkips();
-      _maybeRefreshNextEpisodePrefetch();
-    });
+    listen(_player.stream.position, (s) => s.position, _applyNativePosition);
     listen(_player.stream.duration, (s) => s.duration, (value) {
       setState(() => _duration = value);
       _syncSkipDuration();
@@ -1981,6 +2176,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         );
         _recoveryController.cancelBackupLookup();
       } else if (_playing) {
+        _checkResumedTail();
         _scheduleSingleBackupLookup();
         _scheduleNextEpisodePrefetch();
       }
@@ -1996,8 +2192,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       }),
     );
     listen(_player.stream.completed, (s) => s.completed, (completed) {
-      if (!_hasFrame || !completed) return;
-      _handleMediaEnd();
+      if (!completed || _recoveryController.awaitingUserSeek(_duration)) return;
+      if (_nativeVideo.awaitingRestoredFrame) {
+        _checkRestoredFrame();
+        return;
+      }
+      if (_hasFrame) _handleMediaEnd();
     });
     _nativeVideo.track(
       _player.stream.error.listen((error) {
@@ -2089,6 +2289,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   void _applyPlaybackSettings(PlaybackSettings settings) {
+    if (!_canControlPlayer) return;
     final controller = ref.read(animeControllerProvider.notifier);
     _bindInventory(controller);
     final accountContextVersion = controller.accountContextVersion;
@@ -2110,6 +2311,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _resetDanmaku(reload: true);
       unawaited(_initializeSupplementalSubtitles());
       _watch = null;
+      _catalogPositionBeforeExternal = null;
       _lineController.clearFailures();
       _resetNextEpisodePrefetch();
       _preferredProviderId = null;
@@ -2144,9 +2346,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (_appliedRate != targetRate) {
       _appliedRate = targetRate;
       unawaited(
-        _nativeVideo.setPlaybackRate(
-          targetRate,
-          temporary: _temporaryPlaybackRate != null,
+        _guardNativeCommand(
+          _nativeVideo.setPlaybackRate(
+            targetRate,
+            temporary: _temporaryPlaybackRate != null,
+          ),
         ),
       );
     }
@@ -2155,14 +2359,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         : (_manualVolumeOverride ? _volume : _volumeFromSettings(settings));
     if (_appliedVolume != targetVolume) {
       _appliedVolume = targetVolume;
-      unawaited(_player.setVolume(targetVolume));
+      unawaited(_guardNativeCommand(_player.setVolume(targetVolume)));
     }
     _anime4kController.applySettings(settings);
-    if (settings.autoFullscreen && !_fullscreen) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && !_fullscreen) unawaited(_setFullscreen(true));
-      });
-    }
   }
 
   // HTMLMediaElement cannot amplify above 100%; native libmpv still can.
@@ -2178,6 +2377,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     bool autoplay = true,
     bool expand = false,
   }) async {
+    if (!_canControlPlayer) return;
     if (expand) _lineController.clearFailures();
     _inventoryRetry?.cancel();
     _inventoryRetry = null;
@@ -2325,10 +2525,20 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   // should release the next choice without crediting this one.
   bool get _differentWork => _opened?.conflict == true;
 
+  // Only the source panel creates these routes. Their numeric episode ID
+  // keeps them selectable in this inventory, without associating the media
+  // with the catalogue's watch history, completion or skip markers.
+  static bool _isExternalLine(PlaybackLine? line) =>
+      line?.providerId == 'local' || line?.providerId == 'network';
+
   // A rule refresh can retire the inventory while the same person watches.
   // An account switch keeps the decoder, never ownership of its side effects.
   bool get _creditsCurrentEpisode =>
-      !_differentWork && _opened?.account == _accountContextVersion;
+      !_attempt.outputFailed &&
+      !_differentWork &&
+      !_isExternalLine(_openedLine) &&
+      _episodeAccount == _accountContextVersion &&
+      _opened?.account == _accountContextVersion;
 
   void _recordRecommendationFirstFrame() {
     if (_watch != null) {
@@ -2415,7 +2625,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _cancelAdSwitch();
     _recoveryController.resetNativeTimeline();
     _recoveryController.cancelNativeErrorObservation();
-    _skipController.updateChapters(null);
+    _skipController.resetForLine();
     _lineResumePosition = resumePosition;
   }
 
@@ -2428,7 +2638,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   void _requestOnlineSkips(ExternalServiceSettings? services) {
-    if (_requestedOnlineSkips ||
+    if (_isExternalLine(_openedLine) ||
+        _openedLine?.isLive == true ||
         services == null ||
         _duration <= Duration.zero ||
         widget.request.offlineOnly ||
@@ -2436,13 +2647,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         !_hasFrame) {
       return;
     }
-    _requestedOnlineSkips = true;
     unawaited(
       _skipController.loadOnline(
         ref.read(episodeSkipRepositoryProvider),
         widget.request.subject,
         _episode.number,
         services,
+        catalogue: widget.request.episodes,
       ),
     );
   }
@@ -2460,7 +2671,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   SkipSegment? get _visibleSkip {
-    if (_pipActive ||
+    if (_isExternalLine(_openedLine) ||
+        _pipActive ||
         _controlMenuOpen ||
         _hasOpenPanel ||
         _loadingLine ||
@@ -2478,16 +2690,18 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   void _skipManually(SkipSegment segment) {
+    if (!_acceptsMedia || segment != _visibleSkip) return;
     _autoSkippedSegmentKeys.add((_currentEpisodeKey, segment.type));
     if (segment.isTerminalEnding(_duration) && _canPlayNextEpisode) {
-      unawaited(_playNextEpisode());
+      _handlePlaybackEnded(explicitNext: true);
     } else {
       unawaited(_seekTo(segment.end));
     }
   }
 
   void _applyEpisodeSkips() {
-    if (!_playing ||
+    if (_isExternalLine(_openedLine) ||
+        !_playing ||
         _duration <= Duration.zero ||
         !_hasFrame ||
         _nativeVideo.resumeSeek.isPending ||
@@ -2521,7 +2735,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         }
         _autoSkippedSegmentKeys.add(key);
         if (tail && _canPlayNextEpisode && _currentSettings.autoNext) {
-          _handlePlaybackEnded();
+          _handlePlaybackEnded(automaticCredits: true);
         } else {
           unawaited(_seekTo(s.end));
         }
@@ -2555,11 +2769,23 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _handlePlaybackEnded();
   }
 
-  void _handlePlaybackEnded() {
-    if (!mounted ||
-        !_sessionController.dispatch(PlaybackSessionEvent.playbackEnded())) {
+  void _handlePlaybackEnded({
+    bool explicitNext = false,
+    bool automaticCredits = false,
+  }) {
+    if (!_acceptsMedia || !_hasFrame) return;
+    // A manual skip to the next episode is allowed even from a paused frame.
+    if (explicitNext && !_wantsPlay) _requestManualPlayback();
+    if (!_sessionController.dispatch(PlaybackSessionEvent.playbackEnded())) {
       return;
     }
+    _note(
+      explicitNext
+          ? PlaybackStep.skippedCredits
+          : automaticCredits
+          ? PlaybackStep.automaticCredits
+          : PlaybackStep.ended,
+    );
     setState(() {
       _playing = false;
       _buffering = false;
@@ -2580,9 +2806,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       unawaited(_persistPlaybackProgress(force: true));
     }
     if (stopAfterEpisode) {
+      _note(PlaybackStep.endPause);
       unawaited(_pausePlayback());
       _showPlayerToast('本集播完已定时暂停');
-    } else if (credit && _currentSettings.autoNext) {
+    } else if (credit &&
+        _canPlayNextEpisode &&
+        (explicitNext || _currentSettings.autoNext)) {
+      _note(PlaybackStep.nextRequested);
       unawaited(_playNextEpisode());
     }
   }
@@ -2700,7 +2930,70 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         onDeadline: onDeadline,
       );
 
+  bool get _canReplayTail =>
+      _appInForeground &&
+      _wantsPlay &&
+      _playing &&
+      !_buffering &&
+      !_loadingLine &&
+      !_playbackFailed &&
+      !_attempt.failed &&
+      !_attempt.readError &&
+      _attempt.transportFailures == 0 &&
+      _line?.isLive == false &&
+      _hasFrame &&
+      _sessionController.state.canComplete &&
+      !_recoveryController.seekInProgress &&
+      !_nativeVideo.resumeSeek.blocksStallRecovery &&
+      _nativeVideo.usesDirectAndroidOutput &&
+      _acceptsNativeMedia(_player.state) &&
+      _player.state.playing &&
+      !_player.state.completed &&
+      _player.state.position == _position;
+
+  Future<void> _replayStuckTail() async {
+    final serial = _openLineSerial;
+    final epoch = _automaticRecoveryEpoch;
+    final original = _position;
+    final duration = _duration;
+    final target = original - const Duration(seconds: 2);
+    _attempt.tailReplayed = true;
+    // A stuck decoder is not proof of completion. Re-feed the final seconds
+    // once on this open, then wait for a real end or a manual choice.
+    await _guardNativeCommand(
+      _nativeVideo.replayTail(
+        target,
+        stillCurrent: () {
+          if (!_canRecoverAutomatically(epoch, open: serial) ||
+              !_canReplayTail ||
+              _position != original ||
+              _duration != duration) {
+            return false;
+          }
+          _watch?.previous = null;
+          _recoveryController.expectNativeSeek(target, automatic: true);
+          _playbackTrace.record(
+            'replay_frozen_tail',
+            fields: {'position_ms': original.inMilliseconds},
+          );
+          return true;
+        },
+      ),
+    );
+  }
+
   Future<void> _checkPlaybackStall({bool deadline = false}) async {
+    if (!deadline &&
+        _handlesAndroidPause &&
+        !_attempt.tailReplayed &&
+        _recoveryController.terminalFrameStalled(
+          eligible: _canReplayTail,
+          position: _position,
+          duration: _duration,
+        )) {
+      await _replayStuckTail();
+      return;
+    }
     final starved = _mediaStarved;
     final lost =
         !deadline &&
@@ -2836,7 +3129,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     currentLine: _line,
     currentDuration: _duration,
     starting: tried != null,
-    excludeAds: true,
+    automaticReserve: true,
     lines: [
       for (final candidate in checkedOnlyFrom ?? _lines)
         if (candidate.episodeId == _episode.id &&
@@ -3093,14 +3386,26 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         : _emptyLineMessage(_lines, subject: widget.request.subject);
   }
 
-  void _startExpandedLineLookup({bool autoplay = false}) {
+  void _startExpandedLineLookup({
+    bool autoplay = false,
+    PlaybackRuleCoverage? continueFrom,
+  }) {
     final recoveryEpoch = _automaticRecoveryEpoch;
-    if (!mounted || !_lineController.onlineCatalog || _lineScanComplete) {
+    if (!mounted || !_lineController.onlineCatalog || !_inventoryCurrent) {
       return;
     }
-    // A fresh recovery may adopt a still-running scan after Pause/resume.
-    // A manual open alone never authorizes an old scan to replace its choice.
-    if (autoplay || !_scanning) {
+    if (continueFrom != null) {
+      if (_scanning ||
+          continueFrom.remaining == 0 ||
+          !identical(continueFrom, _lineRepository.ruleCoverage)) {
+        return;
+      }
+      // Browsing more sources grants no permission to open or switch media.
+      // A subsequent playback failure may still adopt the scan normally.
+      _expandedRecoveryOwner = null;
+    } else if (_lineScanComplete) {
+      return;
+    } else if (autoplay || !_scanning) {
       _expandedRecoveryOwner = (
         epoch: recoveryEpoch,
         openSerial: _openLineSerial,
@@ -3115,6 +3420,17 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       subject: widget.request.subject,
       episode: _episode,
       hasActivePlayableLine: _isPlayableLine(_line),
+      continueWith: continueFrom == null
+          ? null
+          : (subject, episode, token) => ref
+                .read(animeControllerProvider.notifier)
+                .playbackDiscovery
+                .lineUpdatesForEpisode(
+                  subject,
+                  episode,
+                  cancellationToken: token,
+                  continueFrom: continueFrom,
+                ),
       preserveLoadedLine: _preserveLoadedLineIfProbeDisagrees,
       onUpdate: (repositoryUpdate) {
         if (!mounted || !_inventoryCurrent) return;
@@ -3254,7 +3570,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             ),
           );
         } else {
-          if (update.isComplete) _finishExpandedScan();
+          if (update.isComplete && continueFrom == null) _finishExpandedScan();
           if (_loadingLine) _nativeVideo.reserveReady();
         }
       },
@@ -3270,7 +3586,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             _playerMessage = '备用线路查找失败，请重试或重新搜索线路。';
           }
         });
-        if (_playbackFailed || !_isPlayableLine(_line)) {
+        if ((continueFrom == null || _expandedRecoveryOwner != null) &&
+            (_playbackFailed || !_isPlayableLine(_line))) {
           _recordFinalPlaybackFailure(reason: 'source_scan_failed');
         }
       },
@@ -3281,7 +3598,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         _expandedLineUiPending = false;
         if (!mounted) return;
         setState(() {});
-        _finishExpandedScan();
+        if (continueFrom == null || _expandedRecoveryOwner != null) {
+          _finishExpandedScan();
+        }
       },
     );
     if (started) setState(() {});
@@ -3378,14 +3697,16 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     Duration? resumePosition,
     bool automatic = false,
     bool deferWarmupFallback = false,
+    bool softwareRetry = false,
   }) async {
     final recoveryEpoch = _automaticRecoveryEpoch;
-    if (!mounted ||
-        _leaving ||
+    if (!_canControlPlayer ||
         !_inventoryCurrent ||
         (automatic && !_canRecoverAutomatically(recoveryEpoch))) {
       return;
     }
+    final switchStop = _stoppingEpisode;
+    if (switchStop != null && automatic) return;
     var line = requestedLine;
     if (_retiredInventory && samePlaybackRoute(line, _openedLine)) {
       final fresh = _currentRow(line);
@@ -3409,8 +3730,24 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     final canOpen =
         _isPlayableLine(line) ||
         (!automatic && line.requiresClientProbe && line.hasRouteUrl);
+    final external = _isExternalLine(line);
+    if (external && !_isExternalLine(_openedLine)) {
+      if (_creditsCurrentEpisode) {
+        unawaited(_persistPlaybackProgress(force: true));
+        _catalogPositionBeforeExternal = _currentRecoveryPosition;
+      } else {
+        _catalogPositionBeforeExternal ??=
+            _pendingInitialResumePosition ?? Duration.zero;
+      }
+    }
     final requestedResumePosition = playbackRecoveryPosition(
-      resumePosition ?? _pendingInitialResumePosition ?? Duration.zero,
+      external
+          ? (samePlaybackRoute(line, _openedLine) ? resumePosition : null) ??
+                Duration.zero
+          : _catalogPositionBeforeExternal ??
+                resumePosition ??
+                _pendingInitialResumePosition ??
+                Duration.zero,
     );
     final serial = _sessionController.beginOpen(
       line.id,
@@ -3424,6 +3761,22 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           )
         : _OpenAttempt();
     _replaceAttempt(attempt);
+    // A manual route (including an external file) may replace the queued
+    // episode lookup. Claim the generation now but wait for the same stop.
+    if (switchStop != null) {
+      final inventory = _inventoryScope;
+      final account = _accountContextVersion;
+      unawaited(_lineRepository.cancelLookup());
+      if (!_finishEpisodeStop(serial, await switchStop) ||
+          !_inventoryCurrent ||
+          inventory != _inventoryScope ||
+          account !=
+              ref
+                  .read(animeControllerProvider.notifier)
+                  .accountContextVersion) {
+        return;
+      }
+    }
 
     bool ownsRequest() =>
         _ownsOpen(serial) &&
@@ -3461,7 +3814,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _revealPlayerControls();
     _anime4kController.resetVideo();
     final keepTimeline =
-        requestedResumePosition > Duration.zero && _duration > Duration.zero;
+        external == _isExternalLine(_openedLine) &&
+        requestedResumePosition > Duration.zero &&
+        _duration > Duration.zero;
     setState(() {
       _line = line;
       _loadingLine = true;
@@ -3595,6 +3950,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
 
     void dispatched() {
+      _note(PlaybackStep.open);
       attempt.pending = false;
       if (!web) {
         attempt.nativeErrorGuard = Timer(const Duration(milliseconds: 750), () {
@@ -3631,14 +3987,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _webVideo.startStartupWatchdog(
         isCurrent: ownsMedia,
         waitingForReady: () => _loadingLine,
+        autoSwitchEnabled: () => _currentSettings.autoSwitchLine,
         hasAlternative: () => _nextPlayableLine() != null,
         onTimeout: (event) {
           final soft = event.phase == WebStartupTimeoutPhase.soft;
           timeout(!soft, event.hasAlternative);
-          _handleRuntimeLineFailure(
-            line,
-            message: soft ? '这条线路一直没有出画面，已切换到备用线路。' : '长时间未能开始播放，已尝试切换其他线路。',
-          );
+          _handleRuntimeLineFailure(line, message: '这条线路长时间没有出画面，请重试或手动切换线路。');
         },
       );
       return;
@@ -3760,6 +4114,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           format: line.format,
           publicHttpOnly: line.publicHttpOnly,
           adaptiveVod: line.adaptive && !line.isLive,
+          verifiedLiveAction: line.managedLiveAction && line.clientVerified,
           isLive: line.isLive,
           serverVerified:
               !line.isLive &&
@@ -3779,6 +4134,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           resumePosition: requestedResumePosition,
         ),
         serial: serial,
+        softwareRetry: softwareRetry,
         isCurrent: () =>
             ownsMedia() &&
             !attempt.failed &&
@@ -3790,19 +4146,19 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       final openedState = _player.state;
       _anime4kController.refresh();
       setState(() {
-        _playing = openedState.playing;
+        _playing = _wantsPlay && openedState.playing;
         if (openedState.duration > Duration.zero || !keepTimeline) {
           _duration = openedState.duration;
         }
         _buffer = openedState.buffer;
         _buffering = openedState.buffering;
-        _loadingLine = !_nativeVideo.hasDecodedFrame;
+        _loadingLine = _wantsPlay && !_nativeVideo.hasDecodedFrame;
         _playbackFailed = false;
         _playerMessage = null;
       });
       _syncSkipDuration();
     } catch (error) {
-      if (!ownsMedia()) return;
+      if (_retireIfQuarantined() || !ownsMedia()) return;
       _nativeMediaEvents.invalidate();
       _playbackTrace.record(
         'line_open_failed',
@@ -3815,6 +4171,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _handleRuntimeLineFailure(
         line,
         message: '当前线路无法播放：${_friendlyPlaybackError(error)}',
+        definitive: softwareRetry,
       );
     }
   }
@@ -3845,6 +4202,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       await _openLine(
         line,
         automatic: true,
+        softwareRetry: true,
         resumePosition: _currentRecoveryPosition,
       );
       return;
@@ -3863,23 +4221,26 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   void _handleVideoOutputFailure(int serial) {
-    if (!_ownsOpen(serial) || _attempt.failed) return;
-    // Both outputs failed on this player. A different CDN cannot repair it.
+    if (!_ownsOpen(serial) || _attempt.outputFailed) return;
+    // Every route on this player shares the lost output. Stop the old audio
+    // before fencing commands, even between media generations.
     _attempt.failed = true;
     _attempt.outputFailed = true;
-    _nativeMediaEvents.invalidate();
-    _nativeVideo.resumeSeek.cancel();
-    _cancelAutomaticRecovery();
-    _cancelStartupWatchdogs();
-    _cancelSingleBackupLookup();
-    _sessionController.dispatch(PlaybackSessionEvent.playbackPaused());
-    unawaited(_persistPlaybackProgress(force: true));
-    unawaited(_stopNativePlaybackSafely());
-    setState(() {
-      _loadingLine = _buffering = _playing = false;
-      _playbackFailed = true;
-      _playerMessage = '视频画面暂时无法显示，请退出播放页后重新打开。';
-    });
+    final stop = _stoppingEpisode ?? _stopNativePlaybackSafely();
+    _retireEngine();
+    unawaited(_finishFailedOutput(stop));
+  }
+
+  Future<void> _finishFailedOutput(Future<bool> stop) async {
+    if (await stop || _nativeVideo.isDisposed) return;
+    try {
+      if (_player.platform case NativePlayer(isQuarantined: true)) return;
+      await _player.pause();
+    } catch (_) {
+      // Stop and pause can both be rejected. Still release the broken engine.
+    } finally {
+      await _releaseNativeOnce();
+    }
   }
 
   void _handleMediaTransportFailure(MediaTransportFailure failure) {
@@ -3940,7 +4301,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _recoveryController.cancelNativeErrorObservation();
     final recoveryEpoch = _automaticRecoveryEpoch;
     final failedOpenSerial = _openLineSerial;
-    final recoverAutomatically = _canRecoverAutomatically(recoveryEpoch);
+    final recoverAutomatically =
+        !_isExternalLine(line) && _canRecoverAutomatically(recoveryEpoch);
     // A single bad segment is recoverable. Demote the route only if that
     // open actually fails before showing a picture, never while paused.
     if (recoverAutomatically && !_hasFrame && _attempt.transportFailures > 0) {
@@ -4187,11 +4549,119 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     return true;
   }
 
-  Future<void> _stopNativePlaybackSafely() async {
+  // A timed-out command may still be running. No route or episode is safe
+  // on this engine, even if the command belonged to a previous generation.
+  bool _retireIfQuarantined() {
+    if (!mounted || _engineRetired) return true;
+    final platform = _player.platform;
+    if (platform is! NativePlayer || !platform.isQuarantined) return false;
+    _retireEngine();
+    return true;
+  }
+
+  void _retireEngine() {
+    if (_engineRetired) return;
+    _engineRetired = true;
+    // Revoke network work even while leaving. Native teardown still owns
+    // the surface and the handle until outstanding commands finish.
+    _nativeVideo.retireTransport();
+    _resetNextEpisodePrefetch();
+    if (_leaving) return;
+    _sessionController.dispatch(PlaybackSessionEvent.playbackPaused());
+    _nativeMediaEvents.invalidate();
+    _nativeVideo.resumeSeek.cancel();
+    _cancelAutomaticRecovery();
+    _cancelStartupWatchdogs();
+    _cancelSingleBackupLookup();
+    unawaited(_lineRepository.cancelLookup());
+    setState(() {
+      _playing = false;
+      _buffering = false;
+      _loadingLine = false;
+      _playbackFailed = true;
+    });
+  }
+
+  Future<void> _guardNativeCommand(
+    Future<void> command, {
+    bool? playing,
+  }) async {
+    final serial = _openLineSerial;
+    final epoch = _automaticRecoveryEpoch;
     try {
-      await _player.stop();
+      await command;
+    } catch (error) {
+      if (_retireIfQuarantined() ||
+          !_ownsOpen(serial) ||
+          epoch != _automaticRecoveryEpoch) {
+        return;
+      }
+      if (error is! StateError) rethrow;
+      if (playing == null) {
+        _showPlayerToast('播放器未能完成操作，请重试。');
+        return;
+      }
+      // Native play/pause publishes its optimistic state before the command
+      // is acknowledged. Stop on rejection so a failed pause cannot leak audio.
+      if (playing != _wantsPlay) return;
+      _nativeMediaEvents.invalidate();
+      _sessionController.dispatch(PlaybackSessionEvent.playbackPaused());
+      _cancelAutomaticRecovery();
+      _cancelStartupWatchdogs();
+      setState(() {
+        _playing = false;
+        _buffering = false;
+        _loadingLine = false;
+        _playbackFailed = true;
+        _playerMessage = '播放控制失败，点击播放重试。';
+      });
+      final stopped = await _stopNativePlaybackSafely();
+      if (!stopped && _ownsOpen(serial) && !_wantsPlay) {
+        _releaseUncontrolledEngine();
+      }
+    }
+  }
+
+  // Stop and another playback command failed. Audio may still be running.
+  void _releaseUncontrolledEngine() {
+    if (_retireIfQuarantined()) return;
+    _retireEngine();
+    unawaited(_releaseNativeOnce());
+  }
+
+  Future<bool> _stopNativePlaybackSafely({
+    bool switchingEpisode = false,
+  }) async {
+    if (_retireIfQuarantined()) return false;
+    final episode = _episode.number.toInt();
+    final serial = _openLineSerial;
+    final page = _journalPage;
+    void note(PlaybackStep step) => PlaybackJournal.note(
+      step,
+      page: page,
+      episode: episode,
+      serial: serial,
+    );
+    note(PlaybackStep.stopBegin);
+    try {
+      if (switchingEpisode) {
+        await _nativeVideo.stopForSwitch();
+      } else {
+        await _player.stop();
+      }
+      note(PlaybackStep.stopped);
+      return true;
     } catch (_) {
-      // A failed backend may also reject stop. Keep recovery independent.
+      note(PlaybackStep.stopFailed);
+      if (_retireIfQuarantined() || !switchingEpisode) return false;
+      // Every new episode or manual route awaits this shared stop. Silence
+      // the outgoing audio before offering retry, even after rapid taps.
+      try {
+        await _player.pause();
+      } catch (_) {
+        _releaseUncontrolledEngine();
+      }
+      return false;
     }
   }
 
@@ -4199,7 +4669,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (_differentWork) return _lineResumePosition;
     // Audio timestamps can run for the entire startup deadline while video
     // stays black. Preserve the requested start until this open shows a frame.
-    if (!_usesWebPlayer && !_hasFrame) {
+    if (!_usesWebPlayer && !_sessionController.state.hasFrame) {
       return _lineResumePosition;
     }
     return _nativeVideo.resumeSeek.recoveryPosition(_position);
@@ -4262,6 +4732,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     PlaybackLine? refreshed,
     List<PlaybackLine>? expanded,
   }) {
+    if (_isExternalLine(_line)) return null;
     if (_attempt.interruptOnly case final interruptOnly?) {
       // A queued switch or later snapshot must satisfy the original gate.
       return _reserveCandidate(
@@ -4276,16 +4747,16 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           expanded == null &&
           !_hasFrame &&
           _lineResumePosition == Duration.zero,
-      lines: expanded ?? _lines,
+      lines: (expanded ?? _lines)
+          .where((line) => !_isExternalLine(line))
+          .toList(),
     );
   }
 
-  bool _ownsOpen(int serial) =>
-      mounted && !_leaving && serial == _openLineSerial;
+  bool _ownsOpen(int serial) => _canControlPlayer && serial == _openLineSerial;
 
   bool _canRecoverAutomatically(int epoch, {int? open}) =>
-      mounted &&
-      !_leaving &&
+      _canControlPlayer &&
       (open == null || open == _openLineSerial) &&
       epoch == _automaticRecoveryEpoch &&
       !_ended &&
@@ -4321,9 +4792,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   Future<void> _togglePlayPause() =>
-      _playing ? _pausePlayback() : _resumePlayback();
+      _showPause ? _pausePlayback() : _resumePlayback();
 
   Future<void> _pausePlayback() async {
+    if (!_canControlPlayer) return;
     _nativeVideo.cancelNextOpening();
     _revealPlayerControls();
     _sessionController.dispatch(PlaybackSessionEvent.playbackPaused());
@@ -4331,23 +4803,35 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _cancelStartupWatchdogs();
     _cancelSingleBackupLookup();
     setState(() {
-      // A cancelled opening attempt needs a fresh manual open, not play() on
-      // whichever previous media remains in the engine.
-      if (_loadingLine) _playbackFailed = true;
       _loadingLine = false;
       _playing = false;
     });
-    await _applyIntent();
+    if (_stoppingEpisode == null &&
+        (_openedLine != null || _usesWebPlayer || _player.state.playing)) {
+      await _applyIntent();
+    }
   }
 
   Future<void> _resumePlayback() async {
+    if (!_canControlPlayer) return;
     _revealPlayerControls();
+    if (_stoppingEpisode != null) {
+      setState(_requestManualPlayback);
+      return;
+    }
     _requestManualPlayback();
     if (!_isPlayableLine(_line)) {
       await _resolveLinesForCurrentEpisode();
       return;
     }
-    if (_playbackFailed || _loadingLine || _ended) {
+    // A pause during lookup or startup leaves no confirmed media to resume.
+    // Reopen the selected line without marking the cancelled attempt as bad.
+    if (!_sessionController.state.hasFrame ||
+        _playbackFailed ||
+        _loadingLine ||
+        _ended ||
+        _openedLine == null ||
+        !_sessionController.state.acceptsMedia) {
       await _openLine(
         _line!,
         resumePosition: _ended && _position >= _duration
@@ -4371,13 +4855,16 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
     final serial = _openLineSerial;
     final epoch = _automaticRecoveryEpoch;
-    await setNativePlayingIfCurrent(
-      _player,
+    await _guardNativeCommand(
+      setNativePlayingIfCurrent(
+        _player,
+        playing: playing,
+        isCurrent: () =>
+            _ownsOpen(serial) &&
+            _wantsPlay == playing &&
+            (!playing || epoch == _automaticRecoveryEpoch),
+      ),
       playing: playing,
-      isCurrent: () =>
-          _ownsOpen(serial) &&
-          _wantsPlay == playing &&
-          (!playing || epoch == _automaticRecoveryEpoch),
     );
   }
 
@@ -4394,7 +4881,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     return _seekTo(base + delta);
   }
 
-  Future<void> _seekTo(Duration target) async {
+  Future<void> _seekTo(Duration target, {bool userScrub = false}) async {
+    if (!_canControlPlayer) return;
     _nativeVideo.cancelNextOpening();
     _cancelAdSwitch();
     _recoveryController.cancelNativeErrorObservation();
@@ -4421,14 +4909,17 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
     _recoveryController.expectNativeSeek(position);
     final current = _line;
-    await _nativeVideo.seekTo(
-      position,
-      segmented:
-          current != null &&
-          !current.isLive &&
-          current.acceptsPublicProbe &&
-          !widget.request.offlineOnly &&
-          _isHlsLine(current),
+    await _guardNativeCommand(
+      _nativeVideo.seekTo(
+        position,
+        userScrub: userScrub,
+        segmented:
+            current != null &&
+            !current.isLive &&
+            current.acceptsPublicProbe &&
+            !widget.request.offlineOnly &&
+            _isHlsLine(current),
+      ),
     );
   }
 
@@ -4441,6 +4932,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _writeVolume(value.clamp(0, _maximumVolume).toDouble());
 
   Future<void> _writeVolume(double clamped) async {
+    if (!_canControlPlayer) return;
     _manualVolumeOverride = true;
     setState(() {
       _muted = clamped <= 0;
@@ -4448,7 +4940,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       if (clamped > 0) _lastNonZeroVolume = clamped;
     });
     _appliedVolume = clamped;
-    if (!_usesWebPlayer) await _player.setVolume(clamped);
+    if (!_usesWebPlayer) await _guardNativeCommand(_player.setVolume(clamped));
+  }
+
+  bool _ownsSettings(int version) {
+    if (!_canControlPlayer || version != _accountContextVersion) return false;
+    final owner = ref.read(animeControllerProvider.notifier);
+    return owner.isAccountViewCurrent && owner.isAccountContextCurrent(version);
   }
 
   Future<void> _selectSpeed(double value) async {
@@ -4468,8 +4966,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   Future<void> _reloadCurrentLine() async {
+    if (!_canControlPlayer) return;
     _revealPlayerControls();
     _requestManualPlayback();
+    if (_stoppingEpisode != null) return;
     _lineController.clearFailures();
     _attempt.failed = false;
     if (_isPlayableLine(_line) ||
@@ -4485,7 +4985,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   void _rememberDecodedRoute(AnimeEpisode target, Object? scope) {
     if (scope == null ||
         scope != _recentScope ||
-        target.id == _episode.id ||
+        _episodeKeyFor(target) == _currentEpisodeKey ||
         !PlaybackDiscoveryController.isPrefetchableSubject(
           widget.request.subject,
         )) {
@@ -4518,16 +5018,17 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   void _selectEpisode(AnimeEpisode episode) {
+    if (!_canControlPlayer) return;
     zelunaSelectionHaptic();
     _revealPlayerControls();
     if (widget.request.offlineOnly) {
-      if (episode.id != _episode.id) {
+      if (_episodeKeyFor(episode) != _currentEpisodeKey) {
         _showPlayerToast('离线播放只能打开已经下载的当前集。');
       }
       setState(() => _clearPanel(_PanelKind.episode));
       return;
     }
-    unawaited(_persistPlaybackProgress(force: true));
+    if (!_ended) unawaited(_persistPlaybackProgress(force: true));
     _cancelAutomaticRecovery();
     final controller = ref.read(animeControllerProvider.notifier);
     // A prefetched public route should not replace a user's current library
@@ -4541,11 +5042,14 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         : null;
     if (reuseScope != null) _rememberDecodedRoute(episode, reuseScope.$2);
     _clearWarmupTransitionState();
+    final next = _nextEpisode;
     _resetNextEpisodePrefetch(
-      keepOpening: mayReuse && episode.id == _nextEpisode?.id,
+      keepOpening:
+          mayReuse &&
+          next != null &&
+          _episodeKeyFor(episode) == _episodeKeyFor(next),
     );
     _skipController.resetForEpisode();
-    _requestedOnlineSkips = false;
     final draft = _danmakuController.input.text;
     if (draft.isNotEmpty) _danmakuDrafts[_currentEpisodeKey] = draft;
     _resetDanmaku();
@@ -4594,23 +5098,45 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _startPlaybackTrace();
     unawaited(
       _stopAndResolveSelectedEpisode(
-        episodeId: episode.id,
+        episodeKey: _currentEpisodeKey,
         playbackSerial: playbackSerial,
         reuseScope: reuseScope,
       ),
     );
   }
 
+  bool _finishEpisodeStop(int serial, bool stopped) {
+    if (!_ownsOpen(serial)) return false;
+    _stoppingEpisode = null;
+    if (stopped && _wantsPlay) return true;
+    _sessionController.dispatch(PlaybackSessionEvent.playbackPaused());
+    unawaited(_lineRepository.cancelLookup());
+    setState(() {
+      _playing = false;
+      _buffering = false;
+      _loadingLine = false;
+      _playbackFailed = _line != null;
+      final message = stopped ? '已暂停，点击播放继续。' : '未能停止上一集，点击播放重试。';
+      _lineLookupMessage = _playerMessage = message;
+    });
+    return false;
+  }
+
   Future<void> _stopAndResolveSelectedEpisode({
-    required int episodeId,
+    required String episodeKey,
     required int playbackSerial,
     required (int, Object?)? reuseScope,
   }) async {
     final selected = _episodeSelection.select();
-    await _stopNativePlaybackSafely();
+    // Two choices during the same stop still refer to one outgoing media.
+    // Only the last generation may resolve its line after the stop returns.
+    final stop = _stoppingEpisode ??= _stopNativePlaybackSafely(
+      switchingEpisode: true,
+    );
+    final stopped = await stop;
     if (!await selected ||
-        !_ownsOpen(playbackSerial) ||
-        _episode.id != episodeId) {
+        !_finishEpisodeStop(playbackSerial, stopped) ||
+        _currentEpisodeKey != episodeKey) {
       return;
     }
     // The native stop and rapid-tap delay can outlive a source/account
@@ -4638,11 +5164,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       recent = null;
     }
     final warmup = mayReuse
-        ? controller.prefetchedWarmupBundleForEpisode(
-            widget.request.subject,
-            episode,
-            minValidity: _episodeTransitionSafetyMargin,
-          )
+        ? _prefetchedFor(episode, _episodeTransitionSafetyMargin)
         : null;
     final now = DateTime.now();
     final prepared = <PlaybackLine>[
@@ -4671,7 +5193,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (preparedLine != null) {
       _recentRoutes.remove(_currentEpisodeKey);
       _lineRepository.resetForEpisode(
-        episodeId: episodeId,
+        episodeId: episode.id,
         initialLines: preparedLines,
         lookupInProgress: false,
       );
@@ -4728,7 +5250,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       } finally {
         primary._openingWarmupTransitionPrimary = false;
       }
-      if (!_ownsOpen(primarySerial) || _episode.id != episodeId) {
+      if (!_ownsOpen(primarySerial) || _currentEpisodeKey != episodeKey) {
         return;
       }
       if (_playbackFailed) {
@@ -4747,7 +5269,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         }
         await _tryAutoSwitchLine(resumePosition: _currentRecoveryPosition);
         if (!_canRecoverAutomatically(recoveryEpoch) ||
-            _episode.id != episodeId ||
+            _currentEpisodeKey != episodeKey ||
             _playbackFailed) {
           return;
         }
@@ -4762,7 +5284,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _lines.where((l) => samePlaybackRoute(l, selected)).firstOrNull;
 
   void _selectLine(PlaybackLine selected) {
-    if (!mounted || _leaving || selected.episodeId != _episode.id) return;
+    if (!_canControlPlayer || selected.episodeId != _episode.id) return;
     final line = _currentRow(selected);
     if (line == null) return;
     if (_lineController.differentWork(line)) {
@@ -4940,7 +5462,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   Future<void> _playExternalLine(PlaybackLine line) async {
-    if (!mounted || _leaving || line.episodeId != _episode.id) return;
+    if (!_canControlPlayer || line.episodeId != _episode.id) return;
     _requestManualPlayback();
     setState(() {
       _lines = upsertPlaybackLine(_lines, line);
@@ -5031,18 +5553,21 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
     if (_leaving) return;
     _leaving = true;
+    _note(PlaybackStep.leaving);
     _cancelAutomaticRecovery();
     _cancelStartupWatchdogs();
     _nativeVideo.resumeSeek.cancel();
     _supplementalSubtitles?.invalidate();
     _nativeMediaEvents.invalidate();
     _cancelSingleBackupLookup();
+    // The repository detaches callbacks synchronously. A source may never
+    // acknowledge cancellation, so it must not hold the decoder or the page.
+    _lineRepository.cancelLookup().ignore();
+    final stop = _stoppingEpisode ?? _stopNativePlaybackSafely();
     await _pipController.exitIfActive();
-    await _lineRepository.cancelLookup();
     await _persistPlaybackProgress(force: true);
     await _restoreSystemUi();
-    if (!mounted) return;
-    await _stopNativePlaybackSafely();
+    await stop;
     if (mounted) safeNavigateBack(context);
   }
 
@@ -5064,7 +5589,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (_panel?.kind == kind) return _closePanels();
     _revealPlayerControls();
     setState(() => _panel = _PanelVisit(kind));
-    if (kind == _PanelKind.line) _startExpandedLineLookup();
+    if (kind == _PanelKind.line &&
+        (_lineRepository.ruleCoverage?.remaining ?? 0) == 0) {
+      _startExpandedLineLookup();
+    }
     if (kind == _PanelKind.danmaku) unawaited(_loadDanmakuForCurrentEpisode());
   }
 
@@ -5115,15 +5643,19 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   void _bindSupplementalSubtitles() {
     final controller = _supplementalSubtitles;
     if (controller == null) return;
+    // A manually opened file or link has its own subtitle preferences as
+    // well as its own document. Neither belongs to the show behind it.
+    final standalone = _isExternalLine(_line)
+        ? 'standalone:${_line!.id}'
+        : null;
     controller.bind(
-      subject: widget.request.subject.identityKey,
-      episode: _episode.identityKey(
-        subjectKey: widget.request.subject.identityKey,
-      ),
+      subject: standalone ?? widget.request.subject.identityKey,
+      episode: standalone ?? _currentEpisodeKey,
       line: _line?.id ?? 'unselected',
       originalLanguage: widget.request.subject.language,
     );
-    if (controller.enabled &&
+    if (standalone == null &&
+        controller.enabled &&
         !controller.bilingual &&
         controller.document == null &&
         !widget.request.offlineOnly &&
@@ -5199,6 +5731,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           'app_version': '${version.version}+${version.buildNumber}',
         'platform': defaultTargetPlatform.name,
         'playback_phase': _sessionController.state.phase.name,
+        if (PlaybackJournal.previous case final step?)
+          'previous_playback_step': step.name,
         ..._nativeVideo.frameDiagnostics,
         'line_count': _lines.length,
         'verified_count': _lines
@@ -5217,10 +5751,16 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (mounted) _showPlayerToast('已复制脱敏诊断，不含账号、播放地址或请求凭据');
   }
 
-  Future<void> _captureScreenshot() async {
+  Future<void> _captureScreenshot(int serial) async {
+    if (!_ownsOpen(serial)) return;
     _revealPlayerControls();
+    if (!_hasFrame) {
+      _showPlayerToast('这个视频暂时不能截图');
+      return;
+    }
     try {
       final bytes = await _player.screenshot(format: 'image/png');
+      if (!_ownsOpen(serial)) return;
       if (bytes == null || bytes.isEmpty) {
         _showPlayerToast('这个视频暂时不能截图');
         return;
@@ -5235,9 +5775,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             '${safeTitle}_EP${_episode.number}_${DateTime.now().millisecondsSinceEpoch}.png',
         bytes: bytes,
       );
-      if (path != null || kIsWeb) _showPlayerToast('截图已保存');
+      if (_ownsOpen(serial) && (path != null || kIsWeb)) {
+        _showPlayerToast('截图已保存');
+      }
     } catch (error) {
-      _showPlayerToast('截图失败：${_friendlyPlaybackError(error)}');
+      if (_ownsOpen(serial)) {
+        _showPlayerToast('截图失败：${_friendlyPlaybackError(error)}');
+      }
     }
   }
 
@@ -5262,6 +5806,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   void _loadEnabledDanmakuAfterFirstFrame() {
     if (!mounted ||
         _leaving ||
+        _isExternalLine(_openedLine) ||
         widget.request.offlineOnly ||
         widget.request.subject.source == 'direct' ||
         !_hasFrame ||
@@ -5329,6 +5874,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (!_ownsDanmaku(owner)) return;
     final value = text.trim();
     if (value.isEmpty) return;
+    if (_isExternalLine(_line) || _isExternalLine(_openedLine)) {
+      _showPlayerToast('请切回原剧集后再发送弹幕。');
+      return;
+    }
     if (!settings.enabled) {
       _showPlayerToast('请先在弹幕设置中启用弹幕');
       return;
@@ -5466,6 +6015,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       grace: value ? const Duration(seconds: 2) : Duration.zero,
     );
     if (value) {
+      _checkResumedTail();
       _scheduleControlsHide();
       if (!_usesWebPlayer) _scheduleSingleBackupLookup();
     } else {

@@ -3,6 +3,18 @@ part of '../rule_playback_resolver.dart';
 // Kazumi and XBPQ page rules and shared HTML/media URL helpers.
 
 extension _PageSourceResolution on _RuleLookup {
+  List<PlaybackLine> _missingSubject(_TitleQuery query) => _unavailable(
+    '没有匹配到当前条目。',
+    diagnosticStatus: query.results.missing
+        ? PlaybackDiscoveryStatus.searchMiss
+        : '',
+  );
+
+  List<PlaybackLine> _missingEpisode() => _unavailable(
+    '详情页没有匹配到当前集。',
+    diagnosticStatus: PlaybackDiscoveryStatus.matchedNoEpisode,
+  );
+
   Future<List<PlaybackLine>> _resolveKazumi() async {
     final config = rule.kazumi;
     if (config == null) {
@@ -14,9 +26,7 @@ extension _PageSourceResolution on _RuleLookup {
       _searchKeywords(subject),
       (word, index) => _searchKazumiKeyword(config, query, word, index),
     );
-    if (page == null) {
-      return _unavailable('没有匹配到当前条目的详情页。');
-    }
+    if (page == null) return _missingSubject(query);
 
     if (config.chapterMode.toLowerCase() == 'api') {
       return _resolveKazumiApiChapters(config, page);
@@ -34,14 +44,17 @@ extension _PageSourceResolution on _RuleLookup {
     return _resolvePageLines(
       page.url,
       roadNodes,
-      (road) {
+      (road, chapters) {
+        final entries = _xpathNodes(road, config.chapterResult);
         final node = matchingEpisodes(
-          _xpathNodes(road, config.chapterResult),
+          entries,
           episode,
           (node) => node.text ?? '',
           movie: page.movie,
+          localNumbering: page.localNumbering,
           broadcast: page.broadcast,
         ).firstOrNull;
+        chapters.observe(entries.isNotEmpty, node != null);
         return node == null
             ? null
             : _EpisodeLink(title: '', url: _nodeHref(node));
@@ -65,6 +78,7 @@ extension _PageSourceResolution on _RuleLookup {
         _headers(referer: rule.baseUrl, userAgent: config.userAgent),
       ),
     );
+    final chapters = _ListingMatches();
     Future<PlaybackLine?> resolve(
       int index,
       String name,
@@ -74,8 +88,10 @@ extension _PageSourceResolution on _RuleLookup {
         choices,
         episode,
         movie: page.movie,
+        localNumbering: page.localNumbering,
         broadcast: page.broadcast,
       );
+      chapters.observe(choices.isNotEmpty, selected != null);
       if (selected == null) return null;
       final target = Uri.parse(_absoluteUrl(selected.url, rule.baseUrl));
       final headers = _headers(
@@ -118,6 +134,14 @@ extension _PageSourceResolution on _RuleLookup {
       );
     }
 
+    Future<List<PlaybackLine>> collect(
+      int count,
+      Future<PlaybackLine?> Function(int) load,
+    ) async {
+      final lines = await _collectPlaybackCandidates(count.clamp(0, 100), load);
+      return lines.isEmpty && chapters.missing ? _missingEpisode() : lines;
+    }
+
     // Expand a road only once the bounded candidate scheduler requests it.
     if (api['format'] == 'delimited') {
       final roadSeparator = api['roadSeparator']?.toString() ?? r'$$$';
@@ -136,7 +160,7 @@ extension _PageSourceResolution on _RuleLookup {
         decoded,
         api['roadEpisodesPath'],
       ).split(roadSeparator);
-      return _collectPlaybackCandidates(roads.length.clamp(0, 100), (index) {
+      return collect(roads.length, (index) {
         final choices = <_EpisodeLink>[];
         for (final text in roads[index].split(episodeSeparator).take(2000)) {
           final split = text.indexOf(fieldSeparator);
@@ -159,7 +183,7 @@ extension _PageSourceResolution on _RuleLookup {
     final roads = kazumiJsonNodes(decoded, api['roadsPath']?.toString() ?? '');
     final template = api['episodePage'];
     final path = api['episodesPath']?.toString() ?? '';
-    return _collectPlaybackCandidates(roads.length.clamp(0, 100), (index) {
+    return collect(roads.length, (index) {
       final road = roads[index];
       final choices = <_EpisodeLink>[];
       for (final item in kazumiJsonNodes(road, path)) {
@@ -222,7 +246,7 @@ extension _PageSourceResolution on _RuleLookup {
   Future<List<PlaybackLine>> _resolvePageLines<T>(
     Uri detailUrl,
     List<T> groups,
-    _EpisodeLink? Function(T) select, {
+    _EpisodeLink? Function(T, _ListingMatches) select, {
     bool verifyQuickCandidates = false,
     String userAgent = '',
     String? jumpPlayLink,
@@ -232,8 +256,9 @@ extension _PageSourceResolution on _RuleLookup {
     final jump = jumpPlayLink == null
         ? null
         : _fieldReader(jumpPlayLink, wildcard: true);
+    final chapters = _ListingMatches();
     Future<PlaybackLine?> resolve(int index) async {
-      final link = select(groups[index]);
+      final link = select(groups[index], chapters);
       if (link == null || link.url.isEmpty) return null;
       final page = _absoluteUrl(link.url, detailUrl.toString());
       final html = await _get(
@@ -274,6 +299,7 @@ extension _PageSourceResolution on _RuleLookup {
     );
 
     if (lines.isEmpty) {
+      if (chapters.missing) return _missingEpisode();
       return _unavailable('找到详情页，但当前集没有解析到直链。');
     }
     return lines;
@@ -336,24 +362,24 @@ extension _PageSourceResolution on _RuleLookup {
       _searchKeywords(subject),
       (word, index) => _searchXbpqKeyword(config, query, word, index),
     );
-    if (page == null) {
-      return _unavailable('没有匹配到当前条目的详情页。');
-    }
+    if (page == null) return _missingSubject(query);
 
     final detailHtml = await _get(page.url, _headers(referer: rule.baseUrl));
     final groups = _segmentsByRule(detailHtml, config.playArray).toList();
     if (groups.isEmpty) groups.add(detailHtml);
     final titleOf = _fieldReader(config.playTitle);
     final linkOf = _fieldReader(config.playLink);
-    return _resolvePageLines(page.url, groups, (group) {
+    return _resolvePageLines(page.url, groups, (group, chapters) {
       final rows = _segmentsByRule(group, config.playList).toList();
       final row = matchingEpisodes(
         config.reverseEpisodes ? rows.reversed.toList() : rows,
         episode,
         config.playTitle.isEmpty ? _cleanText : titleOf,
         movie: page.movie,
+        localNumbering: page.localNumbering,
         broadcast: page.broadcast,
       ).firstOrNull;
+      chapters.observe(rows.isNotEmpty, row != null);
       return row == null
           ? null
           : _EpisodeLink(title: _cleanText(titleOf(row)), url: linkOf(row));

@@ -5,14 +5,9 @@ import '../core/identity/account_scope.dart';
 import '../core/local_store.dart';
 import '../core/serial_queue.dart';
 import '../domain/anime_models.dart';
+import '../library/library_controller.dart';
 import 'cloud_sync_transport.dart';
 
-typedef SyncHistoryUploader =
-    Future<bool> Function(
-      AnimeSubject subject,
-      AnimeEpisode? episode,
-      ExternalServiceSettings services,
-    );
 typedef SyncContextGuard = bool Function(int contextVersion);
 typedef SyncLocalSnapshotReader = SyncLocalSnapshot Function();
 typedef SyncRecordApplier = Future<void> Function(CloudSyncRecord record);
@@ -55,16 +50,10 @@ final class SyncLocalSnapshot {
   final PlaybackSettings playback;
 }
 
-/// Owns account-scoped cloud synchronization and the retained compatibility
-/// collection side effect.
-///
-/// Cloud mutations use a durable write-ahead queue. Local controllers publish
-/// UI state first, append here before writing their ordinary snapshot, and let
-/// remote records enter through [applyRecord] so a pull never creates an echo
-/// mutation. Authentication remains inside [CloudSyncTransport].
+/// Owns the account's durable outbound queue and applies remote records
+/// without echoing them. Authentication stays inside [CloudSyncTransport].
 final class SyncController {
   SyncController({
-    required SyncHistoryUploader uploadHistory,
     required SyncContextGuard isContextCurrent,
     CloudSyncTransport? cloudTransport,
     ValueStore? storage,
@@ -78,7 +67,6 @@ final class SyncController {
     Random? secureRandom,
   }) : assert(operationTimeout > Duration.zero),
        assert(retryDelay > Duration.zero),
-       _uploadHistory = uploadHistory,
        _scope = AccountScopeGate<SyncController>(
          notLoaded: 'Sync controller is not configured.',
          closed: 'Sync controller is disposed.',
@@ -99,7 +87,6 @@ final class SyncController {
   static const _maxReceipts = 200;
   static const _yieldEveryBatches = 20;
 
-  final SyncHistoryUploader _uploadHistory;
   final AccountScopeGate<SyncController> _scope;
   final CloudSyncTransport? _cloudTransport;
   final ValueStore? _storage;
@@ -112,15 +99,12 @@ final class SyncController {
   final Duration operationTimeout;
   final Duration retryDelay;
 
-  var _compatibilityEpoch = 0;
   var _cloudReady = false;
   var _authExpired = false;
-  ExternalServiceSettings _services = const ExternalServiceSettings();
   _Checkpoint _checkpoint = _Checkpoint();
   late String _deviceId;
   var _counter = 0;
   SyncStatus _status = const SyncStatus.localOnly();
-  final _compatibilityQueue = SerialQueue();
   final _writeQueue = SerialQueue();
   final _networkQueue = SerialQueue();
   int? _queuedEpoch;
@@ -133,13 +117,11 @@ final class SyncController {
   void loadForAccount({
     required String? accountId,
     required int contextVersion,
-    required ExternalServiceSettings services,
   }) {
     _scope.ensureOpen();
     _retryTimer?.cancel();
     _retryTimer = null;
     final scope = _scope.begin(accountId, contextVersion);
-    _services = services;
     _scope.ready(scope);
     _cloudReady = false;
     _authExpired = false;
@@ -169,21 +151,79 @@ final class SyncController {
     );
   }
 
-  void applyServices(
-    ExternalServiceSettings services, {
-    required int contextVersion,
-  }) {
-    final scope = _scope.capture();
-    if (scope.contextVersion != contextVersion || !_scope.isCurrent(scope)) {
-      return;
-    }
-    final syncEnabledChanged =
-        _services.publicCollectionSyncEnabled !=
-        services.publicCollectionSyncEnabled;
-    _services = services;
-    // This switch controls only the optional public collection uploader.
-    if (syncEnabledChanged) _compatibilityEpoch++;
-  }
+  LibraryController createLibrary({
+    required BatchStore storage,
+    required LibrarySnapshotPublisher publishSnapshot,
+  }) => LibraryController(
+    storage: storage,
+    publishSnapshot: publishSnapshot,
+    readPendingFollowing: (context) async {
+      await _writeQueue.settled;
+      if (accountId != context.accountId ||
+          contextVersion != context.contextVersion) {
+        return const {};
+      }
+      return {
+        for (final mutation in _checkpoint.queue)
+          if (mutation.type == CloudSyncRecordType.following &&
+              !mutation.deleted)
+            mutation.recordId: switch (mutation.payload['episode']) {
+              {'id': 0, 'number': final int count} => count,
+              _ => 0,
+            },
+      };
+    },
+    writeFollowing: (context, batch) =>
+        _enqueue(context.accountId, context.contextVersion, (state) {
+          final entries = batch.follows;
+          final ids = {for (final entry in entries) entry.subject.identityKey};
+          state.queue
+            ..removeWhere(
+              (item) =>
+                  item.type == CloudSyncRecordType.following &&
+                  ids.contains(item.recordId),
+            )
+            ..addAll(
+              entries.map(
+                (entry) => CloudSyncMutation.library(
+                  mutationId: _nextMutationIdSync(),
+                  type: CloudSyncRecordType.following,
+                  entry: entry,
+                ),
+              ),
+            );
+          // A partial episode completed by this import must survive a crash
+          // between the journal and the ordinary library snapshot as well.
+          for (final entry in batch.completions) {
+            final position = CloudSyncMutation.playbackPosition(
+              mutationId: _nextMutationIdSync(),
+              entry: entry,
+            );
+            state.queue
+              ..removeWhere(position.supersedes)
+              ..add(position);
+          }
+        }),
+    writeHistoryClear: (context, entries) => enqueueHistoryClear(
+      accountId: context.accountId,
+      contextVersion: context.contextVersion,
+      entries: entries,
+    ),
+    writeCloudMutation: (context, type, entry, {required deleted}) =>
+        enqueueLibrary(
+          accountId: context.accountId,
+          contextVersion: context.contextVersion,
+          type: type,
+          entry: entry,
+          deleted: deleted,
+        ),
+    writePlaybackMutation: (context, entry) => enqueuePlaybackPosition(
+      locallySaved: true,
+      accountId: context.accountId,
+      contextVersion: context.contextVersion,
+      entry: entry,
+    ),
+  );
 
   Future<bool> enqueueLibrary({
     required String? accountId,
@@ -287,41 +327,7 @@ final class SyncController {
     await _networkQueue.settled;
   }
 
-  Future<bool> syncHistory({
-    required String? accountId,
-    required int contextVersion,
-    required AnimeSubject subject,
-    required AnimeEpisode? episode,
-  }) {
-    final scope = _scope.capture();
-    if (scope.accountId != accountId ||
-        scope.contextVersion != contextVersion ||
-        !_scope.isCurrent(scope) ||
-        !_services.publicCollectionSyncEnabled) {
-      return Future<bool>.value(false);
-    }
-    final services = _services;
-    final epoch = _compatibilityEpoch;
-    bool isCurrent() => _scope.isCurrent(scope) && epoch == _compatibilityEpoch;
-    return _compatibilityQueue.run(() async {
-      if (!isCurrent()) return false;
-      var acknowledged = false;
-      try {
-        acknowledged = await _uploadHistory(
-          subject,
-          episode,
-          services,
-        ).timeout(operationTimeout);
-      } catch (_) {
-        // This optional compatibility side effect is isolated from the durable
-        // Zeluna sync protocol and from the already-persisted local mutation.
-      }
-      return isCurrent() && acknowledged;
-    });
-  }
-
   Future<void> settle() async {
-    await _compatibilityQueue.settled;
     await _writeQueue.settled;
     await _networkQueue.settled;
     await _writeQueue.settled;
@@ -851,6 +857,18 @@ final class _Checkpoint {
     for (final item in queue) (item.type, item.recordId): item.mutationId,
   };
 
+  // Keep the same season and local-number boundaries used by supersedes().
+  // Older responses without coordinates still require the latest wire ID.
+  late final _positions = {
+    for (final item in queue)
+      if (item.type == CloudSyncRecordType.playbackPosition)
+        (
+          item.recordId,
+          item.episodeContext?['seasonNumber'],
+          item.episodeContext?['seasonEpisodeNumber'],
+        ): item.mutationId,
+  };
+
   bool accepts(CloudSyncRecord record) {
     final cleared = historyClearedAt;
     if (cleared != null &&
@@ -861,6 +879,18 @@ final class _Checkpoint {
         record.payload['updatedAt']?.toString() ?? '',
       );
       if (updated == null || !updated.isAfter(cleared)) return false;
+    }
+    final episode = record.payload['episode'];
+    if (record.type == CloudSyncRecordType.playbackPosition &&
+        episode is Map &&
+        episode['seasonNumber'] != null) {
+      final pending =
+          _positions[(
+            record.recordId,
+            episode['seasonNumber'],
+            episode['seasonEpisodeNumber'],
+          )];
+      return pending == null || pending == record.clientMutationId;
     }
     final mutation = _newest[(record.type, record.recordId)];
     return mutation == null || mutation == record.clientMutationId;

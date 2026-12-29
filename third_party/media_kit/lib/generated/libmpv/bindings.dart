@@ -1931,7 +1931,8 @@ final class mpv_byte_array extends ffi.Struct {
   external int size;
 }
 
-typedef size_t = ffi.Uint64;
+// Local ABI fix. mpv_byte_array uses size_t on both ARM32 and 64-bit targets.
+typedef size_t = ffi.Size;
 
 abstract class mpv_event_id {
   /// Nothing happened. Happens on timeouts or sporadic wakeups.

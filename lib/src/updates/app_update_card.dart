@@ -132,6 +132,13 @@ class _AppUpdateCardState extends ConsumerState<AppUpdateCard> {
                   ],
                   const SizedBox(height: 16),
                   Wrap(
+                    // Replacing a package/action must also retire any held pointer.
+                    key: ValueKey((
+                      controller.phase,
+                      release,
+                      ready,
+                      controller.newerOffer,
+                    )),
                     spacing: 8,
                     runSpacing: 8,
                     children: [
@@ -140,7 +147,7 @@ class _AppUpdateCardState extends ConsumerState<AppUpdateCard> {
                           onPressed: controller.cancel,
                           child: const Text('取消'),
                         ),
-                      if (!controller.busy && !ready)
+                      if (!controller.busy)
                         OutlinedButton.icon(
                           onPressed: controller.check,
                           icon: const Icon(Icons.refresh),
@@ -154,6 +161,21 @@ class _AppUpdateCardState extends ConsumerState<AppUpdateCard> {
                             controller.phase == AppUpdatePhase.failed
                                 ? '重新下载'
                                 : '下载更新',
+                          ),
+                        ),
+                      if (!controller.busy &&
+                          controller.previousDownload != null)
+                        TextButton(
+                          onPressed: controller.showPreviousDownload,
+                          child: Text(
+                            '查看已下载的 ${controller.previousDownload!.displayVersion}',
+                          ),
+                        ),
+                      if (!controller.busy && controller.newerOffer != null)
+                        TextButton(
+                          onPressed: controller.showNewerOffer,
+                          child: Text(
+                            '返回新版 ${controller.newerOffer!.displayVersion}',
                           ),
                         ),
                       if (!controller.busy && ready && permission) ...[

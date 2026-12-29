@@ -5,7 +5,6 @@ import 'package:anime/src/data/zeluna_backend_playback_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/domain/client_media_resolver.dart';
 import 'package:anime/src/player/playback_line_display.dart';
-import 'package:anime/src/playback/playback_discovery_controller.dart';
 import 'package:anime/src/rules/animeko_webview_sniffer.dart';
 import 'package:anime/src/rules/drpy_runtime.dart';
 import 'package:anime/src/rules/rule_playback_resolver.dart';
@@ -347,7 +346,7 @@ void main() {
         available: true,
         clientVerified: true,
       );
-      final merged = replacePlaybackLine([pending], resolved);
+      final merged = upsertPlaybackLine([pending], resolved);
       expect(merged, [same(resolved)]);
     },
   );

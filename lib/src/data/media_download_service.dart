@@ -20,46 +20,58 @@ class MediaDownloadService {
     required String title,
     required Map<String, String> headers,
     required String format,
+    MediaDownloadControl? runControl,
+    Future<bool> Function()? networkAllowed,
+    Stream<void>? networkChanges,
     String? temporaryPath,
     String? targetPath,
     String? etag,
     String? lastModified,
     bool unboundCheckpoint = false,
     void Function(MediaDownloadProgress progress)? onProgress,
-  }) {
+  }) async {
     final activeId = controlId ?? taskId;
     if (_active.containsKey(activeId)) {
-      return Future.value(
-        const MediaDownloadResult(
-          outcome: MediaDownloadOutcome.failed,
-          message: '该任务已经在下载中',
-        ),
+      return const MediaDownloadResult(
+        outcome: MediaDownloadOutcome.failed,
+        message: '该任务已经在下载中',
       );
     }
-    final control = MediaDownloadControl();
+    // The controller owns a single network listener across line discovery,
+    // retries and transfers. A standalone transfer owns only its local control.
+    assert(
+      runControl == null || (networkAllowed == null && networkChanges == null),
+    );
+    final control =
+        runControl ??
+        MediaDownloadControl(
+          networkAllowed: networkAllowed,
+          networkChanges: networkChanges,
+        );
     _active[activeId] = control;
-    return _backend
-        .download(
-          request: MediaDownloadRequest(
-            taskId: taskId,
-            url: url,
-            title: title,
-            headers: headers,
-            format: format,
-            temporaryPath: temporaryPath,
-            targetPath: targetPath,
-            etag: etag,
-            lastModified: lastModified,
-            unboundCheckpoint: unboundCheckpoint,
-          ),
-          control: control,
-          onProgress: onProgress ?? (_) {},
-        )
-        .whenComplete(() {
-          if (identical(_active[activeId], control)) {
-            _active.remove(activeId);
-          }
-        });
+    try {
+      return await _backend.download(
+        request: MediaDownloadRequest(
+          taskId: taskId,
+          url: url,
+          title: title,
+          headers: headers,
+          format: format,
+          temporaryPath: temporaryPath,
+          targetPath: targetPath,
+          etag: etag,
+          lastModified: lastModified,
+          unboundCheckpoint: unboundCheckpoint,
+        ),
+        control: control,
+        onProgress: onProgress ?? (_) {},
+      );
+    } finally {
+      if (runControl == null) control.finish();
+      if (identical(_active[activeId], control)) {
+        _active.remove(activeId);
+      }
+    }
   }
 
   bool pause(String taskId, {String? controlId}) {

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -14,6 +15,348 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  for (final canRead in [true, false]) {
+    test('late logout keeps a replacement login, readable=$canRead', () async {
+      final store = _MemoryTokenStore()..value = 'first';
+      final client = MockClient((request) async {
+        expect(request.url.path, endsWith('/logout'));
+        expect(request.headers['authorization'], 'Bearer first');
+        store.value = 'replacement';
+        store.readable = canRead;
+        return http.Response('', 204);
+      });
+      final repo = CloudAccountRepository(
+        client: client,
+        baseUrl: 'https://api.example',
+        tokenStore: store,
+      );
+      addTearDown(client.close);
+      addTearDown(repo.close);
+      if (canRead) {
+        await repo.logout();
+      } else {
+        await expectLater(repo.logout(), throwsA(isA<AccountException>()));
+      }
+      expect(store.value, 'replacement');
+    });
+  }
+
+  test(
+    'a stale local account cannot sign out a different verified owner',
+    () async {
+      final store = _MemoryTokenStore()..value = 'fixture-b';
+      final calls = <String>[];
+      final client = MockClient((request) async {
+        calls.add(request.url.pathSegments.last);
+        return http.Response(
+          jsonEncode({
+            'user': {'id': 'b', 'email': 'b@example.invalid', 'nickname': 'B'},
+          }),
+          200,
+        );
+      });
+      addTearDown(client.close);
+      final repo = CloudAccountRepository(
+        tokenStore: store,
+        client: client,
+        baseUrl: 'https://example.invalid',
+      );
+      addTearDown(repo.close);
+      repo.selectLocalAccount('a');
+      await expectLater(repo.logout(), throwsA(isA<AccountException>()));
+      expect(calls, ['me']);
+      expect(store.value, 'fixture-b');
+      expect(await repo.officialDanmakuToken('a'), isNull);
+    },
+  );
+
+  test(
+    'a recovered but unidentified login cannot be reported as signed out',
+    () async {
+      final store = _MemoryTokenStore()
+        ..value = 'fixture'
+        ..missFirstRead = true;
+      final client = MockClient((_) async => http.Response('{}', 204));
+      addTearDown(client.close);
+      final repo = CloudAccountRepository(
+        tokenStore: store,
+        client: client,
+        baseUrl: 'https://example.invalid',
+      );
+      addTearDown(repo.close);
+      await expectLater(repo.logout(), throwsA(isA<AccountException>()));
+      expect(store.value, isNotNull);
+      await repo.logout();
+      expect(store.value, isNull);
+    },
+  );
+
+  test(
+    'a late retry rejection cannot retire the next successful rotation',
+    () async {
+      final tokens = _MemoryCredentialStore(
+        const CloudAccountCredentials(
+          accessToken: 'old',
+          refreshToken: 'initial',
+        ),
+      );
+      const user = {
+        'id': 'a',
+        'email': 'a@example.invalid',
+        'nickname': 'user',
+      };
+      final retry = Completer<void>();
+      final release = Completer<void>();
+      var rotations = 0;
+      final client = MockClient((request) async {
+        if (request.url.path.endsWith('/me')) {
+          return http.Response(jsonEncode({'user': user}), 200);
+        }
+        if (request.url.path.endsWith('/refresh')) {
+          rotations++;
+          return http.Response(
+            jsonEncode({
+              'user': user,
+              'access_token': 'access-$rotations',
+              'refresh_token': 'renewal-$rotations',
+              'session': {'session_id': 'session-$rotations'},
+            }),
+            200,
+          );
+        }
+        expect(request.url.path, endsWith('/pull'));
+        final access = request.headers['authorization'];
+        if (access == 'Bearer access-2') {
+          return http.Response(
+            '{"records":[],"next_revision":2,"has_more":false}',
+            200,
+          );
+        }
+        if (access == 'Bearer access-1' &&
+            request.url.queryParameters['after_revision'] == '0') {
+          retry.complete();
+          await release.future;
+        }
+        return http.Response('{}', 401);
+      });
+      addTearDown(client.close);
+      final repo = CloudAccountRepository(
+        client: client,
+        tokenStore: tokens,
+        baseUrl: 'https://example.invalid',
+      );
+      addTearDown(repo.close);
+      expect((await repo.restoreSession(null))?.id, 'a');
+      repo.selectLocalAccount('a');
+      final first = expectLater(
+        repo.pull(afterRevision: 0),
+        throwsA(isA<CloudSyncException>()),
+      );
+      await retry.future.timeout(const Duration(seconds: 3));
+      try {
+        expect((await repo.pull(afterRevision: 1)).nextRevision, 2);
+      } finally {
+        release.complete();
+      }
+      await first;
+      expect(rotations, 2);
+      expect(tokens.credentials?.accessToken, 'access-2');
+      expect(await repo.officialDanmakuToken('a'), 'access-2');
+    },
+  );
+
+  for (final nextOwner in ['a', 'b']) {
+    test('refresh checks owner $nextOwner before replaying a write', () async {
+      final tokens = _MemoryCredentialStore(
+        CloudAccountCredentials(
+          accessToken: 'original',
+          refreshToken: 'refresh-$nextOwner',
+        ),
+      );
+      final writes = <String>[];
+      final client = MockClient((request) async {
+        final auth = request.headers['authorization'];
+        final owner = auth == 'Bearer rotated' ? nextOwner : 'a';
+        if (request.url.path.endsWith('/me')) {
+          return http.Response(
+            jsonEncode({
+              'user': {
+                'id': owner,
+                'email': '$owner@example.invalid',
+                'nickname': owner,
+              },
+            }),
+            200,
+          );
+        }
+        if (request.url.path.endsWith('/refresh')) {
+          return http.Response(
+            jsonEncode({'access_token': 'rotated', 'refresh_token': 'next'}),
+            200,
+          );
+        }
+        expect(request.url.path, endsWith('/push'));
+        writes.add(owner);
+        return http.Response('{}', auth == 'Bearer original' ? 401 : 503);
+      });
+      final repo = CloudAccountRepository(
+        client: client,
+        baseUrl: 'https://api.example',
+        tokenStore: tokens,
+      );
+      addTearDown(client.close);
+      addTearDown(repo.close);
+      expect((await repo.restoreSession(null))?.id, 'a');
+      repo.selectLocalAccount('a');
+      await expectLater(
+        repo.push([
+          CloudSyncMutation.appearance(
+            mutationId: 'sync:v1:rotation:000000000002',
+            settings: const AppearanceSettings(reduceMotion: true),
+          ),
+        ]),
+        throwsA(isA<CloudSyncException>()),
+      );
+      expect(writes, nextOwner == 'a' ? ['a', 'a'] : ['a']);
+      expect(
+        tokens.credentials?.accessToken,
+        nextOwner == 'a' ? 'rotated' : 'original',
+      );
+    });
+  }
+
+  test('a delayed logout cannot retire a new login', () async {
+    final tokens = _MemoryTokenStore()..value = 'old';
+    final started = Completer<void>();
+    final release = Completer<void>();
+    final client = MockClient((request) async {
+      if (request.url.path.endsWith('/logout')) {
+        started.complete();
+        await release.future;
+        return http.Response('', 204);
+      }
+      return http.Response(
+        jsonEncode({
+          'access_token': 'new',
+          'user': {'id': '42', 'email': 'new@example.com', 'nickname': 'New'},
+        }),
+        200,
+      );
+    });
+    final repo = CloudAccountRepository(
+      client: client,
+      baseUrl: 'https://api.example',
+      tokenStore: tokens,
+    );
+    addTearDown(client.close);
+    addTearDown(repo.close);
+    final logout = repo.logout();
+    await started.future;
+    await repo.login(email: 'new@example.com', password: 'password-123');
+    release.complete();
+    await logout;
+    expect(tokens.value, 'new');
+  });
+
+  for (final phase in ['late401', 'refresh200', 'refresh401', 'late200']) {
+    test(
+      'retired sync request cannot use or mutate a new login ($phase)',
+      () async {
+        final credentials = _MemoryCredentialStore(
+          const CloudAccountCredentials(
+            accessToken: 'old-access',
+            refreshToken: 'old-refresh',
+            sessionId: 'old',
+          ),
+        );
+        final started = Completer<void>();
+        final release = Completer<void>();
+        final attempts = <String?>[];
+        final client = MockClient((request) async {
+          if (request.url.path.endsWith('/login')) {
+            return http.Response(
+              jsonEncode({
+                'access_token': 'new-access',
+                'refresh_token': 'new-refresh',
+                'session': {'session_id': 'new'},
+                'user': {
+                  'id': '42',
+                  'email': 'new@example.com',
+                  'nickname': 'New',
+                },
+              }),
+              200,
+            );
+          }
+          if (request.url.path.endsWith('/refresh')) {
+            started.complete();
+            await release.future;
+            return phase == 'refresh200'
+                ? http.Response(
+                    jsonEncode({
+                      'access_token': 'old-replacement',
+                      'refresh_token': 'old-replacement-refresh',
+                      'session': {'session_id': 'old'},
+                    }),
+                    200,
+                  )
+                : http.Response('{}', 401);
+          }
+          attempts.add(request.headers['Authorization']);
+          if (phase.startsWith('late') && attempts.length == 1) {
+            started.complete();
+            await release.future;
+          }
+          if (phase == 'late200') {
+            return http.Response(
+              jsonEncode({'records': [], 'next_revision': 0}),
+              200,
+            );
+          }
+          return http.Response('{}', 401);
+        });
+        final repository = CloudAccountRepository(
+          client: client,
+          baseUrl: 'https://api.example',
+          tokenStore: credentials,
+        );
+        addTearDown(client.close);
+        addTearDown(repository.close);
+        final old = repository.pull(afterRevision: 0);
+        await started.future;
+        await repository.login(
+          email: 'new@example.com',
+          password: 'password-123',
+        );
+        release.complete();
+        await expectLater(old, throwsA(isA<CloudSyncException>()));
+        expect(attempts, ['Bearer old-access']);
+        expect(credentials.credentials?.sessionId, 'new');
+        expect(credentials.credentials?.accessToken, 'new-access');
+      },
+    );
+  }
+
+  test(
+    'a rejected alternative login leaves the active session intact',
+    () async {
+      final tokens = _MemoryTokenStore()..value = 'current';
+      final client = MockClient((_) async => http.Response('{}', 401));
+      final repo = CloudAccountRepository(
+        client: client,
+        baseUrl: 'https://api.example',
+        tokenStore: tokens,
+      );
+      addTearDown(client.close);
+      addTearDown(repo.close);
+      await expectLater(
+        repo.login(email: 'other@example.com', password: 'password-123'),
+        throwsA(isA<AccountException>()),
+      );
+      expect(tokens.value, 'current');
+    },
+  );
+
   test('a nested base path preserves auth, sync and danmaku routes', () async {
     final store = _MemoryTokenStore()..value = 'fixture';
     final calls = <String>[];
@@ -304,7 +647,6 @@ void main() {
         tokenStore: tokens,
       );
       final controller = SyncController(
-        uploadHistory: (_, _, _) async => false,
         isContextCurrent: (_) => true,
         cloudTransport: repo,
         storage: _SyncTestStorage(),
@@ -312,11 +654,7 @@ void main() {
         applyRecord: (_) async => fail('no record should be applied'),
       );
       addTearDown(controller.dispose);
-      controller.loadForAccount(
-        accountId: 'a',
-        contextVersion: 1,
-        services: const ExternalServiceSettings(),
-      );
+      controller.loadForAccount(accountId: 'a', contextVersion: 1);
       await controller.settle();
       expect(limits, [200, 100, 50]);
       expect(controller.status.phase, SyncPhase.synced);
@@ -1124,12 +1462,19 @@ void main() {
 
 class _MemoryTokenStore implements CloudAccountTokenStore {
   String? value;
+  bool readable = true;
 
   @override
   Future<void> delete() async => value = null;
 
   @override
-  Future<String?> read() async => value;
+  Future<String?> read() async {
+    if (!missFirstRead) return readable ? value : null;
+    missFirstRead = false;
+    return null;
+  }
+
+  bool missFirstRead = false;
 
   @override
   Future<void> write(String token) async => value = token;

@@ -46,6 +46,49 @@ void main() {
     expect(_DownloadPageController.pausedTaskId, 'task-1');
   });
 
+  for (final action in ['暂停', '播放本地文件']) {
+    testWidgets('rendered $action is ignored after an account switch', (
+      tester,
+    ) async {
+      final controller = _StaleDownloadPageController();
+      final router = GoRouter(
+        routes: [
+          GoRoute(path: '/', builder: (_, _) => const DownloadManagementPage()),
+          GoRoute(
+            path: '/player',
+            builder: (_, _) => const Scaffold(body: Text('旧账号文件')),
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [animeControllerProvider.overrideWith(() => controller)],
+          child: MaterialApp.router(routerConfig: router),
+        ),
+      );
+      await tester.pumpAndSettle();
+      if (action == '暂停') {
+        controller.setTasks([_task]);
+        await tester.pumpAndSettle();
+      }
+      final rendered = tester
+          .widget<IconButton>(
+            find.byWidgetPredicate(
+              (w) => w is IconButton && w.tooltip == action,
+            ),
+          )
+          .onPressed!;
+      controller._contextVersion++;
+      controller.setTasks([_task.copyWith(localPath: 'other.mp4')]);
+      rendered();
+      await tester.pumpAndSettle();
+      expect(controller.pauseCalls, 0);
+      expect(find.text('旧账号文件'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('download task layout stays usable at 320 logical pixels', (
     tester,
   ) async {
@@ -258,6 +301,16 @@ class _DownloadPageController extends AnimeController {
 class _StaleDownloadPageController extends AnimeController {
   static int historyCalls = 0;
   int _contextVersion = 1;
+  var pauseCalls = 0;
+
+  void setTasks(List<MediaDownloadTask> tasks) {
+    state = AsyncData(state.requireValue.copyWith(offlineTasks: tasks));
+  }
+
+  @override
+  Future<void> pauseDownload(String taskId) async {
+    pauseCalls++;
+  }
 
   @override
   Future<AnimeState> build() async => AnimeState(

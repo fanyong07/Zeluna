@@ -4,8 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import '../app/anime_app.dart';
-import '../data/anime_controller.dart';
+import '../app/async_anime_gate.dart';
 import '../data/playback_backend_endpoint.dart';
 import '../domain/anime_models.dart';
 import '../player/skip/skip_segment.dart';
@@ -13,6 +12,7 @@ import '../player/anime4k_shader_manager.dart';
 import '../player/playback_line_display.dart';
 import '../player/sleep_timer_controller.dart';
 import '../shared_ui/app_chrome.dart';
+import '../shared_ui/page_account.dart';
 import '../shared_ui/settings_ui.dart';
 import '../shared_ui/app_navigation.dart';
 import '../shared_ui/settings_navigation.dart';
@@ -35,7 +35,9 @@ final class SettingsLinks {
     Color? color,
   ]) {
     return SettingsShortcut(
-      hub: !_profile,
+      hub:
+          !_profile &&
+          MediaQuery.sizeOf(context).width >= AppBreakpoints.compact,
       icon: icon,
       title: title,
       value: value,
@@ -64,7 +66,7 @@ final class SettingsLinks {
   SettingsShortcut playback() => tile(
     Icons.play_circle_outline_rounded,
     '播放设置',
-    '偏好',
+    '画面、连播与片头片尾',
     '/settings/playback',
   );
   SettingsShortcut media() => tile(
@@ -77,7 +79,7 @@ final class SettingsLinks {
   SettingsShortcut open() => tile(
     Icons.video_file_outlined,
     '打开媒体',
-    _profile ? '本地视频 / 播放直链' : '本地 / 直链',
+    '本地视频 / 播放直链',
     '/player/open',
     context.gold,
   );
@@ -100,90 +102,106 @@ class SettingsHubPage extends ConsumerWidget {
         state.accountSession,
         state.appearance.isMonochrome,
         state.appearance.pureBlackOled,
-        state.offlineTasks.length,
+        state.homePreferences.personalizedRecommendations,
         state.danmaku.enabled,
         state.services.playbackBackendEnabled,
+        state.services.playbackBackendEndpoint,
+        state.services.playbackBackendSelfHosted,
+        state.services.allowInsecurePlaybackBackend,
         _danmakuSourceSummary(state.services),
         state.misc.bangumiAutoSyncProgress,
       ),
       builder: (context, state) {
-        final compact = MediaQuery.sizeOf(context).width < 760;
+        final compact =
+            MediaQuery.sizeOf(context).width < AppBreakpoints.compact;
         final links = SettingsLinks.hub(context);
-        final backend = state.services.playbackBackendEnabled ? '已连接' : '未连接';
-        final tiles = [
-          links.appearance(state.appearance),
-          links.open(),
-          links.downloads(state.offlineTasks.length),
-          links.danmaku(state.danmaku.enabled ? '开启' : '关闭'),
-          links.tile(
-            Icons.hub_outlined,
-            '弹幕来源',
-            _danmakuSourceSummary(state.services),
-            '/settings/services/danmaku',
-            AppColors.violet,
+        final groups = [
+          (
+            '常用设置',
+            [
+              links.playback(),
+              links.appearance(state.appearance),
+              links.tile(
+                Icons.home_outlined,
+                '主页设置',
+                state.homePreferences.personalizedRecommendations
+                    ? '已开启个性化推荐'
+                    : '已关闭个性化推荐',
+                '/profile/home-settings',
+                AppColors.cyan,
+              ),
+            ],
           ),
-          links.tile(
-            Icons.sync_rounded,
-            'Bangumi 同步',
-            state.misc.bangumiAutoSyncProgress ? '自动同步进度' : '令牌与追番进度',
-            '/settings/bangumi',
-            AppColors.cyan,
+          (
+            '弹幕与进度',
+            [
+              links.danmaku(state.danmaku.enabled ? '开启' : '关闭'),
+              links.tile(
+                Icons.hub_outlined,
+                '弹幕来源',
+                _danmakuSourceSummary(state.services),
+                '/settings/services/danmaku',
+                AppColors.violet,
+              ),
+              links.tile(
+                Icons.sync_rounded,
+                'Bangumi 同步',
+                state.misc.bangumiAutoSyncProgress ? '自动同步进度' : '令牌与追番进度',
+                '/settings/bangumi',
+                AppColors.cyan,
+              ),
+            ],
           ),
-          links.playback(),
-          if (!kIsWeb) links.media(),
-          links.rules('自定义规则'),
-          links.tile(
-            Icons.dns_outlined,
-            '在线服务',
-            backend,
-            '/settings/services/playback',
-            AppColors.success,
+          (
+            '内容来源',
+            [
+              if (!kIsWeb) links.media(),
+              links.rules('自定义播放规则'),
+              links.tile(
+                Icons.dns_outlined,
+                '在线服务',
+                state.services.activeBackendUri != null ? '已启用' : '未启用',
+                '/settings/services/playback',
+                AppColors.success,
+              ),
+            ],
           ),
         ];
         return AppChrome(
           active: ChromeDestination.settings,
           showSearch: false,
           title: '设置',
-          onBack: AppLayout.isWindows(context) && Navigator.canPop(context)
+          onBack: Navigator.canPop(context)
               ? () => safeNavigateBack(context, fallbackRoute: '/profile')
               : null,
-          rightRail: SettingsStatusRail(
-            title: '当前状态',
-            values: [
-              (null, '在线内容', backend),
-              (null, '下载任务', '${state.offlineTasks.length}'),
-            ],
-            highlight: true,
-            noteTitle: '说明',
-            notes: const ['在线服务提供番剧、电视剧和电影的资料，也可添加私有播放源', '日常使用无需自行添加或配置播放来源'],
-          ),
           child: ListView(
             padding: AppLayout.isWindows(context)
                 ? context.pagePadding
-                : EdgeInsets.fromLTRB(
-                    compact ? 14 : 24,
-                    compact ? 6 : 12,
-                    compact ? 14 : 20,
-                    120,
+                : EdgeInsets.symmetric(
+                    horizontal: compact ? 14 : 24,
+                    vertical: compact ? 8 : 16,
                   ),
             children: [
-              if (!compact) ...[
-                const SectionTitle(
-                  title: '设置中心',
-                  subtitle: '主题配色、播放偏好、扩展来源与弹幕统一管理',
-                ),
-                const SizedBox(height: 16),
-              ],
-              if (compact)
-                AppPanel(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 8,
+              for (final (title, tiles) in groups) ...[
+                Padding(
+                  padding: EdgeInsets.only(left: 2, bottom: compact ? 6 : 12),
+                  child: Text(
+                    title,
+                    style: Theme.of(context).textTheme.titleSmall,
                   ),
-                  child: Column(spacing: 8, children: tiles),
-                )
-              else
-                settingsGrid(tiles),
+                ),
+                if (compact)
+                  AppPanel(
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    child: Column(children: tiles),
+                  )
+                else
+                  Row(
+                    spacing: 12,
+                    children: [for (final tile in tiles) Expanded(child: tile)],
+                  ),
+                SizedBox(height: compact ? 12 : 24),
+              ],
             ],
           ),
         );
@@ -214,11 +232,15 @@ class SettingsPage extends ConsumerWidget {
           context,
           fallbackRoute: windows ? '/settings' : '/profile',
         );
+        final account = PageAccount(ref);
         final view = PlaybackSettingsView(
+          key: account.key,
           settings: state.settings,
-          onChanged: (settings) => ref
-              .read(animeControllerProvider.notifier)
-              .updateSettings(settings),
+          onChanged: (settings) {
+            if (account.current != null) {
+              account.controller.updateSettings(settings);
+            }
+          },
           onBack: back,
           showHeader: !windows,
         );
@@ -1410,7 +1432,6 @@ class ServiceSettingsPage extends ConsumerWidget {
         final form = _ServiceForm(context, PageAccount(ref), state.services);
         void back() => safeNavigateBack(context, fallbackRoute: '/settings');
         final fields = switch (kind) {
-          'sync' => form.sync(),
           'danmaku' => form.danmaku(),
           'playback' => form.playback(),
           _ => const [
@@ -1421,7 +1442,6 @@ class ServiceSettingsPage extends ConsumerWidget {
           return AppChrome(
             active: ChromeDestination.settings,
             title: switch (kind) {
-              'sync' => '同步设置',
               'danmaku' => '弹幕来源',
               'playback' => '在线服务',
               _ => '外部服务',
@@ -1506,21 +1526,6 @@ class _ServiceForm {
     SettingsCard(children: rows),
   ];
 
-  List<Widget> sync() => _cards(
-    const _InfoCard(
-      title: '观看记录 / 片单 / 评分',
-      lines: ['免登录只能读取公开数据；写入云端历史一定需要账号授权。', '当前支持公开片单读取和本机播放记录，不需要授权配置。'],
-    ),
-    [
-      for (final title in const ['启用公开收藏同步', '自动记录播放历史'])
-        _switch(
-          title,
-          settings.publicCollectionSyncEnabled,
-          (s, v) => s.copyWith(publicCollectionSyncEnabled: v),
-        ),
-    ],
-  );
-
   List<Widget> playback() {
     final endpoint = settings.playbackBackendEndpoint.trim();
     final selfHosted = settings.playbackBackendSelfHosted;
@@ -1533,29 +1538,17 @@ class _ServiceForm {
               : '自托管 HTTPS · $endpoint'
         : '官方 HTTPS · $endpoint';
     return _cards(
-      const _InfoCard(
+      _InfoCard(
         title: '在线内容服务',
         lines: [
-          '番剧、电视剧和电影的资料与播放地址由在线服务提供；服务不可用时会明确提示。',
-          '官方服务只接受 HTTPS；自托管 HTTP 仅在高级模式主动授权后可用，且不会携带云账号凭据。',
+          settings.activeBackendUri == null
+              ? '未启用，请检查服务地址和安全设置'
+              : '已启用，连接状态以实际加载结果为准',
+          '保存有效地址后，应用会自动启用在线服务，获取作品资料与播放地址。',
+          '官方服务只接受 HTTPS。自托管 HTTP 需要单独授权，且不会携带云账号凭据。',
         ],
       ),
       [
-        _switch(
-          '使用在线服务',
-          settings.playbackBackendEnabled,
-          (current, enabled) {
-            if (enabled && current.configuredBackendUri == null) {
-              final empty = current.playbackBackendEndpoint.trim().isEmpty;
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text(empty ? '请先填写服务地址' : '当前服务地址未通过安全检查')),
-              );
-              return null;
-            }
-            return current.copyWith(playbackBackendEnabled: enabled);
-          },
-          subtitle: endpoint.isEmpty ? '请先填写服务地址' : endpointLabel,
-        ),
         _switch(
           '使用自托管服务（高级）',
           selfHosted,
@@ -1657,11 +1650,6 @@ class _ServiceForm {
             ? '未填写'
             : settings.customDanmakuEndpoint,
         onTap: () => _showEndpointEditor(playback: false),
-      ),
-      _switch(
-        '弹幕时间轴同步',
-        settings.danmakuTimelineSync,
-        (s, v) => s.copyWith(danmakuTimelineSync: v),
       ),
     ],
   );

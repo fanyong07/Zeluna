@@ -14,6 +14,13 @@ void nativeEnsureInitialized({String? libmpv}) {}
 class NativePlayer extends PlatformPlayer {
   NativePlayer({required super.configuration});
 
+  bool get isQuarantined => false;
+  bool get isCapacityExceeded => false;
+
+  void afterNativeDestroy(Future<void> Function() callback) {
+    Future<void>.sync(callback).ignore();
+  }
+
   /// Local native-only decoded-frame probe; web has no native frame to inspect.
   Future<bool> hasDecodedVideoFrame({bool synchronized = true}) async => false;
 

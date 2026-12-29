@@ -11,6 +11,7 @@ import 'src/app/anime_app.dart';
 import 'src/app/deferred_fonts.dart';
 import 'src/app/desktop_window.dart';
 import 'src/app/startup_overlay.dart';
+import 'src/player/playback_journal.dart';
 import 'src/player/video/native_video_compatibility.dart';
 
 Future<void> main() async {
@@ -77,6 +78,7 @@ class _ZelunaBootstrapState extends State<ZelunaBootstrap> {
 
   Future<void> _initializeRuntime() async {
     MediaKit.ensureInitialized();
+    unawaited(PlaybackJournal.initialize());
     await NativeVideoCompatibility.instance.initialize();
     await Hive.initFlutter('anime');
   }

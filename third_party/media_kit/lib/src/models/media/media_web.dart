@@ -41,6 +41,7 @@ class Media extends Playable {
     ref[uri] = ((ref[uri] ?? 0) - 1).clamp(0, 1 << 32);
     // Remove [Media] instance from [cache] if reference count is 0.
     if (ref[uri] == 0) {
+      ref.remove(uri);
       cache.remove(uri);
     }
     // Media.memory : Revoke the object URL.
@@ -85,19 +86,31 @@ class Media extends Playable {
     String resource, {
     Map<String, dynamic>? extras,
     Map<String, String>? httpHeaders,
+    Duration? start,
+    Duration? end,
+  }) : this._(
+          normalizeURI(resource),
+          extras: extras,
+          httpHeaders: httpHeaders,
+          start: start,
+          end: end,
+        );
+
+  // A URI identifies content, not the caller. Only an explicit copy of the
+  // same Media may reuse its headers. Never borrow them from another player.
+  Media._(
+    this.uri, {
+    Map<String, dynamic>? extras,
+    Map<String, String>? httpHeaders,
     this.start,
     this.end,
-  })  : uri = normalizeURI(resource),
-        extras = extras ?? cache[normalizeURI(resource)]?.extras,
+  })  : extras = extras ?? cache[uri]?.extras,
         httpHeaders =
-            httpHeaders ?? cache[normalizeURI(resource)]?.httpHeaders {
+            httpHeaders == null ? null : Map.unmodifiable(httpHeaders) {
     // Increment reference count.
     ref[uri] = ((ref[uri] ?? 0) + 1).clamp(0, 1 << 32);
     // Store [this] instance in [cache].
-    cache[uri] = _MediaCache(
-      extras: this.extras,
-      httpHeaders: this.httpHeaders,
-    );
+    cache[uri] = _MediaCache(extras: this.extras);
     // Attach [this] instance to [Finalizer].
     _finalizer.attach(
       this,
@@ -169,7 +182,7 @@ class Media extends Playable {
   static const String _kAssetScheme = 'asset://';
 
   /// Previously created [Media] instances.
-  /// This [HashMap] is used to retrieve previously set [extras] & [httpHeaders].
+  /// This [HashMap] is used to retrieve previously set [extras].
   static final HashMap<String, _MediaCache> cache =
       HashMap<String, _MediaCache>();
 
@@ -186,22 +199,13 @@ class _MediaCache {
   /// Default: `null`.
   final Map<String, dynamic>? extras;
 
-  /// HTTP headers.
-  ///
-  /// Default: `null`.
-  final Map<String, String>? httpHeaders;
-
   /// {@macro _media_cache}
   const _MediaCache({
     this.extras,
-    this.httpHeaders,
   });
 
   @override
-  String toString() => '_MediaCache('
-      'extras: $extras, '
-      'httpHeaders: $httpHeaders'
-      ')';
+  String toString() => '_MediaCache(extras: $extras)';
 }
 
 /// {@template _media_finalizer_context}

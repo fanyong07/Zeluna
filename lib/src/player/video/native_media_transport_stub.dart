@@ -6,6 +6,8 @@ import 'media_transport_failure.dart';
 
 /// Non-IO platforms retain their existing playback transport.
 class NativeMediaTransport {
+  Future<void> stopForSwitch(Future<void> Function() stop) => stop();
+
   bool get reusedMp4Index => false;
   int get openingBytes => 0;
   bool get preparedHls => false;

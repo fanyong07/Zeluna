@@ -154,7 +154,7 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
       emitProgress(force: true);
       final cancelled = control.reason == MediaDownloadStopReason.cancel;
       return resultFor(
-        cancelled ? '下载已取消' : '下载已暂停',
+        cancelled ? '下载已取消' : control.pauseMessage,
         outcome: cancelled
             ? MediaDownloadOutcome.cancelled
             : MediaDownloadOutcome.paused,

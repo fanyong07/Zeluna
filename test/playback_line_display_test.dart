@@ -5,6 +5,8 @@ import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/domain/client_media_resolver.dart';
 import 'package:anime/src/player/playback_line_display.dart';
 import 'package:anime/src/playback/playback_request_identity.dart';
+import 'package:anime/src/player/lines/playback_route_selector.dart';
+import 'package:anime/src/rules/rule_playback_cancellation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -19,10 +21,11 @@ void main() {
       requiresClientProbe: true,
       headers: const {'Referer': 'https://new.example/'},
     );
-    final merged = preservePlaybackLineProbeMetadata(
-      previous: first,
-      incoming: next,
-    );
+    final merged = mergePlaybackLineSnapshot(
+      currentLines: [first],
+      snapshotLines: [next],
+      authoritative: true,
+    ).single;
     expect(merged.clientVerified, isFalse);
     expect(merged.requiresClientProbe, isTrue);
     expect(playbackLineCanStartImmediately(merged), isFalse);
@@ -171,10 +174,10 @@ void main() {
       diagnosticStatus: PlaybackDiscoveryStatus.routeUnavailable,
       sourceErrorCategory: 'probe_timeout',
     );
-    final line = preservePlaybackLineProbeMetadata(
-      previous: previous,
-      incoming: incoming,
-    );
+    final line = mergePlaybackLineSnapshot(
+      currentLines: [previous],
+      snapshotLines: [incoming],
+    ).single;
     expect(line.available, isFalse);
     expect(line.requiresClientProbe, isTrue);
     expect(line.clientVerified, isFalse);
@@ -201,16 +204,18 @@ void main() {
       expect(result.available, incoming.available);
       expect(playbackLineCanStartImmediately(result), isFalse);
     }
-    final recovered = preservePlaybackLineProbeMetadata(
-      previous: _line(
-        'm',
-        available: false,
-        clientVerified: true,
-        sourceErrorCategory: 'probe_error',
-        diagnosticStatus: PlaybackDiscoveryStatus.routeUnavailable,
-      ),
-      incoming: _line('m', serverVerified: true),
-    );
+    final recovered = mergePlaybackLineSnapshot(
+      currentLines: [
+        _line(
+          'm',
+          available: false,
+          clientVerified: true,
+          sourceErrorCategory: 'probe_error',
+          diagnosticStatus: PlaybackDiscoveryStatus.routeUnavailable,
+        ),
+      ],
+      snapshotLines: [_line('m', serverVerified: true)],
+    ).single;
     expect(recovered.available, isTrue);
     expect(recovered.clientVerified, isFalse);
     expect(recovered.sourceErrorCategory, isEmpty);
@@ -220,10 +225,10 @@ void main() {
   test('a successful fresh probe can replace a failed recheck', () {
     final failed = _line('m', available: false, clientVerified: true);
     final checked = _line('m', available: true, clientVerified: true);
-    final result = preservePlaybackLineProbeMetadata(
-      previous: failed,
-      incoming: checked,
-    );
+    final result = mergePlaybackLineSnapshot(
+      currentLines: [failed],
+      snapshotLines: [checked],
+    ).single;
     expect(playbackLineCanStartImmediately(result), isTrue);
   });
 
@@ -239,9 +244,9 @@ void main() {
   });
 
   test(
-    'fresh aggregate and crawler backend routes skip duplicate startup probes',
+    'trusted requests enter interactive playback without a duplicate probe',
     () async {
-      final lines = [
+      for (final line in [
         _line(
           'aggregate-ready',
           providerId: 'aggregate.maccms',
@@ -254,25 +259,25 @@ void main() {
           serverVerified: true,
           cacheState: 'cold',
         ),
-      ];
-      var calls = 0;
-      final result = await verifyPlaybackLinesBeforeDisplay(
-        lines,
-        verify: (line) async {
-          calls++;
-          return line;
-        },
-      );
-      expect(
-        calls,
-        0,
-        reason: 'a verified first route must not wait for all candidate probes',
-      );
-      expect(result, lines);
-      expect(initialPlaybackLinesForDisplay(lines.first), [lines.first]);
+        _line('ready-rule', providerId: 'kazumi:ready', clientVerified: true),
+        _line('backend', providerId: 'zeluna:site:iKun'),
+        _line('local', url: 'file:///C:/videos/episode.mp4'),
+      ]) {
+        var probes = 0;
+        final selected = await selectFirstReadyPlaybackRoute(
+          [line],
+          parent: RulePlaybackCancellationToken(),
+          verify: (candidate, _) async {
+            probes++;
+            return candidate;
+          },
+        );
+        expect(probes, 0, reason: line.id);
+        expect(selected, [same(line)]);
+        expect(initialPlaybackLinesForDisplay(line), [same(line)]);
+      }
     },
   );
-
   test('stale backend evidence still needs local validation', () {
     final line = _line(
       'stale',
@@ -282,32 +287,6 @@ void main() {
     );
     expect(playbackLineNeedsPreDisplayVerification(line), isTrue);
   });
-
-  test(
-    'fresh client verified rule is not probed again before first frame',
-    () async {
-      final line = _line(
-        'ready-rule',
-        providerId: 'kazumi:ready',
-        clientVerified: true,
-      );
-      var probes = 0;
-      final result = await verifyPlaybackLinesBeforeDisplay(
-        [line],
-        verify: (line) async {
-          probes++;
-          return line;
-        },
-      );
-      expect(
-        probes,
-        0,
-        reason: 'duplicate manifest/segment reads delay every episode',
-      );
-      expect(initialPlaybackLinesForDisplay(line), [line]);
-      expect(result, [line]);
-    },
-  );
 
   test(
     'diagnostic cards preserve distinct routes from the same named source',
@@ -379,31 +358,6 @@ void main() {
   });
 
   test(
-    'selectable display lines hide unavailable and runtime-failed entries',
-    () {
-      final inventory = [
-        _line('slow-ready', latencyMs: 900),
-        _line('probe-rejected', latencyMs: 20, available: false),
-        _line('runtime-failed', latencyMs: 40),
-        _line('fast-ready', latencyMs: 120),
-      ];
-
-      final display = selectablePlaybackLinesForDisplay(
-        inventory,
-        failedRequests: {playbackMediaRequestKey(inventory[2])},
-      );
-
-      expect(display.map((line) => line.id), ['fast-ready', 'slow-ready']);
-      expect(inventory.map((line) => line.id), [
-        'slow-ready',
-        'probe-rejected',
-        'runtime-failed',
-        'fast-ready',
-      ]);
-    },
-  );
-
-  test(
     'network initial line stays hidden until media verification finishes',
     () async {
       final candidate = _line('network-initial');
@@ -411,15 +365,17 @@ void main() {
       var completed = false;
 
       expect(initialPlaybackLinesForDisplay(candidate), isEmpty);
-      final pending = verifyPlaybackLinesBeforeDisplay([
-        candidate,
-      ], verify: (line) => verification.future)..then((_) => completed = true);
+      final pending = selectFirstReadyPlaybackRoute(
+        [candidate],
+        parent: RulePlaybackCancellationToken(),
+        verify: (_, _) => verification.future,
+      )..then((_) => completed = true);
       await Future<void>.delayed(Duration.zero);
       expect(completed, isFalse);
 
       verification.complete(_line('network-initial', available: false));
       final verified = await pending;
-      expect(selectablePlaybackLinesForDisplay(verified), isEmpty);
+      expect(playablePlaybackLinesInSourceOrder(verified), isEmpty);
     },
   );
 
@@ -726,42 +682,6 @@ void main() {
     );
   });
 
-  test('local initial line is displayable without a network probe', () async {
-    final local = _line('local', url: 'file:///C:/videos/episode.mp4');
-    var verificationCalls = 0;
-
-    expect(initialPlaybackLinesForDisplay(local), [local]);
-    final verified = await verifyPlaybackLinesBeforeDisplay(
-      [local],
-      verify: (line) async {
-        verificationCalls++;
-        return line;
-      },
-    );
-
-    expect(verified, [local]);
-    expect(verificationCalls, 0);
-  });
-
-  test(
-    'trusted Zeluna backend line skips duplicate client verification',
-    () async {
-      final line = _line('backend', providerId: 'zeluna:site:iKun');
-      var verificationCalls = 0;
-
-      final verified = await verifyPlaybackLinesBeforeDisplay(
-        [line],
-        verify: (candidate) async {
-          verificationCalls++;
-          return candidate;
-        },
-      );
-
-      expect(verified, [line]);
-      expect(verificationCalls, 0);
-    },
-  );
-
   test('server verified line can start before background latency probe', () {
     final trusted = _line('trusted', serverVerified: true);
     final pendingCandidate = _line(
@@ -892,20 +812,6 @@ void main() {
       expect(updated.last, same(verified));
     },
   );
-
-  test('full lookup runs only when quick lookup has no playable line', () {
-    expect(
-      shouldExpandPlaybackLookupAfterQuickLines([_line('ready')]),
-      isFalse,
-    );
-    expect(
-      shouldExpandPlaybackLookupAfterQuickLines([
-        _line('dead', available: false),
-      ]),
-      isTrue,
-    );
-    expect(shouldExpandPlaybackLookupAfterQuickLines(const []), isTrue);
-  });
 
   test('verified provider snapshot removes stale optimistic lines', () {
     final merged = mergePlaybackLineSnapshot(
@@ -1546,46 +1452,6 @@ void main() {
     expect(accepted(8), isFalse);
   });
 
-  test('a changed request cannot masquerade as the currently loaded line', () {
-    final current = _line(
-      'slot',
-      headers: const {'Origin': 'https://old.example'},
-    );
-    final other = _line(
-      'slot',
-      headers: const {'Origin': 'https://new.example'},
-    );
-    final refresh = _line(
-      'slot',
-      headers: const {'origin': 'https://old.example'},
-      latencyMs: 51,
-    );
-    PlaybackLineValidationDecision decision(List<PlaybackLine> lines) =>
-        decidePlaybackLineAfterValidation(
-          currentLine: current,
-          loadedUrl: current.url,
-          lines: lines,
-          failedRequests: const {},
-          playbackFailed: false,
-          autoplay: false,
-        );
-    expect(decision([other, refresh]).selectedLine, same(refresh));
-    final changed = decision([other]);
-    expect(changed.action, PlaybackLineValidationAction.open);
-    expect(changed.targetLine, same(other));
-    expect(changed.selectedLine, same(current));
-    expect(
-      shouldPreserveLoadedPlaybackLine(
-        currentLine: current,
-        replacementLine: other,
-        loadedUrl: current.url,
-        failedRequests: const {},
-        playbackFailed: false,
-      ),
-      isTrue,
-    );
-  });
-
   test('active loaded line survives an unavailable verification snapshot', () {
     const current = PlaybackLine(
       id: 'current',
@@ -1631,106 +1497,14 @@ void main() {
     );
   });
 
-  test(
-    'background validation opens a replacement in source priority order',
-    () {
-      final current = _line('current', latencyMs: 20);
-      final providerFirst = _line('provider-first', latencyMs: 1200);
-      final providerSecond = _line('provider-second', latencyMs: 80);
-
-      final decision = decidePlaybackLineAfterValidation(
-        currentLine: current,
-        loadedUrl: current.url,
-        lines: [providerFirst, providerSecond],
-        failedRequests: const {},
-        playbackFailed: false,
-        autoplay: false,
-      );
-
-      expect(decision.action, PlaybackLineValidationAction.open);
-      expect(decision.targetLine?.id, 'provider-first');
-      expect(decision.selectedLine?.id, 'current');
-    },
-  );
-
-  test('background validation stops when the loaded line is removed', () {
-    final current = _line('current');
-
-    final decision = decidePlaybackLineAfterValidation(
-      currentLine: current,
-      loadedUrl: current.url,
-      lines: const [],
-      failedRequests: const {},
-      playbackFailed: false,
-      autoplay: false,
-    );
-
-    expect(decision.action, PlaybackLineValidationAction.stop);
-    expect(decision.targetLine, isNull);
-    expect(decision.selectedLine, isNull);
-  });
-
-  test('validated metadata refresh keeps selection on the loaded media', () {
-    final current = _line('current', latencyMs: 900);
-    final refreshed = _line('current', latencyMs: 100);
-
-    final decision = decidePlaybackLineAfterValidation(
-      currentLine: current,
-      loadedUrl: current.url,
-      lines: [refreshed],
-      failedRequests: const {},
-      playbackFailed: false,
-      autoplay: false,
-    );
-
-    expect(decision.action, PlaybackLineValidationAction.keep);
-    expect(decision.selectedLine, same(refreshed));
-  });
-
-  test(
-    'validated URL update is opened before UI adopts the refreshed line',
-    () {
-      final current = _line('current', url: 'https://example.com/old');
-      final refreshed = _line('current', url: 'https://example.com/new');
-
-      final decision = decidePlaybackLineAfterValidation(
-        currentLine: current,
-        loadedUrl: current.url,
-        lines: [refreshed],
-        failedRequests: const {},
-        playbackFailed: false,
-        autoplay: false,
-      );
-
-      expect(decision.action, PlaybackLineValidationAction.open);
-      expect(decision.targetLine, same(refreshed));
-      expect(decision.selectedLine, same(current));
-    },
-  );
-
-  test('playback line labels expose latency size resolution and format', () {
-    final line = _line(
-      'metadata',
-      latencyMs: 266,
-      sizeBytes: 50 * 1024 * 1024,
-      width: 1920,
-      height: 1080,
-      bitrate: 5 * 1000 * 1000,
-      codecs: 'avc1.640028,mp4a.40.2',
-      format: 'HLS',
-      adaptive: true,
-      estimated: true,
-    );
-
-    expect(playbackLineLatencyLabel(line), '266ms');
+  test('line metrics show measured latency and missing evidence', () {
     expect(
-      playbackLineMediaLabel(line),
-      '约 50.0 MB · 1920×1080 · HLS · 5.0 Mbps · H.264/AAC',
+      playbackLineLatencyLabel(_line('measured', latencyMs: 266)),
+      '266ms',
     );
     expect(playbackLineLatencyLabel(_line('unknown')), '速度未知');
-    expect(playbackLineMediaLabel(_line('unknown')), contains('大小未知'));
+    expect(playbackLineSizeLabel(_line('unknown')), '大小未知');
   });
-
   group('public playback metric helpers', () {
     test('latency bands include exact 500 and 1500 ms boundaries', () {
       final cases = <int, PlaybackLineLatencyBand>{

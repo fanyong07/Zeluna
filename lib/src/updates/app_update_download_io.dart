@@ -5,7 +5,7 @@ import 'package:crypto/crypto.dart' as crypto;
 import 'package:http/http.dart' as http;
 
 import '../core/network/network_security.dart';
-import 'app_update_download.dart';
+import 'app_update_download_contract.dart';
 import 'app_update_models.dart';
 import 'app_update_repository.dart';
 

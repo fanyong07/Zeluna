@@ -102,16 +102,20 @@ class BundledCommunitySubscriptionSeed {
     required this.version,
     required this.generatedAt,
     required this.bundles,
+    this.hasLiveActionAdditions = false,
     this.includeOptionalBuiltInRules = false,
   });
 
   const BundledCommunitySubscriptionSeed.empty()
     : version = 0,
+      hasLiveActionAdditions = false,
       generatedAt = null,
       bundles = const [],
       includeOptionalBuiltInRules = false;
 
   final int version;
+  // Supplemental IDs do not occupy a future base subscription revision.
+  final bool hasLiveActionAdditions;
   final DateTime? generatedAt;
   final List<RuleImportBundle> bundles;
   final bool includeOptionalBuiltInRules;
@@ -129,6 +133,8 @@ class BundledCommunitySubscriptionSeed {
     );
     final rawSubscriptions = json['subscriptions'];
     final bundles = <RuleImportBundle>[];
+    final extraVersion = json['liveActionVersion'];
+    final additions = <int, List>{};
     if (rawSubscriptions is List) {
       for (final entry in rawSubscriptions.whereType<Map>()) {
         final map = entry.cast<String, dynamic>();
@@ -151,6 +157,14 @@ class BundledCommunitySubscriptionSeed {
             )
             .toList(growable: false);
         if (rules.isEmpty) continue;
+        final extra = map['liveActionRules'];
+        if (extra is List &&
+            extra.isNotEmpty &&
+            managedInternal &&
+            isBundledCommunitySubscriptionUrl(sourceUrl) &&
+            !rules.any((r) => r.supportsContentType(RuleContentType.anime))) {
+          additions[bundles.length] = extra;
+        }
         bundles.add(
           RuleImportBundle(
             name: name,
@@ -161,13 +175,86 @@ class BundledCommunitySubscriptionSeed {
         );
       }
     }
+    // Old clients cannot distinguish animated films from other films in a
+    // new rule. They continue to read the original rules and revision.
+    final extended =
+        extraVersion is int &&
+        extraVersion > version &&
+        additions.isNotEmpty &&
+        _appendVideoRules(bundles, additions);
     return BundledCommunitySubscriptionSeed(
       version: version,
+      hasLiveActionAdditions: extended,
       generatedAt: generatedAt,
       bundles: List<RuleImportBundle>.unmodifiable(bundles),
       includeOptionalBuiltInRules: json['includeOptionalBuiltInRules'] == true,
     );
   }
+}
+
+// Reserve all existing identities first, even those in later bundles.
+// Extensions cannot alter a previous subscription or alias an existing rule.
+bool _appendVideoRules(List<RuleImportBundle> bundles, Map<int, List> extras) {
+  final original = bundles.expand((b) => b.rules);
+  final ids = {
+    for (final r in original) ...[r.id, ...r.legacyIds],
+  };
+  final addresses = {
+    for (final r in original) _normalizeSubscriptionUrl(r.baseUrl),
+  };
+  var changed = false;
+  for (final entry in extras.entries) {
+    final bundle = bundles[entry.key];
+    final rules = [...bundle.rules];
+    for (final raw in entry.value.whereType<Map>()) {
+      try {
+        final rule = RulePlugin.fromJson(raw.cast<String, dynamic>());
+        final uri = Uri.tryParse(rule.baseUrl);
+        if (!rule.liveActionOnly ||
+            _normalizeSubscriptionUrl(
+                  rule.effectiveManifest.sourceRepository,
+                ) !=
+                _normalizeSubscriptionUrl(bundle.sourceUrl) ||
+            rule.supportsContentType(RuleContentType.anime) ||
+            rule.source != RuleSourceKind.tvbox ||
+            rule.engine != 'tvbox-json-api' ||
+            !rule.canResolveNatively ||
+            rule.requiresCaptcha ||
+            rule.requiresWebView ||
+            rule.requiresPrivateAuth ||
+            rule.requestHeaders.isNotEmpty ||
+            rule.legacyIds.isNotEmpty ||
+            rule.name.trim().isEmpty ||
+            rule.id.trim().isEmpty ||
+            ids.contains(rule.id) ||
+            uri == null ||
+            !uri.isScheme('https') ||
+            uri.host.isEmpty ||
+            uri.userInfo.isNotEmpty ||
+            uri.hasQuery ||
+            uri.hasFragment ||
+            rule.baseUrl != rule.searchUrl ||
+            !addresses.add(_normalizeSubscriptionUrl(rule.baseUrl))) {
+          continue;
+        }
+        ids.add(rule.id);
+        rules.add(rule);
+      } on FormatException {
+        continue;
+      } on TypeError {
+        continue;
+      }
+    }
+    if (rules.length == bundle.rules.length) continue;
+    changed = true;
+    bundles[entry.key] = RuleImportBundle(
+      name: bundle.name,
+      sourceUrl: bundle.sourceUrl,
+      managedInternal: true,
+      rules: List.unmodifiable(rules),
+    );
+  }
+  return changed;
 }
 
 BundledCommunitySubscriptionSeed _parseBundledCommunitySubscriptionSeed(

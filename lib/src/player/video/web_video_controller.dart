@@ -32,6 +32,7 @@ final class WebVideoController {
     required bool Function() isCurrent,
     required bool Function() waitingForReady,
     required bool Function() hasAlternative,
+    bool Function()? autoSwitchEnabled,
     required void Function(WebStartupTimeoutEvent event) onTimeout,
     Duration softTimeout = const Duration(seconds: 7),
     Duration hardTimeout = const Duration(seconds: 25),
@@ -40,6 +41,8 @@ final class WebVideoController {
     if (_disposed) return;
     assert(softTimeout > Duration.zero);
     assert(hardTimeout >= softTimeout);
+    // A setting can change while this route is still connecting.
+    bool canSwitch() => (autoSwitchEnabled?.call() ?? true) && hasAlternative();
     final generation = _startupGeneration;
     _startupTimer = Timer(softTimeout, () {
       _startupTimer = null;
@@ -48,7 +51,7 @@ final class WebVideoController {
       }
       final waiting = waitingForReady();
       if (!webPlaybackStartupTimedOut(waitingForReady: waiting)) return;
-      final alternative = hasAlternative();
+      final alternative = canSwitch();
       if (webPlaybackShouldSwitchAtSoftTimeout(
         waitingForReady: waiting,
         hasAlternative: alternative,
@@ -73,7 +76,7 @@ final class WebVideoController {
         onTimeout(
           WebStartupTimeoutEvent(
             phase: WebStartupTimeoutPhase.hard,
-            hasAlternative: hasAlternative(),
+            hasAlternative: canSwitch(),
           ),
         );
       });

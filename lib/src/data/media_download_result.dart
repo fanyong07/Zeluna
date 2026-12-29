@@ -1,3 +1,5 @@
+import 'dart:convert' show LineSplitter;
+
 import '../core/network/media_byte_range.dart';
 
 enum MediaDownloadOutcome { completed, paused, cancelled, failed, unsupported }
@@ -20,14 +22,98 @@ String downloadStoragePath(String path) {
       : value.substring(0, match.start + '.hls'.length);
 }
 
-final _windowsPath = RegExp(r'^[A-Za-z]:[/\\]|^\\\\');
+final _windowsPath = RegExp(r'^(?:[A-Za-z]:[/\\]|[/\\]{2}[^/\\])');
+final _hlsDirectory = RegExp(r'\.hls(?:\.part)?$', caseSensitive: false);
 
+const downloadNetworkPause = '网络已变化或无法确认，下载已暂停，请检查网络后继续';
+
+// IO resolves duplicate separators and "." when it opens the file. Use the
+// same ownership key across account records and directory enumeration.
+// Only this key is normalized. Destructive IO still validates the actual path.
 String downloadStorageKey(String path) {
-  final storagePath = downloadStoragePath(path);
-  if (_windowsPath.hasMatch(storagePath)) {
-    return storagePath.replaceAll('\\', '/').toLowerCase();
+  var value = path.trim();
+  final windows = _windowsPath.hasMatch(value);
+  if (windows) {
+    value = value.replaceAll('\\', '/').toLowerCase();
+    if (value.startsWith('//?/unc/')) {
+      value = '//${value.substring(8)}';
+    } else if (value.startsWith('//?/')) {
+      value = value.substring(4);
+    }
   }
-  return storagePath;
+  final unc = windows && value.startsWith('//');
+  final prefix = unc
+      ? '//'
+      : value.startsWith('/')
+      ? '/'
+      : '';
+  final parts = [
+    for (final part in value.split('/'))
+      if (part.isNotEmpty && part != '.') part,
+  ];
+
+  // Removing the root manifest or a track can remove the entire package.
+  // A user directory with a .hls suffix above the library isn't a package.
+  final root = unc
+      ? 2
+      : windows
+      ? 1
+      : 0;
+  for (var i = parts.length - 1; i >= root; i--) {
+    if (!_hlsDirectory.hasMatch(parts[i])) continue;
+    if (i + 2 >= parts.length ||
+        const {'audio', 'video', 'segments'}.contains(parts[i + 1])) {
+      return prefix + parts.take(i + 1).join('/');
+    }
+    break;
+  }
+  return prefix + parts.join('/');
+}
+
+// A scan lists directories, but a task can own any file inside one. Recovery
+// can also move or replace an entire backup, including its descendants.
+final _replacementSuffix = RegExp(r'\.zeluna-replace(?=/|$)');
+
+String _ownershipPath(String key) => key.contains('.zeluna-replace')
+    ? key.replaceAll(_replacementSuffix, '')
+    : key;
+
+// Index a complete scan once, keeping the cost proportional to path depth
+// per entry. Two siblings may be cleaned independently of each other.
+final class DownloadStorageOwners {
+  DownloadStorageOwners(Iterable<String> keys) {
+    for (final key in keys) {
+      final path = _ownershipPath(key);
+      if (_owners.add(path)) _directories.addAll(_parents(path));
+    }
+  }
+
+  final _owners = <String>{};
+  final _directories = <String>{};
+
+  static Iterable<String> _parents(String path) sync* {
+    var end = path.lastIndexOf('/');
+    while (end > 0) {
+      yield path.substring(0, end);
+      end = path.lastIndexOf('/', end - 1);
+    }
+  }
+
+  bool protects(String path) => _overlapsKey(downloadStorageKey(path));
+
+  bool _overlapsKey(String key) {
+    final path = _ownershipPath(key);
+    return _owners.contains(path) ||
+        _directories.contains(path) ||
+        _parents(path).any(_owners.contains);
+  }
+}
+
+// A destructive operation needs live ownership on every call. Index only
+// its target and check fresh records lazily, stopping at the first owner.
+bool downloadStorageOverlaps(String path, Iterable<String> retainedKeys) {
+  final target = DownloadStorageOwners([downloadStorageKey(path)]);
+  return retainedKeys.any(target._overlapsKey);
 }
 
 bool isDownloadTaskKey(String key) =>
@@ -50,6 +136,15 @@ Iterable<String> registeredDownloadKeys(
   }
 }
 
+// Migration and cleanup must agree on the final line, including CRLF and
+// a trailing line break in records written by older clients.
+String? legacyDownloadPath(String note) {
+  final lines = const LineSplitter().convert(note);
+  if (lines.length < 2) return null;
+  final path = lines.last.trim();
+  return path.isEmpty ? null : path;
+}
+
 // Recover ownership even before download controllers are initialized.
 // Read only path fields, including old versions that stored paths in notes.
 Iterable<String> storedDownloadKeys(Object? rows, {String? skipTaskId}) sync* {
@@ -62,8 +157,7 @@ Iterable<String> storedDownloadKeys(Object? rows, {String? skipTaskId}) sync* {
       row['localPath'],
       row['temporaryPath'],
       if (legacy is List) ...legacy,
-      if (note is String && note.startsWith('已下载') && note.contains('\n'))
-        note.split('\n').last,
+      if (note is String && note.startsWith('已下载')) legacyDownloadPath(note),
     ].whereType<String>()) {
       if (path.trim().isNotEmpty) yield downloadStorageKey(path);
     }
@@ -126,6 +220,7 @@ class MediaDownloadResult {
   const MediaDownloadResult({
     required this.outcome,
     required this.message,
+    this.checkpointUnchanged = false,
     this.path,
     this.temporaryPath,
     this.bytes = 0,
@@ -147,6 +242,10 @@ class MediaDownloadResult {
   final int completedUnits;
   final int totalUnits;
 
+  /// The request failed before opening the existing HLS checkpoint.
+  /// Its previous counts and validators still belong to the original bytes.
+  final bool checkpointUnchanged;
+
   bool get success => outcome == MediaDownloadOutcome.completed;
   bool get paused => outcome == MediaDownloadOutcome.paused;
   bool get cancelled => outcome == MediaDownloadOutcome.cancelled;
@@ -156,9 +255,10 @@ class MediaDownloadResult {
   bool get canRetryInPlace =>
       outcome == MediaDownloadOutcome.failed &&
       temporaryPath != null &&
-      bytes > 0 &&
-      (totalUnits > 0
-          ? completedUnits < totalUnits
-          : strongDownloadTag(etag) != null &&
-                (totalBytes <= 0 || bytes <= totalBytes));
+      (checkpointUnchanged ||
+          bytes > 0 &&
+              (totalUnits > 0
+                  ? completedUnits < totalUnits
+                  : strongDownloadTag(etag) != null &&
+                        (totalBytes <= 0 || bytes <= totalBytes)));
 }

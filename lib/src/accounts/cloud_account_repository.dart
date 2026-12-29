@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
+import '../core/serial_queue.dart';
 import '../domain/anime_models.dart';
 import '../sync/cloud_sync_transport.dart';
 import 'local_account_repository.dart';
@@ -35,6 +36,13 @@ String get _deviceName => kIsWeb
 
 String get _platformName => kIsWeb ? 'web' : defaultTargetPlatform.name;
 
+/// The controller drains the previous owner and validates local activation
+/// before committing the replacement credentials. No secrets leave the store.
+typedef CloudSessionHandoff =
+    Future<void> Function(LocalAccount account, Future<void> Function() commit);
+
+typedef _Access = ({Object session, String value});
+
 abstract interface class CloudAccountService {
   Future<LocalAccount?> restoreSession(LocalAccount? cachedAccount);
 
@@ -43,13 +51,18 @@ abstract interface class CloudAccountService {
   Future<void> requestPasswordResetCode(String email);
 
   Future<LocalAccount> register({
+    CloudSessionHandoff? handoff,
     required String email,
     required String nickname,
     required String password,
     required String verificationCode,
   });
 
-  Future<LocalAccount> login({required String email, required String password});
+  Future<LocalAccount> login({
+    required String email,
+    required String password,
+    CloudSessionHandoff? handoff,
+  });
 
   Future<void> logout();
 
@@ -130,8 +143,37 @@ abstract interface class CloudAccountCredentialStore {
 class SecureCloudAccountTokenStore
     implements CloudAccountTokenStore, CloudAccountCredentialStore {
   SecureCloudAccountTokenStore({FlutterSecureStorage? storage})
-    : _storage = storage ?? const FlutterSecureStorage();
+    : _platform = _PlatformCredentials(storage ?? const FlutterSecureStorage());
 
+  // Direct use and repository operations share a single boundary, including
+  // different wrappers around the same platform store.
+  final _PlatformCredentials _platform;
+  static final _queues = Expando<SerialQueue>();
+  late final _queue = _queues[_platform._storage] ??= SerialQueue();
+
+  @override
+  Future<String?> read() => _queue.run(_platform.read);
+  @override
+  Future<CloudAccountCredentials?> readCredentials() =>
+      _queue.run(_platform.readCredentials);
+  @override
+  Future<void> write(String token) => _queue.run(() => _platform.write(token));
+  @override
+  Future<void> writeCredentials(CloudAccountCredentials credentials) =>
+      _queue.run(() => _platform.writeCredentials(credentials));
+  @override
+  Future<void> delete() => _queue.run(_platform.delete);
+
+  Future<String> readOrCreateDeviceId() => _platform.readOrCreateDeviceId();
+}
+
+final class _PlatformCredentials
+    implements CloudAccountTokenStore, CloudAccountCredentialStore {
+  _PlatformCredentials(this._storage);
+
+  // A non-secret commit marker covers the existing v1/v2 fields.
+  // Successful sign-ins remain readable by earlier clients.
+  static const _stateKey = 'zeluna.cloud.account.write-state.v1';
   static const _key = 'zeluna.cloud.account.token.v1';
   static const _accessKey = 'zeluna.cloud.account.access.v2';
   static const _refreshKey = 'zeluna.cloud.account.refresh.v2';
@@ -143,80 +185,139 @@ class SecureCloudAccountTokenStore
   static const _refreshExpiryKey = 'zeluna.cloud.account.refresh-expiry.v2';
   final FlutterSecureStorage _storage;
 
-  Future<String?> _safeRead(String key) async {
-    try {
-      return await _storage.read(key: key).timeout(const Duration(seconds: 2));
-    } on Object {
-      return null;
-    }
-  }
+  Future<String?> _read(String key) =>
+      _storage.read(key: key).timeout(const Duration(seconds: 2));
 
   Future<void> _safeDelete(String key) async {
     try {
-      await _storage.delete(key: key).timeout(const Duration(seconds: 2));
+      // A timeout cannot cancel an in-flight native mutation. Keep our queue
+      // slot until deletion actually settles, even if the caller stops waiting.
+      await _storage.delete(key: key);
     } on Object {
       // Ignore Android KeyStore / ROM secure-storage deletion failures.
     }
   }
 
   @override
-  Future<String?> read() async {
-    final access = await _safeRead(_accessKey);
-    return access ?? await _safeRead(_key);
-  }
+  Future<String?> read() async =>
+      (await _restore(accessOnly: true))?.accessToken;
 
   @override
-  Future<void> write(String token) => _storage.write(key: _key, value: token);
+  Future<void> write(String token) =>
+      writeCredentials(CloudAccountCredentials(accessToken: token));
 
   @override
-  Future<void> delete() async {
-    for (final key in [
-      _key,
-      _accessKey,
-      _refreshKey,
-      _sessionKey,
-      _deviceNameKey,
-      _platformKey,
-      _accessExpiryKey,
-      _refreshExpiryKey,
-    ]) {
-      await _safeDelete(key);
+  Future<void> delete({void Function()? onSignedOut}) async {
+    try {
+      await _storage.write(key: _stateKey, value: 'signedOut');
+      onSignedOut?.call();
+    } finally {
+      for (final key in [
+        _key,
+        _accessKey,
+        _refreshKey,
+        _sessionKey,
+        _deviceNameKey,
+        _platformKey,
+        _accessExpiryKey,
+        _refreshExpiryKey,
+      ]) {
+        await _safeDelete(key);
+      }
     }
   }
 
   @override
-  Future<CloudAccountCredentials?> readCredentials() async {
-    final access = (await read())?.trim() ?? '';
-    if (access.isEmpty) return null;
-    return CloudAccountCredentials(
-      accessToken: access,
-      refreshToken: (await _safeRead(_refreshKey))?.trim(),
-      sessionId: await _safeRead(_sessionKey),
-      deviceId: await _safeRead(_deviceKey),
-      deviceName: await _safeRead(_deviceNameKey),
-      platform: await _safeRead(_platformKey),
-      accessExpiresAt: _readDate(await _safeRead(_accessExpiryKey)),
-      refreshExpiresAt: _readDate(await _safeRead(_refreshExpiryKey)),
-    );
+  Future<CloudAccountCredentials?> readCredentials() =>
+      _restore(accessOnly: false);
+
+  Future<CloudAccountCredentials?> _restore({
+    required bool accessOnly,
+    bool requireRead = false,
+    bool retireBrokenLegacy = false,
+  }) async {
+    try {
+      final state = await _read(_stateKey);
+      if (state != null && state != 'legacy' && state != 'committed') {
+        return null;
+      }
+      final modern = (await _read(_accessKey))?.trim() ?? '';
+      if (modern.isEmpty) {
+        if (state == 'committed') return null;
+        final String legacy;
+        try {
+          legacy = (await _read(_key))?.trim() ?? '';
+        } on Object {
+          if (!retireBrokenLegacy) rethrow;
+          // Explicit sign-out on a legacy-only installation. The marker and
+          // the modern access slot were both checked under the storage lock.
+          // Limit removal to v1 and propagate a failure to the caller.
+          await _storage.delete(key: _key);
+          return null;
+        }
+        // v1 never owned a refresh secret. Orphaned v2 fields cannot be
+        // paired with an older access token.
+        return legacy.isEmpty
+            ? null
+            : CloudAccountCredentials(accessToken: legacy);
+      }
+      if (accessOnly) return CloudAccountCredentials(accessToken: modern);
+      return CloudAccountCredentials(
+        accessToken: modern,
+        refreshToken: (await _read(_refreshKey))?.trim(),
+        sessionId: await _read(_sessionKey),
+        deviceId: await _read(_deviceKey),
+        deviceName: await _read(_deviceNameKey),
+        platform: await _read(_platformKey),
+        accessExpiresAt: _readDate(await _read(_accessExpiryKey)),
+        refreshExpiresAt: _readDate(await _read(_refreshExpiryKey)),
+      );
+    } on Object {
+      // A failed read is not evidence that the field was absent.
+      if (requireRead) {
+        throw const AccountException('登录状态暂时无法确认，请稍后重试');
+      }
+      return null;
+    }
   }
 
   @override
   Future<void> writeCredentials(CloudAccountCredentials credentials) async {
-    await _storage.write(key: _key, value: credentials.accessToken);
-    await _storage.write(key: _accessKey, value: credentials.accessToken);
-    await _writeOptional(_refreshKey, credentials.refreshToken);
-    await _writeOptional(_sessionKey, credentials.sessionId);
-    await _writeIfPresent(_deviceKey, credentials.deviceId);
-    await _writeOptional(_deviceNameKey, credentials.deviceName);
-    await _writeOptional(_platformKey, credentials.platform);
-    await _writeOptional(
-      _accessExpiryKey,
-      credentials.accessExpiresAt?.millisecondsSinceEpoch.toString(),
-    );
-    await _writeOptional(
-      _refreshExpiryKey,
-      credentials.refreshExpiresAt?.millisecondsSinceEpoch.toString(),
-    );
+    final next = {
+      _key: credentials.accessToken,
+      _accessKey: credentials.accessToken,
+      _sessionKey: credentials.sessionId ?? '',
+      if (credentials.deviceId?.trim().isNotEmpty == true)
+        _deviceKey: credentials.deviceId!,
+      _deviceNameKey: credentials.deviceName ?? '',
+      _platformKey: credentials.platform ?? '',
+      _accessExpiryKey:
+          credentials.accessExpiresAt?.millisecondsSinceEpoch.toString() ?? '',
+      _refreshExpiryKey:
+          credentials.refreshExpiresAt?.millisecondsSinceEpoch.toString() ?? '',
+      _refreshKey: credentials.refreshToken ?? '',
+    };
+    final state = await _read(_stateKey);
+    final previous = {for (final key in next.keys) key: await _read(key) ?? ''};
+    Future<void> replace(Map<String, String> fields, String marker) async {
+      // Keep compatibility readers from ever pairing A's refresh with B's
+      // access. Refresh is always restored last, including during rollback.
+      await _storage.write(key: _refreshKey, value: '');
+      for (final entry in fields.entries) {
+        await _storage.write(key: entry.key, value: entry.value);
+      }
+      await _storage.write(key: _stateKey, value: marker);
+    }
+
+    await _storage.write(key: _stateKey, value: 'writing');
+    try {
+      await replace(next, 'committed');
+    } catch (_) {
+      // If rollback itself fails or the process stops, the marker prevents
+      // this client from restoring a partially written login on restart.
+      await replace(previous, state ?? 'legacy');
+      rethrow;
+    }
   }
 
   Future<String> readOrCreateDeviceId() async {
@@ -229,20 +330,6 @@ class SecureCloudAccountTokenStore
         .join();
     await _storage.write(key: _deviceKey, value: deviceId);
     return deviceId;
-  }
-
-  Future<void> _writeOptional(String key, String? value) async {
-    if (value == null || value.trim().isEmpty) {
-      await _storage.delete(key: key);
-    } else {
-      await _storage.write(key: key, value: value);
-    }
-  }
-
-  Future<void> _writeIfPresent(String key, String? value) async {
-    if (value != null && value.trim().isNotEmpty) {
-      await _storage.write(key: key, value: value);
-    }
   }
 
   DateTime? _readDate(String? value) {
@@ -289,13 +376,115 @@ class CloudAccountRepository
          NetworkRequestPolicy.forService(NetworkServiceKind.accountBackend),
          borrowed: client,
        ),
-       _tokenStore = tokenStore ?? SecureCloudAccountTokenStore();
+       _storage = tokenStore ?? SecureCloudAccountTokenStore();
 
   final Uri _baseUri;
   final http.Client _client;
-  final CloudAccountTokenStore _tokenStore;
+  final CloudAccountTokenStore _storage;
+  late final CloudAccountTokenStore _tokenStore =
+      _storage is SecureCloudAccountTokenStore ? _storage._platform : _storage;
   final Duration requestTimeout;
+  // Capture the owner before asynchronous reads. Serialize storage only,
+  // never the network, so a delayed response cannot block the next login.
+  late final _credentials = _storage is SecureCloudAccountTokenStore
+      ? _storage._queue
+      : SerialQueue();
+  String? _verifiedAccountId;
+  Object _session = Object();
+  String? _sessionAccess;
+  ({String? id})? _localOwner;
+  Future<LocalAccount?>? _restoring;
   Future<String?>? _refreshInFlight;
+
+  // Local data may be available before the network has confirmed its owner.
+  // A late restore may verify a credential, but cannot select a local library.
+  void selectLocalAccount(String? id) => _localOwner = (id: id);
+
+  void _newSession({String? accountId, String? access}) {
+    _verifiedAccountId = accountId;
+    _session = Object();
+    _sessionAccess = access;
+    _restoring = null;
+    _refreshInFlight = null;
+    _episodeContextSupported = null;
+  }
+
+  void _requireCurrent(_Access access) {
+    if (access.session != _session) {
+      throw const AccountException('账号已切换，请重试');
+    }
+  }
+
+  Future<void> _retire(
+    Object owner, {
+    String? rejectedAccess,
+    bool explicitLogout = false,
+  }) {
+    if (owner != _session) return Future.value();
+    var signedOut = false;
+    return _credentials
+        .run(() async {
+          if (owner != _session) return;
+          final store = _tokenStore;
+          final access = _sessionAccess;
+          // A newer refresh may have committed during the retried request.
+          // Recheck inside the same queue as the credential write.
+          if (rejectedAccess != null && rejectedAccess != access) {
+            throw const AccountException('登录状态已更新，请重试');
+          }
+          // Only remove the session we actually observed. A concurrent login
+          // may have committed while the logout request was in flight.
+          final stored = store is _PlatformCredentials
+              ? (await store._restore(
+                  accessOnly: true,
+                  requireRead: true,
+                  retireBrokenLegacy: explicitLogout && access == null,
+                ))?.accessToken
+              : (await store.read())?.trim();
+          if ((access == null && stored != null) ||
+              (stored == null &&
+                  access != null &&
+                  store is! _PlatformCredentials)) {
+            throw const AccountException('登录状态暂时无法确认，请稍后重试');
+          }
+          final otherOwner =
+              _localOwner != null &&
+              _verifiedAccountId != null &&
+              _verifiedAccountId != _localOwner?.id;
+          // A stale offline view cannot truthfully claim the verified
+          // account signed out or use its credential to perform that action.
+          if (explicitLogout && otherOwner) {
+            throw const AccountException('登录账号已变化，请重新登录后再退出');
+          }
+          _newSession();
+          if (otherOwner || stored == null || stored != access) return;
+          if (store is _PlatformCredentials) {
+            await store.delete(onSignedOut: () => signedOut = true);
+          } else {
+            await store.delete();
+          }
+        })
+        .timeout(
+          const Duration(seconds: 2),
+          onTimeout: () {
+            // Only cleanup may outlive a successful sign-out. The queue remains
+            // occupied until the native operation completes in either case.
+            if (!signedOut) {
+              throw const AccountException('退出状态尚未保存，请稍后重试');
+            }
+          },
+        );
+  }
+
+  Future<String?> officialDanmakuToken(String accountId) async {
+    if (_verifiedAccountId != accountId) return null;
+    final access = await _accountToken();
+    return access != null &&
+            access.session == _session &&
+            _verifiedAccountId == accountId
+        ? access.value
+        : null;
+  }
 
   CloudAccountCredentialStore? get _credentialStore =>
       _tokenStore is CloudAccountCredentialStore
@@ -303,19 +492,30 @@ class CloudAccountRepository
       : null;
 
   @override
-  Future<LocalAccount?> restoreSession(LocalAccount? cachedAccount) async {
+  Future<LocalAccount?> restoreSession(LocalAccount? cachedAccount) {
+    final pending = _restore(cachedAccount);
+    _restoring = pending;
+    return pending.whenComplete(() {
+      if (identical(_restoring, pending)) _restoring = null;
+    });
+  }
+
+  Future<LocalAccount?> _restore(LocalAccount? cachedAccount) async {
     final token = await _readToken();
     if (token == null) return null;
     try {
       final response = await _send('GET', 'me', token: token);
-      if (response.statusCode == 401 ||
-          response.statusCode == 410 ||
-          response.statusCode == 423) {
-        await _tokenStore.delete();
+      // A 401 was already checked against the exact rejected token by _send.
+      if (response.statusCode == 401) return null;
+      if (response.statusCode == 410 || response.statusCode == 423) {
+        await _retire(token.session);
         return null;
       }
       final body = _decodeSuccess(response);
-      return _accountFrom(body['user']);
+      final account = _accountFrom(body['user']);
+      _requireCurrent(token);
+      _verifiedAccountId = account.id;
+      return account;
     } on TimeoutException {
       return cachedAccount;
     } on http.ClientException {
@@ -347,6 +547,7 @@ class CloudAccountRepository
 
   @override
   Future<LocalAccount> register({
+    CloudSessionHandoff? handoff,
     required String email,
     required String nickname,
     required String password,
@@ -363,33 +564,35 @@ class CloudAccountRepository
         ...device,
       },
     );
-    return _persistSession(_decodeSuccess(response));
+    return _persistSession(_decodeSuccess(response), handoff);
   }
 
   @override
   Future<LocalAccount> login({
     required String email,
     required String password,
+    CloudSessionHandoff? handoff,
   }) async {
     final device = await _deviceMetadata();
     final response = await _post(
       'login',
       body: {'email': _validateEmail(email), 'password': password, ...device},
     );
-    return _persistSession(_decodeSuccess(response));
+    return _persistSession(_decodeSuccess(response), handoff);
   }
 
   @override
   Future<void> logout() async {
-    final token = await _readToken();
+    final owner = _session;
     try {
+      final token = await _accountToken();
       if (token != null) {
         await _post('logout', token: token);
       }
     } on Object {
       // Signing out locally must remain possible when the network is down.
     } finally {
-      await _tokenStore.delete();
+      await _retire(owner, explicitLogout: true);
     }
   }
 
@@ -470,7 +673,7 @@ class CloudAccountRepository
       throw const AccountException('删除申请没有提交成功，请稍后重试');
     }
     try {
-      await _tokenStore.delete();
+      await _retire(token.session);
     } catch (_) {
       // The server already revoked every session. A stale local token is inert.
     }
@@ -553,53 +756,52 @@ class CloudAccountRepository
     _decodeSuccess(response);
   }
 
-  Future<LocalAccount> _persistSession(Map<String, dynamic> body) async {
-    final token = body['access_token']?.toString().trim() ?? '';
-    if (token.isEmpty) throw const AccountException('登录没有完成，请重试');
+  Future<LocalAccount> _persistSession(
+    Map<String, dynamic> body,
+    CloudSessionHandoff? handoff,
+  ) async {
     final account = _accountFrom(body['user']);
-    try {
-      await _persistCredentialsBody(body);
-    } catch (_) {
-      throw const AccountException('登录信息保存失败，请重启应用后重试');
+    final credentials = _parseCredentials(body);
+    Future<void> commit() => _credentials.run(() async {
+      try {
+        await _writeCredentials(credentials);
+        _newSession(accountId: account.id, access: credentials.accessToken);
+      } catch (_) {
+        throw const AccountException('登录信息保存失败，请重启应用后重试');
+      }
+    });
+    if (handoff == null) {
+      await commit();
+    } else {
+      await handoff(account, commit);
     }
     return account;
   }
 
-  Future<void> _persistCredentialsBody(Map<String, dynamic> body) async {
+  CloudAccountCredentials _parseCredentials(Map<String, dynamic> body) {
     final token = body['access_token']?.toString().trim() ?? '';
-    if (token.isEmpty) {
+    final refresh = body['refresh_token']?.toString().trim();
+    if (token.isEmpty ||
+        (_credentialStore != null && (refresh == null || refresh.isEmpty))) {
       throw const AccountException('登录没有完成，请重试');
     }
     final session = body['session'];
-    final sessionMap = session is Map
-        ? session.cast<Object?, Object?>()
-        : const <Object?, Object?>{};
-    final refreshToken = body['refresh_token']?.toString().trim();
-    final store = _credentialStore;
-    if (store != null) {
-      if (refreshToken == null || refreshToken.isEmpty) {
-        throw const AccountException('登录没有完成，请重试');
-      }
-      await store.writeCredentials(
-        CloudAccountCredentials(
-          accessToken: token,
-          refreshToken: refreshToken,
-          sessionId: sessionMap['session_id']?.toString(),
-          deviceId: sessionMap['device_id']?.toString(),
-          deviceName: sessionMap['device_name']?.toString(),
-          platform: sessionMap['platform']?.toString(),
-          accessExpiresAt: _dateTimeFromSeconds(
-            sessionMap['access_expires_at'],
-          ),
-          refreshExpiresAt: _dateTimeFromSeconds(
-            sessionMap['refresh_expires_at'],
-          ),
-        ),
-      );
-      return;
-    }
-    await _tokenStore.write(token);
+    final fields = session is Map ? session : const {};
+    return CloudAccountCredentials(
+      accessToken: token,
+      refreshToken: refresh,
+      sessionId: fields['session_id']?.toString(),
+      deviceId: fields['device_id']?.toString(),
+      deviceName: fields['device_name']?.toString(),
+      platform: fields['platform']?.toString(),
+      accessExpiresAt: _dateTimeFromSeconds(fields['access_expires_at']),
+      refreshExpiresAt: _dateTimeFromSeconds(fields['refresh_expires_at']),
+    );
   }
+
+  Future<void> _writeCredentials(CloudAccountCredentials credentials) =>
+      _credentialStore?.writeCredentials(credentials) ??
+      _tokenStore.write(credentials.accessToken);
 
   // Session and sync payloads must be objects. Ordinary account actions
   // also permit an empty response or another well-formed JSON value.
@@ -622,10 +824,11 @@ class CloudAccountRepository
   Future<http.Response> _post(
     String path, {
     Map<String, Object?>? body,
-    String? token,
+    _Access? token,
   }) => _send('POST', path, body: body, token: token);
 
-  Future<String?> _refreshSingleFlight(String failedAccessToken) {
+  Future<String?> _refreshSingleFlight(_Access failedAccessToken) {
+    _requireCurrent(failedAccessToken);
     final existing = _refreshInFlight;
     if (existing != null) return existing;
     final future = _refresh(failedAccessToken);
@@ -635,64 +838,90 @@ class CloudAccountRepository
     });
   }
 
-  Future<String?> _refresh(String failedAccessToken) async {
-    final credentials = await _readCredentials();
+  Future<String?> _refresh(_Access failed) async {
+    final credentials = await _credentials.run(() {
+      _requireCurrent(failed);
+      return _readCredentials();
+    });
+    _requireCurrent(failed);
+    if (_credentialStore != null && credentials == null) {
+      throw const AccountException('登录信息暂时无法读取，请稍后再试');
+    }
     final refreshToken = credentials?.refreshToken?.trim() ?? '';
     if (credentials == null || refreshToken.isEmpty) return null;
-    if (credentials.accessToken != failedAccessToken) {
-      return credentials.accessToken;
+    if (credentials.accessToken != failed.value) {
+      // Only a rotation we committed in this session can authorize replay.
+      if (credentials.accessToken == _sessionAccess) return _sessionAccess;
+      throw const AccountException('账号已切换，请重试');
     }
-    try {
-      final response = await _sendRaw(
-        'POST',
-        'refresh',
-        body: {'refresh_token': refreshToken},
-      );
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        await _tokenStore.delete();
-        return null;
+    final response = await _sendRaw(
+      'POST',
+      'refresh',
+      body: {'refresh_token': refreshToken},
+    );
+    _requireCurrent(failed);
+    if (response.statusCode == 401 || response.statusCode == 403) return null;
+    final body = _decodeSuccess(response);
+    final next = _parseCredentials(body);
+    final expected = _verifiedAccountId ?? _localOwner?.id;
+    if (expected != null) {
+      // Older clients could stop between writing the access and refresh
+      // fields. Check the replacement before persisting or replaying data.
+      final user =
+          body['user'] ??
+          _decodeSuccess(
+            await _sendRaw('GET', 'me', token: next.accessToken),
+          )['user'];
+      _requireCurrent(failed);
+      if (user is! Map || user['id']?.toString().trim() != expected) {
+        throw const AccountException('登录账号已变更，请重新登录');
       }
-      final body = _decodeJsonBody(response);
-      await _persistCredentialsBody(body);
-      return body['access_token']?.toString().trim();
-    } on Object {
-      await _tokenStore.delete();
-      return null;
     }
+    return _credentials.run(() async {
+      _requireCurrent(failed);
+      final current = await _readCredentials();
+      if (current?.accessToken != failed.value ||
+          current?.refreshToken != credentials.refreshToken) {
+        throw const AccountException('登录状态已变更，请重新登录');
+      }
+      await _writeCredentials(next);
+      return _sessionAccess = next.accessToken;
+    });
   }
 
   Future<http.Response> _send(
     String method,
     String path, {
     Map<String, Object?>? body,
-    String? token,
+    _Access? token,
     Uri? uri,
     int maxResponseBytes = accountBackendDefaultMaxResponseBytes,
     bool sync = false,
   }) async {
-    final response = await _sendRaw(
+    Future<http.Response> send(String? value) => _sendRaw(
       method,
       path,
       body: body,
-      token: token,
+      token: value,
       uri: uri,
       maxResponseBytes: maxResponseBytes,
       sync: sync,
     );
-    if (response.statusCode != 401 || token == null || path == 'refresh') {
-      return response;
-    }
+    if (token == null) return send(null);
+    _requireCurrent(token);
+    var response = await send(token.value);
+    _requireCurrent(token);
+    if (response.statusCode != 401) return response;
     final refreshed = await _refreshSingleFlight(token);
-    if (refreshed == null || refreshed == token) return response;
-    return _sendRaw(
-      method,
-      path,
-      body: body,
-      token: refreshed,
-      uri: uri,
-      maxResponseBytes: maxResponseBytes,
-      sync: sync,
-    );
+    _requireCurrent(token);
+    if (refreshed != null && refreshed != token.value) {
+      response = await send(refreshed);
+      _requireCurrent(token);
+    }
+    if (response.statusCode == 401) {
+      await _retire(token.session, rejectedAccess: refreshed ?? token.value);
+    }
+    return response;
   }
 
   Future<http.Response> _sendRaw(
@@ -749,9 +978,6 @@ class CloudAccountRepository
   Map<String, dynamic> _decodeSuccess(http.Response response) {
     final body = _decodeJsonBody(response, requireObject: false);
     if (response.statusCode >= 200 && response.statusCode < 300) return body;
-    if (response.statusCode == 401) {
-      unawaited(_tokenStore.delete().onError((_, _) {}));
-    }
     final detail = body['detail'];
     if (detail is Map) {
       final detailMap = detail.cast<Object?, Object?>();
@@ -807,7 +1033,7 @@ class CloudAccountRepository
   }
 
   Future<Map<String, String>> _deviceMetadata() async {
-    final store = _tokenStore;
+    final store = _storage;
     if (store is! SecureCloudAccountTokenStore) return const {};
     final deviceId = await store.readOrCreateDeviceId();
     return {
@@ -827,18 +1053,45 @@ class CloudAccountRepository
     }
   }
 
-  Future<String?> _readToken() async {
-    try {
-      final value = await _tokenStore.read();
-      final token = value?.trim() ?? '';
-      return token.isEmpty ? null : token;
-    } catch (_) {
-      return null;
-    }
+  Future<_Access?> _readToken() {
+    final owner = _session;
+    return _credentials.run(() async {
+      if (owner != _session) return null;
+      try {
+        final value = (await _tokenStore.read())?.trim() ?? '';
+        if (value.isEmpty) return null;
+        // Never inherit credentials written outside this session, even if a
+        // different repository shares the same platform storage.
+        _sessionAccess ??= value;
+        if (_sessionAccess != value) return null;
+        return (session: owner, value: value);
+      } catch (_) {
+        return null;
+      }
+    });
   }
 
-  Future<String> _requiredToken() async {
-    final token = await _readToken();
+  Future<_Access?> _accountToken() async {
+    final local = _localOwner;
+    if (local != null) {
+      if (local.id == null) return null;
+      final session = _session;
+      if (_verifiedAccountId == null) {
+        // Reuse a slow startup check. If startup was offline, retry on the
+        // next online operation without sending any cached user's data.
+        await (_restoring ?? restoreSession(null));
+        if (session != _session || local != _localOwner) return null;
+        if (_verifiedAccountId == null) {
+          throw const AccountException('暂时无法确认登录账号，请稍后重试');
+        }
+      }
+      if (_verifiedAccountId != local.id) return null;
+    }
+    return _readToken();
+  }
+
+  Future<_Access> _requiredToken() async {
+    final token = await _accountToken();
     if (token == null) throw const AccountException('登录状态已失效，请重新登录');
     return token;
   }
@@ -940,9 +1193,9 @@ class CloudAccountRepository
     Uri uri, {
     Map<String, Object?>? body,
   }) async {
-    final token = await _readToken();
-    if (token == null) throw const CloudSyncAuthenticationException();
     try {
+      final token = await _accountToken();
+      if (token == null) throw const CloudSyncAuthenticationException();
       final response = await _send(
         method,
         '',
@@ -957,7 +1210,7 @@ class CloudAccountRepository
         // Older installations have no context endpoint. Keep the exact v1
         // mutation IDs and never retry with another account's credentials.
         _episodeContextSupported = false;
-        if (await _readToken() != token) {
+        if (await _accountToken() != token) {
           throw const CloudSyncUnavailableException();
         }
         return await _send(
@@ -983,7 +1236,6 @@ class CloudAccountRepository
   ) {
     if (response.statusCode == 413) throw const CloudSyncPageTooLarge();
     if (response.statusCode == 401) {
-      unawaited(_tokenStore.delete().onError((_, _) {}));
       throw const CloudSyncAuthenticationException();
     }
     if (response.statusCode == 408 ||

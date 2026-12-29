@@ -69,12 +69,14 @@ class _BatchSheetState extends ConsumerState<_BatchSheet> {
     setState(() => busy = true);
     var count = 0;
     try {
-      if (!await confirmDownloadNetwork(context, ref) || !mounted) return;
+      final permit = await confirmDownloadNetwork(context, ref);
+      if (permit == null || !mounted) return;
       if (!controller.isAccountContextCurrent(widget.account)) return;
       count = await controller.queueOfflineBatch(
         widget.bundle.subject,
         picked,
         expectedAccountContextVersion: widget.account,
+        allowMobile: permit == DownloadPermit.mobileOnce,
       );
       if (!controller.isAccountContextCurrent(widget.account)) return;
       if (mounted) Navigator.pop(context, count);

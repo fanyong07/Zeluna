@@ -1,13 +1,21 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:anime/src/data/search_history_store.dart';
 
 import 'package:anime/src/accounts/account_controller.dart'
     show historyCheckpointKey;
 import 'package:anime/src/accounts/local_account_repository.dart';
+import 'package:anime/src/app/anime_app.dart' show AsyncAnimeGate;
+import 'package:flutter/material.dart' show MaterialApp, Text;
 import 'package:anime/src/data/credential_backend.dart';
-import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter/foundation.dart' show ReadBuffer, debugPrint;
+import 'package:flutter/services.dart' show StandardMessageCodec;
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/bangumi_credential_store.dart';
+import 'package:anime/src/data/bangumi_metadata_repository.dart';
 import 'package:anime/src/data/media_download_backend.dart';
 import 'package:anime/src/data/media_download_result.dart';
 import 'package:anime/src/data/media_download_service.dart';
@@ -15,6 +23,7 @@ import 'package:anime/src/data/media_download_task.dart';
 import 'package:anime/src/data/playback_line_memory_store.dart';
 import 'package:anime/src/data/tmdb_credential_store.dart';
 import 'package:anime/src/domain/anime_models.dart';
+import 'package:anime/src/library/bangumi_sync_service.dart';
 import 'package:anime/src/rules/bundled_community_subscriptions.dart';
 import 'package:anime/src/rules/rule_models.dart';
 import 'package:anime/src/recommendations/recommendations.dart';
@@ -30,8 +39,374 @@ import 'package:http/testing.dart';
 
 import 'support/fake_cloud_account_service.dart';
 
+// Pigeon wraps its one-field toggle message in a custom type marker.
+class _ToggleCodec extends StandardMessageCodec {
+  const _ToggleCodec();
+  @override
+  Object? readValueOfType(int type, ReadBuffer buffer) =>
+      type >= 128 ? readValue(buffer) : super.readValueOfType(type, buffer);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets(
+    'a partially loaded account blocks edits until the user can retry',
+    (tester) async {
+      late final AnimeController owner;
+      late final ProviderContainer container;
+      await tester.runAsync(() async {
+        final client = MockClient((_) async => http.Response('', 503));
+        final catalog = _FailingCatalog(client);
+        final backend = _MemoryCredentialBackend();
+        addTearDown(client.close);
+        addTearDown(Hive.close);
+        for (final name in [
+          'anime.settings.v2',
+          'anime.library.v2',
+          LocalAccountRepository.boxName,
+          SearchHistoryStore.boxName,
+        ]) {
+          await Hive.openBox<dynamic>(name, bytes: Uint8List(0));
+        }
+        container = ProviderContainer(
+          overrides: [
+            cloudAccountServiceProvider.overrideWithValue(
+              FakeCloudAccountService(),
+            ),
+            bangumiMetadataRepositoryProvider.overrideWithValue(catalog),
+            bangumiCredentialStoreProvider.overrideWithValue(
+              BangumiCredentialStore(backend: backend),
+            ),
+            tmdbCredentialStoreProvider.overrideWithValue(
+              TmdbCredentialStore(backend: backend),
+            ),
+            sourceCatalogRepositoryProvider.overrideWithValue(
+              const _EmptySourceCatalogRepository(),
+            ),
+            bundledCommunitySubscriptionRepositoryProvider.overrideWithValue(
+              EmptyBundledCommunitySubscriptionRepository(),
+            ),
+            zelunaBackendHttpClientProvider.overrideWithValue(client),
+            externalServiceHttpClientProvider.overrideWithValue(client),
+            bangumiMetadataHttpClientProvider.overrideWithValue(client),
+          ],
+        );
+        addTearDown(container.dispose);
+        final visible = await container.read(animeControllerProvider.future);
+        owner = container.read(animeControllerProvider.notifier);
+        catalog.fail = true;
+        await expectLater(
+          owner.registerAccount(
+            email: 'new@example.invalid',
+            nickname: 'test',
+            password: 'test-only-123',
+            verificationCode: '123456',
+          ),
+          throwsStateError,
+        );
+        expect(
+          container.read(animeControllerProvider).error,
+          isA<AccountViewUnavailable>(),
+        );
+        expect(owner.isAccountViewCurrent, isFalse);
+        await expectLater(
+          owner.clearLibrary('imageFavorites'),
+          throwsA(isA<AccountException>()),
+        );
+        for (final edit in [
+          () => owner.updateMisc(
+            const MiscSettings(bangumiAutoSyncProgress: true),
+          ),
+          () => owner.updateSettings(visible.settings),
+          () => owner.updateAppearance(visible.appearance),
+          () => owner.updateHomePreferences(visible.homePreferences),
+          () => owner.updateDanmaku(visible.danmaku),
+          () => owner.updateServices(visible.services),
+        ]) {
+          await expectLater(edit(), throwsA(isA<AccountException>()));
+        }
+      });
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            home: AsyncAnimeGate(
+              builder: (context, state) =>
+                  Text(state.accountSession.current?.email ?? 'guest'),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('重新加载'), findsOneWidget);
+      expect(find.text('guest'), findsNothing);
+      await tester.runAsync(() async {
+        await tester.tap(find.text('重新加载'));
+        await _waitForSync(() => owner.isAccountViewCurrent);
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('new@example.invalid'), findsOneWidget);
+      expect(
+        container
+            .read(animeControllerProvider)
+            .requireValue
+            .misc
+            .bangumiAutoSyncProgress,
+        isFalse,
+      );
+    },
+  );
+
+  test('only live playback sessions may keep the display awake', () async {
+    const channel =
+        'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle';
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final toggles = <bool>[];
+    messenger.setMockMessageHandler(channel, (bytes) async {
+      Object? value = const _ToggleCodec().decodeMessage(bytes);
+      while (value is List && value.length == 1) {
+        value = value.single;
+      }
+      toggles.add(value as bool);
+      return const StandardMessageCodec().encodeMessage([null]);
+    });
+    addTearDown(() => messenger.setMockMessageHandler(channel, null));
+
+    final root = await Directory.systemTemp.createTemp('zeluna-display-');
+    Hive.init(root.path);
+    final settings = await Hive.openBox<dynamic>('anime.settings.v2');
+    await settings.put('services', _offlineServices.toJson());
+    await settings.close();
+    final container = ProviderContainer(
+      overrides: [
+        cloudAccountServiceProvider.overrideWithValue(
+          FakeCloudAccountService(),
+        ),
+        bangumiCredentialStoreProvider.overrideWithValue(
+          BangumiCredentialStore(backend: _MemoryCredentialBackend()),
+        ),
+        tmdbCredentialStoreProvider.overrideWithValue(
+          TmdbCredentialStore(backend: _MemoryCredentialBackend()),
+        ),
+        sourceCatalogRepositoryProvider.overrideWithValue(
+          const _EmptySourceCatalogRepository(),
+        ),
+        bundledCommunitySubscriptionRepositoryProvider.overrideWithValue(
+          EmptyBundledCommunitySubscriptionRepository(),
+        ),
+      ],
+    );
+    addTearDown(() async {
+      container.dispose();
+      await Hive.close();
+      if (await root.exists()) await root.delete(recursive: true);
+    });
+    final state = await container.read(animeControllerProvider.future);
+    final controller = container.read(animeControllerProvider.notifier);
+    Future<void> allow(bool enabled) =>
+        controller.updateMisc(state.misc.copyWith(keepScreenOn: enabled));
+    Future<void> check(bool expected) async {
+      await Future<void>.delayed(Duration.zero);
+      expect(toggles.lastOrNull ?? false, expected);
+    }
+
+    expect(state.misc.keepScreenOn, isTrue);
+    await check(false);
+    final first = controller.beginPlaybackSession();
+    await check(true);
+    final second = controller.beginPlaybackSession();
+    await first();
+    await first();
+    await check(true);
+    await allow(false);
+    await check(false);
+    await allow(true);
+    await check(true);
+    await second();
+    await check(false);
+    await allow(false);
+    await allow(true);
+    await check(false);
+  });
+
+  test('measure v1 history capacity using a temporary Hive box', () async {
+    final root = await Directory.systemTemp.createTemp('zeluna-capacity-');
+    Hive.init(root.path);
+    addTearDown(() async {
+      await Hive.close();
+      if (await root.exists()) await root.delete(recursive: true);
+    });
+    for (final count in [80, 160, 240, 320]) {
+      final box = await Hive.openBox<dynamic>('history$count');
+      final entries = [
+        for (var i = 1; i <= count; i++)
+          LibraryEntry(
+            subject: AnimeSubject.fromJson({
+              ..._subject.toJson(),
+              'id': i,
+              'summary': '一段简短的作品简介。' * 20,
+            }),
+            episode: AnimeEpisode.fromJson({
+              ..._episode.toJson(),
+              'subjectId': i,
+            }),
+            positionSeconds: 25,
+            durationSeconds: 1440,
+            updatedAt: DateTime.utc(2026),
+          ),
+      ];
+      final elapsed = <int>[];
+      for (var i = 0; i < 12; i++) {
+        final clock = Stopwatch()..start();
+        await box.put('history', [for (final entry in entries) entry.toJson()]);
+        elapsed.add(clock.elapsedMicroseconds);
+      }
+      await box.flush();
+      elapsed.sort();
+      final bytes = await File(box.path!).length();
+      debugPrint(
+        'V1_HISTORY count=$count median_us=${elapsed[6]} bytes_per_put=${bytes ~/ 12}',
+      );
+      await box.close();
+      final reloaded = await Hive.openBox<dynamic>('history$count');
+      expect(reloaded.get('history'), hasLength(count));
+      await reloaded.close();
+    }
+  });
+
+  for (final count in [80, 81, 160]) {
+    test(
+      'a $count work import never displaces playback and remains idempotent on restart',
+      () async {
+        final root = await Directory.systemTemp.createTemp('zeluna-import-');
+        Hive.init(root.path);
+        final settings = await Hive.openBox<dynamic>('anime.settings.v2');
+        final oldServices = _offlineServices.toJson();
+        if (count == 81) oldServices['publicCollectionSyncEnabled'] = true;
+        if (count == 160) oldServices.remove('publicCollectionSyncEnabled');
+        await settings.put('services', oldServices);
+        await settings.put(
+          'misc',
+          const MiscSettings(bangumiAutoSyncProgress: true).toJson(),
+        );
+        await settings.close();
+        final items = [
+          for (var i = 0; i < count; i++)
+            {
+              'ep_status': 4,
+              'subject': {'id': i + 1001, 'name_cn': '作品$i', 'eps': 12},
+            },
+        ];
+        ProviderContainer open() => ProviderContainer(
+          overrides: [
+            cloudAccountServiceProvider.overrideWithValue(
+              _SyncCloudAccountService(),
+            ),
+            bangumiCredentialStoreProvider.overrideWithValue(
+              BangumiCredentialStore(backend: _MemoryCredentialBackend()),
+            ),
+            tmdbCredentialStoreProvider.overrideWithValue(
+              TmdbCredentialStore(backend: _MemoryCredentialBackend()),
+            ),
+            sourceCatalogRepositoryProvider.overrideWithValue(
+              const _EmptySourceCatalogRepository(),
+            ),
+            bundledCommunitySubscriptionRepositoryProvider.overrideWithValue(
+              EmptyBundledCommunitySubscriptionRepository(),
+            ),
+            bangumiMetadataRepositoryProvider.overrideWithValue(
+              BangumiMetadataRepository(
+                accessCredentialProvider: () async =>
+                    const BangumiAccessCredential(token: 'synthetic'),
+                client: MockClient((req) async {
+                  final q = req.url.queryParameters;
+                  final offset = int.tryParse(q['offset'] ?? '') ?? 0;
+                  final limit = int.tryParse(q['limit'] ?? '') ?? 50;
+                  return http.Response.bytes(
+                    utf8.encode(
+                      jsonEncode(
+                        req.url.path == '/v0/me'
+                            ? {'username': 'sample'}
+                            : {
+                                'total': count,
+                                'data': items.skip(offset).take(limit).toList(),
+                              },
+                      ),
+                    ),
+                    200,
+                  );
+                }),
+              ),
+            ),
+          ],
+        );
+        var container = open();
+        addTearDown(() async {
+          container.dispose();
+          await Hive.close();
+          if (await root.exists()) await root.delete(recursive: true);
+        });
+        await container.read(animeControllerProvider.future);
+        final controller = container.read(animeControllerProvider.notifier);
+        await controller.addHistory(_subject, _episode);
+        await controller.updatePlaybackProgress(
+          _subject,
+          _episode,
+          position: const Duration(seconds: 47),
+          duration: const Duration(seconds: 1440),
+        );
+        final service = container.read(bangumiSyncServiceProvider);
+        final box = Hive.box<dynamic>('anime.library.v2');
+        var writes = 0;
+        final sub = box.watch().listen((e) {
+          if (e.key == 'history' || e.key == 'following') writes++;
+        });
+        final clock = Stopwatch()..start();
+        final first = await service.importWatchingToLibrary();
+        final firstTime = clock.elapsedMilliseconds;
+        final firstWrites = writes;
+        final second = await service.importWatchingToLibrary();
+        await sub.cancel();
+        debugPrint(
+          'IMPORT_FIXTURE count=$count elapsed_ms=$firstTime first_writes=$firstWrites second_writes=${writes - firstWrites} second_updated=${second.progressUpdated} history=${container.read(animeControllerProvider).requireValue.history.length}',
+        );
+        expect(
+          (first.totalFetched, first.newlyFollowed, first.progressUpdated),
+          (count, count, count),
+        );
+        expect((second.newlyFollowed, second.progressUpdated), (0, 0));
+        expect(writes, 1);
+        container.dispose();
+        await Hive.close();
+        container = open();
+        final after = await container.read(animeControllerProvider.future);
+        expect(after.services.publicCollectionSyncEnabled, isFalse);
+        expect(after.misc.bangumiAutoSyncProgress, isTrue);
+        expect(
+          Hive.box<dynamic>('anime.settings.v2').get('services'),
+          oldServices,
+          reason: 'Do not rewrite a legacy services map while reading history',
+        );
+        expect(after.following, hasLength(count));
+        expect(
+          after.following.every(
+            (e) =>
+                e.episode?.number == 4 &&
+                e.watchStage == EpisodeWatchStage.imported,
+          ),
+          isTrue,
+        );
+        expect(after.history.single.positionSeconds, 47);
+        expect(after.history.single.subject.id, _subject.id);
+        final next = await container
+            .read(bangumiSyncServiceProvider)
+            .importWatchingToLibrary();
+        expect((next.newlyFollowed, next.progressUpdated), (0, 0));
+      },
+    );
+  }
 
   test(
     'playback recommendations survive same-ID seasons, replay and old events',
@@ -1401,6 +1776,19 @@ class _FaultingCredentialBackend extends _MemoryCredentialBackend {
       throw StateError('simulated secure write failure');
     }
     await super.write(key, value);
+  }
+}
+
+class _FailingCatalog extends BangumiMetadataRepository {
+  _FailingCatalog(http.Client client) : super(client: client);
+
+  bool fail = false;
+
+  @override
+  AnimeHomeFeed fallbackHomeFeed() {
+    if (!fail) return super.fallbackHomeFeed();
+    fail = false;
+    throw StateError('interrupted after settings and library load');
   }
 }
 
