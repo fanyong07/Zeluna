@@ -580,13 +580,16 @@ void main() {
             );
             await expectFullscreen('http:$mode:resumed');
             await revealControls();
-            final lineButton = find
-                .widgetWithText(TextButton, 'Loopback primary')
-                .hitTestable();
+            final lineControl = find.byKey(const ValueKey('playerLineControl'));
+            final lineButton = lineControl.hitTestable();
             await _waitFor(
               tester,
               () => lineButton.evaluate().length == 1,
               'line selector button',
+            );
+            expect(
+              find.descendant(of: lineControl, matching: find.text('LP')),
+              findsOneWidget,
             );
             await tester.tap(lineButton);
             final backupLine = find
@@ -604,6 +607,11 @@ void main() {
             await expectNewMedia(
               account.lineFor(playerTestSecondEpisode, backup: true),
               'http:$mode:backup-line',
+            );
+            await revealControls();
+            expect(
+              find.descendant(of: lineControl, matching: find.text('LB')),
+              findsOneWidget,
             );
             await clickControl('上一集');
             await expectNewMedia(
