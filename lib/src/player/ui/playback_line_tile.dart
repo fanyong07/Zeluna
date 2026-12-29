@@ -127,6 +127,7 @@ class PlaybackLineTile extends StatelessWidget {
     this.onReportAd,
     this.index,
     this.compact = false,
+    this.summaryOnly = false,
   });
 
   final PlaybackLine line;
@@ -136,6 +137,7 @@ class PlaybackLineTile extends StatelessWidget {
   final VoidCallback? onReportAd;
   final int? index;
   final bool compact;
+  final bool summaryOnly;
 
   @override
   Widget build(BuildContext context) {
@@ -146,7 +148,9 @@ class PlaybackLineTile extends StatelessWidget {
     final metrics = selected
         ? PlaybackMetricScope._metricsFor(context, line)!
         : line;
-    final source = playbackLineProviderLabel(line);
+    final source = summaryOnly
+        ? playbackLineShortLabel(line)
+        : playbackLineProviderLabel(line);
     final provider = source.contains('://') ? '线路' : source;
     final title = playbackLineTitleLabel(line);
     final url = playbackLineMediaUrl(line);
@@ -278,7 +282,7 @@ class PlaybackLineTile extends StatelessWidget {
                           ),
                       ],
                     ),
-                    if (showTitle)
+                    if (showTitle && !summaryOnly)
                       Padding(
                         padding: const EdgeInsets.only(top: 2),
                         child: Text(
@@ -290,50 +294,66 @@ class PlaybackLineTile extends StatelessWidget {
                         ),
                       ),
                     const SizedBox(height: 5),
-                    _PlaybackLineMetrics(
-                      children: [
-                        Text(
-                          latency,
-                          key: ValueKey('line-latency-${line.id}'),
-                          semanticsLabel: '延迟：$latency',
-                          style: metricStyle.copyWith(
-                            color: PlaybackLineTileColors.latency(
-                              playbackLineLatencyBand(line),
-                              brightness,
+                    if (summaryOnly)
+                      Text(
+                        [
+                          if (status == null || status == latency) latency,
+                          if (playbackLineHasKnownResolution(metrics))
+                            playbackLineResolutionLabel(metrics),
+                          if (line.format.trim().isNotEmpty)
+                            playbackLineFormatLabel(line),
+                        ].join(' · '),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: textStyle.copyWith(color: muted),
+                      )
+                    else
+                      _PlaybackLineMetrics(
+                        children: [
+                          Text(
+                            latency,
+                            key: ValueKey('line-latency-${line.id}'),
+                            semanticsLabel: '延迟：$latency',
+                            style: metricStyle.copyWith(
+                              color: PlaybackLineTileColors.latency(
+                                playbackLineLatencyBand(line),
+                                brightness,
+                              ),
                             ),
                           ),
-                        ),
-                        Text(
-                          playbackLineSizeLabel(metrics),
-                          key: ValueKey('line-size-${line.id}'),
-                          semanticsLabel:
-                              '视频大小：${playbackLineSizeLabel(metrics)}',
-                          style: metricStyle.copyWith(
-                            color: playbackLineHasKnownSize(metrics)
-                                ? PlaybackLineTileColors.size(brightness)
-                                : muted,
+                          Text(
+                            playbackLineSizeLabel(metrics),
+                            key: ValueKey('line-size-${line.id}'),
+                            semanticsLabel:
+                                '视频大小：${playbackLineSizeLabel(metrics)}',
+                            style: metricStyle.copyWith(
+                              color: playbackLineHasKnownSize(metrics)
+                                  ? PlaybackLineTileColors.size(brightness)
+                                  : muted,
+                            ),
                           ),
-                        ),
-                        Text(
-                          playbackLineResolutionLabel(metrics),
-                          key: ValueKey('line-resolution-${line.id}'),
-                          semanticsLabel:
-                              '分辨率：${playbackLineResolutionLabel(metrics)}',
-                          style: metricStyle.copyWith(
-                            // Keep four-digit dimensions together at larger text sizes.
-                            letterSpacing: largeLabels ? -0.5 : null,
-                            color: playbackLineHasKnownResolution(metrics)
-                                ? PlaybackLineTileColors.resolution(brightness)
-                                : muted,
+                          Text(
+                            playbackLineResolutionLabel(metrics),
+                            key: ValueKey('line-resolution-${line.id}'),
+                            semanticsLabel:
+                                '分辨率：${playbackLineResolutionLabel(metrics)}',
+                            style: metricStyle.copyWith(
+                              // Keep four-digit dimensions together at larger text sizes.
+                              letterSpacing: largeLabels ? -0.5 : null,
+                              color: playbackLineHasKnownResolution(metrics)
+                                  ? PlaybackLineTileColors.resolution(
+                                      brightness,
+                                    )
+                                  : muted,
+                            ),
                           ),
-                        ),
-                        Text(
-                          playbackLineFormatLabel(line),
-                          key: ValueKey('line-format-${line.id}'),
-                          style: textStyle.copyWith(color: muted),
-                        ),
-                      ],
-                    ),
+                          Text(
+                            playbackLineFormatLabel(line),
+                            key: ValueKey('line-format-${line.id}'),
+                            style: textStyle.copyWith(color: muted),
+                          ),
+                        ],
+                      ),
                     if (status != null && status != latency)
                       Padding(
                         padding: const EdgeInsets.only(top: 4),
@@ -351,16 +371,17 @@ class PlaybackLineTile extends StatelessWidget {
                           ),
                         ),
                       ),
-                    if (url == null || preview == null)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 4),
-                        child: Text(
-                          playbackSourceStateExplanation(line),
-                          key: ValueKey('line-explanation-${line.id}'),
-                          style: textStyle.copyWith(color: muted),
+                    if (url == null || preview == null) ...[
+                      if (!summaryOnly)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Text(
+                            playbackSourceStateExplanation(line),
+                            key: ValueKey('line-explanation-${line.id}'),
+                            style: textStyle.copyWith(color: muted),
+                          ),
                         ),
-                      )
-                    else ...[
+                    ] else if (!summaryOnly) ...[
                       const SizedBox(height: 4),
                       Text(
                         preview,
@@ -411,7 +432,9 @@ class PlaybackLineTile extends StatelessWidget {
                         ],
                       ),
                     ],
-                    if (line.queryLocation.isNotEmpty && line.queried == true)
+                    if (!summaryOnly &&
+                        line.queryLocation.isNotEmpty &&
+                        line.queried == true)
                       Text(
                         line.queryLocation == 'local'
                             ? '搜索与解析：本机网络'

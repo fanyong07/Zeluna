@@ -1,10 +1,111 @@
 part of '../player_page.dart';
 
+class _WindowsPlayerCaption extends StatelessWidget {
+  const _WindowsPlayerCaption({
+    required this.title,
+    required this.episode,
+    required this.onBack,
+    required this.dense,
+    this.tools,
+  });
+
+  final String title;
+  final String episode;
+  final VoidCallback onBack;
+  final bool dense;
+  final Widget? tools;
+
+  @override
+  Widget build(BuildContext context) {
+    final text = Theme.of(context).textTheme;
+    final overVideo = tools != null;
+    final name = Text(
+      title,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: text.titleMedium?.copyWith(
+        fontSize: dense ? 14 : 15,
+        color: AppColors.theaterInk,
+        fontWeight: FontWeight.w700,
+      ),
+    );
+    final subtitle = Text(
+      episode,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: text.bodyMedium?.copyWith(color: AppColors.theaterMuted),
+    );
+    return WindowsCaptionBar(
+      key: const ValueKey('windowsPlayerTitleBar'),
+      height: overVideo ? 56 : (dense ? 36 : 44),
+      leadingWidth: dense ? 44 : 56,
+      leading: IconButton(
+        tooltip: '返回',
+        onPressed: onBack,
+        icon: Icon(
+          Icons.arrow_back_rounded,
+          size: dense ? 19 : 21,
+          color: AppColors.theaterInk,
+        ),
+        padding: EdgeInsets.zero,
+      ),
+      title: overVideo
+          ? _PlayerVideoTitle(title: title, episode: episode)
+          : dense
+          ? name
+          : Row(
+              children: [
+                Flexible(child: name),
+                const SizedBox(width: 12),
+                Flexible(child: subtitle),
+              ],
+            ),
+      trailing: tools ?? WindowsCaptionButtons(width: dense ? 36 : 46),
+    );
+  }
+}
+
+class _PlayerVideoTitle extends StatelessWidget {
+  const _PlayerVideoTitle({required this.title, required this.episode});
+
+  final String title;
+  final String episode;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(right: 12),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisAlignment: MainAxisAlignment.center,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final (label, primary) in [(title, true), (episode, false)])
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: primary ? 15 : 12,
+                height: 1.35,
+                fontWeight: primary ? FontWeight.w700 : FontWeight.w500,
+                color: primary ? Colors.white : const Color(0xFFDADCE1),
+                shadows: const [Shadow(color: Colors.black54, blurRadius: 4)],
+              ),
+            ),
+          ),
+      ],
+    ),
+  );
+}
+
 class _PlayerHeader extends StatelessWidget {
   const _PlayerHeader(this.view);
 
   final ({
     bool integrated,
+    bool windowsSplit,
+    bool dense,
     AnimeSubject subject,
     AnimeEpisode episode,
     PlaybackLine? line,
@@ -25,8 +126,7 @@ class _PlayerHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
-    final dense =
-        view.integrated && (size.width < 640 || view.miniWindowActive);
+    final dense = view.dense;
     final compact =
         !view.integrated &&
         usesCompactPlayerBottomControlsForSize(size, defaultTargetPlatform);
@@ -131,62 +231,13 @@ class _PlayerHeader extends StatelessWidget {
             : null,
       ),
     );
-    final text = Theme.of(context).textTheme;
-    final title = Text(
-      view.subject.title,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: text.titleMedium?.copyWith(
-        color: AppColors.theaterInk,
-        fontWeight: compact || view.integrated
-            ? FontWeight.w700
-            : FontWeight.w900,
-        fontSize: portrait || dense ? 14 : null,
-      ),
-    );
-    final episode = Text(
-      compact
-          ? [
-              view.episode.displayTitle,
-              ?PlaybackMetricScope.qualityChip(context, view.line),
-            ].join(' · ')
-          : view.episode.displayTitle,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: (compact ? text.bodySmall : text.bodyMedium)?.copyWith(
-        color: AppColors.theaterMuted,
-        fontSize: portrait ? 11 : null,
-      ),
-    );
-    final back = button(
-      Icons.arrow_back_rounded,
-      compact || view.integrated ? '返回' : null,
-      view.onBack,
-      compactSize: 26,
-    );
-    final label = compact
-        ? Column(
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [title, const SizedBox(height: 1), episode],
-          )
-        : dense
-        ? title
-        : Row(
-            children: [
-              Flexible(child: title),
-              const SizedBox(width: 12),
-              Flexible(child: episode),
-            ],
-          );
     final actions = <Widget>[
       sleepBadge,
       if (view.onPip != null) pipButton(iconStyle),
       if (compact) ...[
         button(Icons.refresh_rounded, '刷新线路', view.onReload),
         button(Icons.camera_alt_outlined, '截图', view.onScreenshot),
-      ] else
+      ] else if (!view.windowsSplit)
         button(
           view.theaterMode ? Icons.close_fullscreen : Icons.crop_16_9_rounded,
           view.theaterMode ? '退出影院模式' : '影院模式',
@@ -245,15 +296,93 @@ class _PlayerHeader extends StatelessWidget {
           ],
         ),
     ];
-    if (view.integrated) {
-      return WindowsCaptionBar(
-        key: const ValueKey('windowsPlayerTitleBar'),
-        dense: dense,
-        leading: back,
-        title: label,
-        actions: actions,
+    if (view.windowsSplit) {
+      return _WindowsPlayerCaption(
+        title: view.subject.title,
+        episode: view.episode.displayTitle,
+        onBack: view.onBack,
+        dense: false,
+        tools: Padding(
+          padding: const EdgeInsets.only(right: 8),
+          child: Row(
+            key: const ValueKey('windowsPlayerTools'),
+            mainAxisSize: MainAxisSize.min,
+            children: actions,
+          ),
+        ),
       );
     }
+    if (view.integrated) {
+      // Small and snapped windows use the right end of the time row.
+      return Row(
+        key: const ValueKey('windowsPlayerTools'),
+        mainAxisSize: MainAxisSize.min,
+        children: actions,
+      );
+    }
+    if (AppLayout.isWindows(context)) {
+      return SizedBox(
+        height: 56,
+        child: Row(
+          children: [
+            button(Icons.arrow_back_rounded, '返回', view.onBack),
+            const SizedBox(width: 8),
+            Expanded(
+              child: _PlayerVideoTitle(
+                title: view.subject.title,
+                episode: view.episode.displayTitle,
+              ),
+            ),
+            ...actions,
+          ],
+        ),
+      );
+    }
+    final text = Theme.of(context).textTheme;
+    final title = Text(
+      view.subject.title,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: text.titleMedium?.copyWith(
+        color: AppColors.theaterInk,
+        fontWeight: compact ? FontWeight.w700 : FontWeight.w900,
+        fontSize: portrait ? 14 : null,
+      ),
+    );
+    final episode = Text(
+      compact
+          ? [
+              view.episode.displayTitle,
+              ?PlaybackMetricScope.qualityChip(context, view.line),
+            ].join(' · ')
+          : view.episode.displayTitle,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: (compact ? text.bodySmall : text.bodyMedium)?.copyWith(
+        color: AppColors.theaterMuted,
+        fontSize: portrait ? 11 : null,
+      ),
+    );
+    final back = button(
+      Icons.arrow_back_rounded,
+      compact ? '返回' : null,
+      view.onBack,
+      compactSize: 26,
+    );
+    final label = compact
+        ? Column(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [title, const SizedBox(height: 1), episode],
+          )
+        : Row(
+            children: [
+              Flexible(child: title),
+              const SizedBox(width: 12),
+              Flexible(child: episode),
+            ],
+          );
     return ConstrainedBox(
       constraints: BoxConstraints(
         minHeight: compact ? (portrait ? 46 : 58) : 52,
@@ -283,6 +412,7 @@ class PlayerBottomBar extends StatelessWidget {
   const PlayerBottomBar({
     super.key,
     this.liveTimeline,
+    this.timeActions,
     this.seekGeneration,
     List<SkipSegment> skipSegments = const [],
     required this.line,
@@ -319,6 +449,7 @@ class PlayerBottomBar extends StatelessWidget {
        _buffer = buffer;
 
   final PlayerTimeline? liveTimeline;
+  final Widget? timeActions;
   final int? seekGeneration;
   final List<SkipSegment> _skipSegments;
   List<SkipSegment> get skipSegments =>
@@ -415,17 +546,30 @@ class PlayerBottomBar extends StatelessWidget {
         duration,
       );
       final canSeek = duration > Duration.zero;
+      final timeLabel = Text(
+        '${_durationLabel(position)} / ${_durationLabel(duration)}',
+        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+          color: AppColors.theaterInk,
+          fontWeight: FontWeight.w700,
+          fontSize: portraitMobile ? 12 : 11,
+        ),
+      );
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            '${_durationLabel(position)} / ${_durationLabel(duration)}',
-            style: Theme.of(context).textTheme.titleSmall?.copyWith(
-              color: AppColors.theaterInk,
-              fontWeight: FontWeight.w700,
-              fontSize: portraitMobile ? 12 : 11,
-            ),
-          ),
+          if (timeActions != null)
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Flexible(
+                  child: FittedBox(fit: BoxFit.scaleDown, child: timeLabel),
+                ),
+                const SizedBox(width: 8),
+                timeActions!,
+              ],
+            )
+          else
+            timeLabel,
           Padding(
             padding: EdgeInsets.symmetric(
               vertical: compact && !mobileLandscape ? 2 : 6,
@@ -479,33 +623,78 @@ class _UnifiedPlayerControls extends StatelessWidget {
         defaultTargetPlatform == TargetPlatform.iOS;
     return LayoutBuilder(
       builder: (context, constraints) {
-        // Free the transport row from the timestamp instead of squeezing
-        // the composer. Artwork stays small even on wide landscape screens.
+        final windows = AppLayout.isWindows(context);
         final narrow = constraints.maxWidth < 600;
         final dense = constraints.maxWidth < 1000;
-        final gap = narrow ? 4.0 : (dense ? 8.0 : 12.0);
-        final groupGap = narrow ? 10.0 : (dense ? 20.0 : 28.0);
+        final gap = narrow ? 2.0 : (dense ? 6.0 : 10.0);
+        final groupGap = narrow ? 10.0 : (dense ? 18.0 : 24.0);
+        final composerStyle = TextStyle(
+          fontSize: dense ? 11 : 12,
+          height: 1.2,
+          color: AppColors.theaterInk,
+        );
+
+        Widget divider(double width) => SizedBox(
+          width: width,
+          child: !windows || narrow
+              ? null
+              : Center(
+                  child: Container(width: 1, height: 16, color: Colors.white24),
+                ),
+        );
+
+        Widget action(String label, VoidCallback onTap, {bool route = false}) {
+          return Tooltip(
+            key: route ? const ValueKey('playerLineControl') : null,
+            message: route && !windows && line != null
+                ? playbackLineProviderLabel(line)
+                : label,
+            child: SizedBox(
+              width: route && windows
+                  ? (narrow ? 44 : (dense ? 54 : 60))
+                  : (narrow ? 40 : (dense ? 44 : 50)),
+              height: 40,
+              child: TextButton(
+                onPressed: onTap,
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 2),
+                  foregroundColor: AppColors.theaterInk,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    label,
+                    semanticsLabel: route && label != '线路'
+                        ? '切换线路，当前$label'
+                        : null,
+                    style: TextStyle(fontSize: dense ? 11 : 13),
+                    maxLines: 1,
+                  ),
+                ),
+              ),
+            ),
+          );
+        }
+
         Widget composer() => Row(
           children: [
+            bar._danmakuSwitch,
+            SizedBox(width: narrow ? 0 : 2),
             Tooltip(
               message: '弹幕设置',
               child: IconButton(
                 key: const ValueKey('playerDanmakuSettings'),
                 onPressed: bar.onDanmakuPanel,
                 style: IconButton.styleFrom(
+                  visualDensity: VisualDensity.standard,
                   minimumSize: const Size(40, 40),
                   maximumSize: const Size(40, 40),
                   padding: EdgeInsets.zero,
                 ),
-                icon: Icon(
-                  Icons.comment_outlined,
-                  size: 18,
-                  color: AppColors.theaterInk,
-                ),
+                icon: const DanmakuControlIcon(DanmakuIconKind.settings),
               ),
             ),
-            SizedBox(width: gap),
-            bar._danmakuSwitch,
             SizedBox(width: gap),
             Expanded(
               child: SizedBox(
@@ -517,66 +706,75 @@ class _UnifiedPlayerControls extends StatelessWidget {
                       padding: const EdgeInsets.symmetric(vertical: 4),
                       child: DecoratedBox(
                         decoration: BoxDecoration(
-                          color: AppColors.theaterBg.withValues(alpha: .72),
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(color: AppColors.theaterBorder),
+                          color: AppColors.theaterPanelHigh.withValues(
+                            alpha: .84,
+                          ),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.white12),
                         ),
                       ),
                     ),
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: bar.danmakuInput,
-                            focusNode: bar.danmakuInputFocus,
-                            enabled: bar.danmaku.enabled,
-                            textInputAction: TextInputAction.send,
-                            onSubmitted: bar.onSendDanmaku,
-                            style: TextStyle(
-                              color: AppColors.theaterInk,
-                              fontSize: dense ? 10.5 : 12,
-                              height: 1.2,
-                            ),
-                            decoration: InputDecoration(
-                              isDense: true,
-                              filled: false,
-                              border: InputBorder.none,
-                              enabledBorder: InputBorder.none,
-                              focusedBorder: InputBorder.none,
-                              hintText: bar.danmaku.enabled
-                                  ? '发条弹幕吧…'
-                                  : '弹幕已关闭',
-                              hintStyle: TextStyle(
-                                color: AppColors.theaterMuted,
-                                fontSize: dense ? 10.5 : 12,
-                                height: 1.2,
-                              ),
-                              contentPadding: EdgeInsets.symmetric(
-                                horizontal: dense ? 6 : 10,
-                                vertical: 7,
-                              ),
-                            ),
-                          ),
+                    TextField(
+                      controller: bar.danmakuInput,
+                      focusNode: bar.danmakuInputFocus,
+                      enabled: bar.danmaku.enabled,
+                      textAlignVertical: TextAlignVertical.center,
+                      textInputAction: TextInputAction.send,
+                      onSubmitted: bar.onSendDanmaku,
+                      style: composerStyle,
+                      decoration: InputDecoration(
+                        isDense: true,
+                        filled: false,
+                        border: InputBorder.none,
+                        disabledBorder: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        hintText: bar.danmaku.enabled
+                            ? (windows && narrow ? '发弹幕' : '发条弹幕吧…')
+                            : (windows && narrow ? '已关闭' : '弹幕已关闭'),
+                        hintStyle: composerStyle.copyWith(
+                          color: AppColors.theaterMuted,
                         ),
-                        TextButton(
-                          onPressed: bar.danmaku.enabled
-                              ? () => bar.onSendDanmaku(bar.danmakuInput.text)
-                              : null,
-                          style: TextButton.styleFrom(
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                            minimumSize: const Size(40, 40),
-                            padding: EdgeInsets.symmetric(
-                              horizontal: dense ? 4 : 10,
-                            ),
-                            foregroundColor: AppColors.primary2,
-                          ),
-                          child: Text(
-                            '发送',
-                            style: TextStyle(fontSize: dense ? 11 : 13),
-                          ),
+                        contentPadding: EdgeInsets.only(left: narrow ? 6 : 12),
+                        // Use the same height to center the hint, cursor and send action.
+                        suffixIconConstraints: const BoxConstraints.tightFor(
+                          height: 40,
                         ),
-                      ],
+                        suffixIcon: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const VerticalDivider(
+                              width: 1,
+                              thickness: 1,
+                              indent: 13,
+                              endIndent: 13,
+                              color: Colors.white24,
+                            ),
+                            TextButton(
+                              onPressed: bar.danmaku.enabled
+                                  ? () =>
+                                        bar.onSendDanmaku(bar.danmakuInput.text)
+                                  : null,
+                              style: TextButton.styleFrom(
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                minimumSize: Size(
+                                  narrow ? 40 : (dense ? 48 : 56),
+                                  40,
+                                ),
+                                visualDensity: VisualDensity.standard,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                ),
+                                foregroundColor: AppColors.primary2,
+                              ),
+                              child: Text(
+                                '发送',
+                                style: TextStyle(fontSize: dense ? 11 : 13),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -592,19 +790,7 @@ class _UnifiedPlayerControls extends StatelessWidget {
         final actions = Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Tooltip(
-              message: '选集',
-              child: TextButton(
-                onPressed: bar.onEpisodePanel,
-                style: TextButton.styleFrom(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  minimumSize: const Size(40, 40),
-                  padding: const EdgeInsets.symmetric(horizontal: 4),
-                  foregroundColor: AppColors.theaterInk,
-                ),
-                child: Text('选集', style: TextStyle(fontSize: dense ? 11 : 14)),
-              ),
-            ),
+            action('选集', bar.onEpisodePanel),
             SizedBox(width: gap),
             _SpeedMenuButton(
               current: bar.settings.speed,
@@ -612,30 +798,12 @@ class _UnifiedPlayerControls extends StatelessWidget {
               onOpenChanged: bar.onControlMenuChanged,
             ),
             SizedBox(width: gap),
-            Tooltip(
-              message: line == null ? '线路' : playbackLineProviderLabel(line),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: dense ? 44 : 110),
-                child: TextButton(
-                  onPressed: bar.onLinePanel,
-                  style: TextButton.styleFrom(
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    minimumSize: Size(dense ? 40 : 48, 40),
-                    padding: EdgeInsets.symmetric(horizontal: dense ? 2 : 8),
-                    foregroundColor: AppColors.theaterInk,
-                  ),
-                  child: Text(
-                    dense || line == null
-                        ? '线路'
-                        : playbackLineProviderLabel(line),
-                    style: TextStyle(fontSize: dense ? 11 : 14),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ),
+            action(
+              windows && line != null ? playbackLineShortLabel(line) : '线路',
+              bar.onLinePanel,
+              route: true,
             ),
-            SizedBox(width: gap),
+            divider(windows && !narrow ? groupGap : gap),
             _VolumeButton(
               volume: bar.volume,
               muted: bar.muted,
@@ -653,23 +821,18 @@ class _UnifiedPlayerControls extends StatelessWidget {
           child: Row(
             children: [
               transport,
-              SizedBox(width: groupGap),
-              Expanded(
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 400),
-                    child: composer(),
-                  ),
-                ),
-              ),
-              SizedBox(width: groupGap),
+              divider(groupGap),
+              // Keep both action groups fixed as the window or line changes.
+              // The input owns the remaining width, including in wide mode.
+              Expanded(child: composer()),
+              SizedBox(width: dense ? groupGap : 18),
               actions,
             ],
           ),
         );
         // Snapped and mini windows can be narrower than the smallest
         // landscape layout. Keep the inline input and every playback action.
-        if (constraints.maxWidth < 548 && AppLayout.isWindows(context)) {
+        if (constraints.maxWidth < 548 && windows) {
           return FittedBox(
             fit: BoxFit.scaleDown,
             child: SizedBox(width: 548, child: controls),
@@ -1186,7 +1349,9 @@ class _ControlIconButton extends StatelessWidget {
         onPressed: onPressed,
         padding: EdgeInsets.zero,
         constraints: const BoxConstraints.tightFor(width: 40, height: 40),
-        visualDensity: VisualDensity.compact,
+        visualDensity: AppLayout.isWindows(context)
+            ? VisualDensity.standard
+            : VisualDensity.compact,
         icon: busy
             ? const SizedBox(
                 width: 22,

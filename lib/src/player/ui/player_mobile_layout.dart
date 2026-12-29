@@ -1,7 +1,9 @@
 part of '../player_page.dart';
 
 class _PortraitPlayerDetails extends StatefulWidget {
-  const _PortraitPlayerDetails(this.layout);
+  const _PortraitPlayerDetails(this.layout, {this.windowsOverview});
+
+  final _WindowsOverviewData? windowsOverview;
 
   final _ResponsivePlayerLayout layout;
 
@@ -89,6 +91,8 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
             padding: const EdgeInsets.symmetric(horizontal: _inset),
             child: _PortraitEpisodeCard(
               subject: _layout.subject,
+              desktop: widget.windowsOverview != null,
+              allowImages: widget.windowsOverview == null || !_layout.offline,
               episode: episode,
               multiple: multiple,
               release: _layout.schedule[episode],
@@ -104,6 +108,29 @@ class _PortraitPlayerDetailsState extends State<_PortraitPlayerDetails> {
   @override
   Widget build(BuildContext context) {
     final summary = _portraitPlayerSummary(_layout.subject, _layout.episode);
+    if (widget.windowsOverview case final overview?) {
+      return _WindowsPlayerOverview(
+        layout: _layout,
+        data: overview,
+        summary: summary,
+        expanded: _summaryExpanded,
+        toggleSummary: () =>
+            setState(() => _summaryExpanded = !_summaryExpanded),
+        index: _episodeIndex,
+        episodes: SizedBox(
+          height: _PortraitEpisodeCard.heightFor(context),
+          child: ScrollConfiguration(
+            behavior: ScrollConfiguration.of(context).copyWith(
+              dragDevices: {
+                ...ScrollConfiguration.of(context).dragDevices,
+                PointerDeviceKind.mouse,
+              },
+            ),
+            child: LayoutBuilder(builder: _episodeStrip),
+          ),
+        ),
+      );
+    }
     final displayLines = withSelectedPlaybackLine(_layout.lines, _layout.line);
     final routeCount = displayLines
         .where((line) => line.hasRouteUrl && !line.isChapterResolution)
@@ -370,11 +397,14 @@ class _PortraitSectionCard extends StatelessWidget {
 
 class _PortraitSectionHeader extends StatelessWidget {
   const _PortraitSectionHeader({
+    super.key,
+    this.expanded,
     required this.title,
     required this.trailing,
     required this.onTap,
   });
 
+  final bool? expanded;
   final String title;
   final String trailing;
   final VoidCallback onTap;
@@ -404,10 +434,14 @@ class _PortraitSectionHeader extends StatelessWidget {
             ).textTheme.bodySmall?.copyWith(color: AppColors.theaterMuted),
           ),
           const SizedBox(width: 2),
-          const Icon(
-            Icons.chevron_right_rounded,
-            size: 20,
-            color: AppColors.theaterMuted,
+          AnimatedRotation(
+            turns: expanded == true ? 0.25 : 0,
+            duration: const Duration(milliseconds: 150),
+            child: const Icon(
+              Icons.chevron_right_rounded,
+              size: 20,
+              color: AppColors.theaterMuted,
+            ),
           ),
         ],
       ),
@@ -426,6 +460,8 @@ class _PortraitEpisodeCard extends StatelessWidget {
   }
 
   const _PortraitEpisodeCard({
+    required this.desktop,
+    required this.allowImages,
     required this.subject,
     required this.episode,
     required this.multiple,
@@ -434,6 +470,8 @@ class _PortraitEpisodeCard extends StatelessWidget {
     required this.onTap,
   });
 
+  final bool desktop;
+  final bool allowImages;
   final AnimeSubject subject;
   final AnimeEpisode episode;
   final bool multiple;
@@ -444,8 +482,9 @@ class _PortraitEpisodeCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final hasCover =
-        (episode.thumbnailUrl?.trim().isNotEmpty ?? false) ||
-        (subject.coverUrl?.trim().isNotEmpty ?? false);
+        allowImages &&
+        ((episode.thumbnailUrl?.trim().isNotEmpty ?? false) ||
+            (subject.coverUrl?.trim().isNotEmpty ?? false));
     return SizedBox(
       width: width,
       child: InkWell(
@@ -473,8 +512,8 @@ class _PortraitEpisodeCard extends StatelessWidget {
                     fit: StackFit.expand,
                     children: [
                       PosterArt(
-                        coverUrl: episode.thumbnailUrl,
-                        fallbackCoverUrl: subject.coverUrl,
+                        coverUrl: allowImages ? episode.thumbnailUrl : null,
+                        fallbackCoverUrl: allowImages ? subject.coverUrl : null,
                       ),
                       if (!hasCover)
                         const Center(
@@ -516,7 +555,10 @@ class _PortraitEpisodeCard extends StatelessWidget {
             ),
             const SizedBox(height: 7),
             Text(
-              multiple && MediaQuery.textScalerOf(context).scale(14) * 9 > width
+              multiple &&
+                      (desktop ||
+                          MediaQuery.textScalerOf(context).scale(14) * 9 >
+                              width)
                   ? _episodeLabel(episode, multiple, compact: true)
                   : _episodeLabel(episode, multiple),
               semanticsLabel: _episodeLabel(episode, multiple),

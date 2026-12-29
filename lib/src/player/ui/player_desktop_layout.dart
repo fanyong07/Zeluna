@@ -1,10 +1,13 @@
 part of '../player_page.dart';
 
+const _windowsSidebarHeaderHeight = 46.0;
+
 class _ResponsivePlayerLayout extends StatelessWidget {
   const _ResponsivePlayerLayout({
     required this.portrait,
-    this.fullscreen = false,
-    this.theaterExpanded = false,
+    required this.desktopSplit,
+    required this.offline,
+    this.windowsSidebar,
     this.onToggleTheaterMode,
     required this.player,
     required this.subject,
@@ -23,8 +26,9 @@ class _ResponsivePlayerLayout extends StatelessWidget {
   });
 
   final bool portrait;
-  final bool fullscreen;
-  final bool theaterExpanded;
+  final bool desktopSplit;
+  final bool offline;
+  final _WindowsSidebarData? windowsSidebar;
   final VoidCallback? onToggleTheaterMode;
   final Widget player;
   final AnimeSubject subject;
@@ -63,12 +67,6 @@ class _ResponsivePlayerLayout extends StatelessWidget {
       );
     }
 
-    final desktopSplit = usesDesktopTheaterSplitLayoutForSize(
-      MediaQuery.sizeOf(context),
-      defaultTargetPlatform,
-      fullscreen: fullscreen,
-      theaterExpanded: theaterExpanded,
-    );
     if (!desktopSplit) return player;
 
     return _DesktopTheaterLayout(
@@ -78,9 +76,8 @@ class _ResponsivePlayerLayout extends StatelessWidget {
   }
 }
 
-/// Bilibili / YouTube / Kazumi inspired desktop 2-column theater layout:
-/// left video stage + concise title/action footer, right 344px tabbed sidebar
-/// for instant episode & playback line switching.
+/// Keep the player mounted as the Windows sidebar folds. Other desktop
+/// layouts retain the tabbed episode and route lists.
 class _DesktopTheaterLayout extends StatefulWidget {
   const _DesktopTheaterLayout(this.layout, {super.key});
 
@@ -110,6 +107,29 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
       onSelected: _layout.onLineSelected,
       onReportAd: _layout.onReportAd,
     );
+
+    if (_layout.windowsSidebar case final sidebar?) {
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(child: _layout.player),
+          Offstage(
+            offstage: sidebar.collapsed,
+            child: TickerMode(
+              enabled: !sidebar.collapsed,
+              child: ExcludeFocus(
+                excluding: sidebar.collapsed,
+                child: _WindowsPlayerSidebar(
+                  layout: _layout,
+                  data: sidebar,
+                  rows: rows,
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
 
     final playableCount = rows.readyCount;
     return ColoredBox(
@@ -344,6 +364,8 @@ class _TheaterSidebarTab extends StatelessWidget {
 
 class _DesktopEpisodeGrid extends StatelessWidget {
   const _DesktopEpisodeGrid({
+    this.controller,
+    this.rowHeight,
     required this.episodes,
     required this.schedule,
     required this.subjectKey,
@@ -351,6 +373,8 @@ class _DesktopEpisodeGrid extends StatelessWidget {
     required this.onSelected,
   });
 
+  final ScrollController? controller;
+  final double? rowHeight;
   final List<AnimeEpisode> episodes;
   final EpisodeSchedule schedule;
   final String subjectKey;
@@ -367,12 +391,13 @@ class _DesktopEpisodeGrid extends StatelessWidget {
     }
     final multiple = _multipleSeasons(episodes);
     return GridView.builder(
-      padding: const EdgeInsets.all(12),
+      controller: controller,
+      padding: controller == null ? const EdgeInsets.all(12) : EdgeInsets.zero,
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: 4,
         mainAxisSpacing: 8,
         crossAxisSpacing: 8,
-        mainAxisExtent: schedule.next == null ? null : 64,
+        mainAxisExtent: rowHeight ?? (schedule.next == null ? null : 64),
         childAspectRatio: 1.55,
       ),
       itemCount: episodes.length,
@@ -443,6 +468,9 @@ bool usesDesktopTheaterSplitLayoutForSize(
 }) {
   if (fullscreen || theaterExpanded) return false;
   if (usesMobilePlayerLayoutForSize(size, platform)) return false;
+  if (platform == TargetPlatform.windows) {
+    return size.width >= 800 && size.height >= 450;
+  }
   return size.width >= 960 && size.height >= 540;
 }
 

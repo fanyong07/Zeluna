@@ -385,7 +385,7 @@ class _WindowsBar extends StatelessWidget {
                       height: 16,
                       color: scheme.outlineVariant,
                     ),
-                  _WindowButtons(width: controls),
+                  WindowsCaptionButtons(width: controls),
                 ],
               ),
             ),
@@ -446,32 +446,32 @@ class _WindowsDragRegion extends StatelessWidget {
   );
 }
 
-/// A single title row for content without the browsing sidebar or search.
-/// Use the laid-out title width so optional actions never become drag targets.
+/// Only the space between navigation and the trailing controls is draggable.
+/// A split view can place the window buttons in its other pane.
 class WindowsCaptionBar extends StatelessWidget {
   const WindowsCaptionBar({
     super.key,
     required this.leading,
     required this.title,
-    required this.actions,
-    this.dense = false,
+    required this.trailing,
+    required this.height,
+    this.leadingWidth = 56,
   });
 
   final Widget leading;
   final Widget title;
-  final List<Widget> actions;
-  final bool dense;
+  final Widget trailing;
+  final double height;
+  final double leadingWidth;
 
   @override
   Widget build(BuildContext context) {
-    final height = dense ? 40.0 : 52.0;
-    final start = dense ? 44.0 : 56.0;
     return SizedBox(
       height: height,
       child: Row(
         children: [
           SizedBox(
-            width: start,
+            width: leadingWidth,
             child: Center(child: leading),
           ),
           Expanded(
@@ -481,8 +481,8 @@ class WindowsCaptionBar extends StatelessWidget {
                   _registerCaptionAreas(
                     context,
                     height: height,
-                    left: start,
-                    right: start + constraints.maxWidth,
+                    left: leadingWidth,
+                    right: leadingWidth + constraints.maxWidth,
                   );
                   return _WindowsDragRegion(
                     child: IgnorePointer(
@@ -496,22 +496,15 @@ class WindowsCaptionBar extends StatelessWidget {
               ),
             ),
           ),
-          ...actions,
-          Container(
-            margin: EdgeInsets.symmetric(horizontal: dense ? 4 : 10),
-            width: 1,
-            height: 16,
-            color: Theme.of(context).colorScheme.outlineVariant,
-          ),
-          _WindowButtons(width: dense ? 36 : 46),
+          trailing,
         ],
       ),
     );
   }
 }
 
-class _WindowButtons extends StatelessWidget {
-  const _WindowButtons({required this.width});
+class WindowsCaptionButtons extends StatelessWidget {
+  const WindowsCaptionButtons({super.key, required this.width});
   final double width;
 
   @override

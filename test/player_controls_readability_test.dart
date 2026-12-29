@@ -11,9 +11,12 @@ Future<void> mountControls(
   double textScale = 1,
   EdgeInsets padding = EdgeInsets.zero,
   ValueChanged<bool>? onDanmaku,
+  VoidCallback? onDanmakuPanel,
+  ValueChanged<String>? onSend,
+  TargetPlatform platform = TargetPlatform.android,
   VoidCallback? onFullscreen,
 }) async {
-  debugDefaultTargetPlatformOverride = TargetPlatform.android;
+  debugDefaultTargetPlatformOverride = platform;
   addTearDown(() => debugDefaultTargetPlatformOverride = null);
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = size;
@@ -55,10 +58,10 @@ Future<void> mountControls(
                 onFullscreen: () async {
                   onFullscreen?.call();
                 },
-                onDanmakuPanel: () {},
+                onDanmakuPanel: onDanmakuPanel ?? () {},
                 onDanmakuEnabledChanged: onDanmaku ?? (_) {},
                 danmakuInput: input,
-                onSendDanmaku: (_) {},
+                onSendDanmaku: onSend ?? (_) {},
                 onEpisodePanel: () {},
                 onLinePanel: () {},
               ),
@@ -113,15 +116,31 @@ void main() {
     (tester) async {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
-      await mountControls(tester, const Size(1194, 672));
+      final toggles = <bool>[];
+      var settingsCalls = 0;
+      await mountControls(
+        tester,
+        const Size(1194, 672),
+        onDanmaku: toggles.add,
+        onDanmakuPanel: () => settingsCalls++,
+      );
       expect(
         tester.widget<Icon>(find.byIcon(Icons.pause_rounded)).size,
         lessThanOrEqualTo(26),
       );
-      expect(
-        tester.widget<Icon>(find.byIcon(Icons.comment_outlined)).size,
-        lessThanOrEqualTo(18),
-      );
+      final check = find.byKey(const ValueKey('danmakuOnIcon'));
+      final gear = find.byKey(const ValueKey('danmakuSettingsIcon'));
+      expect(find.byIcon(Icons.comment_outlined), findsNothing);
+      for (final icon in [check, gear]) {
+        expect(tester.getSize(icon).longestSide, lessThanOrEqualTo(20));
+      }
+      expect(tester.getRect(check).right, lessThan(tester.getRect(gear).left));
+      await tester.tap(check);
+      expect(toggles, [false]);
+      expect(settingsCalls, 0);
+      await tester.tap(gear);
+      expect(settingsCalls, 1);
+      expect(toggles, [false]);
       expect(
         tester.widget<TextField>(find.byType(TextField)).style!.fontSize,
         lessThanOrEqualTo(12),
@@ -138,6 +157,7 @@ void main() {
         greaterThanOrEqualTo(40),
       );
       final inputWidget = tester.widget<TextField>(find.byType(TextField));
+      expect(inputWidget.textAlignVertical, TextAlignVertical.center);
       expect(
         inputWidget.decoration!.hintStyle!.fontSize,
         inputWidget.style!.fontSize,
@@ -156,6 +176,41 @@ void main() {
       );
       expect(tester.takeException(), isNull);
       debugDefaultTargetPlatformOverride = null;
+    },
+  );
+
+  testWidgets(
+    'Windows hint, typed text and send stay on the same center line',
+    (tester) async {
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final sent = <String>[];
+      for (final width in [854.0, 1536.0]) {
+        await mountControls(
+          tester,
+          Size(width, 600),
+          platform: TargetPlatform.windows,
+          textScale: 1.3,
+          onSend: sent.add,
+        );
+        final send = find.widgetWithText(TextButton, '发送');
+        final center = tester.getCenter(send).dy;
+        expect(tester.getCenter(find.text('发条弹幕吧…')).dy, closeTo(center, 2));
+        await tester.enterText(find.byType(TextField), '海边的清晨');
+        await tester.pump();
+        final editable = tester
+            .state<EditableTextState>(find.byType(EditableText))
+            .renderEditable;
+        final caret = editable.getLocalRectForCaret(
+          const TextPosition(offset: 5),
+        );
+        expect(editable.localToGlobal(caret.center).dy, closeTo(center, 2));
+        await tester.tap(send);
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+      }
+      debugDefaultTargetPlatformOverride = null;
+      expect(sent, ['海边的清晨', '海边的清晨']);
     },
   );
 

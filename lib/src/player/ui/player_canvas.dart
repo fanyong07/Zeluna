@@ -251,6 +251,7 @@ class _PlayerCanvas extends StatelessWidget {
   const _PlayerCanvas({
     required this.bar,
     required this.header,
+    required this.sidebar,
     required this.video,
     required this.actions,
     required this.remoteDanmaku,
@@ -269,6 +270,8 @@ class _PlayerCanvas extends StatelessWidget {
 
   final PlayerBottomBar bar;
   final Widget? header;
+  final ({bool collapsed, VoidCallback toggle})? sidebar;
+  bool get windowsSplit => sidebar != null;
   final Widget video;
   final _CanvasActions actions;
   final List<DanmakuComment> remoteDanmaku;
@@ -291,11 +294,14 @@ class _PlayerCanvas extends StatelessWidget {
     final chromeVisible = !inPipMode && (controlsVisible || !autoHideChrome);
     final safePadding = MediaQuery.paddingOf(context);
     final compact = _isMobilePlayerLayout(context);
-    final edgeToEdge = fullscreen || compact || inPipMode || miniWindowActive;
+    final edgeToEdge =
+        windowsSplit || fullscreen || compact || inPipMode || miniWindowActive;
     final horizontalSafe = math.max(safePadding.left, safePadding.right);
     final horizontalInset =
         (compact ? 10.0 : (fullscreen ? 28.0 : 18.0)) + horizontalSafe;
-    final topInset = (fullscreen ? 10.0 : 12.0) + safePadding.top;
+    final topInset = windowsSplit
+        ? 0.0
+        : (fullscreen ? 10.0 : 12.0) + safePadding.top;
     final radius = edgeToEdge ? BorderRadius.zero : BorderRadius.circular(8);
     return ColoredBox(
       color: AppColors.theaterBg,
@@ -335,10 +341,13 @@ class _PlayerCanvas extends StatelessWidget {
                 );
                 final danmakuInsets = EdgeInsets.only(
                   top: chromeVisible && header != null
-                      ? topInset + (portrait ? 46 : 52) + 8
+                      ? topInset +
+                            (windowsSplit ? 56 : (portrait ? 46 : 52)) +
+                            8
                       : safePadding.top,
                   bottom: chromeVisible
-                      ? 112 + safePadding.bottom
+                      ? (bar.timeActions == null ? 112 : 132) +
+                            safePadding.bottom
                       : safePadding.bottom,
                 );
                 final pixelRatio = MediaQuery.devicePixelRatioOf(context);
@@ -362,7 +371,13 @@ class _PlayerCanvas extends StatelessWidget {
                 }) {
                   final inHotZone =
                       (header != null && localPosition.dy <= hotZoneHeight) ||
-                      localPosition.dy >= bottomHotZoneStart;
+                      localPosition.dy >= bottomHotZoneStart ||
+                      (windowsSplit &&
+                          localPosition.dx >=
+                              constraints.maxWidth - _SidebarHandle.hitWidth &&
+                          (localPosition.dy - constraints.maxHeight / 2)
+                                  .abs() <=
+                              _SidebarHandle.hitHeight / 2);
                   actions.onChromeHotZoneChanged(inHotZone);
                   if (revealOnMove && !inHotZone) {
                     actions.onPointerActivity();
@@ -460,12 +475,24 @@ class _PlayerCanvas extends StatelessWidget {
                               children: [
                                 if (header case final overlayHeader?)
                                   Positioned(
-                                    left: horizontalInset,
-                                    right: horizontalInset,
+                                    left: windowsSplit ? 0 : horizontalInset,
+                                    right: windowsSplit ? 0 : horizontalInset,
                                     top: topInset,
                                     child: overlayHeader,
                                   ),
                                 bar,
+                                if (sidebar case final panel?)
+                                  Positioned(
+                                    right: 0,
+                                    top: 0,
+                                    bottom: 0,
+                                    child: Center(
+                                      child: _SidebarHandle(
+                                        collapsed: panel.collapsed,
+                                        onTap: panel.toggle,
+                                      ),
+                                    ),
+                                  ),
                               ],
                             ),
                           ),

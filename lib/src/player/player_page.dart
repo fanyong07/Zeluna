@@ -29,6 +29,7 @@ import '../domain/anime_models.dart';
 import '../domain/episode_matching.dart';
 import '../domain/episode_schedule.dart';
 import '../domain/subject_content_type.dart';
+import '../downloads/batch_download_sheet.dart';
 import '../library/bangumi_sync_service.dart';
 import '../sources/media_library_adapter.dart';
 import '../recommendations/recommendation_playback.dart';
@@ -81,6 +82,7 @@ part 'ui/player_chrome.dart';
 part 'ui/player_panels.dart';
 part 'ui/player_mobile_layout.dart';
 part 'ui/player_desktop_layout.dart';
+part 'ui/player_windows_sidebar.dart';
 
 const _episodeTransitionSafetyMargin = Duration(seconds: 30);
 
@@ -1267,8 +1269,18 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         final superResolutionPanelStatus = _buildSuperResolutionPanelStatus(
           superResolutionStatus,
         );
+        final size = MediaQuery.sizeOf(context);
+        final windows = AppLayout.isWindows(context);
+        // Windows keeps the same video and sidebar elements when the sidebar
+        // is folded. The OS fullscreen transition remains independent.
+        final desktopSplit = usesDesktopTheaterSplitLayoutForSize(
+          size,
+          defaultTargetPlatform,
+          fullscreen: _fullscreen || _pipActive,
+          theaterExpanded: !windows && _theaterMode,
+        );
         final portraitPlayerLayout = usesPortraitPlayerPageLayoutForSize(
-          MediaQuery.sizeOf(context),
+          size,
           defaultTargetPlatform,
           fullscreen: _fullscreen,
         );
@@ -1276,15 +1288,20 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         // the timeline, subtitles and comments without recreating the header
         // or changing the account and open generation captured here.
         final controlsSerial = _openLineSerial;
-        final windows = AppLayout.isWindows(context);
         final integrated = windows && !_fullscreen;
+        final windowsSplit = windows && desktopSplit;
+        final separateCaption = integrated && !windowsSplit;
+        final miniWindow = _pipActive && _pipController.isWindows;
+        final denseCaption = integrated && (miniWindow || size.width < 640);
         final header = _PlayerHeader((
           integrated: integrated,
+          windowsSplit: windowsSplit,
+          dense: separateCaption,
           subject: widget.request.subject,
           episode: _episode,
           line: _line,
           theaterMode: _theaterMode,
-          miniWindowActive: _pipActive && _pipController.isWindows,
+          miniWindowActive: miniWindow,
           sleepTimer: _sleepTimerController,
           onPip: _pipSupported ? _togglePip : null,
           onBack: _handleBack,
@@ -1299,6 +1316,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         // A tap can reach a still-painted bar after EOF selected the next
         // episode. Only that bar's episode may handle its navigation actions.
         final bar = PlayerBottomBar(
+          timeActions: separateCaption ? header : null,
           line: _line,
           settings: effectiveSettings,
           services: state.services,
@@ -1423,15 +1441,41 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                   child: buildPlayerSafeArea(
                     fullscreen: _fullscreen || _pipActive,
                     windowsTitleBar: windows
-                        ? Visibility(visible: integrated, child: header)
+                        ? Visibility(
+                            visible: separateCaption,
+                            child: _WindowsPlayerCaption(
+                              title: widget.request.subject.title,
+                              episode: _episode.displayTitle,
+                              onBack: _handleBack,
+                              dense: denseCaption,
+                            ),
+                          )
                         : null,
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
                         _ResponsivePlayerLayout(
                           portrait: portraitPlayerLayout && !_pipActive,
-                          fullscreen: _fullscreen || _pipActive,
-                          theaterExpanded: _theaterMode,
+                          desktopSplit: desktopSplit,
+                          offline: widget.request.offlineOnly,
+                          windowsSidebar: windowsSplit
+                              ? (
+                                  collapsed: _theaterMode,
+                                  onDownload: _canDownloadEpisodes
+                                      ? () => _openEpisodeDownloads(
+                                          controlAccount,
+                                        )
+                                      : null,
+                                  onDanmaku: bar.onDanmakuPanel,
+                                  danmakuEnabled: state.danmaku.enabled,
+                                  remoteCount: _isExternalLine(_openedLine)
+                                      ? 0
+                                      : danmakuOwner.remoteComments.length,
+                                  localCount: _isExternalLine(_openedLine)
+                                      ? 0
+                                      : localComments.length,
+                                )
+                              : null,
                           onToggleTheaterMode: _toggleTheaterMode,
                           subject: widget.request.subject,
                           episodes: widget.request.episodes,
@@ -1458,7 +1502,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                             animation: ticks,
                             builder: (context, _) => _PlayerCanvas(
                               bar: bar,
-                              header: integrated ? null : header,
+                              header: separateCaption ? null : header,
                               video: video,
                               actions: actions,
                               remoteDanmaku: _isExternalLine(_openedLine)
@@ -1472,8 +1516,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                               playbackFailed:
                                   _playbackFailed && !_holdingPausedFrame,
                               inPipMode: _inPipMode,
-                              miniWindowActive:
-                                  _pipActive && _pipController.isWindows,
+                              miniWindowActive: miniWindow,
+                              sidebar: windowsSplit
+                                  ? (
+                                      collapsed: _theaterMode,
+                                      toggle: _toggleTheaterMode,
+                                    )
+                                  : null,
                               activeSkip: _visibleSkip,
                               controlsVisible: _controlsVisible,
                               autoHideChrome: _shouldAutoHidePlayerControls,
@@ -1483,33 +1532,40 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                           ),
                         ),
                         if (!_inPipMode)
-                          AnimatedSwitcher(
-                            duration: MediaQuery.disableAnimationsOf(context)
-                                ? Duration.zero
-                                : const Duration(milliseconds: 220),
-                            reverseDuration:
-                                MediaQuery.disableAnimationsOf(context)
-                                ? Duration.zero
-                                : const Duration(milliseconds: 180),
-                            switchInCurve: Curves.easeOutCubic,
-                            switchOutCurve: Curves.easeInCubic,
-                            layoutBuilder: (currentChild, previousChildren) =>
-                                Stack(
-                                  fit: StackFit.expand,
-                                  children: [
-                                    ...previousChildren,
-                                    ?currentChild,
-                                  ],
-                                ),
-                            transitionBuilder: (child, animation) =>
-                                _PlayerDrawerTransitionScope(
-                                  animation: animation,
-                                  child: child,
-                                ),
-                            child: _buildActivePlayerPanel(
-                              state,
-                              schedule,
-                              superResolutionPanelStatus,
+                          Positioned.fill(
+                            // Keep the sidebar tabs and window buttons accessible
+                            // when a player drawer is open.
+                            top: windowsSplit && !_theaterMode
+                                ? _windowsSidebarHeaderHeight
+                                : 0,
+                            child: AnimatedSwitcher(
+                              duration: MediaQuery.disableAnimationsOf(context)
+                                  ? Duration.zero
+                                  : const Duration(milliseconds: 220),
+                              reverseDuration:
+                                  MediaQuery.disableAnimationsOf(context)
+                                  ? Duration.zero
+                                  : const Duration(milliseconds: 180),
+                              switchInCurve: Curves.easeOutCubic,
+                              switchOutCurve: Curves.easeInCubic,
+                              layoutBuilder: (currentChild, previousChildren) =>
+                                  Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      ...previousChildren,
+                                      ?currentChild,
+                                    ],
+                                  ),
+                              transitionBuilder: (child, animation) =>
+                                  _PlayerDrawerTransitionScope(
+                                    animation: animation,
+                                    child: child,
+                                  ),
+                              child: _buildActivePlayerPanel(
+                                state,
+                                schedule,
+                                superResolutionPanelStatus,
+                              ),
                             ),
                           ),
                       ],
@@ -4949,6 +5005,40 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (!_usesWebPlayer) await _guardNativeCommand(_player.setVolume(clamped));
   }
 
+  bool get _canDownloadEpisodes {
+    final request = widget.request;
+    return !request.offlineOnly &&
+        request.subject.source != 'direct' &&
+        !request.subject.source.startsWith('m3u-channel:') &&
+        _line?.isLive != true &&
+        request.episodes.any(isMainEpisode) &&
+        ref.read(animeControllerProvider.notifier).supportsOfflineDownloads;
+  }
+
+  Future<void> _openEpisodeDownloads(int account) async {
+    if (!_ownsSettings(account) ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        !_canDownloadEpisodes) {
+      return;
+    }
+    final request = widget.request;
+    final history = ref.read(animeControllerProvider).value?.history;
+    await showBatchDownloadSheet(
+      context,
+      ref,
+      bundle: AnimeDetailBundle(
+        subject: request.subject,
+        episodes: request.episodes,
+        characters: const [],
+        staff: const [],
+        recommendations: const [],
+      ),
+      historyEntry: history
+          ?.where((e) => sameSubjectIdentity(e.subject, request.subject))
+          .firstOrNull,
+    );
+  }
+
   bool _ownsSettings(int version) {
     if (!_canControlPlayer || version != _accountContextVersion) return false;
     final owner = ref.read(animeControllerProvider.notifier);
@@ -5792,6 +5882,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   void _toggleTheaterMode() {
+    // The edge handle moves when the right pane changes width.
+    _pointerInChromeHotZone = false;
     _revealPlayerControls();
     setState(() => _theaterMode = !_theaterMode);
   }

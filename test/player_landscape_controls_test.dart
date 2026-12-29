@@ -25,16 +25,33 @@ void main() {
           Size(854, 384),
           Size(1097, 617),
           Size(1280, 720),
+          Size(1536, 864),
         ]) {
           tester.view.physicalSize = size;
+          final wideWindows =
+              platform == TargetPlatform.windows && size.width >= 1097;
+          const source = '在线服务 · 稀饭动漫 · 线路 12';
+          final routeLabel = wideWindows ? '稀饭-12' : '线路';
           await tester.pumpWidget(
             MaterialApp(
+              key: ValueKey(platform),
               theme: ThemeData.dark(),
               home: Scaffold(
                 body: Stack(
                   children: [
                     PlayerBottomBar(
-                      line: null,
+                      line: wideWindows
+                          ? const PlaybackLine(
+                              id: 'display-only',
+                              episodeId: -42,
+                              providerId: 'fixture',
+                              providerName: source,
+                              title: 'Video',
+                              quality: '1080p',
+                              format: 'mp4',
+                              available: true,
+                            )
+                          : null,
                       settings: const PlaybackSettings(),
                       services: const ExternalServiceSettings(),
                       danmaku: const DanmakuSettings(),
@@ -79,10 +96,15 @@ void main() {
             reason:
                 'Landscape uses the Windows danmaku composer, not an icon-only strip',
           );
-          expect(find.text('发条弹幕吧…'), findsOneWidget);
+          final hint = find.text(
+            platform == TargetPlatform.windows && size.width < 656
+                ? '发弹幕'
+                : '发条弹幕吧…',
+          );
+          expect(hint, findsOneWidget);
           expect(find.text('发送'), findsOneWidget);
           expect(find.text('选集'), findsOneWidget);
-          expect(find.text('线路'), findsOneWidget);
+          expect(find.text(routeLabel), findsOneWidget);
           final playRect = tester.getRect(find.byTooltip('暂停'));
           final composerRect = tester.getRect(find.byType(TextField));
           final episodeRect = tester.getRect(find.byTooltip('选集'));
@@ -92,18 +114,56 @@ void main() {
             reason:
                 'The annotated composer stays inline, never in a second row.',
           );
+          expect(
+            (tester.getCenter(hint).dy - composerRect.center.dy).abs(),
+            lessThan(3),
+            reason:
+                'The hint baseline stays centered in the composer for $platform at $size.',
+          );
           expect(composerRect.left, greaterThan(playRect.right));
           expect(composerRect.right, lessThan(episodeRect.left));
+          final check = find.byKey(const ValueKey('danmakuOnIcon'));
+          final gear = find.byKey(const ValueKey('danmakuSettingsIcon'));
+          final toggle = tester.getRect(
+            find.byKey(const ValueKey('playerDanmakuQuickToggle')),
+          );
+          final settings = tester.getRect(find.byTooltip('弹幕设置'));
+          if (wideWindows) {
+            final next = tester.getRect(find.byTooltip('下一集'));
+            final send = tester.getRect(find.widgetWithText(TextButton, '发送'));
+            expect(toggle.left - next.right, inInclusiveRange(10, 32));
+            expect(episodeRect.left - send.right, inInclusiveRange(10, 32));
+            expect(composerRect.width, greaterThan(size.width - 680));
+            expect(find.byTooltip(routeLabel), findsOneWidget);
+            expect(find.byTooltip(source), findsNothing);
+            expect(find.text(source), findsNothing);
+            for (final slot in [
+              next,
+              toggle,
+              settings,
+              send,
+              episodeRect,
+              tester.getRect(find.byTooltip(routeLabel)),
+            ]) {
+              expect(slot.center.dy, closeTo(playRect.center.dy, 1));
+            }
+          }
+          expect(toggle.right, lessThanOrEqualTo(settings.left));
+          expect(settings.right, lessThanOrEqualTo(composerRect.left));
+          expect(toggle.shortestSide, greaterThanOrEqualTo(40));
+          for (final icon in [check, gear]) {
+            expect(
+              tester.getSize(icon),
+              Size.square(platform == TargetPlatform.windows ? 24 : 20),
+            );
+          }
           if (size.width < 1000) {
             expect(
               tester.widget<Icon>(find.byIcon(Icons.pause_rounded)).size,
               lessThanOrEqualTo(26),
               reason: 'primary icon is less visually heavy',
             );
-            expect(
-              tester.widget<Icon>(find.byIcon(Icons.comment_outlined)).size,
-              lessThanOrEqualTo(20),
-            );
+            expect(find.byIcon(Icons.comment_outlined), findsNothing);
             expect(
               tester.widget<TextField>(find.byType(TextField)).style!.fontSize,
               lessThanOrEqualTo(11),
@@ -130,7 +190,7 @@ void main() {
             '弹幕设置',
             '选集',
             '播放速度',
-            '线路',
+            routeLabel,
             platform == TargetPlatform.android
                 ? '音量 100%，点击调节'
                 : '音量 100%，点击静音',

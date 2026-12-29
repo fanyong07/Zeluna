@@ -1711,6 +1711,27 @@ void main() {
       '视频加载失败',
     );
   });
+  test(
+    'compact player labels keep public route numbers and omit long names',
+    () {
+      for (final (name, expected) in [
+        ('源A-16-2', '源A-16-2'),
+        ('源B', '源B'),
+        ('在线服务 · AniCh · hb-10', 'hb-10'),
+        ('yhdm-cn-10', 'yhdm-cn-10'),
+        ('稀饭动漫 · 线路 12', '稀饭-12'),
+        ('樱花动漫', '樱花'),
+        ('Loopback primary', 'LP'),
+        ('Loopback backup', 'LB'),
+        ('https://media.example/private/video', '线路'),
+      ]) {
+        final item = _line('stable', providerName: name);
+        expect(playbackLineShortLabel(item), expected, reason: name);
+        expect(item.providerName, name);
+      }
+    },
+  );
+
   group('playbackProviderLabel', () {
     test(
       'upstream numbered route tags stay identifiable instead of aliasing',

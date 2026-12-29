@@ -952,7 +952,188 @@ void main() {
     );
 
     testWidgets(
-      'Windows player has one draggable title bar above video and episodes',
+      'Windows overview shows the work and nearby episodes without reopening playback',
+      (tester) async {
+        final summary = '沿着城市的海岸线，他们开始记录一年四季的变化。' * 14;
+        final subject = AnimeSubject.fromJson({
+          ...playerTestSubject.toJson(),
+          'title': '光影日记',
+          'source': 'integration',
+          'date': '2026-04-12',
+          'region': '中国',
+          'platform': '网络',
+          'ratingScore': 8.6,
+          'summary': summary,
+          'totalEpisodes': 855,
+        });
+        final playlist = List.generate(
+          855,
+          (i) => AnimeEpisode(
+            id: -9010 - i,
+            subjectId: subject.id,
+            number: i + 1,
+            title: '海边的清晨',
+            airdate: null,
+            duration: '180',
+            description: '',
+          ),
+        );
+        final current = playlist[841];
+        final fixture = await _mount(
+          tester,
+          subject: subject,
+          episodes: playlist,
+          initialEpisode: current,
+          account: _SidebarAccount(),
+          viewport: const Size(865, 565),
+        );
+        final overview = find.byKey(const ValueKey('windowsPlayerOverview'));
+        final selected = find.byKey(
+          ValueKey((
+            'playerEpisode',
+            current.scopedKey(subjectKey: subject.identityKey),
+          )),
+        );
+        expect(overview, findsOneWidget);
+        expect(
+          find.descendant(of: overview, matching: find.byTooltip('返回')),
+          findsNothing,
+        );
+        expect(find.byTooltip('宽屏'), findsNothing);
+        expect(tester.getRect(find.byType(PlayerGestureSurface)).bottom, 565);
+        expect(
+          tester.getRect(find.byTooltip('返回')).left,
+          lessThan(tester.getRect(find.byType(PlayerGestureSurface)).right),
+        );
+        expect(
+          find.descendant(of: overview, matching: find.text('播放线路')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: overview, matching: find.text('弹幕')),
+          findsOneWidget,
+        );
+        for (final label in ['光影日记', '8.6', '2026 · 中国 · 网络', summary]) {
+          expect(
+            find.descendant(of: overview, matching: find.text(label)),
+            findsOneWidget,
+          );
+        }
+        expect(find.textContaining('选集 ('), findsNothing);
+        expect(find.textContaining('线路 ('), findsNothing);
+        expect(find.text('作品信息'), findsNothing);
+        expect(find.text('简介'), findsOneWidget);
+        final actions = find.byKey(const ValueKey('windowsWorkActions'));
+        expect(actions, findsOneWidget);
+        final bottom = tester.getRect(actions);
+        expect(bottom.bottom, 565);
+        expect(
+          bottom.top,
+          greaterThanOrEqualTo(tester.getRect(overview).bottom),
+        );
+        for (final label in ['追番', '收藏', '下载']) {
+          expect(
+            find
+                .descendant(of: actions, matching: find.text(label))
+                .hitTestable(),
+            findsOneWidget,
+          );
+        }
+        expect(
+          find.descendant(of: actions, matching: find.text('截图')),
+          findsNothing,
+        );
+        await tester.tap(
+          find.descendant(of: actions, matching: find.text('下载')),
+        );
+        await settle(tester);
+        expect(find.text('批量缓存'), findsOneWidget);
+        expect(
+          tester
+              .widget<FilledButton>(find.widgetWithText(FilledButton, '开始缓存'))
+              .onPressed,
+          isNull,
+        );
+        await tester.tapAt(const Offset(6, 6));
+        await settle(tester);
+        expect(find.byType(BottomSheet), findsNothing);
+        await tester.tap(find.text('追番'));
+        await settle(tester);
+        await tester.tap(find.text('收藏'));
+        await settle(tester);
+        expect(find.text('已追番'), findsOneWidget);
+        expect(find.text('已收藏'), findsOneWidget);
+        await tester.tap(find.text('已追番'));
+        await settle(tester);
+        expect(find.text('追番'), findsOneWidget);
+        expect(find.text('已收藏'), findsOneWidget);
+        final episodeToggle = find.byKey(
+          const ValueKey('windowsToggleEpisodes'),
+        );
+        final lineToggle = find.byKey(const ValueKey('windowsToggleLines'));
+        final grid = find.byKey(const ValueKey('windowsEpisodeGrid'));
+        final lines = find.byKey(const ValueKey('windowsLineList'));
+        expect(grid, findsNothing);
+        expect(lines, findsNothing);
+        expect(tester.widget<Semantics>(selected).properties.selected, isTrue);
+        expect(tester.widget<Text>(find.text(summary)).maxLines, 3);
+        await tester.tap(find.text('展开'));
+        await settle(tester);
+        expect(tester.widget<Text>(find.text(summary)).maxLines, isNull);
+        await tester.ensureVisible(find.text('收起'));
+        await tester.tap(find.text('收起'));
+        await settle(tester);
+        Future<void> toggle(Finder header) async {
+          await tester.ensureVisible(header);
+          await settle(tester);
+          await tester.tap(header);
+          await settle(tester);
+          expect(overview, findsOneWidget);
+          expect(
+            find.descendant(of: overview, matching: find.text('光影日记')),
+            findsOneWidget,
+          );
+          expect(find.byTooltip('关闭').hitTestable(), findsOneWidget);
+          expect(tester.getRect(actions), bottom);
+        }
+
+        await toggle(lineToggle);
+        expect(find.descendant(of: overview, matching: lines), findsOneWidget);
+        expect(find.byTooltip('管理线路'), findsNothing);
+        final details = find.byKey(
+          const ValueKey('view-line-url-pause-primary'),
+        );
+        expect(details, findsNothing);
+        await toggle(find.byTooltip('展开线路详情').first);
+        expect(details, findsOneWidget);
+        await toggle(find.byTooltip('收起线路详情'));
+        expect(details, findsNothing);
+        await toggle(lineToggle);
+        expect(lines, findsNothing);
+        await toggle(episodeToggle);
+        expect(find.descendant(of: overview, matching: grid), findsOneWidget);
+        expect(find.descendant(of: grid, matching: selected), findsOneWidget);
+        expect(
+          tester.getRect(grid).contains(tester.getCenter(selected)),
+          isTrue,
+        );
+        expect(tester.widget<Semantics>(selected).properties.selected, isTrue);
+        await toggle(lineToggle);
+        expect(grid, findsNothing);
+        expect(lines, findsOneWidget);
+        expect(tester.widget<Semantics>(selected).properties.selected, isTrue);
+        await toggle(lineToggle);
+        await toggle(episodeToggle);
+        await toggle(episodeToggle);
+        expect(grid, findsNothing);
+        expect(lines, findsNothing);
+        expect(fixture.engine.opens, hasLength(1));
+      },
+      variant: const TargetPlatformVariant({TargetPlatform.windows}),
+    );
+
+    testWidgets(
+      'Windows player has one draggable video title and separate sidebar window buttons',
       (tester) async {
         const channel = MethodChannel('app.anime.anime/window');
         final messenger =
@@ -967,34 +1148,119 @@ void main() {
         final drag = find.byKey(const ValueKey('windowsDragRegion'));
         final stage = find.byKey(const ValueKey('desktopTheaterLayout'));
         final subtitles = find.byKey(const ValueKey('playerSubtitles'));
+        final tools = find.byKey(const ValueKey('windowsPlayerTools'));
+        final surface = find.byType(PlayerGestureSurface);
         expect(caption, findsOneWidget);
         expect(tester.getTopLeft(caption), Offset.zero);
-        expect(tester.getSize(caption).width, 1280);
-        expect(tester.getBottomLeft(caption), tester.getTopLeft(stage));
-        expect(subtitles, findsOneWidget);
+        expect(tester.getTopLeft(stage), Offset.zero);
+        final video = tester.getRect(surface);
+        expect(find.byKey(const ValueKey('windowsWorkActions')), findsNothing);
+        expect(video.topLeft, Offset.zero);
+        expect(tester.getSize(caption).width, video.width);
         expect(
-          find.descendant(of: caption, matching: subtitles),
-          findsOneWidget,
+          tester
+              .getRect(find.byKey(const ValueKey('windowsPlayerOverview')))
+              .left,
+          greaterThanOrEqualTo(video.right),
         );
-        for (final name in ['返回', '置顶小窗', '播放设置', '最小化', '最大化', '关闭']) {
+        expect(
+          tester.getRect(find.byTooltip('最小化')).left,
+          greaterThanOrEqualTo(tester.getRect(find.text('简介')).right),
+        );
+        expect(
+          tester.getRect(find.byTooltip('关闭')).topRight,
+          const Offset(1280, 0),
+        );
+        expect(subtitles, findsOneWidget);
+        expect(find.byTooltip('返回').hitTestable(), findsOneWidget);
+        for (final name in ['最小化', '最大化', '关闭']) {
           expect(
-            find
-                .descendant(of: caption, matching: find.byTooltip(name))
-                .hitTestable(),
-            findsOneWidget,
+            find.descendant(of: caption, matching: find.byTooltip(name)),
+            findsNothing,
           );
+          expect(find.byTooltip(name).hitTestable(), findsOneWidget);
         }
         expect(
           tester.getRect(drag).right,
-          lessThanOrEqualTo(tester.getRect(find.byTooltip('置顶小窗')).left),
+          lessThanOrEqualTo(tester.getRect(tools).left),
         );
-        await tester.tap(find.byTooltip('影院模式').first);
+        for (final name in ['置顶小窗', '字幕', '播放设置', '更多播放操作']) {
+          final action = find.byTooltip(name);
+          expect(
+            find.descendant(of: tools, matching: action).hitTestable(),
+            findsOneWidget,
+          );
+        }
+        expect(video.contains(tester.getTopLeft(tools)), isTrue);
+        expect(video.contains(tester.getBottomRight(tools)), isTrue);
+        expect(tester.getRect(tools).left, greaterThan(video.center.dx));
+        expect(video.bottom, 800);
+        expect(
+          find.byKey(const ValueKey('windowsPlayerOverview')),
+          findsOneWidget,
+        );
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.addPointer(location: video.center);
+        addTearDown(mouse.removePointer);
+        await mouse.moveTo(video.center + const Offset(4, 4));
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(subtitles.hitTestable(), findsNothing);
+        expect(find.byTooltip('收起右侧栏').hitTestable(), findsNothing);
+        expect(find.byTooltip('返回').hitTestable(), findsNothing);
+        expect(find.byTooltip('关闭').hitTestable(), findsOneWidget);
+        final grid = find.byKey(const ValueKey('windowsEpisodeGrid'));
+        final lines = find.byKey(const ValueKey('windowsLineList'));
+        await tester.tap(find.text('播放线路'));
         await settle(tester);
-        expect(stage, findsNothing);
-        expect(caption, findsOneWidget);
-        await tester.tap(find.byTooltip('退出影院模式').first);
+        expect(lines, findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('windowsToggleEpisodes')));
         await settle(tester);
-        expect(stage, findsOneWidget);
+        expect(grid, findsOneWidget);
+        expect(lines, findsNothing);
+        await mouse.moveTo(video.topCenter + const Offset(0, 8));
+        await settle(tester);
+        expect(subtitles.hitTestable(), findsOneWidget);
+        await tester.tap(find.byTooltip('播放设置'));
+        await settle(tester);
+        expect(find.text('播放设置'), findsOneWidget);
+        expect(find.byTooltip('最小化').hitTestable(), findsOneWidget);
+        expect(find.byTooltip('最大化').hitTestable(), findsOneWidget);
+        expect(find.byTooltip('关闭').hitTestable(), findsNWidgets(2));
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await settle(tester);
+        expect(find.text('播放设置'), findsNothing);
+        expect(find.byTooltip('关闭').hitTestable(), findsOneWidget);
+        final hide = find.byTooltip('收起右侧栏');
+        final show = find.byTooltip('展开右侧栏');
+        expect(tester.getCenter(hide).dy, video.center.dy);
+        expect(tester.getRect(hide).right, video.right);
+        await tester.tap(hide);
+        await settle(tester);
+        expect(show.hitTestable(), findsOneWidget);
+        expect(hide, findsNothing);
+        expect(find.byTooltip('最小化'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('windowsPlayerOverview')),
+          findsNothing,
+        );
+        expect(grid, findsNothing);
+        expect(find.byTooltip('返回').hitTestable(), findsOneWidget);
+        expect(tester.getRect(surface), const Rect.fromLTWH(0, 0, 1280, 800));
+        expect(tester.getRect(caption).topLeft, Offset.zero);
+        expect(tester.getRect(tools).bottom, lessThanOrEqualTo(60));
+        expect(
+          tester
+              .widget<PlayerBottomBar>(find.byType(PlayerBottomBar))
+              .fullscreen,
+          isFalse,
+        );
+        await tester.tap(show);
+        await settle(tester);
+        expect(tester.getRect(surface), video);
+        expect(grid, findsOneWidget);
+        expect(find.byTooltip('最小化').hitTestable(), findsOneWidget);
+        expect(fixture.engine.opens, hasLength(1));
         await tester.tap(find.byTooltip('置顶小窗'));
         for (final size in [
           const Size(544, 307),
@@ -1004,6 +1270,16 @@ void main() {
           tester.view.physicalSize = size;
           await settle(tester);
           expect(find.byTooltip('退出置顶小窗').hitTestable(), findsOneWidget);
+          expect(
+            tester.getRect(tools).top,
+            greaterThanOrEqualTo(tester.getRect(caption).bottom),
+          );
+          if (size.width > size.height) {
+            expect(
+              tester.getRect(tools).center.dy,
+              greaterThan(tester.getRect(surface).center.dy),
+            );
+          }
           expect(tester.getSize(drag).width, greaterThan(48));
           if (size.width > size.height) {
             expect(find.byTooltip('全屏').hitTestable(), findsOneWidget);
@@ -1049,6 +1325,11 @@ void main() {
         expect(calls, [true]);
         final caption = find.byKey(const ValueKey('windowsPlayerTitleBar'));
         expect(caption, findsNothing);
+        expect(find.byTooltip('收起右侧栏'), findsNothing);
+        expect(find.byTooltip('展开右侧栏'), findsNothing);
+        expect(find.byTooltip('最小化'), findsNothing);
+        expect(find.byTooltip('最大化'), findsNothing);
+        expect(find.byTooltip('关闭'), findsNothing);
         expect(find.byKey(const ValueKey('playerSubtitles')), findsOneWidget);
         expect(
           tester
@@ -1460,6 +1741,15 @@ void main() {
         );
         final engine = fixture.engine;
         account.episodeRequests.clear();
+        if (!portrait) {
+          final expand = find.byKey(const ValueKey('windowsToggleEpisodes'));
+          if (expand.evaluate().isNotEmpty) {
+            expect(find.textContaining('预计 2099年1月3日'), findsOneWidget);
+            await tester.tap(expand);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 250));
+          }
+        }
         final tile = find.textContaining(portrait ? '预计 2099年1月3日' : '预计 1/3');
         await tester.ensureVisible(tile);
         if (!portrait) {
@@ -1682,10 +1972,14 @@ void main() {
       if (change == 'account') {
         account.refresh('account');
       } else if (change == 'line') {
-        await tester.tap(find.textContaining('线路 ('));
+        await tester.tap(
+          find.byKey(const ValueKey('windowsToggleLines')).evaluate().isEmpty
+              ? find.textContaining('线路 (')
+              : find.byKey(const ValueKey('windowsToggleLines')),
+        );
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 350));
-        await tester.tap(find.text('Backup fixture'));
+        await tester.tap(find.byKey(const ValueKey('line-name-pause-backup')));
         await tester.pump();
         await tester.pump();
         expect(fixture.engine.opens.last.uri, Media(_backup.url!).uri);
@@ -4392,7 +4686,7 @@ void main() {
       final fixture = await _mount(tester, account: account, subject: item);
       fixture.engine.progress(const Duration(seconds: 13));
       await tester.pump();
-      await tester.tap(find.byTooltip('Primary fixture').first);
+      await tester.tap(find.byKey(const ValueKey('playerLineControl')));
       await tester.pump(const Duration(milliseconds: 400));
       await tester.tap(find.byKey(const ValueKey('pause-backup')));
       await tester.pump(const Duration(milliseconds: 400));
@@ -4448,7 +4742,7 @@ void main() {
         reachFirstFrame: manual,
       );
       if (manual) {
-        await tester.tap(find.byTooltip('Primary fixture').first);
+        await tester.tap(find.byKey(const ValueKey('playerLineControl')));
         await tester.pump(const Duration(milliseconds: 400));
         await tester.tap(find.byKey(const ValueKey('pause-backup')));
         await tester.pump(const Duration(milliseconds: 400));
@@ -5268,7 +5562,7 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.space);
     await tester.pump();
     expect(fixture.engine.state.playing, isFalse);
-    await tester.tap(find.byTooltip('Primary fixture').first);
+    await tester.tap(find.byKey(const ValueKey('playerLineControl')));
     await tester.pump(const Duration(milliseconds: 400));
     await tester.tap(find.byKey(const ValueKey('pause-backup')));
     await tester.pump(const Duration(milliseconds: 400));
@@ -5549,7 +5843,7 @@ void main() {
       );
       await tester.pump();
       expect(fixture.engine.opens, hasLength(2));
-      await tester.tap(find.byTooltip('Primary fixture').first);
+      await tester.tap(find.byKey(const ValueKey('playerLineControl')));
       await tester.pump(const Duration(milliseconds: 400));
       final gate = fixture.engine.delayNextOpen();
       await tester.tap(find.byKey(const ValueKey('pause-backup')));
@@ -5611,7 +5905,7 @@ void main() {
           expect(engine.seeks, isEmpty);
           expect(engine.state.position, const Duration(seconds: 15));
           if (changeLine) {
-            await tester.tap(find.byTooltip('Primary fixture').first);
+            await tester.tap(find.byKey(const ValueKey('playerLineControl')));
             await tester.pump(const Duration(milliseconds: 400));
             await tester.tap(find.byKey(const ValueKey('pause-backup')));
             await tester.pump();
@@ -5690,7 +5984,7 @@ void main() {
         if (interrupt == 'Pause') {
           pause();
         } else {
-          await tester.tap(find.byTooltip('Primary fixture').first);
+          await tester.tap(find.byKey(const ValueKey('playerLineControl')));
           await tester.pump(const Duration(milliseconds: 400));
           await tester.tap(find.byKey(const ValueKey('pause-backup')));
         }
@@ -6108,10 +6402,14 @@ void main() {
     );
     fixture.engine.progress(const Duration(seconds: 120));
     await tester.pump();
-    // Manually select backup from desktop sidebar lines tab.
-    await tester.tap(find.textContaining('线路 ('));
+    // Manually select backup from the desktop sidebar.
+    await tester.tap(
+      find.byKey(const ValueKey('windowsToggleLines')).evaluate().isEmpty
+          ? find.textContaining('线路 (')
+          : find.byKey(const ValueKey('windowsToggleLines')),
+    );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Backup fixture'));
+    await tester.tap(find.byKey(const ValueKey('line-name-pause-backup')));
     await tester.pump();
     await tester.pump();
     expect(fixture.engine.opens.last.uri, Media(_backup.url!).uri);
@@ -6869,6 +7167,40 @@ class _SequenceAccount extends _PauseAccount {
     AnimeEpisode episode, {
     RulePlaybackCancellationToken? cancellationToken,
   }) => const Stream.empty();
+}
+
+class _SidebarAccount extends _PauseAccount {
+  _SidebarAccount() : super(online: true);
+
+  @override
+  Future<bool> toggleFollowing(AnimeSubject subject) async {
+    final before = state.requireValue;
+    final add = before.following.isEmpty;
+    state = AsyncData(
+      before.copyWith(
+        following: [
+          if (add)
+            LibraryEntry(subject: subject, updatedAt: DateTime.utc(2026)),
+        ],
+      ),
+    );
+    return add;
+  }
+
+  @override
+  Future<bool> toggleFavorite(AnimeSubject subject) async {
+    final before = state.requireValue;
+    final add = before.favorites.isEmpty;
+    state = AsyncData(
+      before.copyWith(
+        favorites: [
+          if (add)
+            LibraryEntry(subject: subject, updatedAt: DateTime.utc(2026)),
+        ],
+      ),
+    );
+    return add;
+  }
 }
 
 class _PauseAccount extends IsolatedPlayerTestAccount {

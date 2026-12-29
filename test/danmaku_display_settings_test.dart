@@ -100,6 +100,12 @@ void main() {
           ),
         ),
       );
+      final toggle = find.byKey(const ValueKey('playerDanmakuQuickToggle'));
+      final on = find.byKey(const ValueKey('danmakuOnIcon'));
+      final off = find.byKey(const ValueKey('danmakuOffIcon'));
+      expect(on, findsOneWidget);
+      expect(off, findsNothing);
+      expect(tester.widget<Semantics>(toggle).properties.toggled, isTrue);
       expect(find.byTooltip('关闭弹幕'), findsOneWidget);
       expect(
         tester.getSize(find.byKey(const ValueKey('playerDanmakuQuickToggle'))),
@@ -109,6 +115,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(enabled, isFalse);
       expect(find.byTooltip('开启弹幕'), findsOneWidget);
+      expect(on, findsNothing);
+      expect(off, findsOneWidget);
+      expect(tester.widget<Semantics>(toggle).properties.toggled, isFalse);
       await tester.tap(find.byTooltip('开启弹幕'));
       await tester.pumpAndSettle();
       expect(enabled, isTrue);

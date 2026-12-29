@@ -1553,6 +1553,7 @@ final class _PlaybackRows {
     PlaybackLine line, {
     int? index,
     bool portrait = false,
+    bool summaryOnly = false,
   }) {
     final current = samePlaybackRoute(selected, line);
     final compact = index == null;
@@ -1564,6 +1565,7 @@ final class _PlaybackRows {
       index: index,
       selected: current,
       compact: compact,
+      summaryOnly: summaryOnly,
       runtimeFailed: playbackRequestFailed(line, failedRequests),
       onTap: _canSelectPlaybackLine(line) ? () => onSelected(line) : null,
       onReportAd: line.available && (!compact || current) && onReportAd != null

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../domain/anime_models.dart';
@@ -418,7 +420,114 @@ class DanmakuDisplayControls extends StatelessWidget {
   }
 }
 
-/// Small visual switch with a separate 40px touch target beside the settings icon.
+enum DanmakuIconKind { on, off, settings }
+
+/// The open corner of the same caption frame carries a status or settings mark.
+/// Labels and tap targets belong to the buttons, independent of the artwork.
+class DanmakuControlIcon extends StatelessWidget {
+  const DanmakuControlIcon(this.kind, {super.key});
+  final DanmakuIconKind kind;
+
+  @override
+  Widget build(BuildContext context) {
+    final side = AppLayout.isWindows(context) ? 24.0 : 20.0;
+    return CustomPaint(
+      key: ValueKey(switch (kind) {
+        DanmakuIconKind.on => 'danmakuOnIcon',
+        DanmakuIconKind.off => 'danmakuOffIcon',
+        DanmakuIconKind.settings => 'danmakuSettingsIcon',
+      }),
+      size: Size.square(side),
+      painter: _DanmakuIconPainter(kind),
+    );
+  }
+}
+
+class _DanmakuIconPainter extends CustomPainter {
+  const _DanmakuIconPainter(this.kind);
+  final DanmakuIconKind kind;
+
+  // Draw the strokes of 弹 at icon scale, without a dependency on platform
+  // font hinting, character fallback or accessibility text scaling.
+  static final _letter = Path()
+    ..moveTo(4.9, 6.8)
+    ..lineTo(8, 6.8)
+    ..lineTo(8, 9.8)
+    ..lineTo(5.3, 9.8)
+    ..lineTo(5, 12.6)
+    ..lineTo(8.2, 12.6)
+    ..lineTo(7.9, 15.6)
+    ..quadraticBezierTo(7.8, 16.8, 6, 16.4)
+    ..moveTo(10.9, 5.9)
+    ..lineTo(11.8, 7.2)
+    ..moveTo(15.7, 5.9)
+    ..lineTo(14.8, 7.2)
+    ..addRect(const Rect.fromLTRB(10.2, 8.5, 16.3, 12.9))
+    ..moveTo(10.3, 10.7)
+    ..lineTo(16.2, 10.7)
+    ..moveTo(9.6, 15)
+    ..lineTo(15.9, 15)
+    ..moveTo(13.2, 8.5)
+    ..lineTo(13.2, 17);
+  static final _frame = Path()
+    ..moveTo(12.7, 20.1)
+    ..lineTo(4.8, 20.1)
+    ..quadraticBezierTo(1.3, 20.1, 1.3, 16.6)
+    ..lineTo(1.3, 6.4)
+    ..quadraticBezierTo(1.3, 2.9, 4.8, 2.9)
+    ..lineTo(17.6, 2.9)
+    ..quadraticBezierTo(21.1, 2.9, 21.1, 6.4)
+    ..lineTo(21.1, 12.2);
+  static final _check = Path()
+    ..moveTo(15.5, 19)
+    ..lineTo(18.1, 21.5)
+    ..lineTo(23, 15.8);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.save();
+    canvas.scale(size.width / 24, size.height / 24);
+    final stroke = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.8
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..color = AppColors.theaterInk;
+    canvas.drawPath(_frame, stroke);
+    canvas.drawPath(_letter, stroke..strokeWidth = 1.25);
+    switch (kind) {
+      case DanmakuIconKind.on:
+        canvas.drawPath(
+          _check,
+          stroke
+            ..color = const Color(0xff65c9ff)
+            ..strokeWidth = 2.4,
+        );
+      case DanmakuIconKind.off:
+        canvas.drawLine(
+          const Offset(16.2, 21.6),
+          const Offset(22.2, 15.6),
+          stroke
+            ..strokeWidth = 2.1
+            ..color = AppColors.primary2,
+        );
+      case DanmakuIconKind.settings:
+        canvas.translate(19.6, 19);
+        canvas.drawCircle(Offset.zero, 2.8, stroke..strokeWidth = 1.7);
+        for (var i = 0; i < 6; i++) {
+          canvas.drawLine(const Offset(0, -3), const Offset(0, -3.9), stroke);
+          canvas.rotate(math.pi / 3);
+        }
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_DanmakuIconPainter oldDelegate) =>
+      oldDelegate.kind != kind;
+}
+
+/// Quick toggle with a 40px touch target, also used by the portrait player.
 class DanmakuQuickSwitch extends StatelessWidget {
   const DanmakuQuickSwitch({
     super.key,
@@ -431,29 +540,8 @@ class DanmakuQuickSwitch extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final toggle = onChanged == null ? null : () => onChanged!(!enabled);
-    final indicator = AnimatedContainer(
-      duration: const Duration(milliseconds: 160),
-      width: 28,
-      height: 16,
-      padding: const EdgeInsets.all(2),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(10),
-        color: enabled
-            ? AppColors.primary2
-            : AppColors.theaterMuted.withValues(alpha: .35),
-      ),
-      child: AnimatedAlign(
-        duration: const Duration(milliseconds: 160),
-        alignment: enabled ? Alignment.centerRight : Alignment.centerLeft,
-        child: Container(
-          width: 12,
-          height: 12,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: enabled ? Colors.black : Colors.white,
-          ),
-        ),
-      ),
+    final indicator = DanmakuControlIcon(
+      enabled ? DanmakuIconKind.on : DanmakuIconKind.off,
     );
     return Semantics(
       key: const ValueKey('playerDanmakuQuickToggle'),

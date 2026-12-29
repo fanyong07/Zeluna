@@ -23,6 +23,9 @@ import 'package:media_kit_video/media_kit_video.dart';
 // online data are replaced. No user database or remote service is initialized.
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  // Explicit in-process variant for desktops where the test cannot own focus.
+  // The default Win32 path must fail if the target is not foreground.
+  const frameworkKeys = bool.fromEnvironment('ZELUNA_TEST_FRAMEWORK_KEYS');
 
   for (final online in [false, true]) {
     testWidgets(
@@ -136,7 +139,9 @@ void main() {
               'danmakuEpisodeRequests': account.danmakuRequests,
               'keyboardEvents': keyboardEvents,
               'latestPositionMs': account.latestPosition.inMilliseconds,
-              'input': 'WidgetTester button tap; targeted Win32 F/Esc messages',
+              'input': frameworkKeys
+                  ? 'WidgetTester button tap and Flutter F/Esc events'
+                  : 'WidgetTester button tap; targeted Win32 F/Esc messages',
               'scope': 'real PlayerPage/native decoder; isolated account data',
               'snapshots': snapshots,
             }),
@@ -263,6 +268,18 @@ void main() {
           return value;
         }
 
+        Future<void> dispatchKey(LogicalKeyboardKey key, String label) async {
+          if (frameworkKeys) {
+            await tester.sendKeyEvent(key, platform: 'windows');
+            await observe('inspect', label);
+          } else {
+            await observe(
+              key == LogicalKeyboardKey.keyF ? 'key-f' : 'key-escape',
+              label,
+            );
+          }
+        }
+
         final caption = find.byKey(const ValueKey('windowsPlayerTitleBar'));
         void expectIntegrated(Map<String, dynamic> window, String label) {
           // WS_CAPTION is kept for system resizing, but the Flutter view
@@ -270,7 +287,28 @@ void main() {
           expect(caption, findsOneWidget, reason: label);
           expect(tester.getTopLeft(caption), Offset.zero, reason: label);
           expect(window['titleHit'], 2, reason: '$label: HTCAPTION');
-          expect(window['backHit'], 1, reason: '$label: back must be HTCLIENT');
+          final split = find
+              .byKey(const ValueKey('desktopTheaterLayout'))
+              .evaluate()
+              .isNotEmpty;
+          expect(window['backHit'], 1, reason: '$label: left title hit');
+          expect(
+            find.byTooltip('最小化').hitTestable(),
+            findsOneWidget,
+            reason: label,
+          );
+          expect(
+            find.byTooltip('关闭').hitTestable(),
+            findsOneWidget,
+            reason: label,
+          );
+          if (split) {
+            expect(
+              tester.getRect(find.byTooltip('最小化')).left,
+              greaterThan(tester.getRect(caption).right),
+              reason: label,
+            );
+          }
           expect(
             window['closeHit'],
             1,
@@ -323,23 +361,26 @@ void main() {
         final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
         await mouse.addPointer(location: Offset.zero);
         addTearDown(mouse.removePointer);
-        Future<void> revealControls() async {
-          // Controls intentionally reveal only at the canvas top/bottom hot zones,
-          // not from arbitrary movement over the middle of the video. Drive that
-          // real interaction before requiring an actually clickable button.
+        Future<void> revealControls({bool top = false}) async {
+          // Hover the toolbar being exercised so it stays visible during checks.
           final viewport = tester.getRect(find.byType(Video).first);
           await mouse.moveTo(viewport.center);
-          await mouse.moveTo(Offset(viewport.center.dx, viewport.bottom - 12));
+          await mouse.moveTo(
+            Offset(
+              viewport.center.dx,
+              top ? viewport.top + 12 : viewport.bottom - 12,
+            ),
+          );
           await tester.pump();
         }
 
-        Future<void> clickControl(String tooltip) async {
-          await revealControls();
+        Future<void> clickControl(String tooltip, {bool top = false}) async {
+          await revealControls(top: top);
           final control = find.byTooltip(tooltip).hitTestable();
           await _waitFor(
             tester,
             () => control.evaluate().length == 1,
-            '$tooltip control in bottom hot zone',
+            '$tooltip control in video',
           );
           await tester.tap(control);
         }
@@ -351,8 +392,52 @@ void main() {
           expect(before['caption'], isTrue);
           expect(before['maximized'], mode == 'maximize');
           expectIntegrated(before, mode);
+          if (find
+              .byKey(const ValueKey('windowsPlayerOverview'))
+              .evaluate()
+              .isNotEmpty) {
+            final frames = account.firstFrames;
+            final stageWidth = tester.getSize(caption).width;
+            await tester.tap(
+              find.byKey(const ValueKey('windowsToggleEpisodes')),
+            );
+            await tester.pump(const Duration(milliseconds: 250));
+            final grid = find.byKey(const ValueKey('windowsEpisodeGrid'));
+            expect(grid, findsOneWidget);
+            await clickControl('收起右侧栏', top: true);
+            await _waitFor(
+              tester,
+              () => find.byTooltip('展开右侧栏').evaluate().isNotEmpty,
+              'sidebar collapse',
+            );
+            expect(grid, findsNothing);
+            expect(tester.getSize(caption).width, greaterThan(stageWidth));
+            final collapsed = await observe('inspect', '$mode:sidebar-hidden');
+            expect(collapsed['rect'], before['rect']);
+            expect(collapsed['caption'], isTrue);
+            expect(collapsed['maximized'], before['maximized']);
+            await clickControl('展开右侧栏', top: true);
+            await _waitFor(
+              tester,
+              () => grid.evaluate().isNotEmpty,
+              'sidebar restore',
+            );
+            await expectRestored('$mode:sidebar-restored', before);
+            expect(tester.getSize(caption).width, stageWidth);
+            expect(account.firstFrames, frames);
+            await tester.tap(
+              find.byKey(const ValueKey('windowsToggleEpisodes')),
+            );
+            await tester.pump(const Duration(milliseconds: 250));
+          }
           if (mode == 'normal') {
-            await tester.tap(find.byTooltip('置顶小窗'));
+            await clickControl(
+              '置顶小窗',
+              top: find
+                  .byKey(const ValueKey('desktopTheaterLayout'))
+                  .evaluate()
+                  .isNotEmpty,
+            );
             await _waitFor(
               tester,
               () => find.byTooltip('退出置顶小窗').evaluate().isNotEmpty,
@@ -365,7 +450,7 @@ void main() {
               8,
               reason: 'WS_EX_TOPMOST',
             );
-            await tester.tap(find.byTooltip('退出置顶小窗'));
+            await clickControl('退出置顶小窗');
             await _waitFor(
               tester,
               () => find.byTooltip('置顶小窗').evaluate().isNotEmpty,
@@ -377,13 +462,19 @@ void main() {
           await expectFullscreen('$mode:button-enter');
           await clickControl('退出全屏');
           await expectRestored('$mode:button-exit', before);
-          await observe('key-f', '$mode:F-enter-dispatch');
+          await dispatchKey(LogicalKeyboardKey.keyF, '$mode:F-enter-dispatch');
           await expectFullscreen('$mode:F-enter');
-          await observe('key-f', '$mode:F-exit-dispatch');
+          await dispatchKey(LogicalKeyboardKey.keyF, '$mode:F-exit-dispatch');
           await expectRestored('$mode:F-exit', before);
-          await observe('key-f', '$mode:Esc-enter-dispatch');
+          await dispatchKey(
+            LogicalKeyboardKey.keyF,
+            '$mode:Esc-enter-dispatch',
+          );
           await expectFullscreen('$mode:Esc-enter');
-          await observe('key-escape', '$mode:Esc-exit-dispatch');
+          await dispatchKey(
+            LogicalKeyboardKey.escape,
+            '$mode:Esc-exit-dispatch',
+          );
           await expectRestored('$mode:Esc-exit', before);
         }
         await _waitFor(
@@ -519,7 +610,10 @@ void main() {
               account.lineFor(playerTestEpisode),
               'http:$mode:previous-episode',
             );
-            await observe('key-escape', 'http:$mode:Esc-exit-dispatch');
+            await dispatchKey(
+              LogicalKeyboardKey.escape,
+              'http:$mode:Esc-exit-dispatch',
+            );
             await expectRestored('http:$mode:restored', before);
           }
           expect(
@@ -548,7 +642,10 @@ void main() {
         expect(find.textContaining('系统未能切换全屏'), findsNothing);
         expect(mediaErrors, isEmpty);
         final beforeLeaving = await observe('inspect', 'leave-player:before');
-        await observe('key-f', 'leave-player:F-enter-dispatch');
+        await dispatchKey(
+          LogicalKeyboardKey.keyF,
+          'leave-player:F-enter-dispatch',
+        );
         await expectFullscreen('leave-player:fullscreen');
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(milliseconds: 500));

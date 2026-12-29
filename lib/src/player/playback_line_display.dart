@@ -794,6 +794,37 @@ String playbackLineProviderLabel(PlaybackLine line) {
   );
 }
 
+/// A label for the player controls only. Never use this for route identity,
+/// sorting, failure memory, or choosing a different stream.
+String playbackLineShortLabel(PlaybackLine line) {
+  final name = playbackLineProviderLabel(line);
+  if (name.contains('://') || name.contains('@')) return '线路';
+  if (PlaybackLine.isPublicRouteTag(name) ||
+      _playbackNumberedRoute.hasMatch(name)) {
+    return name;
+  }
+  final tail = _shortLineNumber.firstMatch(name);
+  final number = tail?.group(1);
+  var stem = tail == null ? name : name.substring(0, tail.start).trim();
+  stem = stem.replaceFirst(_shortSiteSuffix, '');
+  if (stem.isEmpty) stem = '线路';
+  final words = stem.split(RegExp(r'\s+'));
+  if (words.length > 1 && words.every((word) => _latinWord.hasMatch(word))) {
+    stem = words.map((word) => word[0]).join().toUpperCase();
+  }
+  final limit = _latinWord.hasMatch(stem) ? 7 : 4;
+  if (stem.runes.length > limit) {
+    stem = String.fromCharCodes(stem.runes.take(limit)).trimRight();
+  }
+  return number == null ? stem : '$stem-$number';
+}
+
+final _shortLineNumber = RegExp(
+  r'(?:\s*[·:：\-]\s*(?:线路)?|\s+线路|线路)\s*(\d+(?:-\d+)*)$',
+);
+final _shortSiteSuffix = RegExp(r'(?:动漫|动画|影视|视频)$');
+final _latinWord = RegExp(r'^[a-zA-Z0-9]+$');
+
 String playbackProviderLabel({
   required String providerId,
   required String providerName,
