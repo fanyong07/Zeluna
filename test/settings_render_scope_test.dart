@@ -490,14 +490,50 @@ void main() {
         (s) => s.copyWith(rulePlugins: rules, history: [progress(0)]),
       );
       await tester.pumpAndSettle();
-      expect(rules.scans, greaterThan(0));
-      final initial = rules.scans;
+      expect(rules.scans, 0);
       for (var tick = 1; tick <= 8; tick++) {
         owner.change((s) => s.copyWith(history: [progress(tick)]));
         await tester.pump();
       }
       expect(find.text('进度 8'), findsOneWidget);
-      expect(rules.scans - initial, 0);
+      expect(rules.scans, 0);
+      owner.change(
+        (s) => s.copyWith(accountSession: signedIn, favorites: [_entry(46)]),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining(_user.email), findsOneWidget);
+      expect(find.text('我的收藏'), findsOneWidget);
+      expect(find.text('样本 46'), findsOneWidget);
+      expect(find.text('已加入追番 · 打开详情'), findsNothing);
+      expect(find.text('片源与媒体库'), findsNothing);
+      owner.change(
+        (s) => s.copyWith(
+          accountSession: const LocalAccountSession(),
+          favorites: [],
+          history: [],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining(_user.email), findsNothing);
+      expect(find.text('样本 46'), findsNothing);
+      expect(find.text('进度 8'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'settings counts only public subscriptions and ignores playback ticks',
+    (tester) async {
+      final owner = await _mount(tester, const SettingsHubPage());
+      final rules = _RuleReads();
+      owner.change((s) => s.copyWith(rulePlugins: rules));
+      await tester.pumpAndSettle();
+      expect(rules.scans, greaterThan(0));
+      final initial = rules.scans;
+      for (var tick = 1; tick <= 8; tick++) {
+        owner.change((s) => s.copyWith(history: [_entry(tick)]));
+        await tester.pump();
+      }
+      expect(rules.scans, initial);
       owner.change(
         (s) => s.copyWith(
           accountSession: signedIn,
@@ -518,7 +554,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('1 个订阅 · 0 条自定义'), findsOneWidget);
-      expect(find.textContaining(_user.email), findsOneWidget);
+      expect(find.text('片源与媒体库'), findsOneWidget);
       owner.change(
         (s) => s.copyWith(
           accountSession: const LocalAccountSession(),
@@ -527,9 +563,8 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.textContaining(_user.email), findsNothing);
       expect(find.text('1 个订阅 · 0 条自定义'), findsNothing);
-      expect(find.text('进度 8'), findsNothing);
+      expect(find.text('管理自定义播放来源'), findsOneWidget);
     },
   );
 

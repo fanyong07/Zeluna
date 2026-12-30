@@ -17,7 +17,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   testWidgets(
-    'mobile profile exposes private media library, system settings, and extension sources',
+    'mobile profile keeps personal content and a single settings entry',
     (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1;
@@ -36,9 +36,12 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('片源与媒体库'), findsOneWidget);
-      expect(find.text('扩展来源'), findsOneWidget);
-      expect(find.text('私有媒体库'), findsOneWidget);
+      for (final label in ['片源与媒体库', '扩展来源', '私有媒体库', '播放设置', '版本信息']) {
+        expect(find.text(label), findsNothing);
+      }
+      for (final label in ['历史', '追番', '收藏', '下载', '登录 / 注册', '我的收藏', '本地下载']) {
+        expect(find.text(label), findsOneWidget);
+      }
       expect(find.byTooltip('系统设置'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },

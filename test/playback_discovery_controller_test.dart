@@ -14,7 +14,7 @@ import 'package:anime/src/playback/anime_route_preferences.dart';
 import 'package:anime/src/playback/local_route_ranker.dart';
 import 'package:anime/src/playback/playback_discovery_controller.dart';
 import 'package:anime/src/playback/playback_request_identity.dart'
-    show upsertPlaybackLine;
+    show playbackMediaRequestKey, upsertPlaybackLine;
 import 'package:anime/src/player/lines/playback_line_controller.dart';
 import 'package:anime/src/player/playback_line_display.dart'
     show mergePlaybackLineSnapshot, mergePlaybackLineMediaMetadata;
@@ -523,6 +523,48 @@ void main() {
         await tester.pump();
         expect(rows, [ready]);
         await result;
+      },
+    );
+
+    test(
+      'discovery releases only unscheduled anime mirrors while scanning',
+      () async {
+        final calls = <PlaybackLine>[];
+        final rows = [
+          for (var i = 0; i < 38; i++) mirror('mirror-$i', pending: true),
+        ];
+        final controller = open(
+          rows,
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) async {
+                calls.add(line);
+                return line.withEvidence(outcome: ClientProbeOutcome.passed);
+              },
+        );
+        final budget = MediaProbeBudget(schedulesTimings: true);
+        addTearDown(budget.dispose);
+        final snapshots = await controller
+            .lineUpdatesForEpisode(
+              _subject,
+              _episode,
+              cancellationToken: RulePlaybackCancellationToken(
+                probeBudget: budget,
+              ),
+            )
+            .toList();
+        expect(calls, hasLength(12));
+        final released = rows.map(playbackMediaRequestKey).toSet()
+          ..removeAll(calls.map(playbackMediaRequestKey));
+        expect(released, hasLength(26));
+        final early = snapshots.firstWhere((s) => s.lines.length == 38);
+        expect(early.isComplete, isFalse);
+        expect(early.panelChecks, unorderedEquals(released));
+        expect(snapshots.last.panelChecks, unorderedEquals(released));
       },
     );
 

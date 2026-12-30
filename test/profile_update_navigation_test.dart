@@ -5,6 +5,7 @@ import 'package:anime/src/app/app_theme.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/profile/profile_page.dart';
+import 'package:anime/src/settings/settings_page.dart';
 import 'package:anime/src/shared_ui/app_chrome.dart';
 import 'package:anime/src/shared_ui/settings_navigation.dart';
 import 'package:anime/src/updates/app_update_card.dart';
@@ -67,7 +68,7 @@ void main() {
         (w) => w is SettingsShortcut && w.title == title,
       );
       expect(tile('观看记录'), findsOneWidget);
-      expect(find.byType(SettingsShortcut), findsNWidgets(13));
+      expect(find.byType(SettingsShortcut), findsNWidgets(4));
       expect(find.byType(SettingsRailRow), findsNothing);
       expect(find.text('登录 / 注册'), findsOneWidget);
       expect(
@@ -77,12 +78,13 @@ void main() {
         ),
         findsOneWidget,
       );
-      final top = tester.getTopLeft(tile('扩展来源')).dy;
-      expect(tester.getTopLeft(find.text('最近观看')).dy, lessThan(top));
-      for (final title in ['播放设置', '系统设置']) {
-        expect(tester.getTopLeft(tile(title)).dy, closeTo(top, 0.01));
-      }
-      tester.view.physicalSize = const Size(2048, 580);
+      expect(tile('扩展来源'), findsNothing);
+      expect(tile('版本信息'), findsNothing);
+      expect(
+        tester.getTopLeft(find.text('最近观看')).dy,
+        lessThan(tester.getTopLeft(find.text('我的收藏')).dy),
+      );
+      tester.view.physicalSize = const Size(2048, 440);
       await tester.pumpAndSettle();
       final profile = find.byType(ProfilePage);
       final element = tester.element(profile);
@@ -90,22 +92,13 @@ void main() {
       await tester.drag(tile('观看记录'), const Offset(0, -100));
       await tester.pumpAndSettle();
       expect(scroll.pixels, greaterThan(0));
-      for (final (target, path) in [
-        (tile('扩展来源'), '/profile/rules'),
-        (tile('私有媒体库'), '/settings/media-sources'),
-        (tile('打开媒体'), '/player/open'),
-        (find.text('登录 / 注册'), '/profile/account'),
-        (tile('追番列表'), '/profile/following'),
-        (tile('全部收藏'), '/profile/favorites'),
-        (tile('下载管理'), '/profile/offline'),
-        (tile('外观与主题'), '/profile/appearance'),
-        (tile('播放设置'), '/settings/playback'),
-        (tile('弹幕设置'), '/profile/danmaku'),
-        (tile('系统设置'), '/settings'),
-        (tile('版本信息'), '/profile/version'),
-        (tile('观看记录'), '/history'),
-        (tile('反馈记录'), '/profile/feedback'),
-      ]) {
+      Future<void> openAndReturn(
+        Finder target,
+        String path,
+        Finder page,
+        Element owner,
+        ScrollPosition scroll,
+      ) async {
         await tester.ensureVisible(target);
         await tester.pumpAndSettle();
         final offset = scroll.pixels;
@@ -114,7 +107,7 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 16));
         final chrome = find.byType(AppChrome);
-        expect(profile, findsNothing, reason: path);
+        expect(page, findsNothing, reason: path);
         final context = tester.element(chrome);
         expect(GoRouterState.of(context).uri.path, path);
         final route = ModalRoute.of(context)! as PageRoute;
@@ -124,9 +117,19 @@ void main() {
         await tester.tap(find.byTooltip('返回'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 16));
-        expect(tester.element(profile), same(element), reason: path);
+        expect(tester.element(page), same(owner), reason: path);
         expect(scroll.pixels, closeTo(offset, 0.01), reason: path);
         expect(tester.takeException(), isNull, reason: path);
+      }
+
+      for (final (target, path) in [
+        (find.text('登录 / 注册'), '/profile/account'),
+        (tile('追番列表'), '/profile/following'),
+        (tile('全部收藏'), '/profile/favorites'),
+        (tile('下载管理'), '/profile/offline'),
+        (tile('观看记录'), '/history'),
+      ]) {
+        await openAndReturn(target, path, profile, element, scroll);
       }
       await tester.ensureVisible(find.text('全部历史'));
       await tester.pumpAndSettle();
@@ -143,6 +146,44 @@ void main() {
         tester.getRect(tile('追番列表')).right,
         tester.getRect(tile('下载管理')).right,
       );
+      tester.view.physicalSize = const Size(1500, 860);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('设置').hitTestable().first);
+      await tester.pumpAndSettle();
+      final hub = find.byType(SettingsHubPage);
+      final hubElement = tester.element(hub);
+      final list = Scrollable.of(tester.element(tile('播放设置'))).position;
+      expect(find.byType(SettingsShortcut), findsNWidgets(12));
+      for (final row in [
+        ['播放设置', '外观与主题', '主页设置'],
+        ['扩展来源', '私有媒体库', '打开媒体'],
+        ['弹幕显示', '弹幕来源', 'Bangumi 同步'],
+        ['在线服务', '反馈记录', '版本信息'],
+      ]) {
+        final top = tester.getTopLeft(tile(row.first)).dy;
+        for (final label in row) {
+          expect(tester.getTopLeft(tile(label)).dy, closeTo(top, .01));
+        }
+      }
+      tester.view.physicalSize = const Size(1500, 520);
+      await tester.pumpAndSettle();
+      for (final (label, path) in [
+        ('播放设置', '/settings/playback'),
+        ('外观与主题', '/profile/appearance'),
+        ('主页设置', '/profile/home-settings'),
+        ('扩展来源', '/profile/rules'),
+        ('私有媒体库', '/settings/media-sources'),
+        ('打开媒体', '/player/open'),
+        ('弹幕显示', '/profile/danmaku'),
+        ('弹幕来源', '/settings/services/danmaku'),
+        ('Bangumi 同步', '/settings/bangumi'),
+        ('在线服务', '/settings/services/playback'),
+        ('反馈记录', '/profile/feedback'),
+        ('版本信息', '/profile/version'),
+      ]) {
+        await openAndReturn(tile(label), path, hub, hubElement, list);
+      }
+      expect(list.pixels, greaterThan(0));
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     },
@@ -151,10 +192,11 @@ void main() {
 
   for (final viewport in const {
     'mobile': Size(390, 844),
-    'desktop': Size(1280, 900),
+    'landscape': Size(844, 390),
+    'tablet': Size(1280, 900),
   }.entries) {
     testWidgets(
-      '${viewport.key} profile shortcut opens updates and returns to profile',
+      '${viewport.key} settings opens updates and retains scroll when returning',
       (tester) async {
         tester.view.devicePixelRatio = 1;
         tester.view.physicalSize = viewport.value;
@@ -184,6 +226,10 @@ void main() {
           routes: [
             GoRoute(path: '/profile', builder: (_, _) => const ProfilePage()),
             GoRoute(
+              path: '/settings',
+              builder: (_, _) => const SettingsHubPage(),
+            ),
+            GoRoute(
               path: '/profile/version',
               builder: (_, _) => const VersionInfoPage(),
             ),
@@ -207,47 +253,38 @@ void main() {
         final profile = find.byType(ProfilePage);
         expect(profile, findsOneWidget);
         expect(find.text('个人中心'), findsOneWidget);
-        expect(
-          find.byWidgetPredicate(
-            (w) => w is SettingsShortcut && w.title == '观看记录',
-          ),
-          findsOneWidget,
-        );
+        expect(find.text('版本信息'), findsNothing);
         expect(find.byType(VersionInfoPage), findsNothing);
         expect(repository.calls, 0);
         expect(router.canPop(), isFalse);
         final originalProfile = tester.element(profile);
-        final profileList = find
-            .descendant(of: profile, matching: find.bySubtype<ScrollView>())
-            .first;
-        // Target the page list, not the nested non-scrollable shortcuts grid.
-        final profileScrollable = find
-            .descendant(of: profileList, matching: find.byType(Scrollable))
-            .first;
-        final profileScrollState = tester.state<ScrollableState>(
-          profileScrollable,
+        final stacked = viewport.value.width < AppBreakpoints.desktop;
+        await tester.tap(
+          stacked ? find.byTooltip('系统设置') : find.text('设置').last,
         );
-        final shortcut = find.descendant(
-          of: profile,
-          matching: find.text('版本信息'),
-        );
-        await tester.drag(profileList, const Offset(0, -180));
         await tester.pumpAndSettle();
+        final hub = find.byType(SettingsHubPage);
+        final originalHub = tester.element(hub);
+        final settingsList = find
+            .descendant(of: hub, matching: find.byType(ListView))
+            .first;
+        final settingsScrollable = find
+            .descendant(of: settingsList, matching: find.byType(Scrollable))
+            .first;
+        final state = tester.state<ScrollableState>(settingsScrollable);
+        final shortcut = find.descendant(of: hub, matching: find.text('版本信息'));
         await tester.scrollUntilVisible(
           shortcut.hitTestable(),
           120,
-          scrollable: profileScrollable,
+          scrollable: settingsScrollable,
         );
         await tester.pumpAndSettle();
         expect(shortcut.hitTestable(), findsOneWidget);
-        expect(
-          find
-              .descendant(of: profile, matching: find.text('应用更新'))
-              .hitTestable(),
-          findsOneWidget,
-        );
-        final originalScrollOffset = profileScrollState.position.pixels;
-        expect(originalScrollOffset, greaterThan(0));
+        expect(find.text('应用更新').hitTestable(), findsOneWidget);
+        final originalScrollOffset = state.position.pixels;
+        if (viewport.value.width < AppBreakpoints.compact) {
+          expect(originalScrollOffset, greaterThan(0));
+        }
         expect(tester.takeException(), isNull);
 
         // Enter through the real tile, never by pushing the route in the test.
@@ -270,6 +307,8 @@ void main() {
         expect(updateCard, findsOneWidget);
         expect(repository.calls, 0);
         expect(updates.phase, AppUpdatePhase.idle);
+        final labelX = tester.getTopLeft(find.text('应用')).dx;
+        expect(tester.getTopLeft(find.text('应用更新')).dx, closeTo(labelX, .01));
 
         final checkButton = find.descendant(
           of: updateCard,
@@ -278,6 +317,7 @@ void main() {
         await tester.ensureVisible(checkButton);
         await tester.pumpAndSettle();
         expect(checkButton.hitTestable(), findsOneWidget);
+        expect(tester.getTopLeft(checkButton).dx, closeTo(labelX, .01));
         expect(tester.widget<OutlinedButton>(checkButton).onPressed, isNotNull);
         await tester.tap(checkButton);
         await tester.pump();
@@ -289,6 +329,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(updates.phase, AppUpdatePhase.available);
         expect(find.text('发现新版本'), findsOneWidget);
+        expect(tester.getTopLeft(find.text('发现新版本')).dx, closeTo(labelX, .01));
         expect(find.textContaining('v1.3.2'), findsOneWidget);
         expect(find.text(_release.notes), findsOneWidget);
         final downloadButton = find.descendant(
@@ -312,22 +353,20 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(profile, findsOneWidget);
-        expect(find.text('个人中心'), findsOneWidget);
+        expect(tester.element(hub), same(originalHub));
         expect(find.byType(VersionInfoPage), findsNothing);
         expect(find.byType(AppUpdateCard), findsNothing);
-        expect(GoRouterState.of(tester.element(profile)).uri.path, '/profile');
-        expect(router.canPop(), isFalse);
-        expect(tester.element(profile), same(originalProfile));
-        expect(
-          tester.state<ScrollableState>(profileScrollable),
-          same(profileScrollState),
-        );
-        expect(
-          profileScrollState.position.pixels,
-          closeTo(originalScrollOffset, 0.01),
-        );
+        expect(GoRouterState.of(tester.element(hub)).uri.path, '/settings');
+        expect(tester.state<ScrollableState>(settingsScrollable), same(state));
+        expect(state.position.pixels, closeTo(originalScrollOffset, 0.01));
         expect(shortcut.hitTestable(), findsOneWidget);
+        if (stacked) {
+          await tester.tap(find.byTooltip('返回'));
+          await tester.pumpAndSettle();
+          expect(tester.element(profile), same(originalProfile));
+          expect(find.text('个人中心'), findsOneWidget);
+          expect(router.canPop(), isFalse);
+        }
         expect(repository.calls, 1);
         expect(tester.takeException(), isNull);
 

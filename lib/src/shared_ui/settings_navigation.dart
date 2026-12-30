@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'app_chrome.dart';
 
 /// Both the profile and the settings hub present a title and current value.
-/// The profile groups its entries on Windows and compact phone screens.
+/// Compact groups and the Windows library share a single parent surface.
 class SettingsShortcut extends StatelessWidget {
   const SettingsShortcut({
     super.key,
@@ -28,7 +28,7 @@ class SettingsShortcut extends StatelessWidget {
     final scheme = theme.colorScheme;
     final dark = context.isDarkMode;
     final compact = MediaQuery.sizeOf(context).width < 760;
-    final grouped = !hub && (compact || AppLayout.isWindows(context));
+    final grouped = !hub;
     final padding = hub
         ? EdgeInsets.symmetric(
             horizontal: compact ? 12 : 16,
@@ -42,18 +42,14 @@ class SettingsShortcut extends StatelessWidget {
     return Material(
       color: grouped
           ? Colors.transparent
-          : scheme.surfaceContainerHigh.withValues(
-              alpha: dark ? (hub ? 0.56 : 0.58) : 0.72,
-            ),
+          : scheme.surfaceContainerHigh.withValues(alpha: dark ? 0.56 : 0.72),
       borderRadius: grouped ? radius : null,
       shape: grouped
           ? null
           : RoundedRectangleBorder(
               borderRadius: radius,
               side: BorderSide(
-                color: scheme.outlineVariant.withValues(
-                  alpha: hub ? 0.48 : 0.45,
-                ),
+                color: scheme.outlineVariant.withValues(alpha: 0.48),
               ),
             ),
       clipBehavior: Clip.antiAlias,

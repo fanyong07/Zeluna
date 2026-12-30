@@ -304,10 +304,10 @@ class _RuleManagementPageState extends ConsumerState<RuleManagementPage> {
         );
         final rulesByType = lists.installedByType;
         return AppChrome(
-          active: ChromeDestination.favorite,
+          active: ChromeDestination.settings,
           showSearch: false,
           title: '扩展来源',
-          onBack: () => safeNavigateBack(context, fallbackRoute: '/profile'),
+          onBack: () => safeNavigateBack(context, fallbackRoute: '/settings'),
           trailing: topActions,
           compactAction: topActions,
           rightRail: _RuleStatsRail(lists),
@@ -520,7 +520,7 @@ class _RuleRepositoryPageState extends ConsumerState<RuleRepositoryPage> {
           onAdd: () => _showImportSheet(context, ref),
         );
         return AppChrome(
-          active: ChromeDestination.favorite,
+          active: ChromeDestination.settings,
           showSearch: false,
           title: '来源合集',
           onBack: () =>

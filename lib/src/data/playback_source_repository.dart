@@ -72,6 +72,7 @@ class PlaybackLineLookupUpdate {
     this.resolvedProviderId,
     this.ruleCoverage,
     this.withdrawn = const [],
+    this.panelChecks = const {},
   });
 
   final List<PlaybackLine> lines;
@@ -82,6 +83,10 @@ class PlaybackLineLookupUpdate {
   final String? resolvedProviderId;
   final PlaybackRuleCoverage? ruleCoverage;
   final List<PlaybackLine> withdrawn;
+
+  /// Public anime requests outside the discovery cap, keyed by episode,
+  /// headers and transport policy. Empty unless the producer releases them.
+  final Set<PlaybackRequestKey> panelChecks;
 
   bool get isComplete => phase == PlaybackLineLookupPhase.complete;
 }

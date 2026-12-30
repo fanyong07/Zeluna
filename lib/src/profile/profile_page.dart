@@ -16,7 +16,6 @@ import '../data/media_download_task.dart';
 import '../domain/anime_models.dart';
 import '../downloads/download_controller.dart';
 import '../library/following_update_tracker.dart';
-import '../rules/bundled_community_subscriptions.dart';
 import '../settings/settings_page.dart' show SettingsLinks;
 import '../shared_ui/app_chrome.dart';
 import '../shared_ui/page_account.dart';
@@ -74,7 +73,12 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
       builder: (context, state) {
         final compact = MediaQuery.sizeOf(context).width < 760;
         final windows = AppLayout.isWindows(context);
-        final gap = SizedBox(height: compact ? 14 : 18);
+        final spacing = compact ? 14.0 : 18.0;
+        final settings = AppIconButton(
+          icon: Icons.settings_outlined,
+          tooltip: '系统设置',
+          onPressed: () => context.push('/settings'),
+        );
         final history = _HistoryStrip(
           key: ValueKey(state.accountSession.current?.id),
         );
@@ -83,60 +87,41 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
           showSearch: false,
           title: '个人中心',
           onBack: () => safeNavigateBack(context),
-          compactAction: AppIconButton(
-            icon: Icons.settings_outlined,
-            tooltip: '系统设置',
-            onPressed: () => context.push('/settings'),
-          ),
+          compactAction: settings,
+          // In landscape the bottom bar can outlast the compact top bar.
+          trailing: !windows && !AppBreakpoints.isDesktop(context)
+              ? settings
+              : null,
           rightRail: windows ? null : const _ProfileRightRail(profile: true),
           child: CustomScrollView(
             controller: _scrollController,
             slivers: [
               SliverPadding(
-                padding: AppLayout.isWindows(context)
+                padding: windows
                     ? context.pagePadding
                     : EdgeInsets.fromLTRB(
                         compact ? 14 : 24,
                         compact ? 4 : 8,
                         compact ? 14 : 20,
-                        120,
+                        24,
                       ),
                 sliver: SliverMainAxisGroup(
                   slivers: [
-                    if (windows) ...[
-                      const SliverToBoxAdapter(child: _WindowsProfileHeader()),
-                      history,
-                      const SliverToBoxAdapter(
-                        child: _ProfilePlaylistSection(),
+                    const SliverToBoxAdapter(child: _ProfileHeader()),
+                    if (!windows)
+                      SliverToBoxAdapter(child: SizedBox(height: spacing)),
+                    history,
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: EdgeInsets.only(top: windows ? 0 : spacing),
+                        child: const _ProfileLibrarySection.following(),
                       ),
-                      const SliverToBoxAdapter(
-                        child: RepaintBoundary(child: _DownloadStrip()),
+                    ),
+                    SliverToBoxAdapter(
+                      child: _SavedMedia(
+                        spacing: windows ? AppSpacing.lg : spacing,
                       ),
-                      const SliverToBoxAdapter(
-                        child: Padding(
-                          padding: EdgeInsets.only(top: AppSpacing.xl),
-                          child: _ProfileShortcutSection(),
-                        ),
-                      ),
-                    ] else ...[
-                      SliverList.list(
-                        children: [
-                          const _ProfileBanner(),
-                          gap,
-                          const _ProfilePlaylistSection(),
-                          gap,
-                          const _ProfileShortcutSection(),
-                          gap,
-                        ],
-                      ),
-                      history,
-                      SliverToBoxAdapter(
-                        child: Padding(
-                          padding: EdgeInsets.only(top: compact ? 14 : 18),
-                          child: const RepaintBoundary(child: _DownloadStrip()),
-                        ),
-                      ),
-                    ],
+                    ),
                   ],
                 ),
               ),
@@ -166,233 +151,283 @@ String _profileSyncStatus(SyncStatus status) => switch (status.phase) {
   history: state.history.length,
 );
 
-class _ProfileBanner extends ConsumerWidget {
-  const _ProfileBanner();
+class _ProfileHeader extends ConsumerWidget {
+  const _ProfileHeader();
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final header = ref.watch(
-      animeControllerProvider.select((value) {
-        final state = value.value;
-        if (state == null) return null;
+    final state = ref.watch(
+      animeControllerProvider.select((v) {
+        final s = v.value;
+        if (s == null) return null;
         return (
-          profile: state.profile,
-          account: state.accountSession.current,
-          hero: state.homeFeed.hero,
-          counts: _profileCounts(state),
+          user: s.profile,
+          account: s.accountSession.current,
+          sync: s.syncStatus,
+          hero: s.homeFeed.hero,
         );
       }),
     );
-    if (header == null) return const SizedBox.shrink();
-    final (:profile, :account, :hero, :counts) = header;
-    final compact = MediaQuery.sizeOf(context).width < 760;
-    final text = Theme.of(context).textTheme;
-    TextStyle? primary(TextStyle? style) => style?.copyWith(
-      color: AppColors.theaterInk,
-      fontWeight: FontWeight.w900,
-    );
-    Widget metric(String label, int value) {
-      final children = [
-        Text(
-          '$value',
-          style: primary(compact ? text.titleMedium : text.headlineSmall),
-        ),
-        compact ? const SizedBox(width: 5) : const SizedBox(height: 4),
-        Text(
-          label,
-          style: (compact ? text.labelSmall : text.bodySmall)?.copyWith(
-            color: AppColors.theaterMuted,
-          ),
-        ),
-      ];
-      return compact
-          ? Row(mainAxisSize: MainAxisSize.min, children: children)
-          : Padding(
-              padding: const EdgeInsets.only(left: 22),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: children,
-              ),
-            );
-    }
-
-    final metrics = [
-      metric('追番', counts.following),
-      metric('收藏', counts.favorites),
-      metric('历史', counts.history),
-    ];
+    if (state == null) return const SizedBox.shrink();
+    final (:user, :account, :sync, :hero) = state;
+    final theme = Theme.of(context);
+    final signedIn = account != null;
+    final windows = AppLayout.isWindows(context);
+    final accountStatus = signedIn
+        ? '${account.cloudAuthenticated ? '云端账号' : '本地账号'} · ${_profileSyncStatus(sync)}'
+        : '游客';
     return AppPanel(
       padding: EdgeInsets.zero,
-      radius: AppRadius.xl,
-      borderColor: AppColors.primary.withValues(alpha: 0.28),
-      elevated: true,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(AppRadius.xl),
-        child: Stack(
-          children: [
-            Positioned.fill(
-              child: PosterArt(
-                coverUrl: hero.bannerUrl,
-                fallbackCoverUrl: hero.coverUrl,
-                title: profile.nickname,
-              ),
-            ),
-            const Positioned.fill(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: AppOverlays.heroLeadingSoft,
+      child: Column(
+        children: [
+          Stack(
+            children: [
+              Positioned.fill(
+                child: PosterArt(
+                  coverUrl: hero.bannerUrl,
+                  fallbackCoverUrl: hero.coverUrl,
+                  title: '',
                 ),
               ),
-            ),
-            Positioned.fill(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topRight,
-                    end: Alignment.bottomLeft,
-                    colors: [
-                      AppColors.primary.withValues(alpha: 0.20),
-                      Colors.transparent,
-                      AppColors.cyan.withValues(alpha: 0.14),
-                    ],
+              const Positioned.fill(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: [
+                        Color(0xE00A0B10),
+                        Color(0xB0101116),
+                        Color(0x480F1015),
+                        Color(0x990A0B10),
+                      ],
+                      stops: [0, .36, .70, 1],
+                    ),
                   ),
                 ),
               ),
-            ),
-            Padding(
-              padding: EdgeInsets.all(compact ? 18 : 24),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(2.5),
-                        decoration: const BoxDecoration(
-                          shape: BoxShape.circle,
-                          gradient: AppGradients.brand,
-                          boxShadow: AppShadows.primaryGlow,
-                        ),
-                        child: CircleAvatar(
-                          radius: compact ? 30 : 42,
-                          backgroundColor: AppColors.panel,
-                          child: Text(
-                            profile.avatarText,
-                            style: primary(
-                              compact ? text.headlineSmall : text.displaySmall,
+              LayoutBuilder(
+                builder: (context, box) {
+                  final small =
+                      box.maxWidth < 600 ||
+                      MediaQuery.textScalerOf(context).scale(14) > 20;
+                  final action = signedIn ? '账号管理' : '登录 / 注册';
+                  final title = Text(
+                    !windows && small && !signedIn ? action : user.nickname,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style:
+                        (small
+                                ? theme.textTheme.titleLarge
+                                : theme.textTheme.headlineSmall)
+                            ?.copyWith(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w800,
+                            ),
+                  );
+                  final details = Text(
+                    signedIn
+                        ? 'UID ${user.uid} · ${account.email}'
+                        : '登录后可同步收藏与观看进度',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: Colors.white.withValues(alpha: .86),
+                    ),
+                  );
+                  void manage() => context.push('/profile/account');
+                  final compactLink = !windows && small;
+                  final content = Padding(
+                    padding: EdgeInsets.all(small ? 14 : 22),
+                    child: Row(
+                      children: [
+                        CircleAvatar(
+                          backgroundColor: const Color(0xD524262E),
+                          foregroundColor: Colors.white,
+                          radius: small ? 24 : 34,
+                          child: FittedBox(
+                            child: Text(
+                              user.avatarText,
+                              style: theme.textTheme.headlineSmall?.copyWith(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w800,
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                      SizedBox(width: compact ? 14 : 22),
-                      Expanded(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              spacing: 8,
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    profile.nickname,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: primary(
-                                      compact
-                                          ? text.titleLarge
-                                          : text.headlineMedium,
+                        SizedBox(width: small ? 12 : 18),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Flexible(child: title),
+                                  if (!small && signedIn) ...[
+                                    const SizedBox(width: 12),
+                                    Tooltip(
+                                      message:
+                                          '收藏、追番和观看进度可同步到账号。下载文件和自建来源的账号信息仅保存在本机。',
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          const Icon(
+                                            Icons.cloud_outlined,
+                                            size: 16,
+                                            color: Colors.white,
+                                          ),
+                                          const SizedBox(width: 5),
+                                          Text(
+                                            accountStatus,
+                                            style: theme.textTheme.labelMedium
+                                                ?.copyWith(color: Colors.white),
+                                          ),
+                                        ],
+                                      ),
                                     ),
+                                  ],
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              details,
+                              if (small && signedIn)
+                                Text(
+                                  accountStatus,
+                                  style: theme.textTheme.labelMedium?.copyWith(
+                                    color: Colors.white,
                                   ),
                                 ),
-                                _accountBadge(text, account != null),
-                              ],
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        if (compactLink)
+                          const Icon(
+                            Icons.chevron_right_rounded,
+                            color: Colors.white,
+                          )
+                        else if (small)
+                          IconButton(
+                            onPressed: manage,
+                            tooltip: action,
+                            icon: const Icon(
+                              Icons.manage_accounts_outlined,
+                              color: Colors.white,
                             ),
-                            SizedBox(height: compact ? 5 : 8),
-                            Text(
-                              account != null
-                                  ? 'UID ${profile.uid} · ${account.email}'
-                                  : '游客空间 · 登录后可使用云端同步收藏与历史',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(context).textTheme.bodySmall
-                                  ?.copyWith(
-                                    color: AppColors.theaterMuted,
-                                    fontWeight: FontWeight.w600,
-                                  ),
+                          )
+                        else
+                          OutlinedButton.icon(
+                            onPressed: manage,
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.white,
+                              backgroundColor: Colors.black.withValues(
+                                alpha: .36,
+                              ),
+                              side: BorderSide(
+                                color: Colors.white.withValues(alpha: .4),
+                              ),
+                              minimumSize: const Size(112, 42),
                             ),
-                          ],
-                        ),
-                      ),
-                      if (!compact) ...metrics,
-                    ],
-                  ),
-                  if (compact) ...[
-                    const SizedBox(height: 14),
-                    DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.44),
-                        borderRadius: BorderRadius.circular(AppRadius.sm),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.12),
-                        ),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 8,
-                        ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceAround,
-                          children: metrics,
-                        ),
-                      ),
+                            icon: const Icon(
+                              Icons.manage_accounts_outlined,
+                              size: 19,
+                            ),
+                            label: Text(action),
+                          ),
+                      ],
                     ),
-                  ],
-                ],
+                  );
+                  if (!compactLink) return content;
+                  return Material(
+                    color: Colors.transparent,
+                    child: Semantics(
+                      button: true,
+                      label: signedIn ? action : null,
+                      child: InkWell(onTap: manage, child: content),
+                    ),
+                  );
+                },
               ),
-            ),
-          ],
-        ),
+            ],
+          ),
+          if (windows)
+            const _WindowsLibraryLinks()
+          else
+            const _LibraryCounters(),
+        ],
       ),
     );
   }
+}
 
-  Widget _accountBadge(TextTheme text, bool signedIn) {
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: signedIn
-            ? AppColors.primary.withValues(alpha: 0.28)
-            : Colors.white.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(AppRadius.pill),
-        border: Border.all(
-          color: signedIn
-              ? AppColors.primary2.withValues(alpha: 0.55)
-              : Colors.white.withValues(alpha: 0.22),
+class _LibraryCounters extends ConsumerWidget {
+  const _LibraryCounters();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final counts = ref.watch(
+      animeControllerProvider.select(
+        (v) => v.value == null ? null : _profileCounts(v.value!),
+      ),
+    );
+    if (counts == null) return const SizedBox.shrink();
+    final downloads = ref.watch(_downloadWorks.select((items) => items.length));
+    final text = Theme.of(context).textTheme;
+    final short = MediaQuery.sizeOf(context).width < AppBreakpoints.mobile;
+    Widget link(String label, int count, VoidCallback onTap) => Expanded(
+      child: Semantics(
+        button: true,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 10),
+            child: Column(
+              children: [
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    '$count',
+                    style: text.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: text.bodySmall?.copyWith(color: context.inkMuted),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (signedIn) ...[
-              const Icon(
-                Icons.cloud_done_rounded,
-                size: 12,
-                color: Colors.white,
-              ),
-              const SizedBox(width: 4),
-            ],
-            Text(
-              signedIn ? '云端账号' : '游客',
-              style: text.labelSmall?.copyWith(
-                color: Colors.white,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ],
-        ),
+    );
+    return Material(
+      color: Colors.transparent,
+      child: Row(
+        children: [
+          link(
+            short ? '历史' : '观看记录',
+            counts.history,
+            () => _scrollToHistory(context),
+          ),
+          link(
+            short ? '追番' : '追番列表',
+            counts.following,
+            () => context.push('/profile/following'),
+          ),
+          link(
+            short ? '收藏' : '全部收藏',
+            counts.favorites,
+            () => context.push('/profile/favorites'),
+          ),
+          link(
+            short ? '下载' : '下载管理',
+            downloads,
+            () => context.push('/profile/offline'),
+          ),
+        ],
       ),
     );
   }
@@ -451,18 +486,29 @@ final _historyLookup = Provider.autoDispose((ref) {
   };
 });
 
-class _ProfilePlaylistSection extends ConsumerWidget {
-  const _ProfilePlaylistSection();
+class _ProfileLibrarySection extends ConsumerWidget {
+  const _ProfileLibrarySection.following() : favorites = false;
+  const _ProfileLibrarySection.favorites() : favorites = true;
+
+  final bool favorites;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final entries =
-        ref.watch(animeControllerProvider.select((v) => v.value?.following)) ??
+        ref.watch(
+          animeControllerProvider.select(
+            (v) => favorites ? v.value?.favorites : v.value?.following,
+          ),
+        ) ??
         const <LibraryEntry>[];
+    final title = favorites ? '我的收藏' : '我的追番';
+    void openAll() =>
+        context.push(favorites ? '/profile/favorites' : '/profile/following');
     final compact = MediaQuery.sizeOf(context).width < 760;
     Widget preview(BuildContext context, int index) => Consumer(
       builder: (context, ref, _) {
         final entry = entries[index];
+        if (favorites) return _ProfilePreview.favorite(entry);
         final tracker = ref.watch(followingUpdateTrackerProvider);
         final status = ref.watch(
           _historyLookup.select(
@@ -475,57 +521,66 @@ class _ProfilePlaylistSection extends ConsumerWidget {
     if (AppLayout.isWindows(context)) {
       if (entries.isEmpty) return const SizedBox.shrink();
       return Padding(
-        padding: const EdgeInsets.only(top: AppSpacing.lg),
+        padding: EdgeInsets.only(top: favorites ? 0 : AppSpacing.lg),
         child: Column(
           children: [
             SectionTitle(
-              title: '我的追番',
+              title: title,
               action: TextButton.icon(
                 iconAlignment: IconAlignment.end,
                 icon: const Icon(Icons.chevron_right_rounded, size: 18),
-                onPressed: () => context.push('/profile/following'),
-                label: const Text('全部追番'),
+                onPressed: openAll,
+                label: Text(favorites ? '查看收藏' : '全部追番'),
               ),
             ),
             const SizedBox(height: 10),
             _WindowsPreviewRow(
               count: entries.length.clamp(0, 8),
               builder: preview,
-              following: true,
+              showBadge: !favorites,
             ),
           ],
         ),
+      );
+    }
+    if (entries.isEmpty) {
+      return const _EmptyLibraryLink(
+        title: '我的追番',
+        hint: '在详情页点「追番」，方便查看更新',
+        icon: Icons.bookmark_outline_rounded,
+        path: '/profile/following',
       );
     }
     return AppPanel(
       child: Column(
         children: [
           SectionTitle(
-            title: '我的追番',
-            action: entries.isEmpty
-                ? null
-                : TextButton(
-                    onPressed: () => context.push('/profile/following'),
-                    child: Text('全部 ${entries.length} ›'),
-                  ),
+            inlineActionMinWidth: 248,
+            title: title,
+            action: TextButton(
+              onPressed: openAll,
+              child: Text('全部 ${entries.length} ›'),
+            ),
           ),
-          SizedBox(height: compact ? 10 : 14),
-          if (entries.isEmpty)
-            const _InlineEmpty('还没有追番，在详情页点击“追番”后会显示在这里')
-          else
-            SizedBox(
-              height: compact ? 124 : 150,
-              child: HorizontalScrollStrip(
-                builder: (context, controller) => ListView.separated(
-                  controller: controller,
-                  scrollDirection: Axis.horizontal,
-                  itemBuilder: preview,
-                  separatorBuilder: (context, index) =>
-                      const SizedBox(width: 12),
-                  itemCount: entries.length.clamp(0, 8),
-                ),
+          SizedBox(height: compact ? 6 : 14),
+          SizedBox(
+            height:
+                (compact ? 124.0 : 150.0) +
+                (MediaQuery.textScalerOf(context).scale(14) - 14).clamp(
+                      0.0,
+                      22.0,
+                    ) *
+                    4,
+            child: HorizontalScrollStrip(
+              builder: (context, controller) => ListView.separated(
+                controller: controller,
+                scrollDirection: Axis.horizontal,
+                itemBuilder: preview,
+                separatorBuilder: (context, index) => const SizedBox(width: 12),
+                itemCount: entries.length.clamp(0, 8),
               ),
             ),
+          ),
         ],
       ),
     );
@@ -534,16 +589,22 @@ class _ProfilePlaylistSection extends ConsumerWidget {
 
 class _ProfilePreview extends StatelessWidget {
   const _ProfilePreview.following(this.entry, FollowingUpdateStatus status)
-    : following = status;
-  const _ProfilePreview.history(this.entry) : following = null;
+    : following = status,
+      inHistory = false;
+  const _ProfilePreview.favorite(this.entry)
+    : following = null,
+      inHistory = false;
+  const _ProfilePreview.history(this.entry)
+    : following = null,
+      inHistory = true;
 
   final LibraryEntry entry;
   final FollowingUpdateStatus? following;
+  final bool inHistory;
 
   @override
   Widget build(BuildContext context) {
     final status = following;
-    final inHistory = status == null;
     final resume = inHistory ? historyPlaybackAction(context, entry) : null;
     final progress = inHistory ? _entryProgress(entry) : null;
     final theme = Theme.of(context);
@@ -552,10 +613,13 @@ class _ProfilePreview extends StatelessWidget {
         : theme.textTheme.titleSmall;
     final inset = inHistory ? 10.0 : 12.0;
     final subject = entry.subject;
-    final caption = inHistory
-        ? entry.episode?.displayTitle ??
-              (entry.note.isEmpty ? '详情页' : entry.note)
-        : '已加入追番 · 打开详情';
+    final caption = switch ((inHistory, status)) {
+      (true, _) =>
+        entry.episode?.displayTitle ??
+            (entry.note.isEmpty ? '详情页' : entry.note),
+      (_, != null) => '已加入追番 · 打开详情',
+      _ => subject.subtitle.isEmpty ? '已收藏' : subject.subtitle,
+    };
     final radius = BorderRadius.circular(8);
     return SizedBox(
       width: inHistory
@@ -576,11 +640,7 @@ class _ProfilePreview extends StatelessWidget {
                   coverUrl: subject.bannerUrl,
                   fallbackCoverUrl: subject.coverUrl,
                   // The caption below already identifies the media.
-                  title: AppLayout.isWindows(context)
-                      ? ''
-                      : inHistory
-                      ? entry.title
-                      : subject.title,
+                  title: '',
                 ),
                 const DecoratedBox(
                   decoration: BoxDecoration(gradient: AppOverlays.mediaCaption),
@@ -645,204 +705,102 @@ class _ProfilePreview extends StatelessWidget {
   }
 }
 
-class _ProfileShortcutSection extends ConsumerWidget {
-  const _ProfileShortcutSection();
+class _SavedMedia extends ConsumerWidget {
+  const _SavedMedia({required this.spacing});
+  final double spacing;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final summary = ref.watch(
-      animeControllerProvider.select((value) {
-        final state = value.value;
-        if (state == null) return null;
-        return (
-          account: state.accountSession,
-          rules: state.rulePlugins,
-          appearance: state.appearance,
-          counts: _profileCounts(state),
-          feedbackCount: state.feedbacks.length,
-        );
-      }),
+    final hasFavorites = ref.watch(
+      animeControllerProvider.select(
+        (v) => v.value?.favorites.isNotEmpty ?? false,
+      ),
     );
-    if (summary == null) return const SizedBox.shrink();
-    final (:account, :rules, :appearance, :counts, :feedbackCount) = summary;
-    final scheme = Theme.of(context).colorScheme;
-    final compact = MediaQuery.sizeOf(context).width < 760;
-    final visibleCustomRuleCount = visibleUserRules(
-      rules.customRules,
-      repositories: rules.repositories,
-    ).length;
-    final visibleRepoCount = visibleUserRuleRepositories(
-      rules.repositories,
-    ).length;
-    final sourceSummary = visibleRepoCount > 0 || visibleCustomRuleCount > 0
-        ? '$visibleRepoCount 个订阅 · $visibleCustomRuleCount 条自定义'
-        : '管理自定义播放来源';
-    final links = SettingsLinks.profile(context);
-    final mediaSourceTiles = [
-      links.rules(sourceSummary),
-      if (!kIsWeb) links.media(),
-      links.open(),
-    ];
-    if (AppLayout.isWindows(context)) {
-      return _WindowsProfileTools(
-        sources: mediaSourceTiles,
-        preferences: [
-          links.playback(),
-          links.danmaku('弹幕显示与过滤'),
-          links.appearance(appearance),
-        ],
-        system: [
-          links.tile(
-            Icons.settings_outlined,
-            '系统设置',
-            '推荐、同步与在线服务',
-            '/settings',
-            AppColors.cyan,
-          ),
-          links.tile(
-            Icons.feedback_outlined,
-            '反馈记录',
-            feedbackCount == 0 ? '查看与记录使用问题' : '$feedbackCount 条反馈',
-            '/profile/feedback',
-          ),
-          links.tile(
-            Icons.system_update_outlined,
-            '版本信息',
-            '应用更新',
-            '/profile/version',
-            AppColors.success,
-          ),
-        ],
-      );
-    }
-    final libraryTiles = [
-      links.tile(
-        account.isSignedIn ? Icons.account_circle_rounded : Icons.login_rounded,
-        '账号管理',
-        account.isSignedIn ? '已登录' : '登录 / 注册',
-        '/profile/account',
+    final hasDownloads = ref.watch(
+      _downloadWorks.select((works) => works.isNotEmpty),
+    );
+    final favorites = hasFavorites
+        ? const _ProfileLibrarySection.favorites()
+        : const _EmptyLibraryLink(
+            title: '我的收藏',
+            hint: '在详情页点「收藏」，作品会显示在这里',
+            icon: Icons.favorite_border_rounded,
+            path: '/profile/favorites',
+          );
+    final downloads = hasDownloads
+        ? const RepaintBoundary(child: _DownloadStrip())
+        : const _EmptyLibraryLink(
+            title: '本地下载',
+            hint: '在详情页选择分集下载，离线也能看',
+            icon: Icons.download_outlined,
+            path: '/profile/offline',
+          );
+    return Padding(
+      padding: EdgeInsets.only(top: spacing),
+      child: LayoutBuilder(
+        builder: (context, box) {
+          final sideBySide =
+              !hasFavorites &&
+              !hasDownloads &&
+              box.maxWidth >= 740 &&
+              MediaQuery.textScalerOf(context).scale(14) <= 16;
+          if (sideBySide) {
+            return Row(
+              spacing: AppSpacing.md,
+              children: [
+                Expanded(child: favorites),
+                Expanded(child: downloads),
+              ],
+            );
+          }
+          return Column(spacing: spacing, children: [favorites, downloads]);
+        },
       ),
-      links.tile(
-        Icons.bookmark_rounded,
-        '追番列表',
-        '${counts.following}',
-        '/profile/following',
-        context.sakura,
-      ),
-      links.tile(
-        Icons.favorite_rounded,
-        '全部收藏',
-        '${counts.favorites}',
-        '/profile/favorites',
-        context.sakura,
-      ),
-      SettingsShortcut(
-        icon: Icons.history_rounded,
-        accent: AppColors.cyan,
-        title: '观看记录',
-        value: '${counts.history}',
-        onTap: () => _scrollToHistory(context),
-      ),
-      links.downloads(
-        ref.watch(_downloadWorks.select((works) => works.length)),
-      ),
-    ];
-    final preferenceTiles = [
-      links.appearance(appearance),
-      links.playback(),
-      links.danmaku('过滤'),
-      if (compact)
-        links.tile(
-          Icons.feedback_outlined,
-          '反馈记录',
-          '查看与记录使用问题',
-          '/profile/feedback',
-          AppColors.cyan,
-        )
-      else
-        links.tile(
-          Icons.settings_outlined,
-          '系统设置',
-          '推荐、同步与在线服务',
-          '/settings',
-          AppColors.cyan,
-        ),
-      links.tile(
-        Icons.system_update_outlined,
-        '版本信息',
-        '应用更新',
-        '/profile/version',
-        context.gold,
-      ),
-    ];
+    );
+  }
+}
 
-    final groups = [
-      ('片源与媒体库', Icons.auto_awesome_rounded, mediaSourceTiles),
-      ('我的内容', Icons.collections_bookmark_outlined, libraryTiles),
-      ('偏好与系统', Icons.tune_rounded, preferenceTiles),
-    ];
-    Widget compactGroup(
-      String title,
-      IconData icon,
-      List<SettingsShortcut> tiles,
-    ) {
-      return AppPanel(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SectionTitle(title: title, icon: icon),
-            const SizedBox(height: 10),
-            for (final (index, tile) in tiles.indexed) ...[
-              if (index > 0)
-                Divider(
-                  height: 1,
-                  indent: 52,
-                  color: scheme.outlineVariant.withValues(alpha: 0.5),
-                ),
-              tile,
-            ],
-          ],
-        ),
-      );
-    }
+class _EmptyLibraryLink extends StatelessWidget {
+  const _EmptyLibraryLink({
+    required this.title,
+    required this.hint,
+    required this.icon,
+    required this.path,
+  });
 
-    Widget desktopGroup(String label, List<SettingsShortcut> tiles) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+  final String title;
+  final String hint;
+  final IconData icon;
+  final String path;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return AppPanel(
+      onTap: () => context.push(path),
+      child: Row(
+        spacing: AppSpacing.md,
         children: [
-          Padding(
-            padding: const EdgeInsets.only(left: 2, bottom: 8),
-            child: Text(
-              label,
-              style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                color: scheme.onSurfaceVariant,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 0.6,
-              ),
+          Icon(icon, color: theme.colorScheme.primary),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(title, style: theme.textTheme.titleSmall),
+                const SizedBox(height: 4),
+                Text(
+                  hint,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: context.inkMuted,
+                  ),
+                ),
+              ],
             ),
           ),
-          settingsGrid(tiles),
+          Icon(Icons.chevron_right_rounded, size: 20, color: context.inkMuted),
         ],
-      );
-    }
-
-    final content = Column(
-      crossAxisAlignment: compact
-          ? CrossAxisAlignment.stretch
-          : CrossAxisAlignment.start,
-      spacing: 12,
-      children: [
-        for (final (title, icon, tiles) in groups)
-          if (compact)
-            compactGroup(title, icon, tiles)
-          else
-            desktopGroup(title, tiles),
-      ],
+      ),
     );
-    return compact
-        ? content
-        : AppPanel(padding: const EdgeInsets.all(16), child: content);
   }
 }
 
@@ -890,7 +848,20 @@ class _HistoryStripState extends ConsumerState<_HistoryStrip> {
   Widget build(BuildContext context) {
     final count = ref.watch(_historyRows.select((rows) => rows.length));
     final windows = AppLayout.isWindows(context);
-    if (windows && count == 0) return const SliverToBoxAdapter();
+    if (count == 0) {
+      if (windows) return const SliverToBoxAdapter();
+      return SliverToBoxAdapter(
+        child: KeyedSubtree(
+          key: AppChrome.profileHistorySectionKey,
+          child: const _EmptyLibraryLink(
+            title: '历史记录',
+            hint: '观看后可在这里继续播放',
+            icon: Icons.history_rounded,
+            path: '/history',
+          ),
+        ),
+      );
+    }
     Widget preview(BuildContext context, int index) => _watchField(
       (s) => s.history.elementAtOrNull(index),
       _ProfilePreview.history,
@@ -899,6 +870,7 @@ class _HistoryStripState extends ConsumerState<_HistoryStrip> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SectionTitle(
+          inlineActionMinWidth: 248,
           title: windows ? (_expanded && count > 6 ? '历史记录' : '最近观看') : '历史记录',
           action: count <= 6
               ? null
@@ -919,7 +891,13 @@ class _HistoryStripState extends ConsumerState<_HistoryStrip> {
                   child: Text(_expanded ? '收起历史' : '全部历史 ›'),
                 ),
         ),
-        SizedBox(height: windows ? 10 : 14),
+        SizedBox(
+          height: windows
+              ? 10
+              : count > 6
+              ? 6
+              : 14,
+        ),
       ],
     );
     if (windows) {
@@ -963,6 +941,9 @@ class _HistoryStripState extends ConsumerState<_HistoryStrip> {
         ),
       );
     }
+    final previewHeight =
+        98.0 +
+        (MediaQuery.textScalerOf(context).scale(14) - 14).clamp(0.0, 22.0) * 3;
     if (_expanded && count > 6) {
       // Keep the panel style while allowing the page viewport to recycle grid cells.
       final scheme = Theme.of(context).colorScheme;
@@ -996,7 +977,7 @@ class _HistoryStripState extends ConsumerState<_HistoryStrip> {
                           .clamp(2, 6),
                       mainAxisSpacing: 12,
                       crossAxisSpacing: 12,
-                      childAspectRatio: 1.92,
+                      mainAxisExtent: previewHeight,
                     ),
                     itemCount: count,
                     itemBuilder: preview,
@@ -1015,22 +996,19 @@ class _HistoryStripState extends ConsumerState<_HistoryStrip> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             heading,
-            if (count == 0)
-              const _InlineEmpty('暂无观看历史')
-            else
-              SizedBox(
-                height: 98,
-                child: HorizontalScrollStrip(
-                  builder: (context, controller) => ListView.separated(
-                    controller: controller,
-                    scrollDirection: Axis.horizontal,
-                    itemCount: count.clamp(0, 6),
-                    separatorBuilder: (context, index) =>
-                        const SizedBox(width: 12),
-                    itemBuilder: preview,
-                  ),
+            SizedBox(
+              height: previewHeight,
+              child: HorizontalScrollStrip(
+                builder: (context, controller) => ListView.separated(
+                  controller: controller,
+                  scrollDirection: Axis.horizontal,
+                  itemCount: count.clamp(0, 6),
+                  separatorBuilder: (context, index) =>
+                      const SizedBox(width: 12),
+                  itemBuilder: preview,
                 ),
               ),
+            ),
           ],
         ),
       ),
@@ -1275,12 +1253,7 @@ class _ProfileRightRail extends ConsumerWidget {
       ref.watch(
         animeControllerProvider.select((v) {
           final s = v.value;
-          return (
-            s?.accountSession,
-            s?.following.length,
-            s?.favorites.length,
-            s?.feedbacks.length,
-          );
+          return (s?.accountSession, s?.following.length, s?.favorites.length);
         }),
       );
     }
@@ -1347,10 +1320,10 @@ class _ProfileRightRail extends ConsumerWidget {
             'favorites',
           ),
           link(
-            Icons.feedback_outlined,
-            '反馈记录',
-            state.feedbacks.length,
-            'feedback',
+            Icons.download_outlined,
+            '下载管理',
+            ref.watch(_downloadWorks.select((works) => works.length)),
+            'offline',
           ),
         ], center: true),
         const SizedBox(height: 14),
@@ -1375,27 +1348,6 @@ class _ProfileRightRail extends ConsumerWidget {
         ]),
       ],
     ]);
-  }
-}
-
-class _InlineEmpty extends StatelessWidget {
-  const _InlineEmpty(this.text);
-
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      height: 72,
-      child: Center(
-        child: Text(
-          text,
-          style: Theme.of(
-            context,
-          ).textTheme.bodyMedium?.copyWith(color: context.inkMuted),
-        ),
-      ),
-    );
   }
 }
 
@@ -2529,11 +2481,11 @@ class _ProfileScaffold extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    void back() => safeNavigateBack(context, fallbackRoute: '/profile');
+    void back() => safeNavigateBack(context, fallbackRoute: '/settings');
     if (AppLayout.isWindows(context)) {
       return AppChrome(
         title: title,
-        active: ChromeDestination.favorite,
+        active: ChromeDestination.settings,
         showSearch: false,
         onBack: back,
         trailing: action,
@@ -2623,7 +2575,7 @@ class _ProfileMiniRail extends StatelessWidget {
                 onPressed: () => context.go(item.route),
                 icon: Icon(
                   item.icon,
-                  color: item == ChromeDestination.favorite
+                  color: item == ChromeDestination.settings
                       ? scheme.primary
                       : context.inkMuted,
                 ),

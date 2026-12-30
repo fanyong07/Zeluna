@@ -2140,7 +2140,7 @@ void main() {
     await tester.pumpWidget(_catalogFixture(const AnimeApp()));
     await tester.pump();
 
-    await tester.tap(find.text('我的'));
+    await tester.tap(find.text('设置').last);
     await tester.pumpAndSettle();
     await tester.tap(find.text('播放设置').first);
     await tester.pumpAndSettle();

@@ -1965,6 +1965,8 @@ final class PlaybackDiscoveryController {
       var checked = const <PlaybackLine>[];
       final scheduled = <Object>{};
       var remainingHttp = _maxBackgroundHttpProbes;
+      final reserved = <PlaybackRequestKey>{};
+      var panelChecks = const <PlaybackRequestKey>{};
       var remainingWeb = _maxBackgroundWebViewResolves;
       var completed = 0;
       var discoveryPending = false;
@@ -2000,6 +2002,9 @@ final class PlaybackDiscoveryController {
           for (final line in candidates) {
             if (remaining == 0) break;
             if (!scheduled.add(_backendProbeRequestKey(line))) continue;
+            if (token.probeBudget?.schedulesTimings == true) {
+              reserved.add(playbackMediaRequestKey(line));
+            }
             waiting.add(line);
             remaining--;
           }
@@ -2007,6 +2012,19 @@ final class PlaybackDiscoveryController {
         }
 
         remainingHttp = enqueue(ordered, remainingHttp);
+        // Once all discovery slots are assigned no future snapshot can
+        // enqueue another HTTP check. Let the panel time the overflow while
+        // unrelated providers finish. Aliases of a reserved request must wait.
+        if (remainingHttp == 0 && token.probeBudget?.schedulesTimings == true) {
+          panelChecks = Set.unmodifiable(
+            http
+                .where(
+                  (line) => line.animePlaybackMirror && line.needsDeviceCheck,
+                )
+                .map(playbackMediaRequestKey)
+                .where((key) => !reserved.contains(key)),
+          );
+        }
         if (!enoughRoutes()) {
           remainingWeb = enqueue(
             raw.where((line) => line.clientResolver != null),
@@ -2243,6 +2261,7 @@ final class PlaybackDiscoveryController {
           yield PlaybackLineLookupUpdate(
             lines: checked,
             withdrawn: withdrawn,
+            panelChecks: panelChecks,
             completedRules: completed,
             totalRules:
                 scheduled.length + (expanding && source != expanded ? 1 : 0),
@@ -2264,6 +2283,7 @@ final class PlaybackDiscoveryController {
       if (!active()) return;
       yield PlaybackLineLookupUpdate(
         lines: checked,
+        panelChecks: panelChecks,
         completedRules: scheduled.isEmpty ? 1 : scheduled.length,
         totalRules: scheduled.isEmpty ? 1 : scheduled.length,
         phase: PlaybackLineLookupPhase.complete,
@@ -2332,6 +2352,7 @@ final class PlaybackDiscoveryController {
               (latestBackendUpdate?.timedOut ?? false) ||
               (latestRuleUpdate?.timedOut ?? false),
           withdrawn: change?.withdrawn ?? const [],
+          panelChecks: latestBackendUpdate?.panelChecks ?? const {},
           resolvedProviderId: change?.resolvedProviderId,
           ruleCoverage: change == null ? latestRuleUpdate?.ruleCoverage : null,
         );

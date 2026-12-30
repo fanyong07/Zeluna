@@ -4,15 +4,95 @@ import 'package:anime/src/data/playback_source_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/domain/reviewed_hls.dart';
 import 'package:anime/src/playback/local_route_ranker.dart';
+import 'package:anime/src/playback/playback_request_identity.dart';
 import 'package:anime/src/player/lines/playback_line_controller.dart';
 import 'package:anime/src/player/lines/playback_line_repository.dart';
 import 'package:anime/src/player/lines/playback_route_selector.dart';
+import 'package:anime/src/rules/media_probe_budget.dart';
 import 'package:anime/src/rules/rule_playback_resolver.dart';
 import 'package:anime/src/rules/rule_models.dart';
 import 'package:anime/src/rules/rule_plugin_repository.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  for (final next in [
+    'repeat',
+    'new snapshot',
+    'new network',
+    'withdrawal',
+    'not released',
+  ]) {
+    test('panel measurement when a slow provider reports: $next', () async {
+      final source = StreamController<PlaybackLineLookupUpdate>(sync: true);
+      final budget = MediaProbeBudget(schedulesTimings: true);
+      addTearDown(budget.dispose);
+      final page = PlaybackLineRepository(
+        initialEpisodeId: _episode.id,
+        tokenFactory: () => RulePlaybackCancellationToken(probeBudget: budget),
+        loadQuickLines: (_, _, _) async => [],
+        verifyLine: (row, _) async => row,
+        loadExpandedLines: (_, _, _) => source.stream,
+        loadSingleBackup: (_, _, _, _) async => [],
+      );
+      addTearDown(page.dispose);
+      final stale = PlaybackLine(
+        id: 'old',
+        episodeId: _episode.id,
+        providerId: 'test',
+        providerName: '源A-8',
+        title: 'Episode',
+        quality: '1080P',
+        format: 'mp4',
+        url: 'https://media.example.test/file.mp4',
+        animeMirror: true,
+        animeEpisodeMirror: true,
+        available: true,
+        serverVerified: true,
+        cacheState: 'stale',
+        latency: const Duration(seconds: 1),
+      );
+      final key = playbackMediaRequestKey(stale);
+      void publish(PlaybackLine row, {bool complete = false}) {
+        source.add(
+          PlaybackLineLookupUpdate(
+            lines: [row],
+            panelChecks: next == 'not released' ? const {} : {key},
+            withdrawn: complete && next == 'withdrawal' ? [stale] : const [],
+            completedRules: complete ? 30 : 21,
+            totalRules: 30,
+            phase: complete
+                ? PlaybackLineLookupPhase.complete
+                : PlaybackLineLookupPhase.verification,
+          ),
+        );
+      }
+
+      page.startExpandedLookup(
+        subject: _subject,
+        episode: _episode,
+        hasActivePlayableLine: true,
+        preserveLoadedLine: (lines) => lines,
+        onUpdate: (_) {},
+        onDone: () {},
+        onError: (_, _) => fail('bad update'),
+      );
+      publish(stale);
+      final measured = stale.withEvidence(
+        outcome: ClientProbeOutcome.passed,
+        latency: const Duration(milliseconds: 87),
+        cacheState: 'fresh',
+      );
+      page.replaceLines([measured]);
+      if (next == 'new network') budget.invalidate();
+      publish(
+        next == 'new snapshot' ? stale.withEvidence() : stale,
+        complete: true,
+      );
+      await source.close();
+      expect(page.lines.single.clientVerified, next == 'repeat');
+      if (next == 'repeat') expect(page.lines.single.latency, measured.latency);
+    });
+  }
   test(
     'episode fence before ranking, backup, reset and expanded publication',
     () async {

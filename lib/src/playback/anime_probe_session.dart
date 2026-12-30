@@ -198,6 +198,7 @@ final class AnimeProbeSession extends ChangeNotifier {
   void sync(
     List<PlaybackLine> lines, {
     required bool scanning,
+    Set<PlaybackRequestKey> panelChecks = const {},
     required bool ready,
     required bool buffering,
     PlaybackLine? current,
@@ -216,7 +217,14 @@ final class AnimeProbeSession extends ChangeNotifier {
     for (final line in lines) {
       if (!_eligible(line, at)) continue;
       final key = _target(line);
-      if (scanning && line.needsDeviceCheck) owned.add(key.request);
+      if (scanning &&
+          line.needsDeviceCheck &&
+          !(_unmetered &&
+              budget.allowExtraAnimeSample &&
+              line.animePlaybackMirror &&
+              panelChecks.contains(key.request))) {
+        owned.add(key.request);
+      }
       final previous = next[key];
       if (previous == null ||
           line.clientVerified && !previous.clientVerified ||

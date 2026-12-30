@@ -201,7 +201,13 @@ void main() {
       router.go('/settings');
       await tester.pumpAndSettle();
       expect(find.text('播放设置').hitTestable(), findsOneWidget);
-      expect(find.text('打开媒体'), findsNothing);
+      expect(find.text('片源与媒体库'), findsOneWidget);
+      expect(find.text('打开媒体'), findsOneWidget);
+      expect(find.text('私有媒体库'), findsOneWidget);
+      expect(find.text('扩展来源'), findsOneWidget);
+      expect(find.text('服务与支持'), findsOneWidget);
+      expect(find.text('反馈记录'), findsOneWidget);
+      expect(find.text('版本信息'), findsOneWidget);
       expect(find.text('下载管理'), findsNothing);
       await tester.tap(find.text('主页设置'));
       await tester.pumpAndSettle();
@@ -335,8 +341,8 @@ void main() {
     );
     container.read(routerProvider).go('/settings');
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('媒体源'));
-    await tester.tap(find.text('媒体源'));
+    await tester.ensureVisible(find.text('私有媒体库'));
+    await tester.tap(find.text('私有媒体库'));
     await tester.pumpAndSettle();
     expect(find.text('还没有添加媒体库'), findsOneWidget);
 

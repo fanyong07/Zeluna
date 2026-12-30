@@ -52,8 +52,9 @@ class _AppUpdateCardState extends ConsumerState<AppUpdateCard> {
         final ready = controller.hasInstaller;
         return SettingsCard(
           children: [
-            Padding(
-              padding: const EdgeInsets.all(16),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [

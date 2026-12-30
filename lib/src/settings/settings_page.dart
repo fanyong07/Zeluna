@@ -5,12 +5,14 @@ import 'package:go_router/go_router.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../app/async_anime_gate.dart';
+import '../data/anime_controller.dart' show AnimeState;
 import '../data/playback_backend_endpoint.dart';
 import '../domain/anime_models.dart';
 import '../player/skip/skip_segment.dart';
 import '../player/anime4k_shader_manager.dart';
 import '../player/playback_line_display.dart';
 import '../player/sleep_timer_controller.dart';
+import '../rules/bundled_community_subscriptions.dart';
 import '../shared_ui/app_chrome.dart';
 import '../shared_ui/page_account.dart';
 import '../shared_ui/settings_ui.dart';
@@ -20,13 +22,14 @@ import 'anime_playback_settings.dart';
 
 final _dandanplayWebsiteUri = Uri.https('www.dandanplay.com', '/');
 
-/// Destinations shared by the settings hub and the grouped profile tiles.
+/// Use standalone tiles in a wide settings grid, grouped rows elsewhere.
 final class SettingsLinks {
-  SettingsLinks.hub(this.context) : _profile = false;
-  SettingsLinks.profile(this.context) : _profile = true;
+  SettingsLinks.hub(this.context, {required bool compact})
+    : _standalone = !compact;
+  SettingsLinks.profile(this.context) : _standalone = false;
 
   final BuildContext context;
-  final bool _profile;
+  final bool _standalone;
 
   SettingsShortcut tile(
     IconData icon,
@@ -36,9 +39,7 @@ final class SettingsLinks {
     Color? color,
   ]) {
     return SettingsShortcut(
-      hub:
-          !_profile &&
-          MediaQuery.sizeOf(context).width >= AppBreakpoints.compact,
+      hub: _standalone,
       icon: icon,
       title: title,
       value: value,
@@ -48,20 +49,12 @@ final class SettingsLinks {
   }
 
   SettingsShortcut appearance(AppearanceSettings settings) {
-    final oled = _profile ? '黑白 · 纯黑 OLED' : '黑白 · OLED';
     final value = settings.isMonochrome
-        ? (settings.pureBlackOled ? oled : '黑白极简')
+        ? (settings.pureBlackOled ? '黑白 · OLED' : '黑白极简')
         : '自定义主题色';
     return tile(Icons.palette_outlined, '外观与主题', value, '/profile/appearance');
   }
 
-  SettingsShortcut downloads(int count) => tile(
-    Icons.download_done_rounded,
-    '下载管理',
-    '$count',
-    '/profile/offline',
-    AppColors.success,
-  );
   SettingsShortcut rules(String value) =>
       tile(Icons.rss_feed_rounded, '扩展来源', value, '/profile/rules');
   SettingsShortcut playback() => tile(
@@ -72,8 +65,8 @@ final class SettingsLinks {
   );
   SettingsShortcut media() => tile(
     Icons.video_library_outlined,
-    _profile ? '私有媒体库' : '媒体源',
-    _profile ? 'Emby / Jellyfin / OpenList / AList / WebDAV' : '私有媒体库',
+    '私有媒体库',
+    'Emby、Jellyfin 与网盘',
     '/settings/media-sources',
     AppColors.cyan,
   );
@@ -85,8 +78,8 @@ final class SettingsLinks {
     context.gold,
   );
   SettingsShortcut danmaku(String value) => tile(
-    _profile ? Icons.subtitles_outlined : Icons.comment_outlined,
-    _profile ? '弹幕设置' : '弹幕显示',
+    Icons.comment_outlined,
+    '弹幕显示',
     value,
     '/profile/danmaku',
     AppColors.violet,
@@ -111,102 +104,148 @@ class SettingsHubPage extends ConsumerWidget {
         state.services.allowInsecurePlaybackBackend,
         _danmakuSourceSummary(state.services),
         state.misc.bangumiAutoSyncProgress,
+        state.rulePlugins,
+        state.feedbacks.length,
       ),
-      builder: (context, state) {
-        final compact =
-            MediaQuery.sizeOf(context).width < AppBreakpoints.compact;
-        final links = SettingsLinks.hub(context);
-        final groups = [
-          (
-            '常用设置',
-            [
-              links.playback(),
-              links.appearance(state.appearance),
-              links.tile(
-                Icons.home_outlined,
-                '主页设置',
-                state.homePreferences.personalizedRecommendations
-                    ? '已开启个性化推荐'
-                    : '已关闭个性化推荐',
-                '/profile/home-settings',
-                AppColors.cyan,
-              ),
-            ],
+      builder: (context, state) => AppChrome(
+        active: ChromeDestination.settings,
+        showSearch: false,
+        title: '设置',
+        onBack: Navigator.canPop(context)
+            ? () => safeNavigateBack(context, fallbackRoute: '/profile')
+            : null,
+        child: LayoutBuilder(
+          builder: (context, box) => _sections(context, state, box.maxWidth),
+        ),
+      ),
+    );
+  }
+
+  Widget _sections(BuildContext context, AnimeState state, double width) {
+    final scale = MediaQuery.textScalerOf(context).scale(14);
+    // Account for the navigation pane and larger system fonts.
+    final compact = width < 732 + (scale - 14).clamp(0.0, 24.0) * 32;
+    final links = SettingsLinks.hub(context, compact: compact);
+    final rules = state.rulePlugins;
+    final visibleCustomRuleCount = visibleUserRules(
+      rules.customRules,
+      repositories: rules.repositories,
+    ).length;
+    final visibleRepoCount = visibleUserRuleRepositories(
+      rules.repositories,
+    ).length;
+    final sourceSummary = visibleRepoCount > 0 || visibleCustomRuleCount > 0
+        ? '$visibleRepoCount 个订阅 · $visibleCustomRuleCount 条自定义'
+        : '管理自定义播放来源';
+    final groups = [
+      (
+        '常用设置',
+        [
+          links.playback(),
+          links.appearance(state.appearance),
+          links.tile(
+            Icons.home_outlined,
+            '主页设置',
+            state.homePreferences.personalizedRecommendations
+                ? '已开启个性化推荐'
+                : '已关闭个性化推荐',
+            '/profile/home-settings',
+            AppColors.cyan,
           ),
-          (
-            '弹幕与进度',
-            [
-              links.danmaku(state.danmaku.enabled ? '开启' : '关闭'),
-              links.tile(
-                Icons.hub_outlined,
-                '弹幕来源',
-                _danmakuSourceSummary(state.services),
-                '/settings/services/danmaku',
-                AppColors.violet,
-              ),
-              links.tile(
-                Icons.sync_rounded,
-                'Bangumi 同步',
-                state.misc.bangumiAutoSyncProgress ? '自动同步进度' : '令牌与追番进度',
-                '/settings/bangumi',
-                AppColors.cyan,
-              ),
-            ],
+        ],
+      ),
+      (
+        '片源与媒体库',
+        [links.rules(sourceSummary), if (!kIsWeb) links.media(), links.open()],
+      ),
+      (
+        '弹幕与进度',
+        [
+          links.danmaku(state.danmaku.enabled ? '开启' : '关闭'),
+          links.tile(
+            Icons.hub_outlined,
+            '弹幕来源',
+            _danmakuSourceSummary(state.services),
+            '/settings/services/danmaku',
+            AppColors.violet,
           ),
-          (
-            '内容来源',
-            [
-              if (!kIsWeb) links.media(),
-              links.rules('自定义播放规则'),
-              links.tile(
-                Icons.dns_outlined,
-                '在线服务',
-                state.services.activeBackendUri != null ? '已启用' : '未启用',
-                '/settings/services/playback',
-                AppColors.success,
+          links.tile(
+            Icons.sync_rounded,
+            'Bangumi 同步',
+            state.misc.bangumiAutoSyncProgress ? '自动同步进度' : '令牌与追番进度',
+            '/settings/bangumi',
+            AppColors.cyan,
+          ),
+        ],
+      ),
+      (
+        '服务与支持',
+        [
+          links.tile(
+            Icons.dns_outlined,
+            '在线服务',
+            state.services.activeBackendUri != null ? '已启用' : '未启用',
+            '/settings/services/playback',
+            AppColors.success,
+          ),
+          links.tile(
+            Icons.feedback_outlined,
+            '反馈记录',
+            state.feedbacks.isEmpty
+                ? '查看与记录使用问题'
+                : '${state.feedbacks.length} 条反馈',
+            '/profile/feedback',
+          ),
+          links.tile(
+            Icons.system_update_outlined,
+            '版本信息',
+            '应用更新',
+            '/profile/version',
+            AppColors.success,
+          ),
+        ],
+      ),
+    ];
+    return ListView(
+      padding: AppLayout.isWindows(context)
+          ? context.pagePadding
+          : EdgeInsets.symmetric(
+              horizontal: compact ? 14 : 24,
+              vertical: compact ? 8 : 16,
+            ),
+      children: [
+        for (final (title, tiles) in groups) ...[
+          Padding(
+            padding: EdgeInsets.only(left: 2, bottom: compact ? 8 : 12),
+            child: Text(title, style: Theme.of(context).textTheme.titleSmall),
+          ),
+          if (compact)
+            AppPanel(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: Column(
+                children: [
+                  for (final (index, tile) in tiles.indexed) ...[
+                    if (index > 0)
+                      Divider(
+                        height: 1,
+                        indent: 54,
+                        color: Theme.of(
+                          context,
+                        ).colorScheme.outlineVariant.withValues(alpha: 0.5),
+                      ),
+                    tile,
+                  ],
+                ],
               ),
-            ],
-          ),
-        ];
-        return AppChrome(
-          active: ChromeDestination.settings,
-          showSearch: false,
-          title: '设置',
-          onBack: Navigator.canPop(context)
-              ? () => safeNavigateBack(context, fallbackRoute: '/profile')
-              : null,
-          child: ListView(
-            padding: AppLayout.isWindows(context)
-                ? context.pagePadding
-                : EdgeInsets.symmetric(
-                    horizontal: compact ? 14 : 24,
-                    vertical: compact ? 8 : 16,
-                  ),
-            children: [
-              for (final (title, tiles) in groups) ...[
-                Padding(
-                  padding: EdgeInsets.only(left: 2, bottom: compact ? 6 : 12),
-                  child: Text(
-                    title,
-                    style: Theme.of(context).textTheme.titleSmall,
-                  ),
-                ),
-                if (compact)
-                  AppPanel(
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    child: Column(children: tiles),
-                  )
-                else
-                  Row(
-                    spacing: 12,
-                    children: [for (final tile in tiles) Expanded(child: tile)],
-                  ),
-                SizedBox(height: compact ? 12 : 24),
-              ],
-            ],
-          ),
-        );
-      },
+            )
+          else
+            Row(
+              spacing: 12,
+              children: [for (final tile in tiles) Expanded(child: tile)],
+            ),
+          SizedBox(height: compact ? 18 : 24),
+        ],
+      ],
     );
   }
 }

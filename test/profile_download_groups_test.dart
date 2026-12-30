@@ -179,13 +179,28 @@ void main() {
   );
 
   testWidgets(
-    'desktop puts content above tools and avoids panels for empty rows',
+    'desktop pairs empty favorites and downloads without the old tools',
     (tester) async {
       await _mount(tester, [], profile: true, size: const Size(1536, 864));
       expect(find.textContaining('还没有追番'), findsNothing);
       expect(find.text('还没有下载任务'), findsNothing);
       expect(find.text('观看概览'), findsNothing);
-      expect(find.text('反馈记录').hitTestable(), findsOneWidget);
+      expect(find.text('反馈记录'), findsNothing);
+      final favorites = find.text('我的收藏').hitTestable();
+      final downloads = find.text('本地下载').hitTestable();
+      expect(favorites, findsOneWidget);
+      expect(downloads, findsOneWidget);
+      expect(tester.getTopLeft(favorites).dy, tester.getTopLeft(downloads).dy);
+      await tester.tap(favorites);
+      await tester.pumpAndSettle();
+      expect(find.text('还没有收藏'), findsOneWidget);
+      await tester.tap(find.byTooltip('返回'));
+      await tester.pumpAndSettle();
+      await tester.tap(downloads);
+      await tester.pumpAndSettle();
+      expect(find.byType(DownloadManagementPage), findsOneWidget);
+      await tester.tap(find.byTooltip('返回'));
+      await tester.pumpAndSettle();
       expect(find.text('追番列表').hitTestable(), findsOneWidget);
       expect(find.text('下载管理').hitTestable(), findsOneWidget);
       expect(tester.takeException(), isNull);
@@ -395,7 +410,7 @@ void main() {
       );
       final page = find
           .ancestor(
-            of: find.text('下载管理').first,
+            of: find.text('本地下载').first,
             matching: find.byType(Scrollable),
           )
           .first;

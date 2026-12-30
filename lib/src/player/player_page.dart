@@ -316,6 +316,17 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   RulePlaybackCancellationToken? _manualCheck;
 
   ({int epoch, int openSerial})? _expandedRecoveryOwner;
+  ({RulePlaybackCancellationToken token, int epoch, int open})?
+  _pendingAnimeStartup;
+
+  bool get _awaitingAnimeStartup {
+    final pending = _pendingAnimeStartup;
+    return pending != null &&
+        identical(pending.token, _lineRepository.activeCancellationToken) &&
+        !pending.token.isCancelled &&
+        _canRecoverAutomatically(pending.epoch, open: pending.open);
+  }
+
   bool get _hasFrame =>
       _sessionController.state.hasFrame &&
       (_usesWebPlayer || !_nativeVideo.awaitingRestoredFrame);
@@ -1900,7 +1911,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       return '播放控制失败，请退出播放页后重新打开。';
     }
     if (_holdingPausedFrame) return null;
-    if (_lineLookupInProgress) return '正在查找可播放线路…';
+    if (_lineLookupInProgress ||
+        (_awaitingAnimeStartup && !_isPlayableLine(_line))) {
+      return '正在查找可播放线路…';
+    }
     if (_loadingLine) {
       return '正在连接 ${_line == null ? '播放线路' : playbackLineProviderLabel(_line!)}…';
     }
@@ -2550,7 +2564,14 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
     _cancelSingleBackupLookup();
     final usesProgressiveLookup = _lineController.onlineCatalog;
+    final startup =
+        autoplay &&
+        _animeProbes != null &&
+        !preserveActivePlayback &&
+        !_loadingLine;
+    final serial = _openLineSerial;
     final lookup = _lineRepository.lookupQuick(
+      acceptResult: startup ? () => _ownsOpen(serial) : null,
       subject: widget.request.subject,
       episode: _episode,
       progressive: usesProgressiveLookup,
@@ -2558,9 +2579,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       preserveLoadedLine: _preserveLoadedLineIfProbeDisagrees,
     );
     final owner = _lineRepository.activeCancellationToken;
+    if (startup && owner != null) {
+      _pendingAnimeStartup = (token: owner, epoch: recoveryEpoch, open: serial);
+    }
     bool current() =>
         mounted &&
         !_leaving &&
+        (!startup || _ownsOpen(serial)) &&
         owner?.isCancelled == false &&
         _inventoryCurrent;
     setState(() {
@@ -2570,8 +2595,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     });
     _playbackTrace.record('line_lookup_started');
     try {
+      if (startup && _panel?.kind == _PanelKind.line) {
+        _startExpandedLineLookup(autoplay: true);
+      }
       final inventory = await lookup;
       if (!current() || inventory == null) return;
+      if (startup) _pendingAnimeStartup = null;
       final lines = inventory.lines;
       final available = inventory.playableLines;
       PlaybackLine? nextLine = _line;
@@ -2633,7 +2662,19 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         await _openLine(nextLine!, automatic: true);
       } else if ((available.isEmpty || waitingForAlternative) &&
           usesProgressiveLookup) {
-        _startExpandedLineLookup(autoplay: autoplay);
+        if (startup && _lineScanComplete) {
+          _finishExpandedScan();
+          if (available.isEmpty) {
+            setState(
+              () => _lineLookupMessage = _emptyLineMessage(
+                lines,
+                subject: widget.request.subject,
+              ),
+            );
+          }
+        } else {
+          _startExpandedLineLookup(autoplay: autoplay);
+        }
       } else if (available.isEmpty) {
         _nativeMediaEvents.invalidate();
         _recordFinalPlaybackFailure(reason: 'no_playable_line');
@@ -2662,6 +2703,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       });
       _recordFinalPlaybackFailure(reason: 'line_lookup_failed');
     } finally {
+      if (identical(_pendingAnimeStartup?.token, owner)) {
+        _pendingAnimeStartup = null;
+      }
       if (expand && current()) _startExpandedLineLookup();
     }
   }
@@ -3803,6 +3847,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   void _finishExpandedScan() {
+    if (_awaitingAnimeStartup) return;
     _cancelAdSwitch(notify: true);
     if (!_playbackFailed &&
         !_isPlayableLine(_line) &&
@@ -3845,6 +3890,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (!mounted || !_lineController.onlineCatalog || !_inventoryCurrent) {
       return;
     }
+    // Opening the drawer during a cold start joins that initial Play.
+    // A later quick miss cannot change the callback on an existing scan.
+    if (continueFrom == null && _awaitingAnimeStartup) autoplay = true;
     if (continueFrom != null) {
       if (_scanning ||
           continueFrom.remaining == 0 ||
@@ -3937,6 +3985,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             _canRecoverAutomatically(owner.epoch, open: owner.openSerial) &&
             !_loadingLine &&
             target != null &&
+            // Preempt a pending quick lookup only for a locally checked,
+            // ready anime mirror. Keep other rows for the normal fallback.
+            (!_awaitingAnimeStartup ||
+                target.animePlaybackMirror &&
+                    target.clientVerified &&
+                    playbackLineCanStartImmediately(target) &&
+                    LocalRouteRanker.instance.isAnimationPrimary(target)) &&
             // Discovery can echo the failed current route before a backup is
             // verified. Only the retry controller may reopen that same route.
             (!currentFailed || !samePlaybackRoute(target, selected)) &&
@@ -6368,6 +6423,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _revealPlayerControls();
     setState(() => _panel = _PanelVisit(kind));
     if (kind == _PanelKind.line &&
+        (_stoppingEpisode == null || _animeProbes == null) &&
         (_lineRepository.ruleCoverage?.remaining ?? 0) == 0) {
       _startExpandedLineLookup();
     }

@@ -192,6 +192,9 @@ extension _AnimePlaybackSession on _PlayerPageState {
       probes.sync(
         _lines,
         scanning: _lineScanInProgress,
+        panelChecks: _hasFrame && !_playbackFailed
+            ? _lineRepository.panelChecks
+            : const {},
         ready: ready,
         buffering: _buffering && !_playbackFailed,
         current: _retiredOpen ? null : _line,

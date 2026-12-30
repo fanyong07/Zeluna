@@ -468,12 +468,14 @@ class SectionTitle extends StatelessWidget {
     this.subtitle,
     this.action,
     this.icon,
+    this.inlineActionMinWidth = 340,
   });
 
   final String title;
   final String? subtitle;
   final Widget? action;
   final IconData? icon;
+  final double inlineActionMinWidth;
 
   @override
   Widget build(BuildContext context) {
@@ -522,7 +524,7 @@ class SectionTitle extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final stack =
-            constraints.maxWidth < 340 ||
+            constraints.maxWidth < inlineActionMinWidth ||
             MediaQuery.textScalerOf(context).scale(1) > 1.3;
         if (stack) {
           return Column(

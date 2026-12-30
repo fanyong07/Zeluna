@@ -61,8 +61,214 @@ void main() {
       return tester.widget(find.byType(PlaybackSourcePanel));
     }
 
+    const measured = PlaybackLine(
+      id: 'mirror-startup',
+      episodeId: -9002,
+      providerId: 'integration:anime',
+      providerName: '源A-8',
+      title: 'Startup test',
+      quality: '1080P',
+      format: 'mp4',
+      url: 'https://static.yximgs.com/verified.mp4',
+      available: true,
+      animeMirror: true,
+      animeEpisodeMirror: true,
+      serverVerified: true,
+      clientVerified: true,
+      startupProfile: PlaybackStartupProfile.mp4FastStart,
+      latency: Duration(milliseconds: 87),
+      vodSeconds: 1440,
+      sizeBytes: 177000000,
+    );
+
+    for (final scenario in [
+      'early mirror',
+      'empty quick',
+      'failed quick',
+      'complete scan',
+      'pause',
+      'late quick success',
+      'late quick failure',
+      'switching disabled',
+      'quick failed with switching disabled',
+      'manual choice',
+      'generic fallback',
+      'generic backup before mirror',
+      'wrong episode',
+      'unverified row',
+      'empty scan before quick',
+      'both empty',
+    ]) {
+      testWidgets('anime drawer during pending startup: $scenario', (
+        tester,
+      ) async {
+        final quick = Completer<List<PlaybackLine>>();
+        final account = _LearningAccount(
+          autoSwitch: !scenario.contains('disabled'),
+        )..quickResult = quick;
+        addTearDown(account.networkEvents.close);
+        final fixture = await _mount(
+          tester,
+          account: account,
+          subject: playerTestSubject.copyWith(source: 'bangumi'),
+          initialLine: null,
+          reachFirstFrame: false,
+          playbackNetworkFactory: account.monitor,
+        );
+        await lines(tester);
+        expect(account.expanded.hasListener, isTrue);
+        Future<void> publish(
+          List<PlaybackLine> rows, {
+          bool complete = false,
+        }) async {
+          account.expanded.add(
+            PlaybackLineLookupUpdate(
+              lines: rows,
+              completedRules: complete ? 30 : 21,
+              totalRules: 30,
+              phase: complete
+                  ? PlaybackLineLookupPhase.complete
+                  : PlaybackLineLookupPhase.verification,
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+
+        switch (scenario) {
+          case 'pause':
+            bar(tester).onLinePanel();
+            await settle(tester);
+            await tester.tap(find.byTooltip('播放设置'));
+            await settle(tester);
+            tester
+                .widget<PlaybackSettingsView>(find.byType(PlaybackSettingsView))
+                .sleepTimer!
+                .onTriggered();
+          case 'empty quick':
+            quick.complete([]);
+          case 'failed quick':
+          case 'quick failed with switching disabled':
+            quick.completeError(TimeoutException('quick'));
+          case 'manual choice':
+          case 'generic fallback':
+          case 'generic backup before mirror':
+            await publish([_backup]);
+            expect(fixture.engine.opens, isEmpty);
+            if (scenario == 'manual choice') {
+              tester
+                  .widget<PlaybackSourcePanel>(find.byType(PlaybackSourcePanel))
+                  .onSelected(_backup);
+              await settle(tester);
+            }
+          case 'wrong episode':
+            await publish([
+              const PlaybackLine(
+                id: 'wrong',
+                episodeId: 987,
+                providerId: 'integration:anime',
+                providerName: '源A',
+                title: 'Other episode',
+                quality: '1080P',
+                format: 'mp4',
+                url: 'https://static.yximgs.com/other.mp4',
+                available: true,
+                animeMirror: true,
+                animeEpisodeMirror: true,
+                serverVerified: true,
+                clientVerified: true,
+              ),
+            ]);
+            expect(fixture.engine.opens, isEmpty);
+          case 'unverified row':
+            await publish([_unverifiedBackup]);
+            expect(fixture.engine.opens, isEmpty);
+          case 'empty scan before quick':
+          case 'both empty':
+            await publish([], complete: true);
+            expect(fixture.engine.opens, isEmpty);
+            quick.complete(scenario == 'both empty' ? [] : [measured]);
+        }
+        await tester.pump();
+        if (!const {
+          'generic fallback',
+          'empty scan before quick',
+          'both empty',
+        }.contains(scenario)) {
+          await publish([measured], complete: scenario == 'complete scan');
+          if (scenario != 'pause' && scenario != 'manual choice') {
+            expect(
+              fixture.engine.opens.single.uri,
+              measured.url,
+              reason:
+                  'A verified route arrived before the last source finished',
+            );
+          }
+        }
+        if (!quick.isCompleted) {
+          if (scenario == 'late quick failure') {
+            quick.completeError(TimeoutException('late quick'));
+          } else {
+            quick.complete(scenario == 'late quick success' ? [_backup] : []);
+          }
+        }
+        await settle(tester);
+        final expected = switch (scenario) {
+          'pause' || 'both empty' => null,
+          'manual choice' || 'generic fallback' => _backup,
+          _ => measured,
+        };
+        expect(fixture.engine.opens.map((o) => o.uri), [
+          if (expected != null) expected.url,
+        ]);
+        if (expected != null) {
+          expect(bar(tester).line?.id, expected.id);
+          expect(find.textContaining('当前集还没有选中可播放线路'), findsNothing);
+        }
+      });
+    }
+
     const externalUrl = 'https://media.example.test/unrelated.mp4';
     const episodes = [playerTestEpisode, playerTestSecondEpisode];
+
+    testWidgets('anime drawer opened while the previous episode is stopping', (
+      tester,
+    ) async {
+      final account = _LearningAccount();
+      addTearDown(account.networkEvents.close);
+      final fixture = await _mount(
+        tester,
+        account: account,
+        subject: playerTestSubject.copyWith(source: 'bangumi'),
+        episodes: episodes,
+        initialEpisode: playerTestSecondEpisode,
+        initialLine: account.lineFor(playerTestSecondEpisode),
+        playbackNetworkFactory: account.monitor,
+      );
+      final quick = account.quickResult = Completer<List<PlaybackLine>>();
+      final stop = fixture.engine.pendingStop = Completer<void>();
+      await bar(tester).onPreviousEpisode!();
+      await lines(tester);
+      expect(account.expanded.hasListener, isFalse);
+      expect(fixture.engine.opens, hasLength(1));
+      stop.complete();
+      await settle(tester);
+      expect(account.expanded.hasListener, isTrue);
+      account.expanded.add(
+        const PlaybackLineLookupUpdate(
+          lines: [measured],
+          completedRules: 21,
+          totalRules: 30,
+          phase: PlaybackLineLookupPhase.verification,
+        ),
+      );
+      await settle(tester);
+      expect(fixture.engine.opens.last.uri, measured.url);
+      quick.complete([]);
+      await settle(tester);
+      expect(fixture.engine.opens, hasLength(2));
+      expect(bar(tester).line?.episodeId, playerTestEpisode.id);
+    });
 
     for (final change in ['account', 'rules']) {
       testWidgets(

@@ -109,7 +109,6 @@ class _DownloadStrip extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final works = ref.watch(_downloadWorks);
     final windows = AppLayout.isWindows(context);
-    if (windows && works.isEmpty) return const SizedBox.shrink();
     final previews = [
       for (final work in works.values.take(2))
         _WorkHeader(
@@ -122,7 +121,8 @@ class _DownloadStrip extends ConsumerWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SectionTitle(
-          title: windows ? '本地下载' : '下载管理',
+          inlineActionMinWidth: 280,
+          title: '本地下载',
           action: TextButton.icon(
             iconAlignment: IconAlignment.end,
             icon: const Icon(Icons.chevron_right_rounded, size: 18),
@@ -130,7 +130,6 @@ class _DownloadStrip extends ConsumerWidget {
             label: Text(windows ? '全部下载' : '全部下载 (${works.length} 部)'),
           ),
         ),
-        if (works.isEmpty) const _InlineEmpty('还没有下载任务'),
         if (windows)
           LayoutBuilder(
             builder: (context, constraints) {
@@ -160,13 +159,7 @@ class _DownloadStrip extends ConsumerWidget {
           ...previews,
       ],
     );
-    if (windows) {
-      return Padding(
-        padding: const EdgeInsets.only(top: AppSpacing.lg),
-        child: content,
-      );
-    }
-    return AppPanel(child: content);
+    return windows ? content : AppPanel(child: content);
   }
 }
 

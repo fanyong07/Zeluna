@@ -109,6 +109,8 @@ final class PlaybackLineRepository {
   var _scanInProgress = false;
   var _scanComplete = false;
   PlaybackRuleCoverage? _ruleCoverage;
+  Set<PlaybackRequestKey> _panelChecks = const {};
+  Set<PlaybackRequestKey> get panelChecks => _panelChecks;
   var _scanCompletedRules = 0;
   var _scanTotalRules = 0;
   var _disposed = false;
@@ -166,6 +168,7 @@ final class PlaybackLineRepository {
     _scanInProgress = false;
     _scanComplete = complete;
     _ruleCoverage = null;
+    _panelChecks = const {};
     _scanCompletedRules = 0;
     _scanTotalRules = 0;
     cancelSingleBackupLookup();
@@ -181,6 +184,7 @@ final class PlaybackLineRepository {
     required AnimeEpisode episode,
     required bool progressive,
     bool hasActivePlayableLine = false,
+    bool Function()? acceptResult,
     PreserveLoadedPlaybackLine? preserveLoadedLine,
   }) async {
     if (_disposed) return null;
@@ -193,10 +197,13 @@ final class PlaybackLineRepository {
       complete: !progressive,
       owner: token,
     )?.ignore();
+    // A parallel inventory may open the first verified route. It shares
+    // the lookup token, so cancelling that token would also kill the scan.
+    bool current() => _ownsLookup(token) && (acceptResult?.call() ?? true);
     try {
-      if (!_ownsLookup(token)) return null;
+      if (!current()) return null;
       final discovered = await _loadQuickLines(subject, episode, token);
-      if (!_ownsLookup(token)) return null;
+      if (!current()) return null;
       final order = animeOrder?.call();
       final verified = await selectFirstReadyPlaybackRoute(
         linesMatchingEpisode(discovered, episode.id),
@@ -210,16 +217,31 @@ final class PlaybackLineRepository {
             ? order
             : null,
       );
-      if (!_ownsLookup(token)) return null;
+      if (!current()) return null;
       final published = hasActivePlayableLine && preserveLoadedLine != null
           ? preserveLoadedLine(verified)
           : verified;
-      replaceLines(published);
+      final parallel =
+          acceptResult != null && (hasExpandedLookup || _scanComplete);
+      replaceLines(
+        parallel
+            ? mergePlaybackLineSnapshot(
+                currentLines: _lines,
+                snapshotLines: published,
+              )
+            : published,
+      );
       final inventory = _inventory();
-      _lookupInProgress = inventory.playableLines.isEmpty && progressive;
+      _lookupInProgress =
+          inventory.playableLines.isEmpty && progressive && !_scanComplete;
       return inventory;
     } catch (_) {
-      if (!_ownsLookup(token)) return null;
+      if (!current()) return null;
+      if (acceptResult != null && (hasExpandedLookup || _scanComplete)) {
+        final inventory = _inventory();
+        _lookupInProgress = _scanInProgress && inventory.playableLines.isEmpty;
+        return inventory;
+      }
       if (!hasActivePlayableLine) {
         replaceLines(const <PlaybackLine>[]);
       }
@@ -250,11 +272,51 @@ final class PlaybackLineRepository {
     final token = _lookupCancellationToken ??= _newToken();
     if (token.isCancelled) return false;
     _scanInProgress = true;
+    _panelChecks = const {};
     cancelSingleBackupLookup();
     if (!_ownsLookup(token)) return false;
     _scanCompletedRules = 0;
     _scanTotalRules = 0;
     if (!hasActivePlayableLine) _lookupInProgress = true;
+
+    // A slow rule republishes the exact same cached rows while reporting
+    // its progress. That echo must not replace a newer panel measurement.
+    // A fresh snapshot, withdrawal or network change still owns its verdict.
+    var previous = const <PlaybackLine>{};
+    var network = token.probeBudget?.generation;
+    Iterable<PlaybackLine> snapshot(PlaybackLineLookupUpdate update) {
+      final generation = token.probeBudget?.generation;
+      final prior = network == generation ? previous : const <PlaybackLine>{};
+      network = generation;
+      if (update.panelChecks.isEmpty) {
+        previous = const {};
+        return update.lines;
+      }
+      final pending = Set<PlaybackLine>.identity();
+      previous = pending;
+      late final verified = {
+        for (final row in _lines)
+          if (row.animePlaybackMirror &&
+              row.available &&
+              row.clientVerified &&
+              !row.isLive &&
+              row.expiresAt?.isAfter(DateTime.now()) != false)
+            playbackRouteKey(row): row,
+      };
+      return update.lines.map((row) {
+        if (!row.animePlaybackMirror ||
+            !row.needsDeviceCheck ||
+            !update.panelChecks.contains(playbackMediaRequestKey(row))) {
+          return row;
+        }
+        pending.add(row);
+        if (!prior.contains(row) ||
+            update.withdrawn.any((old) => samePlaybackRoute(old, row))) {
+          return row;
+        }
+        return verified[playbackRouteKey(row)] ?? row;
+      });
+    }
 
     final load = continueWith ?? _loadExpandedLines;
     final subscription = load(subject, episode, token).listen(
@@ -267,7 +329,7 @@ final class PlaybackLineRepository {
                   (l) =>
                       !update.withdrawn.any((old) => samePlaybackRoute(l, old)),
                 ),
-          snapshotLines: update.lines,
+          snapshotLines: snapshot(update),
           replacedProviderId:
               update.phase == PlaybackLineLookupPhase.verification
               ? update.resolvedProviderId
@@ -279,6 +341,7 @@ final class PlaybackLineRepository {
         replaceLines(merged);
         final inventory = _inventory();
         _scanInProgress = !update.isComplete;
+        _panelChecks = update.panelChecks;
         _scanComplete = update.isComplete && !update.timedOut;
         if (update.isComplete) _ruleCoverage = update.ruleCoverage;
         _scanCompletedRules = update.completedRules;

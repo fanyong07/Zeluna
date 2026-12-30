@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/playback/anime_probe_session.dart';
+import 'package:anime/src/playback/playback_request_identity.dart';
 import 'package:anime/src/rules/rule_playback_cancellation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -11,6 +12,7 @@ PlaybackLine _row(
   Map<String, String> headers = const {},
   bool public = true,
   bool requiresCheck = false,
+  bool mirror = false,
   String status = '',
   DateTime? expires,
   bool live = false,
@@ -30,6 +32,8 @@ PlaybackLine _row(
   available: !requiresCheck,
   serverVerified: !requiresCheck,
   requiresClientProbe: requiresCheck,
+  animeMirror: mirror,
+  animeEpisodeMirror: mirror,
   diagnosticStatus: status,
   isLive: live,
   expiresAt: expires,
@@ -117,6 +121,68 @@ void main() {
   late _Harness h;
   setUp(() => h = _Harness());
   tearDown(() => h.session.dispose());
+
+  test(
+    'panel checks only released anime requests before discovery ends',
+    () async {
+      final rows = List.generate(
+        38,
+        (id) => _row(id, requiresCheck: true, mirror: true),
+      );
+      final extra = _row(70, requiresCheck: true);
+      final released = rows.skip(12).map(playbackMediaRequestKey).toSet()
+        ..add(playbackMediaRequestKey(extra));
+      final different = _row(
+        80,
+        url: rows.last.url,
+        requiresCheck: true,
+        mirror: true,
+        headers: const {'X-Variant': '2'},
+      );
+      final session = h.session;
+      void sync({bool ready = true, bool buffering = false}) => session.sync(
+        [...rows, extra, different],
+        scanning: true,
+        ready: ready,
+        buffering: buffering,
+        panelChecks: released,
+      );
+      session.setNetwork(key: 'wifi', unmetered: true, constrained: false);
+      sync();
+      await _settle();
+      expect(h.calls, isEmpty, reason: 'The panel is closed');
+      session.setPanelOpen(true);
+      sync(ready: false);
+      await _settle();
+      expect(h.calls, isEmpty, reason: 'Playback still owns startup');
+      sync(buffering: true);
+      await _settle();
+      expect(h.calls, isEmpty);
+      session.setNetwork(key: 'metered', unmetered: false, constrained: false);
+      sync();
+      await _settle();
+      expect(h.calls, isEmpty);
+      session.setNetwork(key: 'wifi', unmetered: true, constrained: false);
+      sync();
+      await _settle();
+      expect(h.calls, hasLength(12));
+      sync();
+      await h.drain();
+      expect(
+        h.calls.map((job) => job.row.id),
+        unorderedEquals(rows.skip(12).map((l) => l.id)),
+      );
+      expect(h.peak, 12);
+      expect(h.hostPeak, lessThanOrEqualTo(2));
+      sync();
+      await _settle();
+      expect(
+        h.calls,
+        hasLength(26),
+        reason: 'A later discovery snapshot must not repeat work',
+      );
+    },
+  );
 
   for (final count in [64, 100]) {
     test(
