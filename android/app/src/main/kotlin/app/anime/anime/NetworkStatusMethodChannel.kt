@@ -21,6 +21,10 @@ class NetworkStatusMethodChannel(context: Context, messenger: BinaryMessenger) {
     private val changes = EventChannel(messenger, "app.anime.anime/download-network-changes")
     private val main = Handler(Looper.getMainLooper())
     private var observer: ConnectivityManager.NetworkCallback? = null
+    private var observerFailed = false
+    // A capabilities update (such as a signal-strength change) alone must
+    // not discard all of the current episode's measurements.
+    private var routeGeneration = 0L
 
     init {
         changes.setStreamHandler(object : EventChannel.StreamHandler {
@@ -28,12 +32,29 @@ class NetworkStatusMethodChannel(context: Context, messenger: BinaryMessenger) {
                 stopObserving()
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
                 val listener = object : ConnectivityManager.NetworkCallback() {
-                    private fun changed() {
-                        main.post { if (observer === this) events.success(null) }
+                    // Android reports the current default immediately after
+                    // registration. Do not treat that snapshot as a switch.
+                    private var initial = true
+
+                    private fun changed(routeChanged: Boolean = false) {
+                        main.post {
+                            if (observer === this) {
+                                if (routeChanged) routeGeneration++
+                                events.success(null)
+                            }
+                        }
                     }
 
-                    override fun onAvailable(network: Network) = changed()
-                    override fun onLost(network: Network) = changed()
+                    override fun onAvailable(network: Network) {
+                        changed(routeChanged = !initial)
+                        initial = false
+                    }
+
+                    override fun onLost(network: Network) {
+                        initial = false
+                        changed(routeChanged = true)
+                    }
+
                     override fun onCapabilitiesChanged(
                         network: Network, caps: NetworkCapabilities,
                     ) = changed()
@@ -43,6 +64,7 @@ class NetworkStatusMethodChannel(context: Context, messenger: BinaryMessenger) {
                     manager.registerDefaultNetworkCallback(listener)
                 } catch (_: RuntimeException) {
                     observer = null
+                    observerFailed = true
                     // Dart also checks at request boundaries and while reading large files.
                     events.error("network_unavailable", null, null)
                 }
@@ -59,6 +81,13 @@ class NetworkStatusMethodChannel(context: Context, messenger: BinaryMessenger) {
             when {
                 call.method == "isUnmetered" -> result.success(isUnmetered())
                 call.method == "downloadNetwork" -> result.success(downloadNetwork())
+                call.method == "playbackNetwork" -> result.success(playbackNetwork())
+                call.method == "canPrefetchArtwork" -> result.success(runCatching {
+                    downloadNetwork() == true && !manager.isActiveNetworkMetered &&
+                        (Build.VERSION.SDK_INT < Build.VERSION_CODES.N ||
+                            manager.restrictBackgroundStatus ==
+                                ConnectivityManager.RESTRICT_BACKGROUND_STATUS_DISABLED)
+                }.getOrDefault(false))
                 liveQa && call.method == "qaTrafficBytes" -> {
                     val uid = Process.myUid()
                     val rx = TrafficStats.getUidRxBytes(uid)
@@ -67,6 +96,39 @@ class NetworkStatusMethodChannel(context: Context, messenger: BinaryMessenger) {
                 }
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    // The route counter is local to this channel. Never send handles,
+    // network names or addresses to the player.
+    private fun playbackNetwork(): List<Any> {
+        val unknown = listOf("unknown", routeGeneration, true)
+        // A download may have opened the shared listener before the player,
+        // in which case its earlier registration error will not be replayed.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || observerFailed) return unknown
+        return try {
+            val network = manager.activeNetwork ?: return listOf("offline", routeGeneration, true)
+            val caps = manager.getNetworkCapabilities(network) ?: return unknown
+            val kind = when {
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) -> "offline"
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) -> "unknown"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                manager.isActiveNetworkMetered ||
+                    !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) -> "metered"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                else -> "unknown"
+            }
+            // Only use a positive OS link estimate as a weak-link hint.
+            // This is not a speed test and never sends traffic.
+            val constrained = manager.restrictBackgroundStatus !=
+                ConnectivityManager.RESTRICT_BACKGROUND_STATUS_DISABLED ||
+                caps.linkDownstreamBandwidthKbps in 1 until 4000 ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                    !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED))
+            listOf(kind, routeGeneration, constrained)
+        } catch (_: RuntimeException) {
+            unknown
         }
     }
 
@@ -111,6 +173,7 @@ class NetworkStatusMethodChannel(context: Context, messenger: BinaryMessenger) {
     }
 
     private fun stopObserving() {
+        observerFailed = false
         val listener = observer ?: return
         observer = null
         runCatching { manager.unregisterNetworkCallback(listener) }

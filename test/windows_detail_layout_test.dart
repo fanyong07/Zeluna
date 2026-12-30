@@ -103,6 +103,13 @@ void main() {
       final controller = _Controller(episodes: [], pending: pending.future);
       await _pump(tester, controller);
       expect(_action('正在加载选集…'), findsOneWidget);
+      expect(tester.widgetList<Tab>(find.byType(Tab)).map((tab) => tab.text), [
+        '简介',
+        '选集',
+        '角色',
+        '职员',
+        '推荐',
+      ]);
       expect(_tile(0), findsNothing);
       pending.complete(
         const AnimeDetailBundle(

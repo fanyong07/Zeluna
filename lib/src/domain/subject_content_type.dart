@@ -9,8 +9,8 @@ enum SubjectContentType {
   final String apiName;
 }
 
-/// A film stays a film for catalogue, episode and resume purposes. Only
-/// provider selection uses animation evidence. A title, region, language or
+/// A film stays a film for catalogue, episode and resume purposes. Playback
+/// can use animation evidence. A title, region, language or
 /// CDN hostname cannot classify a work.
 bool usesAnimationSources(AnimeSubject subject) {
   if (subject.animation case final bool known) return known;
@@ -25,6 +25,21 @@ bool usesAnimationSources(AnimeSubject subject) {
   }
   return _catalogueAnimation(subject) ?? false;
 }
+
+/// Public animation playback can apply to a feature or a series. Never
+/// infer a different catalogue, season or episode from that policy.
+bool usesAnimePlaybackPolicy(AnimeSubject subject) =>
+    usesAnimationSources(subject) &&
+    !const {
+      'direct',
+      'offline',
+      'local',
+      'network',
+      'm3u-channel',
+      'peertube',
+      'archive',
+      'commons',
+    }.contains(subject.source.trim().toLowerCase().split(':').first);
 
 /// Retain evidence on a sparse card only while the identity is unchanged.
 /// A fresh explicit classification always wins, including a live-action one.
@@ -49,9 +64,17 @@ bool? _catalogueAnimation(AnimeSubject subject, {bool includeTags = true}) {
   return animationLabelEvidence([
     subject.platform,
     ...subject.categories.map((item) => item.name),
-    if (includeTags) ...subject.tags.map((item) => item.name),
+    if (includeTags)
+      for (final tag in subject.tags)
+        if (!isAnimeReleaseFormat(tag.name)) tag.name,
   ]);
 }
+
+// Accept these exact formats only in structured platform or genre fields.
+// SP and theatrical releases can also be live action.
+bool isAnimeReleaseFormat(Object? value) =>
+    value is String &&
+    const {'ova', 'oad', 'ona', 'oav'}.contains(value.trim().toLowerCase());
 
 /// Preserve "unknown": an absent genre is not evidence of live action.
 bool? animationLabelEvidence(Iterable<Object?> values) {
@@ -61,7 +84,7 @@ bool? animationLabelEvidence(Iterable<Object?> values) {
     if (raw is! String) continue;
     final label = raw.trim().toLowerCase();
     if (_liveActionLabels.contains(label)) return false;
-    animated |= _animationLabels.contains(label);
+    animated |= _animationLabels.contains(label) || isAnimeReleaseFormat(label);
   }
   return animated ? true : null;
 }

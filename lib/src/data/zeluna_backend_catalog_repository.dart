@@ -596,7 +596,11 @@ class _CatalogDecoder {
         : animated
         ? true
         : (rawGenres is List ? animationLabelEvidence(rawGenres) : null) ??
-              (ids is List && ids.isNotEmpty ? false : null);
+              (ids is List && ids.isNotEmpty
+                  ? false
+                  : isAnimeReleaseFormat(json['platform'])
+                  ? true
+                  : null);
     final genres = labels(rawGenres);
     if (animated) genres.putIfAbsent('动画', () => '动画');
     final main = genres.values.where(_coreCategoryGenres.contains).toList();

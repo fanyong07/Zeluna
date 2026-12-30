@@ -2,6 +2,7 @@
 #define RUNNER_FLUTTER_WINDOW_H_
 
 #include <flutter/dart_project.h>
+#include <flutter/event_channel.h>
 #include <flutter/flutter_view_controller.h>
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
@@ -33,6 +34,7 @@ class FlutterWindow : public Win32Window {
   bool ExitFullscreen();
   bool IsFullscreen();
   bool RestoreWindowState();
+  void StopRouteNotifications();
 
   // The project to run.
   flutter::DartProject project_;
@@ -42,6 +44,13 @@ class FlutterWindow : public Win32Window {
 
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       storage_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      network_channel_;
+  std::unique_ptr<flutter::EventChannel<flutter::EncodableValue>>
+      network_events_;
+  std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> network_sink_;
+  HANDLE route_notifications_ = nullptr;
+  int64_t route_generation_ = 0;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       window_channel_;
 

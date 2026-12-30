@@ -445,6 +445,23 @@ void main() {
       await tester.tap(find.widgetWithText(ChoiceChip, '第 1 季'));
       await tester.pumpAndSettle();
       expect(row(5), findsNothing);
+      // Late detail publication and a visit to another tab must not reset
+      // the user's filter to all seasons or change the selected episode.
+      c.confirm(_detail(_show(1)));
+      await tester.pumpAndSettle();
+      expect(row(5), findsNothing);
+      await tester.tap(find.widgetWithText(Tab, '推荐'));
+      await tester.pumpAndSettle();
+      expect(find.text('暂无相关推荐'), findsOneWidget);
+      await tester.tap(find.widgetWithText(Tab, '选集'));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '第 1 季'))
+            .selected,
+        isTrue,
+      );
+      expect(row(5), findsNothing);
       await tester.tap(row(2));
       await tester.pumpAndSettle();
       final request = c.requests.single;
@@ -918,6 +935,43 @@ void main() {
     expect(c.requests.single.episode.id, 101);
     expect(c.requests.single.resumePosition, Duration.zero);
   });
+
+  for (final windows in [false, true]) {
+    testWidgets('late movie picker keeps the active tab on Windows=$windows', (
+      tester,
+    ) async {
+      final c = _Controller();
+      final movie = _show(1, movie: true);
+      final pending = c.pending[1] = Completer<AnimeDetailBundle>();
+      await _pump(
+        tester,
+        c,
+        home: DetailPage(subject: movie),
+        windows: windows,
+      );
+      expect(find.widgetWithText(Tab, '选集'), findsNothing);
+      await tester.tap(find.widgetWithText(Tab, '角色'));
+      await tester.pumpAndSettle();
+      expect(find.text('正在加载角色资料…'), findsOneWidget);
+      pending.complete(
+        AnimeDetailBundle(
+          subject: movie,
+          episodes: [_chapter(1, 1, 1)],
+          characters: const [],
+          staff: const [],
+          recommendations: const [],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('请手动选集'), findsWidgets);
+      expect(find.widgetWithText(Tab, '选集'), findsOneWidget);
+      expect(find.text('暂无角色资料'), findsOneWidget);
+      await tester.tap(find.text('立即播放').first);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('detailEpisodeGrid')), findsOneWidget);
+      expect(c.requests, isEmpty);
+    });
+  }
   testWidgets(
     'later selection supersedes a slow resume including after return',
     (tester) async {

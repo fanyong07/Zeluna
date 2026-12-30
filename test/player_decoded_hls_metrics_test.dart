@@ -138,12 +138,8 @@ void main() {
         await tester.tap(find.text('源A-3'));
         await tester.pumpAndSettle();
         expect(tapped, same(refreshed));
-        final report = find.text('有广告换线');
-        await tester.ensureVisible(report);
-        await tester.pumpAndSettle();
-        await tester.tap(report);
-        await tester.pumpAndSettle();
-        expect(reported, same(refreshed));
+        expect(find.textContaining('有广告'), findsNothing);
+        expect(reported, isNull);
       }
       expect(refreshed.probeReceipt, same(receipt));
       expect(refreshed.captionEvidence, RouteAdRisk.burnedIn);

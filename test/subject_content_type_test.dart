@@ -24,6 +24,83 @@ void main() {
     },
   );
 
+  test(
+    'direct video formats require structured metadata and keep film identity',
+    () {
+      for (final format in ['OVA', ' OAD ', 'ona', 'OAV']) {
+        final movie = _subject(source: 'tmdb:movie:7', platform: format);
+        expect(usesAnimationSources(movie), isTrue, reason: format);
+        expect(subjectContentTypeOf(movie), SubjectContentType.movie);
+        expect(usesAnimationSources(movie.copyWith(animation: false)), isFalse);
+        final show = _subject(source: 'tmdb:tv:9', platform: 'TV');
+        expect(
+          usesAnimationSources(
+            show.copyWith(categories: [AnimeCategory(name: format)]),
+          ),
+          isTrue,
+        );
+        expect(
+          usesAnimationSources(
+            show.copyWith(
+              title: format,
+              tags: [AnimeTag(name: format)],
+            ),
+          ),
+          isFalse,
+        );
+      }
+      for (final format in ['SP', '特别篇', '剧场版', '映画', 'NOVA', 'OAD 原作']) {
+        expect(
+          usesAnimationSources(
+            _subject(source: 'tmdb:movie:9', platform: format),
+          ),
+          isFalse,
+        );
+      }
+    },
+  );
+
+  test(
+    'animation playback policy keeps release identity and excludes private inputs',
+    () {
+      for (final format in ['OVA', 'OAD', 'ONA', 'OAV', '特别篇', '剧场版']) {
+        final feature = _subject(
+          source: 'tmdb:movie:2',
+          platform: format,
+        ).copyWith(animation: true);
+        expect(usesAnimePlaybackPolicy(feature), isTrue);
+        expect(subjectContentTypeOf(feature), SubjectContentType.movie);
+        expect(
+          usesAnimePlaybackPolicy(feature.copyWith(animation: false)),
+          isFalse,
+        );
+      }
+      for (final source in [
+        'offline',
+        'direct',
+        'local:1',
+        'network',
+        'm3u-channel:1',
+      ]) {
+        final item = _subject(
+          source: source,
+          platform: 'OVA',
+        ).copyWith(animation: true);
+        expect(usesAnimePlaybackPolicy(item), isFalse, reason: source);
+      }
+      final special = _subject(source: 'tmdb:tv:2', platform: '特别篇');
+      expect(usesAnimePlaybackPolicy(special), isFalse);
+      expect(
+        usesAnimePlaybackPolicy(special.copyWith(animation: true)),
+        isTrue,
+      );
+      expect(
+        usesAnimePlaybackPolicy(_subject(source: 'bangumi', platform: '剧场版')),
+        isTrue,
+      );
+    },
+  );
+
   test('movie format wins over anime provider identity', () {
     for (final source in const ['bangumi', 'anilist', 'jikan', 'kitsu']) {
       for (final platform in const ['Movie', 'Film', '电影', '剧场版']) {

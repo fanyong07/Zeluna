@@ -1,12 +1,53 @@
 import 'dart:async';
 
+import 'media_probe_budget.dart';
+
 /// Cancellation shared by rule lookup, prefetch and source probing.
 /// Callbacks are best-effort and run at most once; registration returns an
 /// unregister function so completed requests do not remain retained.
-class RulePlaybackCancellationToken {
+class RulePlaybackCancellationToken implements ProbeCancellation {
+  RulePlaybackCancellationToken({
+    this.probeBudget,
+    this.networkEpoch = 0,
+    this.probeReserved = false,
+    this.measureAnimeSize = false,
+    this.refreshAnimeMeasurement = false,
+  });
+
+  final MediaProbeBudget? probeBudget;
+  final int networkEpoch;
+
+  /// A prefetch has no panel budget. After an observed network change it
+  /// still needs a distinct cache scope for local validation evidence.
+  String? get probeCacheScope {
+    final budget = probeBudget;
+    if (budget != null) return 'S${budget.generation}';
+    return networkEpoch == 0 ? null : 'N$networkEpoch';
+  }
+
+  final bool probeReserved;
+  final bool measureAnimeSize;
+  final bool refreshAnimeMeasurement;
+  bool get allowExtraAnimeSample =>
+      measureAnimeSize &&
+      !_cancelled &&
+      probeBudget?.allowExtraAnimeSample == true;
+
+  /// Inherit the media budget, not cancellation ownership. Callers still
+  /// link and unlink cancellation explicitly for shared lookups.
+  RulePlaybackCancellationToken fork({int? networkEpoch}) =>
+      RulePlaybackCancellationToken(
+        probeBudget: probeBudget,
+        networkEpoch: networkEpoch ?? this.networkEpoch,
+        probeReserved: probeReserved,
+        measureAnimeSize: measureAnimeSize,
+        refreshAnimeMeasurement: refreshAnimeMeasurement,
+      );
+
   final Set<void Function()> _callbacks = <void Function()>{};
   bool _cancelled = false;
 
+  @override
   bool get isCancelled => _cancelled;
 
   /// A resolver may ignore cancellation. Release the caller and discard its
@@ -36,6 +77,7 @@ class RulePlaybackCancellationToken {
     }
   }
 
+  @override
   void Function() register(void Function() callback) {
     if (_cancelled) {
       try {

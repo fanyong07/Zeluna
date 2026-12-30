@@ -72,6 +72,9 @@ class PlaybackPrefetchCache {
 
   void clear() => _entries.clear();
 
+  void removePrefix(String prefix) =>
+      _entries.removeWhere((key, _) => key.startsWith(prefix));
+
   void removeWhere(String key, bool Function(PlaybackLine) reject) {
     final entry = _entries[key];
     if (entry == null) return;
@@ -291,6 +294,9 @@ final class NextEpisodeWarmupCache {
   void remove(String key) => _entries.remove(key);
 
   void clear() => _entries.clear();
+
+  void removePrefix(String prefix) =>
+      _entries.removeWhere((key, _) => key.startsWith(prefix));
 
   int get length => _entries.length;
 

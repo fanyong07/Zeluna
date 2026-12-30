@@ -631,6 +631,128 @@ void main() {
       },
     );
 
+    testWidgets(
+      'ready anime rows reach the screen before a five second group or blocked cache write',
+      (tester) async {
+        final controller = await load(
+          loadHome: (type, _) async {
+            if (type == SubjectContentType.movie) {
+              await Future<void>.delayed(const Duration(seconds: 5));
+              return [_movieSubject];
+            }
+            return type == SubjectContentType.anime
+                ? [_otherSubject]
+                : [_englishSeries];
+          },
+        );
+        storage.blockNextWrite();
+        var done = false;
+        final refresh = controller.refreshHome().whenComplete(
+          () => done = true,
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 16));
+        final visible = controller.snapshot.homeFeed.recent.single.id;
+        expect(done, isFalse);
+        storage.releaseWrite();
+        await tester.pump(const Duration(seconds: 5));
+        await refresh;
+        expect(visible, _otherSubject.id);
+        expect(
+          controller.snapshot.homeFeed.movieHighlights.single.id,
+          _movieSubject.id,
+        );
+      },
+    );
+
+    test(
+      'cached home rows survive a missing chart and a failed reload',
+      () async {
+        final stored = await load(
+          loadHome: (type, _) async => switch (type) {
+            SubjectContentType.anime => [_otherSubject],
+            SubjectContentType.series => [_englishSeries],
+            SubjectContentType.movie => [_movieSubject],
+          },
+        );
+        await stored.refreshHome();
+        storage.values.remove(CatalogController.animeMetadataCacheKey);
+        final reader = await load(loadHome: (_, _) async => []);
+        expect(reader.snapshot.homeFeed.recent.single.id, _otherSubject.id);
+        await reader.refreshHome();
+        expect(reader.animeHomeUnavailable, isFalse);
+        expect(reader.snapshot.homeFeed.recent.single.id, _otherSubject.id);
+      },
+    );
+
+    test(
+      'anime home publishes recent and index while another section is pending',
+      () async {
+        final delayed = Completer<List<AnimeSubject>>();
+        final controller = await load(
+          loadHome: (type, _) async => switch (type) {
+            SubjectContentType.anime => [_otherSubject],
+            SubjectContentType.movie => delayed.future,
+            SubjectContentType.series => [_englishSeries],
+          },
+        );
+        final refreshing = controller.refreshHome();
+        await _flushAsync();
+        final early = controller.snapshot.homeFeed;
+        final freshEarly = controller.homeFresh;
+        delayed.complete([_movieSubject]);
+        await refreshing;
+        expect(early.recent.single.id, _otherSubject.id);
+        expect(early.index.single.id, _otherSubject.id);
+        expect(freshEarly, isFalse);
+        expect(
+          controller.snapshot.homeFeed.movieHighlights.single.id,
+          _movieSubject.id,
+        );
+        expect(controller.homeFresh, isTrue);
+        expect(storage.writeKeys, hasLength(4));
+      },
+    );
+
+    test(
+      'a failed anime chart can retry by itself and never discards a good chart',
+      () async {
+        final calls = <SubjectContentType>[];
+        var fail = true;
+        final controller = await load(
+          loadHome: (type, _) async {
+            calls.add(type);
+            return switch (type) {
+              SubjectContentType.anime => fail ? [] : [_otherSubject],
+              SubjectContentType.movie => [_movieSubject],
+              SubjectContentType.series => [_englishSeries],
+            };
+          },
+        );
+        await controller.refreshHome();
+        expect(controller.animeHomeUnavailable, isTrue);
+        final before = controller.snapshot.homeFeed;
+        calls.clear();
+        fail = false;
+        await controller.refreshAnimeHome();
+        expect(calls, [SubjectContentType.anime]);
+        expect(controller.animeHomeUnavailable, isFalse);
+        final revised = controller.snapshot.homeFeed;
+        expect(revised.index.single.id, _otherSubject.id);
+        expect(revised.movieHighlights, same(before.movieHighlights));
+        expect(revised.seriesHighlights, same(before.seriesHighlights));
+        expect(revised.recommended, same(before.recommended));
+        expect(
+          (await load()).snapshot.homeFeed.recent.single.id,
+          _otherSubject.id,
+        );
+        fail = true;
+        await controller.refreshAnimeHome();
+        expect(controller.animeHomeUnavailable, isFalse);
+        expect(controller.snapshot.homeFeed, same(revised));
+      },
+    );
+
     test('home and category refreshes share provider work', () async {
       final calls = <SubjectContentType, int>{};
       final controller = await load(
@@ -901,13 +1023,20 @@ void main() {
           ),
           isNot(contains(1)),
         );
+        expect(controller.pendingDetailMetadata(_numberedSubject(1)), isNull);
         if (reload) await controller.detail(_numberedSubject(1));
+        final pending = controller.pendingDetailMetadata(_numberedSubject(1));
+        if (reload) expect(pending, isNotNull);
         final before = publications;
         oldExtra.complete(
           _detailForSubject(_subject.copyWith(summary: 'stale extras')),
         );
         await _flushAsync();
         expect(publications, before);
+        expect(
+          controller.pendingDetailMetadata(_numberedSubject(1)),
+          same(pending),
+        );
         expect(
           controller.snapshot.selectedSubjects,
           hasLength(CatalogController.detailCacheLimit),
@@ -1117,8 +1246,39 @@ void main() {
     );
     expect(prefetched, hasLength(1));
     expect((await detail).episodes, isNotEmpty);
+    final pending = controller.pendingDetailMetadata(_subject);
+    expect(pending, isNotNull);
+    await controller.detail(_subject);
+    expect(controller.pendingDetailMetadata(_subject), same(pending));
     enrichment.complete(_detailBundle);
+    await pending;
+    expect(controller.pendingDetailMetadata(_subject), isNull);
   });
+
+  test(
+    'failed optional metadata settles without removing playable episodes',
+    () async {
+      final extra = Completer<AnimeDetailBundle>();
+      final controller = _controller(
+        _MemoryCatalogStorage(),
+        enrichDetail: (_, _) => extra.future,
+      );
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(
+        accountId: 'one',
+        contextVersion: 1,
+        services: const ExternalServiceSettings(),
+        fallbackHomeFeed: _feed,
+      );
+      final detail = await controller.detail(_subject);
+      final pending = controller.pendingDetailMetadata(_subject);
+      expect(pending, isNotNull);
+      extra.completeError(TimeoutException('metadata'));
+      await pending;
+      expect(controller.pendingDetailMetadata(_subject), isNull);
+      expect(await controller.detail(_subject), same(detail));
+    },
+  );
 
   test('simultaneous detail readers share the same network request', () async {
     final base = Completer<AnimeDetailBundle>();

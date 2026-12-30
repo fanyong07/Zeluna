@@ -8,6 +8,7 @@ import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
 import '../domain/reviewed_hls.dart';
+import '../domain/route_ad_risk.dart';
 import '../domain/episode_matching.dart';
 import '../playback/catalog_short_clip.dart';
 import '../playback/live_action_routes.dart';
@@ -438,6 +439,27 @@ PlaybackLine? _decodeLine(
   final source = json['source']?.toString().trim() ?? '';
   final tag = text('tag', 80);
   final animeMirror = _animeMirror(json);
+  // Only the expanded anime catalogue opts into the compact public name.
+  // Keep the original tag for request identity, preferences and diagnostics.
+  final policyMirror = animeMirror && usesAnimePlaybackPolicy(subject);
+  final contentType = subjectContentTypeOf(subject);
+  final animeEpisode = policyMirror && contentType == SubjectContentType.anime;
+  final animeFeature = policyMirror && contentType == SubjectContentType.movie;
+  final rawProvider = text('provider_id');
+  // The catalogue and origin qualify the row. A known short code only
+  // translates its display name, never its playback identity or trust.
+  final mirrorLabel =
+      (animeEpisode || animeFeature) &&
+          json['origin_kind'] == 'anime_mirror' &&
+          !PlaybackLine.isPublicRouteTag(tag)
+      ? PlaybackLine.expandedAnimeLabel(tag) ??
+            (tag.isEmpty
+                ? PlaybackLine.expandedAnimeLabel(rawProvider)
+                : null) ??
+            (tag.isEmpty && rawProvider.isEmpty
+                ? PlaybackLine.expandedAnimeLabel(source)
+                : null)
+      : null;
   final sourceHost = _trustedServerText(
     json['source_host'] ?? json['origin_host'] ?? json['delivery_host'],
     maxLength: 253,
@@ -507,7 +529,23 @@ PlaybackLine? _decodeLine(
       : cached
       ? 'fresh'
       : 'cold';
-  final sourceName = text('source_name');
+  // A full refresh may add the catalogue's generic name to a quick
+  // result. It is not a different source slot. Keep a real source name,
+  // and leave the request, header and verification checks intact.
+  final rawSourceName = text('source_name');
+  final originalTag = tag.isNotEmpty
+      ? tag
+      : mirrorLabel != null
+      ? rawProvider
+      : '';
+  final sourceName =
+      (animeEpisode || animeFeature) &&
+          originalTag.isNotEmpty &&
+          originalTag == rawProvider &&
+          (PlaybackLine.isPublicRouteTag(originalTag) || mirrorLabel != null) &&
+          const {'聚合线路', 'anich'}.contains(rawSourceName.toLowerCase())
+      ? originalTag
+      : rawSourceName;
   final title = json['title']?.toString().trim() ?? '';
   final message = json['message']?.toString().trim() ?? '';
   final route = hasPlayableUrl || clientResolver != null;
@@ -535,7 +573,7 @@ PlaybackLine? _decodeLine(
   final bitrate = _nonNegativeInt(json['bitrate'] ?? json['bitrate_bps']);
   final codecs = _metadataCodecs(json['codecs']);
   final startupProfile = _startupProfileFromJson(json['startup_profile']);
-  final serverProviderId = text('provider_id');
+  final serverProviderId = rawProvider;
   final serverProviderName = text('provider_name');
   final serverLineId = text('line_id');
   final parts = source.split(':');
@@ -570,19 +608,21 @@ PlaybackLine? _decodeLine(
         ? null
         : seriesEpisodeCounts(subject, json['series_episode_count']),
     providerId: providerId,
-    providerName: animeMirror && PlaybackLine.isPublicRouteTag(tag)
-        ? tag
-        : serverProviderName.isNotEmpty
-        ? serverProviderName
-        : tag.isNotEmpty
-        ? tag
-        : _providerName(
-            parts.length >= 2
-                ? site
-                : source.isEmpty
-                ? 'Zeluna'
-                : source,
-          ),
+    providerName:
+        mirrorLabel ??
+        (animeMirror && PlaybackLine.isPublicRouteTag(tag)
+            ? tag
+            : serverProviderName.isNotEmpty
+            ? serverProviderName
+            : tag.isNotEmpty
+            ? tag
+            : _providerName(
+                parts.length >= 2
+                    ? site
+                    : source.isEmpty
+                    ? 'Zeluna'
+                    : source,
+              )),
     title: title.isNotEmpty ? title : '聚合线路${index + 1}',
     quality: json['quality']?.toString().trim() ?? '',
     format: format,
@@ -607,6 +647,18 @@ PlaybackLine? _decodeLine(
     // first-segment validation from the user's own network.
     publicHttpOnly: requiresClientProbe || recheckMedia,
     serverVerified: serverVerified && !recheckMedia,
+    animeStationPromotion:
+        animeEpisode &&
+        serverVerified &&
+        !live &&
+        !estimated &&
+        format.toLowerCase() == 'mp4' &&
+        RouteAdRisk.isReviewedAnimePromotion(
+          subject: stableId,
+          episode: episode.number,
+          bytes: sizeBytes,
+          seconds: measuredSeconds?.toDouble(),
+        ),
     reviewedHls: reviewed,
     vodSeconds:
         serverVerified &&
@@ -626,14 +678,16 @@ PlaybackLine? _decodeLine(
         : json['error_category']?.toString().trim() ?? '',
     sourceName: sourceName.isNotEmpty
         ? sourceName
-        : tag.isNotEmpty
-        ? tag
+        : originalTag.isNotEmpty
+        ? originalTag
         : sourceHost.isNotEmpty
         ? sourceHost
         : site,
     sourceAddress: sourceAddress,
     sourceInventoryId: sourceInventoryId,
     animeMirror: animeMirror,
+    animeEpisodeMirror: animeEpisode,
+    animeFeatureMirror: animeFeature,
     clientQuerySupported: json['client_query_supported'] == true,
     queryLocation:
         const {'vps', 'hybrid', 'local'}.contains(json['query_location'])

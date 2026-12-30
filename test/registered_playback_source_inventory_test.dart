@@ -107,7 +107,7 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('line-name-first')));
         await tester.pump();
         expect(selections, 0);
-        expect(find.text('搜索与解析：本机网络'), findsNWidgets(3));
+        expect(find.textContaining('搜索与解析'), findsNothing);
         expect(tester.takeException(), isNull);
       },
     );

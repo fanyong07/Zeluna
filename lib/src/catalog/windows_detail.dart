@@ -105,6 +105,8 @@ extension on _DetailHero {
                   alignment: Alignment.centerRight,
                   widthFactor: 1 - artStart,
                   child: PosterArt(
+                    animeKey: animeArtworkKey(subject),
+                    preview: preview,
                     coverUrl: banner == null || banner.isEmpty
                         ? subject.coverUrl
                         : banner,
@@ -147,6 +149,8 @@ extension on _DetailHero {
                           child: ClipRRect(
                             borderRadius: BorderRadius.circular(AppRadius.sm),
                             child: PosterArt(
+                              animeKey: animeArtworkKey(subject),
+                              preview: preview,
                               coverUrl: subject.coverUrl,
                               title: subject.title,
                               retainOnResize: true,

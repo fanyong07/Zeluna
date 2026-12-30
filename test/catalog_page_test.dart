@@ -49,6 +49,60 @@ void _expectInternalMetadataProvidersHidden() {
 }
 
 void main() {
+  for (final width in [320.0, 360.0, 430.0, 820.0]) {
+    testWidgets('mobile calendar $width has one home action and no arrows', (
+      tester,
+    ) async {
+      _setCatalogViewport(tester, Size(width, 840));
+      await tester.pumpWidget(_catalogFixture(const AnimeApp()));
+      await tester.pumpAndSettle();
+      final entry = find.byTooltip('新番时间表');
+      expect(entry.hitTestable(), findsOneWidget);
+      final tabs = find.ancestor(
+        of: find.text('最近更新'),
+        matching: find.byType(ListView),
+      );
+      await tester.drag(tabs.first, const Offset(-400, 0));
+      await tester.pumpAndSettle();
+      expect(find.text('标签').hitTestable(), findsOneWidget);
+      expect(find.text('新番时间表'), findsNothing);
+      expect(find.byIcon(Icons.calendar_today_rounded), findsNothing);
+      await tester.tap(entry);
+      await tester.pumpAndSettle();
+      expect(find.byType(SchedulePage), findsOneWidget);
+      expect(find.byTooltip('前面的日期'), findsNothing);
+      expect(find.byTooltip('后面的日期'), findsNothing);
+      final strip = find.byWidgetPredicate(
+        (w) => w is ListView && w.scrollDirection == Axis.horizontal,
+      );
+      Finder day(int index) => find.byKey(ValueKey('schedule-day-$index'));
+      if (width >= 360) {
+        for (var index = 0; index < 7; index++) {
+          expect(day(index).hitTestable(), findsOneWidget);
+          expect(
+            tester.getRect(day(index)).left,
+            greaterThanOrEqualTo(tester.getRect(strip).left - 0.5),
+          );
+          expect(
+            tester.getRect(day(index)).right,
+            lessThanOrEqualTo(tester.getRect(strip).right + 0.5),
+          );
+        }
+      } else {
+        await tester.drag(strip, const Offset(-380, 0));
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(day(6));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('schedule-result-6')), findsOneWidget);
+      await tester.drag(find.byType(TabBarView), Offset(width * .8, 0));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('schedule-result-5')), findsOneWidget);
+      expect(day(5).hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('calendar reveals the selected day at enlarged text scale', (
     tester,
   ) async {
@@ -87,7 +141,12 @@ void main() {
   testWidgets('windowed calendar can scroll with a mouse drag', (tester) async {
     _setCatalogViewport(tester, const Size(480, 800));
     await tester.pumpWidget(
-      _catalogFixture(const MaterialApp(home: SchedulePage())),
+      _catalogFixture(
+        MaterialApp(
+          theme: ThemeData(platform: TargetPlatform.linux),
+          home: const SchedulePage(),
+        ),
+      ),
     );
     await tester.pumpAndSettle();
     final strip = find.byWidgetPredicate(
@@ -122,7 +181,12 @@ void main() {
     (tester) async {
       _setCatalogViewport(tester, const Size(480, 800));
       await tester.pumpWidget(
-        _catalogFixture(const MaterialApp(home: SchedulePage())),
+        _catalogFixture(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.linux),
+            home: const SchedulePage(),
+          ),
+        ),
       );
       await tester.pumpAndSettle();
       final strip = find.byWidgetPredicate(
@@ -839,7 +903,8 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.byTooltip('后面的日期'), findsOneWidget);
+      expect(find.byTooltip('前面的日期'), findsNothing);
+      expect(find.byTooltip('后面的日期'), findsNothing);
       expect(tester.takeException(), isNull);
     });
   }
@@ -897,18 +962,13 @@ void main() {
         );
         await tester.pumpAndSettle();
         await capture('calendar-${width.toInt()}');
-        if (width < 760) {
-          await tester.tap(find.byTooltip('后面的日期'));
-          await tester.pumpAndSettle();
-          await capture('calendar-${width.toInt()}-scrolled');
-        } else {
-          expect(find.byTooltip('后面的日期'), findsNothing);
-          for (var day = 0; day < 7; day++) {
-            expect(
-              find.byKey(ValueKey('schedule-day-$day')).hitTestable(),
-              findsOneWidget,
-            );
-          }
+        expect(find.byTooltip('前面的日期'), findsNothing);
+        expect(find.byTooltip('后面的日期'), findsNothing);
+        for (var day = 0; day < 7; day++) {
+          expect(
+            find.byKey(ValueKey('schedule-day-$day')).hitTestable(),
+            findsOneWidget,
+          );
         }
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox.shrink());

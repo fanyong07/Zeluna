@@ -5,6 +5,91 @@ import 'dart:convert';
 import '../playback_budget.dart';
 import '../playback_line_display.dart';
 
+enum NativeStallEvidence { underrun, slowPackets }
+
+/// An MP4 demuxer may receive a few packets per second while still being
+/// unable to feed the decoder. Require a whole window of consistent native
+/// starvation, independently of worker byte counts and buffering hints.
+final class NativeSlowPacketWindow {
+  static const confirmationWindow = Duration(seconds: 10);
+  static const _maxGap = Duration(milliseconds: 1500);
+  static const _motion = Duration(milliseconds: 250);
+  ({Duration at, Duration position, Duration buffer})? _first;
+  ({Duration at, Duration position, Duration buffer})? _last;
+
+  bool get confirming => _first?.at != _last?.at;
+  bool get starved => _last != null;
+
+  void clear() => _first = _last = null;
+
+  static Future<Object?> read(Future<String> Function() readCache) async {
+    try {
+      return jsonDecode(
+        await readCache().timeout(const Duration(milliseconds: 300)),
+      );
+    } catch (_) {
+      // A missing or unsupported property cannot prove starvation.
+      return null;
+    }
+  }
+
+  bool observe({
+    required Duration at,
+    required Duration position,
+    required Duration buffer,
+    required Object? state,
+  }) {
+    if (state
+        case {
+          'underrun': true,
+          'idle': false,
+          'eof': false,
+          'eof-cached': false,
+          'fw-bytes': int queued && >= 0,
+          'cache-duration': num seconds && >= 0 && < 2,
+          'total-bytes': int bytes && > 0,
+          'cache-end': num end && >= 0,
+          'reader-pts': num reader && >= 0,
+        }
+        when end.isFinite &&
+            reader.isFinite &&
+            reader <= end &&
+            queued < bytes &&
+            (queued == 0) == (seconds == 0) &&
+            (end - reader - seconds).abs() <= 0.002 &&
+            (end - buffer.inMicroseconds / Duration.microsecondsPerSecond)
+                    .abs() <=
+                0.05 &&
+            end >= position.inMicroseconds / Duration.microsecondsPerSecond &&
+            position >= Duration.zero &&
+            buffer >= position &&
+            buffer - position < const Duration(seconds: 2)) {
+      final first = _first;
+      final last = _last;
+      final sample = (at: at, position: position, buffer: buffer);
+      _last = sample;
+      if (first == null ||
+          last == null ||
+          at < last.at ||
+          at - last.at > _maxGap ||
+          position < last.position ||
+          buffer < last.buffer ||
+          position - first.position >= _motion ||
+          buffer - first.buffer >= const Duration(seconds: 1) ||
+          buffer - last.buffer >= _motion) {
+        // A burst just before the deadline is a fresh chance to recover.
+        _first = sample;
+        return false;
+      }
+      if (at - first.at < confirmationWindow) return false;
+      clear();
+      return true;
+    }
+    clear();
+    return false;
+  }
+}
+
 /// Owns every timer that may initiate playback recovery. Callbacks are
 /// cancelled together so no recovery work can outlive its playback page.
 final class PlaybackRecoveryController {
@@ -68,6 +153,8 @@ final class PlaybackRecoveryController {
   bool _backupRefreshClaimed = false;
   bool _backupSearchClaimed = false;
   ({Duration target, DateTime until, bool automatic})? _nativeSeek;
+  ({Duration target, Duration end, DateTime until})? _seekWindow;
+  bool _seekReadFailed = false;
   DateTime? _lastSeekAt;
   final _bufferSamples = Queue<({DateTime end, Duration blocked})>();
   final _bufferEpisodes = Queue<DateTime>();
@@ -87,60 +174,117 @@ final class PlaybackRecoveryController {
   Object? _pendingDrain;
   Timer? _drainDeadline;
   ({Object key, DateTime since, DateTime at})? _drain;
+  final _slowPackets = NativeSlowPacketWindow();
 
-  // Defer a generic “switch manually” hint only while consecutive native
-  // samples agree. Any progress or missing sample restores ordinary handling.
-  bool get confirmingNativeUnderrun => _drain?.since != _drain?.at;
+  bool get hasNativePacketShortage =>
+      _pendingDrain == null && _slowPackets.starved;
+  bool get confirmingNativeUnderrun =>
+      _drain?.since != _drain?.at || _slowPackets.confirming;
 
   void noteNativeFrame() {
     clearNativeUnderrun();
     _nativeFrameAt = _now();
   }
 
-  void clearNativeUnderrun() {
+  void clearNativeUnderrun({bool preserveSlowPackets = false}) {
     _drainDeadline?.cancel();
     _drainDeadline = null;
     _pendingDrain = _drain = null;
+    // Only clock and buffer notifications may preserve the bounded window.
+    // Pause, seek, network and media changes invalidate both observations.
+    if (!preserveSlowPackets) _slowPackets.clear();
   }
 
   // mpv can retain its last positive input rate while a network read hangs.
-  // Require an empty packet queue and an unchanged demuxer at every tick.
+  // Require an unchanged demuxer at every tick. For checked MP4 mirrors
+  // the reader may be blocked with a few unusable audio packets left.
   Future<bool> observeNativeUnderrun({
     required Duration position,
     required Duration buffer,
     required Future<String> Function() readCache,
+    bool allowFrozenPackets = false,
     void Function()? onDeadline,
   }) async {
-    if (_pendingDrain != null) return false;
+    return await observeNativeStall(
+          position: position,
+          buffer: buffer,
+          readCache: readCache,
+          starved: true,
+          allowFrozenPackets: allowFrozenPackets,
+          allowSlowPackets: false,
+          onDeadline: onDeadline,
+        ) ==
+        NativeStallEvidence.underrun;
+  }
+
+  /// The strict empty/frozen queue and the slower trickle check share a
+  /// single property read. Only the owner can authorize a verified spare.
+  Future<NativeStallEvidence?> observeNativeStall({
+    required Duration position,
+    required Duration buffer,
+    required Future<String> Function() readCache,
+    required bool starved,
+    required bool allowFrozenPackets,
+    required bool allowSlowPackets,
+    void Function()? onDeadline,
+  }) async {
+    if (_pendingDrain != null) return null;
     final previous = _drain;
     final frame = _nativeFrameAt;
-    if (_disposed || frame == null || seekInProgress || hasTimelineReset) {
+    if (_disposed ||
+        frame == null ||
+        seekInProgress ||
+        hasTimelineReset ||
+        (!starved && !allowSlowPackets)) {
       clearNativeUnderrun();
-      return false;
+      return null;
     }
     final token = _pendingDrain = Object();
-    Object? state;
-    try {
-      state = jsonDecode(
-        await readCache().timeout(const Duration(milliseconds: 300)),
-      );
-    } catch (_) {
-      // Missing, stale or unsupported data leaves ordinary buffering alone.
-    }
-    if (_disposed || _pendingDrain != token) return false;
+    final state = await NativeSlowPacketWindow.read(readCache);
+    if (_disposed || _pendingDrain != token) return null;
     _pendingDrain = _drain = null;
+    final now = _now();
+    if (!allowSlowPackets) _slowPackets.clear();
+    final slow =
+        allowSlowPackets &&
+        _slowPackets.observe(
+          at: now.difference(frame),
+          position: position,
+          buffer: buffer,
+          state: state,
+        );
+    final fallback = slow ? NativeStallEvidence.slowPackets : null;
+    if (!starved) return fallback;
     if (state case {
       'underrun': true,
       'idle': false,
       'eof': false,
-      'fw-bytes': 0,
-      'cache-duration': 0,
+      'fw-bytes': int queued && >= 0,
+      'cache-duration': num seconds && >= 0,
       'total-bytes': int bytes && > 0,
       'cache-end': num end && >= 0,
       'reader-pts': num reader && >= 0,
     } when end.isFinite && reader.isFinite) {
-      final now = _now();
-      final key = (position, buffer, bytes, end, reader);
+      if (queued != 0 || seconds != 0) {
+        // The player, reader and demuxer must all agree that very little
+        // remains. A trailing timestamp alone is not proof of starvation.
+        if (!allowFrozenPackets ||
+            state['eof-cached'] != false ||
+            queued == 0 ||
+            queued > 16 * 1024 ||
+            queued >= bytes ||
+            seconds <= 0 ||
+            seconds > 0.25 ||
+            reader > end ||
+            (end - reader - seconds).abs() > 0.002 ||
+            (end - buffer.inMicroseconds / Duration.microsecondsPerSecond)
+                    .abs() >
+                0.05 ||
+            end < position.inMicroseconds / Duration.microsecondsPerSecond) {
+          return fallback;
+        }
+      }
+      final key = (position, buffer, bytes, end, reader, queued, seconds);
       final continuous =
           previous != null &&
           previous.key == key &&
@@ -149,7 +293,8 @@ final class PlaybackRecoveryController {
       final since = continuous ? previous.since : now;
       if (now.difference(since) >= playbackStallDetectionWindow &&
           now.difference(frame) >= playbackStallRecoveryCooldown) {
-        return true;
+        _slowPackets.clear();
+        return NativeStallEvidence.underrun;
       }
       _drain = (key: key, since: since, at: now);
       // An edge sample anchors one final check. Regular samples keep their
@@ -161,7 +306,7 @@ final class PlaybackRecoveryController {
         });
       }
     }
-    return false;
+    return fallback;
   }
 
   Timer? get backupLookupTimer => _backupLookupTimer;
@@ -192,6 +337,12 @@ final class PlaybackRecoveryController {
   }
 
   void resetNativeTimeline() {
+    _seekWindow = null;
+    _seekReadFailed = false;
+    _resetSeekClock();
+  }
+
+  void _resetSeekClock() {
     _timelineResetAt = null;
     _nativeSeek = null;
     _seekEcho = null;
@@ -199,21 +350,46 @@ final class PlaybackRecoveryController {
     clearMediaLoss();
   }
 
-  void expectNativeSeek(Duration target, {bool automatic = false}) {
+  void expectNativeSeek(
+    Duration target, {
+    bool automatic = false,
+    Duration? guardEnd,
+  }) {
     resetNativeTimeline();
     final now = _now();
+    final until = now.add(const Duration(seconds: 15));
     _lastSeekAt = now;
-    _nativeSeek = (
-      target: target,
-      until: now.add(const Duration(seconds: 15)),
-      automatic: automatic,
-    );
+    _nativeSeek = (target: target, until: until, automatic: automatic);
+    if (!automatic &&
+        guardEnd != null &&
+        guardEnd - target > const Duration(seconds: 15)) {
+      _seekWindow = (target: target, end: guardEnd, until: until);
+    }
   }
 
-  void noteReadFailure({bool unavailable = false, bool blocked = false}) {
+  // A seek echo acknowledges the command, not a decoded frame at the target.
+  // An exhausted media read can make mpv emit the file duration and EOF next.
+  Duration? get failedSeekTarget {
+    final window = _seekWindow;
+    if (_disposed ||
+        !_seekReadFailed ||
+        window == null ||
+        (_seekEcho == null && !_now().isBefore(window.until))) {
+      return null;
+    }
+    return window.target;
+  }
+
+  void noteReadFailure({
+    bool unavailable = false,
+    bool blocked = false,
+    bool trackStarvation = true,
+  }) {
     if (_disposed) return;
     _readFailure = true;
     if (!unavailable && !blocked) return;
+    if (_seekWindow != null) _seekReadFailed = true;
+    if (!trackStarvation) return;
     final now = _now();
     _repeatedUnavailable = blocked || _recentLoss(now);
     _lastUnavailable = now;
@@ -234,17 +410,34 @@ final class PlaybackRecoveryController {
   // A speculative failure, a single missing segment or buffering alone
   // never proves media loss. Sample the decoded clock on two watchdog
   // ticks after exhausted demand reads, while the available cache is empty.
-  bool mediaUnavailable({required bool starved, required Duration position}) {
-    if (_disposed ||
-        !_repeatedUnavailable ||
-        !starved ||
-        !_recentLoss(_now())) {
+  bool mediaUnavailable({
+    required bool starved,
+    required Duration position,
+    bool singleFile = false,
+  }) {
+    final now = _now();
+    if (_disposed || !starved || !_recentLoss(now)) {
+      _starvedAt = null;
+      return false;
+    }
+    // A failed MP4 seek may leave mpv waiting on the same empty byte range
+    // rather than issuing a second read. Require its acknowledged position,
+    // sustained starvation and an actual failure of the guarded media.
+    final stalledSeek =
+        singleFile &&
+        !_repeatedUnavailable &&
+        _seekEcho != null &&
+        failedSeekTarget != null &&
+        (position - _seekEcho!).abs() < const Duration(milliseconds: 250);
+    if (!_repeatedUnavailable && !stalledSeek) {
       _starvedAt = null;
       return false;
     }
     final last = _starvedAt;
     _starvedAt = position;
-    return last != null && position == last;
+    return last == position &&
+        (!stalledSeek ||
+            now.difference(_lastUnavailable!) >= const Duration(seconds: 3));
   }
 
   /// A failed read can precede starvation by minutes. Leave one device check
@@ -293,12 +486,26 @@ final class PlaybackRecoveryController {
     if (_disposed) return false;
     final seek = _nativeSeek;
     final now = _now();
+    final window = _seekWindow;
+    if (window != null) {
+      final advance = incoming - window.target;
+      // A delayed network error can arrive after the command timeout.
+      // Only an acknowledged, unmoving seek retains its guard that long.
+      if ((_seekEcho == null && !now.isBefore(window.until)) ||
+          (advance >= const Duration(milliseconds: 250) &&
+              advance < const Duration(seconds: 10))) {
+        _seekWindow = null;
+      } else if (incoming >= window.end - const Duration(seconds: 1)) {
+        // Never publish an impossible jump to history or the credits skipper.
+        return false;
+      }
+    }
     if (seek != null) {
       if (!now.isBefore(seek.until)) {
         _nativeSeek = null;
         _seekEcho = incoming;
       } else if ((incoming - seek.target).abs() < const Duration(seconds: 5)) {
-        resetNativeTimeline();
+        _resetSeekClock();
         // A seek target can be echoed while mpv still reports the previous
         // empty queue. Wait for movement on the new playback clock.
         _seekEcho = incoming > seek.target ? incoming : seek.target;

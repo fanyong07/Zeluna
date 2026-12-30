@@ -624,6 +624,52 @@ void main() {
     );
   });
 
+  test('network changes clear only short-lived anime observations', () {
+    final ranker = LocalRouteRanker();
+    const mirror = PlaybackLine(
+      id: 'mirror',
+      providerId: 'crawler.anich',
+      providerName: '源A',
+      episodeId: 1,
+      title: '第1集',
+      quality: '1080P',
+      format: 'mp4',
+      url: 'https://media.example/episode.mp4',
+      available: true,
+      clientVerified: true,
+      animeMirror: true,
+      animeEpisodeMirror: true,
+    );
+    final generic = _line(
+      id: 'generic',
+      providerId: 'shared.rule',
+      url: 'https://media.example/anime',
+    );
+    final movie = _line(
+      id: 'movie',
+      providerId: 'movie.rule',
+      url: 'https://media.example/movie',
+    );
+    final rank = ranker.continuityOrder(mirror);
+    ranker.recordAnimeRun(mirror, stalled: false);
+    expect(ranker.continuityOrder(mirror), lessThan(rank));
+    ranker.invalidateAnimeNetwork();
+    expect(ranker.continuityOrder(mirror), rank);
+    ranker.recordAnimeRun(mirror, stalled: true);
+    ranker.recordInterruption(generic, anime: true);
+    ranker.recordInterruption(movie);
+    // The same user rule may be used by an anime episode as well.
+    ranker.recordInterruption(movie, anime: true);
+    ranker.markLineAsAd(mirror);
+    expect(ranker.recentlyInterrupted(generic), isTrue);
+    expect(ranker.recentlyInterrupted(mirror), isTrue);
+    ranker.invalidateAnimeNetwork();
+    expect(ranker.recentlyInterrupted(mirror), isFalse);
+    expect(ranker.recentlyInterrupted(generic), isFalse);
+    expect(ranker.recentlyInterrupted(movie), isTrue);
+    expect(ranker.isAdDemoted(mirror), isTrue);
+  });
+
   test('playback interruptions expire and cannot become ad reports', () {
     var now = DateTime.utc(2026, 12, 15);
     final ranker = LocalRouteRanker(now: () => now);

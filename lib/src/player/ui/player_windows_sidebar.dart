@@ -543,6 +543,7 @@ class _WindowsPlaybackSectionsState extends State<_WindowsPlaybackSections> {
             ),
           ),
           if (showLines) ...[
+            const AnimeProbeToolbar(),
             const SizedBox(height: 8),
             KeyedSubtree(
               key: _contentKey,
@@ -562,9 +563,10 @@ class _WindowsPlaybackSectionsState extends State<_WindowsPlaybackSections> {
                           slivers: [
                             rows.sliver(
                               rows.items,
-                              (_, index) => _WindowsLineChoice(
-                                rows: rows,
-                                line: rows.items[index],
+                              (_, index) => rows.tile(
+                                rows.items[index],
+                                index: index,
+                                compact: true,
                               ),
                             ),
                           ],
@@ -581,47 +583,6 @@ class _WindowsPlaybackSectionsState extends State<_WindowsPlaybackSections> {
               style: style,
             ),
           ],
-        ],
-      ),
-    );
-  }
-}
-
-/// Tapping a route changes playback. The separate info button only reveals
-/// that route's existing metrics, address controls and reporting action.
-class _WindowsLineChoice extends StatefulWidget {
-  const _WindowsLineChoice({required this.rows, required this.line});
-  final _PlaybackRows rows;
-  final PlaybackLine line;
-
-  @override
-  State<_WindowsLineChoice> createState() => _WindowsLineChoiceState();
-}
-
-class _WindowsLineChoiceState extends State<_WindowsLineChoice> {
-  bool _expanded = false;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(
-            child: widget.rows.tile(widget.line, summaryOnly: !_expanded),
-          ),
-          IconButton(
-            tooltip: _expanded ? '收起线路详情' : '展开线路详情',
-            onPressed: () => setState(() => _expanded = !_expanded),
-            icon: Icon(
-              _expanded
-                  ? Icons.expand_less_rounded
-                  : Icons.info_outline_rounded,
-              size: 18,
-            ),
-            color: AppColors.theaterMuted,
-          ),
         ],
       ),
     );

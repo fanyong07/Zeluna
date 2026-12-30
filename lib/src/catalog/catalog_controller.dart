@@ -207,6 +207,10 @@ final class CatalogLoadResult {
   final bool homeFresh;
 }
 
+final class _DetailToken {
+  Future<void>? enrichment;
+}
+
 /// Owns catalog search, home/detail state, metadata caches, enrichment
 /// orchestration, and account/settings guards.
 final class CatalogController {
@@ -286,6 +290,9 @@ final class CatalogController {
     stale: () => const AccountException('账号已切换，请在当前账号下重新操作'),
   );
   Future<void>? _homeRefresh;
+  bool _animeHomeUnavailable = false;
+  bool get animeHomeUnavailable => _animeHomeUnavailable;
+  bool _hasAnimeRows = false;
   int? _sampledDay;
   DateTime? _homeFetchedAt;
   late AnimeHomeFeed _fallbackHome;
@@ -307,7 +314,7 @@ final class CatalogController {
       AsyncSingleFlight<String, Map<int, List<AnimeSubject>>>();
   // Insertion order is least-to-most recently accessed. Tokens also revoke an
   // evicted load's optional enrichment, even if a reload reuses its base object.
-  final _detailRecency = <CatalogDetailKey, Object>{};
+  final _detailRecency = <CatalogDetailKey, _DetailToken>{};
   Map<String, String>? _savedDetails;
   final _writeQueue = SerialQueue();
 
@@ -333,9 +340,20 @@ final class CatalogController {
     await _writeQueue.settled;
     _scope.ensureConfigured(scope);
     final cached = _readHomeFeedCache(_servicesSignature(services));
-    final feed = cached.feed ?? fallbackHomeFeed;
+    var feed = cached.feed ?? fallbackHomeFeed;
     for (final type in SubjectContentType.values) {
       _metadata[type] = _readSubjectCache(type);
+    }
+    // A previous session may have closed while a different category was
+    // pending. The anime chart is already durable in that case.
+    final chart = _metadata[SubjectContentType.anime];
+    _hasAnimeRows = cached.hasAnimeRows || hasChart(SubjectContentType.anime);
+    if (chart != null &&
+        chart.candidates.isNotEmpty &&
+        (cached.feed == null ||
+            cached.fetchedAt == null ||
+            chart.fetchedAt?.isAfter(cached.fetchedAt!) == true)) {
+      feed = _animeSection(feed, chart.candidates);
     }
     _snapshot = _freeze(
       CatalogSnapshot(homeFeed: feed, homeCandidates: _candidatesForFeed(feed)),
@@ -634,12 +652,17 @@ final class CatalogController {
     return task = _scheduleLoads.run(operationKey, fetch);
   }
 
+  // Observing the current request must not refresh the entry or start another
+  // lookup. An empty result has no snapshot publication to end a loading UI.
+  Future<void>? pendingDetailMetadata(AnimeSubject subject) =>
+      _detailRecency[catalogDetailKey(subject)]?.enrichment;
+
   Future<AnimeDetailBundle> detail(AnimeSubject subject) {
     final scope = _scope.capture();
     final cacheKey = catalogDetailKey(subject);
     final cached = _snapshot.selectedSubjects[cacheKey];
     if (cached != null && cached is! ProvisionalCatalogDetail) {
-      final token = _detailRecency.remove(cacheKey) ?? Object();
+      final token = _detailRecency.remove(cacheKey) ?? _DetailToken();
       _detailRecency[cacheKey] = token;
       // Recency is internal bookkeeping, not a new UI snapshot.
       return Future.value(cached);
@@ -660,7 +683,7 @@ final class CatalogController {
       if (cached is CatalogDetailPending && base is CatalogOfflineDetail) {
         return cached;
       }
-      final token = Object();
+      final token = _DetailToken();
       _detailRecency.remove(cacheKey);
       _detailRecency[cacheKey] = token;
       final details = {..._snapshot.selectedSubjects, cacheKey: base};
@@ -696,7 +719,9 @@ final class CatalogController {
         }
       }
 
-      unawaited(enrich().onError((_, _) {}));
+      token.enrichment = enrich().onError((_, _) {}).whenComplete(() {
+        token.enrichment = null;
+      });
       return base;
     });
   }
@@ -708,12 +733,89 @@ final class CatalogController {
     });
   }
 
+  /// Update the independent sections without reshuffling the current
+  /// recommendations or the TV/movie rows while their loads are pending.
+  AnimeHomeFeed _animeSection(
+    AnimeHomeFeed current,
+    List<CatalogCandidate> anime,
+  ) {
+    final update = _buildHomeFeed({
+      SubjectContentType.anime: anime,
+    }, fallback: current);
+    return AnimeHomeFeed(
+      hero: current.hero,
+      recommended: current.recommended,
+      index: update.index,
+      recent: update.recent,
+      categories: current.categories.isEmpty
+          ? update.categories
+          : current.categories,
+      tags: current.tags.isEmpty ? update.tags : current.tags,
+      movieHighlights: current.movieHighlights,
+      seriesHighlights: current.seriesHighlights,
+    );
+  }
+
+  Future<void> refreshAnimeHome() async {
+    final scope = _scope.capture();
+    const anime = SubjectContentType.anime;
+    final rows = await _refreshSubjectCache(scope, anime, forHome: true);
+    if (!_scope.isCurrent(scope)) return;
+    if (rows.isEmpty && !_hasAnimeRows && !hasChart(anime)) {
+      _animeHomeUnavailable = true;
+      _publishSnapshot(_snapshot);
+      return;
+    }
+    _showAnime(scope, rows);
+    await _writeQueue.settled;
+  }
+
+  void _showAnime(_CatalogScope scope, List<CatalogCandidate> rows) {
+    const anime = SubjectContentType.anime;
+    if (!_scope.isCurrent(scope) ||
+        rows.isEmpty ||
+        !identical(_metadata[anime]?.candidates, rows)) {
+      return;
+    }
+    _hasAnimeRows = true;
+    _animeHomeUnavailable = false;
+    _publish(
+      scope,
+      _snapshot.copyWith(
+        homeFeed: _animeSection(_snapshot.homeFeed, rows),
+        homeCandidates: {..._snapshot.homeCandidates, anime: rows},
+      ),
+    );
+  }
+
   Future<void> _refreshHome(_CatalogScope scope) async {
     final previous = {..._metadata};
-    await Future.wait([
-      for (final type in SubjectContentType.values)
-        _refreshSubjectCache(scope, type),
-    ]);
+    const anime = SubjectContentType.anime;
+    final priorError = _animeHomeUnavailable;
+    Timer? early;
+    // Coalesce results from the same event-loop turn. A slow category
+    // cannot hold back ready anime rows or the section's retry control.
+    Future<void> fetch(SubjectContentType type) async {
+      final rows = await _refreshSubjectCache(scope, type, forHome: true);
+      if (!_scope.isCurrent(scope) || type != anime) return;
+      _animeHomeUnavailable =
+          rows.isEmpty && !_hasAnimeRows && !hasChart(anime);
+      early = Timer(Duration.zero, () {
+        early = null;
+        if (!_scope.isCurrent(scope)) return;
+        if (rows.isNotEmpty) {
+          _showAnime(scope, rows);
+        } else if (_animeHomeUnavailable != priorError) {
+          _publishSnapshot(_snapshot);
+        }
+      });
+    }
+
+    try {
+      await Future.wait(SubjectContentType.values.map(fetch));
+    } finally {
+      early?.cancel();
+    }
     if (!_scope.isCurrent(scope)) return;
     // Assemble from the current revisions. A category may have been
     // invalidated and replaced while a different provider was still pending.
@@ -722,12 +824,21 @@ final class CatalogController {
         if (!identical(previous[entry.key], entry.value))
           entry.key: entry.value.candidates,
     };
-    if (changed.isEmpty) return;
+    if (changed.isEmpty) {
+      if (early != null && _animeHomeUnavailable != priorError) {
+        _publishSnapshot(_snapshot);
+      }
+      return;
+    }
     final candidates = {
       for (final type in SubjectContentType.values)
         type: changed[type] ?? cachedCandidates(type),
     };
     final feed = _buildHomeFeed(candidates, fallback: _snapshot.homeFeed);
+    if (hasChart(anime)) {
+      _hasAnimeRows = true;
+      _animeHomeUnavailable = false;
+    }
     // A usable partial page can be persisted, but cannot extend the lifetime
     // of stale fallback rows. A complete outage leaves the prior feed intact.
     _homeFetchedAt = changed.length == SubjectContentType.values.length
@@ -740,6 +851,7 @@ final class CatalogController {
     await _enqueueWrite(scope, _homeFeedStorageKey, {
       'version': _homeFeedCacheVersion,
       'signature': _servicesSignature(_services),
+      'hasAnimeRows': _hasAnimeRows,
       if (_homeFetchedAt != null)
         'fetchedAt': _homeFetchedAt!.toIso8601String(),
       'feed': feed.toJson(),
@@ -747,6 +859,7 @@ final class CatalogController {
   }
 
   void _clearRequests() {
+    _animeHomeUnavailable = false;
     _savedDetails = null;
     _homeRefresh = null;
     _sampledDay = null;
@@ -785,6 +898,7 @@ final class CatalogController {
   }) async {
     _scope.invalidate();
     _clearRequests();
+    if (resetFeed) _hasAnimeRows = false;
     final scope = _scope.capture();
     // Invalidation owns these keys even if a listener reloads the account.
     // Queue before publishing so a new load cannot observe the expired cache.
@@ -846,8 +960,9 @@ final class CatalogController {
 
   Future<List<CatalogCandidate>> _refreshSubjectCache(
     _CatalogScope scope,
-    SubjectContentType type,
-  ) {
+    SubjectContentType type, {
+    bool forHome = false,
+  }) {
     late final Future<List<CatalogCandidate>> task;
     bool current() =>
         _scope.isCurrent(scope) &&
@@ -864,7 +979,7 @@ final class CatalogController {
       }
       if (candidates.isEmpty || !current()) return const [];
       final fetchedAt = _now().toUtc();
-      await _enqueueWrite(
+      final saved = _enqueueWrite(
         scope,
         _metadataCacheKey(type),
         _candidateCachePayload(
@@ -874,13 +989,16 @@ final class CatalogController {
           refreshCount: candidates.length,
         ),
       );
+      // The home feed observes ready data immediately. Its final write is
+      // queued behind these entries and remains the durability barrier.
+      if (!forHome && _homeRefresh == null) await saved;
       if (!current()) return const [];
       _metadata[type] = _SubjectCacheSnapshot(
         candidates: candidates,
         fetchedAt: fetchedAt,
       );
-      // Home owns a single composed publication when both views are active.
-      if (_homeRefresh == null) {
+      // Home publishes anime separately, then composes a single durable feed.
+      if (!forHome && _homeRefresh == null) {
         _publish(
           scope,
           _snapshot.copyWith(
@@ -894,10 +1012,9 @@ final class CatalogController {
     return task = _metadataRefreshes.run(type, fetch);
   }
 
-  ({AnimeHomeFeed? feed, DateTime? fetchedAt}) _readHomeFeedCache(
-    String signature,
-  ) {
-    const missing = (feed: null, fetchedAt: null);
+  ({AnimeHomeFeed? feed, DateTime? fetchedAt, bool hasAnimeRows})
+  _readHomeFeedCache(String signature) {
+    const missing = (feed: null, fetchedAt: null, hasAnimeRows: false);
     final value = _storage.get(_homeFeedStorageKey);
     if (value is! Map ||
         value['version'] != _homeFeedCacheVersion ||
@@ -910,7 +1027,13 @@ final class CatalogController {
         (value['feed'] as Map).cast<String, dynamic>(),
       );
       final fetchedAt = DateTime.tryParse(value['fetchedAt']?.toString() ?? '');
-      return (feed: feed, fetchedAt: fetchedAt);
+      return (
+        feed: feed,
+        fetchedAt: fetchedAt,
+        hasAnimeRows:
+            value['hasAnimeRows'] != false &&
+            (feed.index.isNotEmpty || feed.recent.isNotEmpty),
+      );
     } catch (_) {
       return missing;
     }

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import '../../data/playback_source_repository.dart';
 import '../../domain/anime_models.dart';
+import '../../playback/anime_route_order.dart';
 import '../../playback/playback_request_identity.dart';
 import '../../rules/rule_playback_resolver.dart';
 import '../playback_line_display.dart';
@@ -73,6 +74,8 @@ final class PlaybackLineRepository {
     required ExpandedPlaybackLineLoader loadExpandedLines,
     required BackupPlaybackLineLoader loadSingleBackup,
     required int initialEpisodeId,
+    this.tokenFactory,
+    this.animeOrder,
     PlaybackInventoryReview? review,
     Iterable<PlaybackLine> initialLines = const <PlaybackLine>[],
     bool lookupInProgress = false,
@@ -90,6 +93,11 @@ final class PlaybackLineRepository {
   final PlaybackLineVerifier _verifyLine;
   final ExpandedPlaybackLineLoader _loadExpandedLines;
   final BackupPlaybackLineLoader _loadSingleBackup;
+
+  final RulePlaybackCancellationToken Function()? tokenFactory;
+  final AnimeRouteOrder? Function()? animeOrder;
+  RulePlaybackCancellationToken _newToken() =>
+      tokenFactory?.call() ?? RulePlaybackCancellationToken();
 
   final PlaybackInventoryReview? _review;
   late List<PlaybackLine> _lines;
@@ -176,7 +184,7 @@ final class PlaybackLineRepository {
     PreserveLoadedPlaybackLine? preserveLoadedLine,
   }) async {
     if (_disposed) return null;
-    final token = RulePlaybackCancellationToken();
+    final token = _newToken();
     // The old subscription is detached synchronously. Its cleanup may wait
     // for a remote server and cannot own the new open or fail it.
     _resetLookup(
@@ -189,10 +197,18 @@ final class PlaybackLineRepository {
       if (!_ownsLookup(token)) return null;
       final discovered = await _loadQuickLines(subject, episode, token);
       if (!_ownsLookup(token)) return null;
+      final order = animeOrder?.call();
       final verified = await selectFirstReadyPlaybackRoute(
         linesMatchingEpisode(discovered, episode.id),
         parent: token,
         verify: _verifyLine,
+        animeOrder:
+            order != null &&
+                episode.id == order.episodeId &&
+                episode.subjectId == subject.id &&
+                subject.identityKey == order.catalogKey
+            ? order
+            : null,
       );
       if (!_ownsLookup(token)) return null;
       final published = hasActivePlayableLine && preserveLoadedLine != null
@@ -231,7 +247,7 @@ final class PlaybackLineRepository {
         _lookupSubscription != null) {
       return false;
     }
-    final token = _lookupCancellationToken ??= RulePlaybackCancellationToken();
+    final token = _lookupCancellationToken ??= _newToken();
     if (token.isCancelled) return false;
     _scanInProgress = true;
     cancelSingleBackupLookup();
@@ -309,7 +325,7 @@ final class PlaybackLineRepository {
         currentLine.episodeId != episode.id) {
       return null;
     }
-    final token = _backupCancellationToken = RulePlaybackCancellationToken();
+    final token = _backupCancellationToken = _newToken();
     try {
       final snapshot = await _loadSingleBackup(
         subject,

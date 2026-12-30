@@ -769,6 +769,7 @@ class CompactSubjectRow extends StatelessWidget {
                   width: 64,
                   height: 44,
                   child: PosterArt(
+                    animeKey: animeArtworkKey(subject),
                     coverUrl: subject.bannerUrl,
                     fallbackCoverUrl: subject.coverUrl,
                     title: subject.title,

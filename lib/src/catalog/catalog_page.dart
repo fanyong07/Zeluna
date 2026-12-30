@@ -31,6 +31,7 @@ import '../shared_ui/app_navigation.dart';
 import '../shared_ui/poster_card.dart';
 import '../shared_ui/windows_poster_grid.dart';
 import '../sources/external_source_adapters.dart';
+import 'anime_cover_grid.dart';
 import 'catalog_controller.dart';
 import 'subject_playability.dart';
 import 'search_ranking.dart';
@@ -224,11 +225,9 @@ extension _CatalogNavigation on BuildContext {
     listen: false,
   ).read(_resumeGate.notifier).cancel();
 
-  void openDetail(AnimeSubject subject) {
+  void openDetail(AnimeSubject subject, {PosterPreview? preview}) {
     _cancelResume();
-    Navigator.of(
-      this,
-    ).push(MaterialPageRoute(builder: (_) => DetailPage(subject: subject)));
+    Navigator.of(this).push(_detailRoute(subject, preview));
   }
 
   void openCatalogRoute(String path) {
@@ -349,11 +348,7 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (!windows) ...[
-            _HomeCategoryBar(
-              selected: _tab,
-              onChanged: _selectTab,
-              onSchedule: () => context.openCatalogRoute('/schedule'),
-            ),
+            _HomeCategoryBar(selected: _tab, onChanged: _selectTab),
             const SizedBox(height: 10),
           ],
           Expanded(
@@ -365,6 +360,16 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
                   ),
                 );
                 if (feed == null) return const SizedBox.shrink();
+                final retryAnime = ref.watch(
+                  animeControllerProvider.select(
+                    (s) => s.value?.animeHomeUnavailable == true,
+                  ),
+                );
+                if (retryAnime &&
+                    (_tab == AnimeHomeTab.recent ||
+                        _tab == AnimeHomeTab.browse)) {
+                  return const Center(child: _RetryAnimeHome());
+                }
                 return switch (_tab) {
                   AnimeHomeTab.recent => RefreshIndicator(
                     onRefresh: _refreshHome,
@@ -376,6 +381,7 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
                         .noteHomeDisplayed,
                     key: ValueKey(state.accountSession.current?.id),
                     feed: feed,
+                    retryAnime: retryAnime,
                     hasHistory: state.history.isNotEmpty,
                     personalizedRecommendations:
                         state.homePreferences.personalizedRecommendations,
@@ -2224,10 +2230,29 @@ Future<void> _openTorrentResource(
   }
 }
 
+MaterialPageRoute<void> _detailRoute(
+  AnimeSubject subject,
+  PosterPreview? preview,
+) {
+  Widget page(BuildContext _) => DetailPage(subject: subject, preview: preview);
+  return preview?.tag == null
+      ? MaterialPageRoute<void>(builder: page)
+      : _PosterRoute(builder: page);
+}
+
+class _PosterRoute extends MaterialPageRoute<void> {
+  _PosterRoute({required super.builder});
+  @override
+  Duration get transitionDuration => AppMotion.standard;
+  @override
+  Duration get reverseTransitionDuration => AppMotion.quick;
+}
+
 class DetailPage extends ConsumerStatefulWidget {
-  const DetailPage({super.key, required this.subject});
+  const DetailPage({super.key, required this.subject, this.preview});
 
   final AnimeSubject subject;
+  final PosterPreview? preview;
 
   @override
   ConsumerState<DetailPage> createState() => _DetailPageState();
@@ -2476,55 +2501,113 @@ class _DetailPageState extends ConsumerState<DetailPage> {
         }
 
         final resume = historyEntry?.episode != null ? start : null;
-        // One ordered definition keeps tab counts, labels and bodies in sync.
-        final tabs = <String, Widget>{
-          '简介': _DetailInfo(bundle: bundle, loading: loading),
-          if (showEpisodes || (start == null && bundle.episodes.isNotEmpty))
-            '选集': loading
-                ? const DetailTabsSkeleton()
-                : _EpisodeGrid(
-                    bundle: bundle,
-                    schedule: schedule,
-                    selected: start,
-                    local: local.keys.toList(growable: false),
-                    onPlay: (episode) => play(bundle, episode),
-                    onBatch: canBatch ? batchDownload : null,
-                  ),
-          if (bundle.characters.isNotEmpty)
-            '角色': _DetailGrid(
-              items: bundle.characters,
-              tile: (context, item) => _PersonTile(
-                imageUrl: item.imageUrl,
-                name: item.name,
-                role: item.relation,
-                line: 'CV: ${item.cv}',
-              ),
-            ),
-          if (bundle.staff.isNotEmpty)
-            '职员': _DetailGrid(
-              items: bundle.staff,
-              tile: (context, item) => _PersonTile(
-                imageUrl: item.imageUrl,
-                name: item.name,
-                role: item.role,
-                line: item.career,
-              ),
-            ),
-          if (bundle.recommendations.isNotEmpty)
-            '推荐': _DetailGrid(
-              items: bundle.recommendations,
-              delegate: _gridDelegate,
-              tile: (context, item) => PosterCard(
-                subject: _publicSubjectMetadata(context, item.subject),
-                badge: _publicMetadataValue(item.relation),
-                onTap: () => Navigator.of(context).pushReplacement(
-                  MaterialPageRoute(
-                    builder: (_) => DetailPage(subject: item.subject),
+        // The catalogue publishes episodes before optional metadata. Keep
+        // these tabs in place even when that second request returns no rows.
+        final reserveMetadata =
+            (widget.subject.source == 'bangumi' && widget.subject.id > 0) ||
+            widget.subject.source.startsWith('tmdb');
+        final pendingMetadata = reserveMetadata
+            ? owner.pendingDetailMetadata(widget.subject)
+            : null;
+        Widget metadataPlaceholder(String label) {
+          Widget status(bool busy) {
+            final message = busy
+                ? '正在加载$label…'
+                : offline
+                ? '离线时无法加载$label'
+                : snapshot.hasError || detail is CatalogDetailPending
+                ? '$label暂时无法加载，请在上方重试'
+                : '暂无$label';
+            return ListView(
+              padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 16),
+              children: [
+                Text(
+                  message,
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
                   ),
                 ),
-              ),
-            ),
+              ],
+            );
+          }
+
+          if (loading || pendingMetadata == null) return status(loading);
+          return FutureBuilder<void>(
+            future: pendingMetadata,
+            builder: (_, progress) =>
+                status(progress.connectionState != ConnectionState.done),
+          );
+        }
+
+        // A movie may need a manual picker only after its episode list
+        // arrives. Append it so an already active metadata tab stays put.
+        final moviePicker =
+            reserveMetadata &&
+            subjectContentTypeOf(widget.subject) == SubjectContentType.movie;
+        final picker =
+            showEpisodes || (start == null && bundle.episodes.isNotEmpty)
+            ? loading
+                  ? const DetailTabsSkeleton()
+                  : _EpisodeGrid(
+                      bundle: bundle,
+                      schedule: schedule,
+                      selected: start,
+                      local: local.keys.toList(growable: false),
+                      onPlay: (episode) => play(bundle, episode),
+                      onBatch: canBatch ? batchDownload : null,
+                    )
+            : null;
+        final tabs = <String, Widget>{
+          '简介': _DetailInfo(bundle: bundle, loading: loading),
+          if (!moviePicker && picker != null) '选集': picker,
+          if (reserveMetadata || bundle.characters.isNotEmpty)
+            '角色': bundle.characters.isEmpty
+                ? metadataPlaceholder('角色资料')
+                : _DetailGrid(
+                    items: bundle.characters,
+                    tile: (context, item) => _PersonTile(
+                      imageUrl: item.imageUrl,
+                      name: item.name,
+                      role: item.relation,
+                      line: 'CV: ${item.cv}',
+                    ),
+                  ),
+          if (reserveMetadata || bundle.staff.isNotEmpty)
+            '职员': bundle.staff.isEmpty
+                ? metadataPlaceholder('职员资料')
+                : _DetailGrid(
+                    items: bundle.staff,
+                    tile: (context, item) => _PersonTile(
+                      imageUrl: item.imageUrl,
+                      name: item.name,
+                      role: item.role,
+                      line: item.career,
+                    ),
+                  ),
+          if (reserveMetadata || bundle.recommendations.isNotEmpty)
+            '推荐': bundle.recommendations.isEmpty
+                ? metadataPlaceholder('相关推荐')
+                : _DetailGrid(
+                    items: bundle.recommendations,
+                    delegate: _gridDelegate,
+                    tile: (context, item) => PosterCard(
+                      subject: _publicSubjectMetadata(context, item.subject),
+                      badge: _publicMetadataValue(item.relation),
+                      onOpenWithPoster: (preview) => Navigator.of(
+                        context,
+                      ).pushReplacement(_detailRoute(item.subject, preview)),
+                      onTap: () => Navigator.of(context).pushReplacement(
+                        MaterialPageRoute(
+                          builder: (_) => DetailPage(subject: item.subject),
+                        ),
+                      ),
+                    ),
+                  ),
+          if (moviePicker && picker != null) '选集': picker,
         };
+        final labels = tabs.keys.toList(growable: false);
+        final episodeTab = labels.indexOf('选集');
 
         return DefaultTabController(
           key: ValueKey((
@@ -2576,14 +2659,18 @@ class _DetailPageState extends ConsumerState<DetailPage> {
                   child: _DetailHero(
                     key: const ValueKey('detailHero'),
                     subject: bundle.subject,
+                    preview: widget.preview,
                     following: following,
                     collected: collected,
                     loading: loading,
                     offline: offline,
                     onPlay: start != null
                         ? () => play(bundle, start)
-                        : bundle.episodes.isNotEmpty || local.isNotEmpty
-                        ? () => DefaultTabController.of(context).animateTo(1)
+                        : episodeTab >= 0 &&
+                              (bundle.episodes.isNotEmpty || local.isNotEmpty)
+                        ? () => DefaultTabController.of(
+                            context,
+                          ).animateTo(episodeTab)
                         : null,
                     resume: resume,
                     nextRelease: schedule.next,
@@ -2657,7 +2744,7 @@ class _DetailPageState extends ConsumerState<DetailPage> {
                   pinned: true,
                   delegate: _DetailTabsHeaderDelegate(
                     compact: compact,
-                    labels: tabs.keys.toList(growable: false),
+                    labels: labels,
                   ),
                 ),
               ],
@@ -2692,47 +2779,28 @@ ChromeDestination _activeForSubject(
   };
 }
 
-/// YouTube / Bilibili style horizontal quick category chip bar at the top of
-/// Home — replaces the old boxed top-bar segmented control on both mobile and
-/// desktop.
 class _HomeCategoryBar extends StatelessWidget {
-  const _HomeCategoryBar({
-    required this.selected,
-    required this.onChanged,
-    required this.onSchedule,
-  });
+  const _HomeCategoryBar({required this.selected, required this.onChanged});
 
   final AnimeHomeTab selected;
   final ValueChanged<AnimeHomeTab> onChanged;
-  final VoidCallback onSchedule;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final desktop = MediaQuery.sizeOf(context).width >= AppBreakpoints.desktop;
     return SizedBox(
       height: 36,
-      child: ListView(
+      child: ListView.separated(
         scrollDirection: Axis.horizontal,
-        children: [
-          for (final tab in AnimeHomeTab.values)
-            Padding(
-              padding: const EdgeInsets.only(right: 8),
-              child: _CategoryChip(
-                label: tab.label,
-                selected: tab == selected,
-                onTap: () => onChanged(tab),
-              ),
-            ),
-          if (!desktop)
-            _CategoryChip(
-              label: '新番时间表',
-              icon: Icons.calendar_today_rounded,
-              selected: false,
-              subtleColor: scheme.surfaceContainerLow,
-              onTap: onSchedule,
-            ),
-        ],
+        itemCount: AnimeHomeTab.values.length,
+        separatorBuilder: (_, _) => const SizedBox(width: 8),
+        itemBuilder: (context, index) {
+          final tab = AnimeHomeTab.values[index];
+          return _CategoryChip(
+            label: tab.label,
+            selected: tab == selected,
+            onTap: () => onChanged(tab),
+          );
+        },
       ),
     );
   }
@@ -2743,22 +2811,16 @@ class _CategoryChip extends StatelessWidget {
     required this.label,
     required this.selected,
     required this.onTap,
-    this.icon,
-    this.subtleColor,
   });
 
   final String label;
   final bool selected;
   final VoidCallback onTap;
-  final IconData? icon;
-  final Color? subtleColor;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final bg = selected
-        ? scheme.primary
-        : (subtleColor ?? scheme.surfaceContainer);
+    final bg = selected ? scheme.primary : scheme.surfaceContainer;
     final fg = selected ? scheme.onPrimary : scheme.onSurface;
     return Material(
       color: bg,
@@ -2768,21 +2830,14 @@ class _CategoryChip extends StatelessWidget {
         onTap: onTap,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (icon != null) ...[
-                Icon(icon, size: 13, color: fg),
-                const SizedBox(width: 5),
-              ],
-              Text(
-                label,
-                style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                  color: fg,
-                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                ),
+          child: Center(
+            child: Text(
+              label,
+              style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                color: fg,
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
               ),
-            ],
+            ),
           ),
         ),
       ),
@@ -2802,10 +2857,42 @@ class _MiniNowPlaying extends ConsumerWidget {
   }
 }
 
+class _RetryAnimeHome extends ConsumerStatefulWidget {
+  const _RetryAnimeHome();
+
+  @override
+  ConsumerState<_RetryAnimeHome> createState() => _RetryAnimeHomeState();
+}
+
+class _RetryAnimeHomeState extends ConsumerState<_RetryAnimeHome> {
+  bool _busy = false;
+
+  Future<void> _retry() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await ref.read(animeControllerProvider.notifier).retryAnimeHome();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: TextButton.icon(
+      key: const ValueKey('retry-anime-home'),
+      icon: const Icon(Icons.refresh_rounded, size: 18),
+      onPressed: _busy ? null : _retry,
+      label: Text(_busy ? '正在更新番剧…' : '番剧加载失败，点击重试'),
+    ),
+  );
+}
+
 class _RecommendTab extends StatefulWidget {
   const _RecommendTab({
     super.key,
     required this.feed,
+    required this.retryAnime,
     required this.hasHistory,
     required this.personalizedRecommendations,
     required this.onRefresh,
@@ -2815,6 +2902,7 @@ class _RecommendTab extends StatefulWidget {
   });
 
   final AnimeHomeFeed feed;
+  final bool retryAnime;
   final bool hasHistory;
   final bool personalizedRecommendations;
   final Future<void> Function() onRefresh;
@@ -2871,7 +2959,7 @@ class _RecommendTabState extends State<_RecommendTab> {
   @override
   void didUpdateWidget(covariant _RecommendTab oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.feed.recommended, widget.feed.recommended) ||
+    if (!listEquals(oldWidget.feed.recommended, widget.feed.recommended) ||
         oldWidget.feed.hero.identityKey != widget.feed.hero.identityKey) {
       if (TickerMode.valuesOf(context).enabled) widget.onVisible();
       _heroIndex.value = 0;
@@ -3039,7 +3127,10 @@ class _RecommendTabState extends State<_RecommendTab> {
             child: SectionTitle(title: '新番更新', icon: Icons.update),
           ),
           const SliverToBoxAdapter(child: SizedBox(height: 10)),
-          _SubjectGridSliver(subjects: widget.feed.recent),
+          if (widget.retryAnime)
+            const SliverToBoxAdapter(child: _RetryAnimeHome())
+          else
+            _SubjectGridSliver(subjects: widget.feed.recent),
           SliverToBoxAdapter(child: SizedBox(height: windows ? 28 : 120)),
         ],
       ),
@@ -3218,20 +3309,16 @@ class _SubjectGrid extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GridView.builder(
+    return CustomScrollView(
       physics: const AlwaysScrollableScrollPhysics(),
-      padding: AppLayout.isWindows(context)
-          ? const EdgeInsets.only(top: 8, bottom: 24)
-          : const EdgeInsets.fromLTRB(0, 12, 8, 120),
-      gridDelegate: _gridDelegate(context),
-      itemCount: subjects.length,
-      itemBuilder: (context, index) {
-        final subject = subjects[index];
-        return PosterCard(
-          subject: _publicSubjectMetadata(context, subject),
-          onTap: () => context.openDetail(subject),
-        );
-      },
+      slivers: [
+        _SubjectGridSliver(
+          subjects: subjects,
+          padding: AppLayout.isWindows(context)
+              ? const EdgeInsets.only(top: 8, bottom: 24)
+              : const EdgeInsets.fromLTRB(0, 12, 8, 120),
+        ),
+      ],
     );
   }
 }
@@ -3239,12 +3326,14 @@ class _SubjectGrid extends StatelessWidget {
 class _SubjectGridSliver extends StatelessWidget {
   const _SubjectGridSliver({
     required this.subjects,
+    this.padding,
     this.showPlaybackAvailability = false,
     this.pool,
     this.onDismiss,
   });
 
   final List<AnimeSubject> subjects;
+  final EdgeInsets? padding;
   final bool showPlaybackAvailability;
   final _HomePosterPool? pool;
   final ValueChanged<AnimeSubject>? onDismiss;
@@ -3255,10 +3344,13 @@ class _SubjectGridSliver extends StatelessWidget {
         !AppLayout.isWindows(context) &&
         MediaQuery.sizeOf(context).width >= 760;
     return SliverPadding(
-      padding: EdgeInsets.only(right: reserveScrollbar ? 8 : 0),
-      sliver: SliverGrid(
-        gridDelegate: _gridDelegate(context),
-        delegate: _PosterDelegate(this, _preferChineseMetadata(context)),
+      padding: padding ?? EdgeInsets.only(right: reserveScrollbar ? 8 : 0),
+      sliver: AnimeCoverGrid(
+        subjects: subjects,
+        child: SliverGrid(
+          gridDelegate: _gridDelegate(context),
+          delegate: _PosterDelegate(this, _preferChineseMetadata(context)),
+        ),
       ),
     );
   }
@@ -3277,6 +3369,8 @@ class _SubjectGridSliver extends StatelessWidget {
               onNotInterested: () => dismiss(subject),
             ),
       onTap: () => context.openDetail(subject),
+      onOpenWithPoster: (preview) =>
+          context.openDetail(subject, preview: preview),
     );
     return pool?.cell(subject, buildCard) ?? buildCard(context);
   }
@@ -3820,6 +3914,7 @@ class _WindowsQueueItem extends StatelessWidget {
                       fit: StackFit.expand,
                       children: [
                         PosterArt(
+                          animeKey: animeArtworkKey(subject),
                           coverUrl: portrait
                               ? subject.coverUrl
                               : subject.bannerUrl,
@@ -3921,7 +4016,8 @@ class _HeroCarousel extends StatelessWidget {
                       key: ValueKey((page, subject.identityKey)),
                       subject: subject,
                       hasControls: items.length > 1,
-                      onTap: () => context.openDetail(subject),
+                      onTap: (preview) =>
+                          context.openDetail(subject, preview: preview),
                     );
                   },
                 ),
@@ -4052,13 +4148,23 @@ extension _HeroArtwork on AnimeSubject {
     ].join(' · ');
   }
 
-  Widget get backdrop => BackdropArt(bannerUrl: bannerUrl, posterUrl: coverUrl);
+  Widget get backdrop => BackdropArt(
+    bannerUrl: bannerUrl,
+    posterUrl: coverUrl,
+    animeKey: animeArtworkKey(this),
+  );
 
-  Widget heroPoster(bool compact, {bool detail = false}) {
+  Widget heroPoster(
+    bool compact, {
+    bool detail = false,
+    PosterPreview? preview,
+    ValueChanged<PosterPreview>? onPreview,
+  }) {
     final size = detail
         ? (compact ? const Size(100, 148) : const Size(148, 214))
         : (compact ? const Size(92, 136) : const Size(132, 186));
-    return Container(
+    final animeKey = animeArtworkKey(this);
+    final poster = Container(
       width: size.width,
       height: size.height,
       decoration: BoxDecoration(
@@ -4071,8 +4177,28 @@ extension _HeroArtwork on AnimeSubject {
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(AppRadius.sm - 0.75),
-        child: PosterArt(coverUrl: coverUrl, title: title),
+        child: PosterArt(
+          coverUrl: coverUrl,
+          title: title,
+          animeKey: animeKey,
+          preview: preview,
+          onPreview: onPreview,
+        ),
       ),
+    );
+    final tag = preview?.tag;
+    if (tag == null ||
+        preview?.work != animeKey ||
+        preview?.cover != coverUrl?.trim()) {
+      return poster;
+    }
+    return Hero(
+      tag: tag,
+      flightShuttleBuilder: (_, _, _, _, _) => ClipRRect(
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        child: Image(image: preview!.image, fit: BoxFit.cover),
+      ),
+      child: poster,
     );
   }
 
@@ -4090,7 +4216,7 @@ extension _HeroArtwork on AnimeSubject {
   }
 }
 
-class _HeroBannerSlide extends StatelessWidget {
+class _HeroBannerSlide extends StatefulWidget {
   const _HeroBannerSlide({
     super.key,
     required this.subject,
@@ -4099,8 +4225,29 @@ class _HeroBannerSlide extends StatelessWidget {
   });
 
   final AnimeSubject subject;
-  final VoidCallback onTap;
+  final ValueChanged<PosterPreview?> onTap;
   final bool hasControls;
+
+  @override
+  State<_HeroBannerSlide> createState() => _HeroBannerSlideState();
+}
+
+class _HeroBannerSlideState extends State<_HeroBannerSlide> {
+  PosterPreview? _preview;
+  AnimeSubject get subject => widget.subject;
+  bool get hasControls => widget.hasControls;
+  void _remember(PosterPreview value) => _preview = value;
+  void onTap() {
+    final shown = _preview;
+    widget.onTap(
+      shown != null &&
+              shown.work == animeArtworkKey(subject) &&
+              shown.cover == subject.coverUrl?.trim() &&
+              shown.relay == PosterNetworkScope.catalogBaseOf(context)
+          ? shown
+          : null,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -4172,7 +4319,7 @@ class _HeroBannerSlide extends StatelessWidget {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  subject.heroPoster(compact),
+                  subject.heroPoster(compact, onPreview: _remember),
                   SizedBox(width: compact ? 14 : 24),
                   Expanded(
                     child: Column(
@@ -4295,6 +4442,7 @@ class _HeroBannerSlide extends StatelessWidget {
                 child: hasBanner
                     ? PosterArt(
                         coverUrl: display.bannerUrl,
+                        animeKey: animeArtworkKey(display),
                         fallbackCoverUrl: display.coverUrl,
                         allowHtmlFallback: false,
                         retainOnResize: true,
@@ -4331,7 +4479,7 @@ class _HeroBannerSlide extends StatelessWidget {
                       SizedBox(
                         width: posterHeight * WindowsPosterGrid.aspectRatio,
                         height: posterHeight,
-                        child: display.heroPoster(false),
+                        child: display.heroPoster(false, onPreview: _remember),
                       ),
                       const SizedBox(width: 24),
                     ],
@@ -4532,6 +4680,7 @@ class _DetailHero extends StatelessWidget {
   const _DetailHero({
     super.key,
     required this.subject,
+    this.preview,
     required this.following,
     required this.collected,
     required this.loading,
@@ -4545,6 +4694,7 @@ class _DetailHero extends StatelessWidget {
     required this.offline,
   });
   final bool offline;
+  final PosterPreview? preview;
   final AnimeSubject subject;
   final bool following;
   final bool collected;
@@ -4715,7 +4865,14 @@ class _DetailHero extends StatelessWidget {
           key: const ValueKey('detailSummaryHeader'),
           child: Stack(
             children: [
-              Positioned.fill(child: subject.backdrop),
+              Positioned.fill(
+                child: BackdropArt(
+                  bannerUrl: subject.bannerUrl,
+                  posterUrl: subject.coverUrl,
+                  animeKey: animeArtworkKey(subject),
+                  preview: preview,
+                ),
+              ),
               Positioned.fill(
                 child: DecoratedBox(
                   decoration: BoxDecoration(
@@ -4756,7 +4913,11 @@ class _DetailHero extends StatelessWidget {
                     Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        subject.heroPoster(compact, detail: true),
+                        subject.heroPoster(
+                          compact,
+                          detail: true,
+                          preview: preview,
+                        ),
                         SizedBox(width: compact ? 14 : 26),
                         Expanded(
                           child: Column(
@@ -5074,11 +5235,18 @@ class _EpisodeGrid extends StatefulWidget {
   State<_EpisodeGrid> createState() => _EpisodeGridState();
 }
 
-class _EpisodeGridState extends State<_EpisodeGrid> {
+class _EpisodeGridState extends State<_EpisodeGrid>
+    with AutomaticKeepAliveClientMixin<_EpisodeGrid> {
   int? _season;
+
+  // A visit to another detail tab should not silently undo the season
+  // filter. The parent tab controller is scoped to this work and account.
+  @override
+  bool get wantKeepAlive => _season != null;
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final episodes = widget.local.isEmpty
         ? widget.bundle.episodes
         : [...widget.local, ...widget.bundle.episodes];
@@ -5135,8 +5303,10 @@ class _EpisodeGridState extends State<_EpisodeGrid> {
                                       ),
                                       selected: filter == value,
                                       showCheckmark: false,
-                                      onSelected: (_) =>
-                                          setState(() => _season = value),
+                                      onSelected: (_) {
+                                        setState(() => _season = value);
+                                        updateKeepAlive();
+                                      },
                                     ),
                                   ),
                               ],
@@ -5474,13 +5644,13 @@ class _WeekCalendarStripState extends State<_WeekCalendarStrip> {
     super.dispose();
   }
 
-  void _revealSelectedDay(double width, double viewport) {
+  void _revealSelectedDay(double width, double gap, double viewport) {
     final next = (widget.selectedIndex, width, viewport);
     if (next == _selection) return;
     _selection = next;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _selection != next || !_scroll.hasClients) return;
-      final start = widget.selectedIndex * (width + 8);
+      final start = widget.selectedIndex * (width + gap);
       final end = start + width;
       final view = _scroll.position.viewportDimension;
       if (start < _scroll.offset) {
@@ -5505,16 +5675,25 @@ class _WeekCalendarStripState extends State<_WeekCalendarStrip> {
     builder: (context, constraints) {
       final textScale = MediaQuery.textScalerOf(context).scale(1);
       final windows = AppLayout.isWindows(context);
+      final platform = Theme.of(context).platform;
+      final mobile =
+          platform == TargetPlatform.android || platform == TargetPlatform.iOS;
       final days = SchedulePage._weekdays.length;
-      final gap = windows && constraints.maxWidth < 600 ? 4.0 : 8.0;
+      final gap = (windows || mobile) && constraints.maxWidth < 600 ? 4.0 : 8.0;
+      final slot = (constraints.maxWidth - gap * (days - 1)) / days;
+      // Fit the week on phones. Allow swiping if larger text or a small
+      // screen would make individual days too small to tap.
       final pillWidth = windows
-          ? (constraints.maxWidth - gap * (days - 1)) / days
+          ? slot
+          : mobile
+          ? math.max(slot, 44.0 * math.max(1.0, textScale))
           : (94.0 * textScale).clamp(90.0, 148.0);
-      if (!windows) _revealSelectedDay(pillWidth, constraints.maxWidth);
-      final overflow = !windows && constraints.maxWidth < pillWidth * days + 56;
-      // Keep the entire week visible. Stack the count under its weekday
-      // before the last day would be clipped by horizontal scroll controls.
-      final stacked = windows && pillWidth < 90 * textScale;
+      if (!windows) _revealSelectedDay(pillWidth, gap, constraints.maxWidth);
+      final showArrows =
+          !windows &&
+          !mobile &&
+          constraints.maxWidth < pillWidth * days + gap * (days - 1);
+      final stacked = (windows || mobile) && pillWidth < 90 * textScale;
       final todayWeekday = DateTime.now().weekday % 7;
       return SizedBox(
         height: stacked
@@ -5584,7 +5763,7 @@ class _WeekCalendarStripState extends State<_WeekCalendarStrip> {
                 ),
               ),
             ),
-            if (overflow) ...[
+            if (showArrows) ...[
               const SizedBox(width: 4),
               for (final forward in [false, true])
                 IconButton(

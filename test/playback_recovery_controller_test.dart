@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:anime/src/player/lines/playback_recovery_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -24,6 +25,262 @@ void main() {
         readCache: () async => state,
       );
     }
+
+    // A blocked MP4 read can keep a few audio packets in the demuxer.
+    // Captured on a local, throttled, fixed-length 1080p file.
+    const residual =
+        '{"underrun":true,"idle":false,"eof":false,"eof-cached":false,'
+        '"fw-bytes":2176,"cache-duration":0.09288,"total-bytes":947584,'
+        '"cache-end":4.736871,"reader-pts":4.643991,"raw-input-rate":179685}';
+    Future<bool> residualTick({
+      String sample = residual,
+      bool enabled = true,
+      int moved = 0,
+      int grew = 0,
+    }) {
+      now = now.add(const Duration(seconds: 1));
+      return c.observeNativeUnderrun(
+        position: Duration(milliseconds: 4250 + moved),
+        buffer: Duration(milliseconds: 4736 + grew),
+        readCache: () async => sample,
+        allowFrozenPackets: enabled,
+      );
+    }
+
+    test('frozen packets require opt-in and five continuous seconds', () async {
+      for (var i = 0; i < 7; i++) {
+        expect(await residualTick(enabled: false), isFalse);
+      }
+      for (var i = 0; i <= 5; i++) {
+        expect(await residualTick(), i == 5);
+      }
+    });
+
+    group('checked MP4 with a trickle of media', () {
+      int reads = 0;
+      setUp(() {
+        reads = 0;
+      });
+
+      Future<NativeStallEvidence?> sample(
+        int i, {
+        int? bufferMs,
+        int? positionMs,
+        bool enabled = true,
+        Map<String, Object?> changes = const {},
+        Future<String> Function()? read,
+      }) {
+        now = now.add(const Duration(seconds: 1));
+        final end = bufferMs ?? 1000 + i * 25;
+        // Real buffer notifications cancel the fast, exact-match check.
+        c.clearNativeUnderrun(preserveSlowPackets: true);
+        return c.observeNativeStall(
+          position: Duration(milliseconds: positionMs ?? 125 + i),
+          buffer: Duration(milliseconds: end),
+          starved: false,
+          allowFrozenPackets: true,
+          allowSlowPackets: enabled,
+          readCache:
+              read ??
+              () async {
+                reads++;
+                return jsonEncode({
+                  'underrun': true,
+                  'idle': false,
+                  'eof': false,
+                  'eof-cached': false,
+                  'fw-bytes': 24000 + i * 256,
+                  'cache-duration': (end - 500) / 1000,
+                  'total-bytes': 940000 + i * 32768,
+                  'cache-end': end / 1000,
+                  'reader-pts': 0.5,
+                  ...changes,
+                });
+              },
+        );
+      }
+
+      Future<void> almostThere() async {
+        for (var i = 0; i < 10; i++) {
+          expect(await sample(i), isNull);
+        }
+        expect(c.confirmingNativeUnderrun, isTrue);
+      }
+
+      test(
+        'near the first frame, require ten full seconds of underflow',
+        () async {
+          c.noteNativeFrame();
+          await almostThere();
+          c.resetStallWatchdog(
+            position: const Duration(milliseconds: 125),
+            grace: const Duration(seconds: 20),
+          );
+          expect(await sample(10), NativeStallEvidence.slowPackets);
+          expect(c.confirmingNativeUnderrun, isFalse);
+          expect(reads, 11);
+        },
+      );
+
+      test(
+        'the original five-second check still wins with one read per tick',
+        () async {
+          for (var i = 0; i <= 5; i++) {
+            now = now.add(const Duration(seconds: 1));
+            final result = await c.observeNativeStall(
+              position: const Duration(milliseconds: 4250),
+              buffer: const Duration(milliseconds: 4736),
+              starved: true,
+              allowFrozenPackets: true,
+              allowSlowPackets: true,
+              readCache: () async {
+                reads++;
+                return residual;
+              },
+            );
+            expect(result, i == 5 ? NativeStallEvidence.underrun : null);
+          }
+          expect(reads, 6);
+        },
+      );
+
+      test(
+        'no spare, missing evidence, end of file or a late read break the window',
+        () async {
+          for (final changes in <Map<String, Object?>>[
+            {'underrun': false},
+            {'eof-cached': true},
+            {'eof-cached': null},
+            {'eof': true},
+            {'idle': true},
+            {'reader-pts': 0.1},
+            {'cache-end': 1.8, 'cache-duration': 1.3},
+            {'fw-bytes': 0},
+            {'total-bytes': 1},
+          ]) {
+            await almostThere();
+            expect(
+              await sample(10, changes: changes),
+              isNull,
+              reason: '$changes',
+            );
+            expect(c.confirmingNativeUnderrun, isFalse);
+          }
+          await almostThere();
+          final previous = reads;
+          expect(await sample(10, enabled: false), isNull);
+          expect(reads, previous);
+          await almostThere();
+          expect(await sample(10, read: () async => '{'), isNull);
+          await almostThere();
+          now = now.add(const Duration(seconds: 1));
+          expect(await sample(10), isNull);
+        },
+      );
+
+      test(
+        'a growing cache, late burst, moving clock or rewind gets a new window',
+        () async {
+          for (var i = 0; i <= 10; i++) {
+            expect(await sample(i, bufferMs: 1000 + i * 100), isNull);
+          }
+          await almostThere();
+          expect(await sample(10, bufferMs: 1550), isNull);
+          await almostThere();
+          expect(await sample(10, positionMs: 375), isNull);
+          await almostThere();
+          expect(await sample(10, positionMs: 100), isNull);
+          await almostThere();
+          expect(await sample(10, bufferMs: 950), isNull);
+        },
+      );
+
+      test(
+        'a pause, network change, seek or new open invalidates a late result',
+        () async {
+          await almostThere();
+          c.clearNativeUnderrun();
+          expect(await sample(10), isNull);
+          for (final reset in <void Function()>[
+            () => c.clearNativeUnderrun(),
+            c.clearMediaLoss,
+            c.noteNativeFrame,
+            () => c.expectNativeSeek(const Duration(seconds: 30)),
+          ]) {
+            await almostThere();
+            final pending = sample(10);
+            reset();
+            expect(await pending, isNull);
+            expect(c.confirmingNativeUnderrun, isFalse);
+          }
+          for (var i = 0; i < 12; i++) {
+            expect(await sample(i), isNull);
+          }
+        },
+      );
+    });
+
+    test('frozen packets match the Android demuxer clock too', () async {
+      const android =
+          '{"underrun":true,"idle":false,"eof":false,"eof-cached":false,'
+          '"fw-bytes":5984,"cache-duration":0.12271,"total-bytes":1031232,'
+          '"cache-end":5.24771,"reader-pts":5.125}';
+      for (var i = 0; i <= 5; i++) {
+        expect(
+          await residualTick(sample: android, moved: 500, grew: 511),
+          i == 5,
+        );
+      }
+    });
+
+    test(
+      'frozen packets reject inconsistent, growing or finished samples',
+      () async {
+        for (final sample in [
+          residual.replaceFirst('2176', '99999'),
+          residual.replaceFirst('2176', '0'),
+          residual.replaceFirst('0.09288', '0'),
+          residual.replaceFirst('0.09288', '0.8'),
+          residual.replaceFirst('4.643991', '4.123456'),
+          residual.replaceFirst('4.643991', '4.743991'),
+          residual.replaceFirst('947584', '2176'),
+          residual.replaceFirst('"eof-cached":false,', ''),
+          residual.replaceFirst('"eof-cached":false', '"eof-cached":true'),
+          residual.replaceFirst('"underrun":true', '"underrun":false'),
+        ]) {
+          for (var i = 0; i < 7; i++) {
+            expect(await residualTick(sample: sample), isFalse, reason: sample);
+          }
+        }
+        for (var i = 0; i < 7; i++) {
+          expect(await residualTick(grew: 1000), isFalse);
+        }
+        for (var i = 0; i < 7; i++) {
+          expect(await residualTick(moved: 1000), isFalse);
+        }
+        for (final sample in [
+          '',
+          residual.replaceFirst('2176', '2177'),
+          residual.replaceFirst('947584', '947585'),
+          residual.replaceFirst('0.09288', '0.09289'),
+        ]) {
+          for (var i = 0; i < 5; i++) {
+            expect(await residualTick(), isFalse);
+          }
+          expect(await residualTick(sample: sample), isFalse);
+        }
+        for (var i = 0; i < 5; i++) {
+          expect(await residualTick(), isFalse);
+        }
+        final pending = residualTick();
+        c.clearMediaLoss();
+        expect(await pending, isFalse);
+        c.expectNativeSeek(const Duration(seconds: 10));
+        for (var i = 0; i < 7; i++) {
+          expect(await residualTick(), isFalse);
+        }
+      },
+    );
 
     Future<void> shortPause() async {
       for (var i = 0; i < 5; i++) {
@@ -542,6 +799,86 @@ void main() {
       expect(accept(596000), isTrue);
     },
   );
+
+  test('a late failure after a seek echo cannot complete the episode', () {
+    var time = DateTime.utc(2026);
+    final c = PlaybackRecoveryController(now: () => time);
+    addTearDown(c.dispose);
+    const target = Duration(seconds: 604);
+    const end = Duration(seconds: 1420);
+    c.expectNativeSeek(target, guardEnd: end);
+    expect(
+      c.acceptNativePosition(previous: Duration.zero, incoming: target),
+      isTrue,
+    );
+    time = time.add(const Duration(seconds: 21));
+    expect(c.failedSeekTarget, isNull);
+    c.noteReadFailure(unavailable: true);
+    expect(c.failedSeekTarget, target);
+    expect(c.acceptNativePosition(previous: target, incoming: end), isFalse);
+    bool stalled() =>
+        c.mediaUnavailable(starved: true, position: target, singleFile: true);
+    expect(c.mediaUnavailable(starved: true, position: target), isFalse);
+    expect(stalled(), isFalse);
+    time = time.add(const Duration(seconds: 3));
+    expect(stalled(), isTrue);
+    expect(
+      c.acceptNativePosition(
+        previous: target,
+        incoming: target + const Duration(milliseconds: 600),
+      ),
+      isTrue,
+    );
+    expect(c.failedSeekTarget, isNull);
+    expect(c.mediaUnavailable(starved: true, position: target), isFalse);
+    expect(c.acceptNativePosition(previous: target, incoming: end), isTrue);
+  });
+
+  test('a seek failure survives the native echo only until real progress', () {
+    var time = DateTime.utc(2026);
+    final c = PlaybackRecoveryController(now: () => time);
+    addTearDown(c.dispose);
+    const target = Duration(minutes: 10);
+    const end = Duration(minutes: 24);
+    c.expectNativeSeek(target, guardEnd: end);
+    c.noteReadFailure(unavailable: true);
+    expect(c.failedSeekTarget, target);
+    expect(
+      c.acceptNativePosition(previous: Duration.zero, incoming: target),
+      isTrue,
+    );
+    expect(c.acceptNativePosition(previous: target, incoming: end), isFalse);
+    expect(c.failedSeekTarget, target);
+    expect(
+      c.acceptNativePosition(
+        previous: target,
+        incoming: target + const Duration(milliseconds: 300),
+      ),
+      isTrue,
+    );
+    expect(c.failedSeekTarget, isNull);
+    expect(c.acceptNativePosition(previous: target, incoming: end), isTrue);
+
+    c.expectNativeSeek(target, guardEnd: end);
+    c.noteReadFailure();
+    expect(c.failedSeekTarget, isNull);
+    c.noteReadFailure(blocked: true, trackStarvation: false);
+    expect(c.failedSeekTarget, target);
+    c.expectNativeSeek(end - const Duration(seconds: 1), guardEnd: end);
+    c.noteReadFailure(unavailable: true);
+    expect(c.failedSeekTarget, isNull);
+    expect(c.acceptNativePosition(previous: target, incoming: end), isTrue);
+
+    c.expectNativeSeek(target, guardEnd: end);
+    c.noteReadFailure(unavailable: true);
+    time = time.add(const Duration(seconds: 15));
+    expect(c.failedSeekTarget, isNull);
+    expect(c.acceptNativePosition(previous: target, incoming: end), isTrue);
+    c.expectNativeSeek(target, guardEnd: end);
+    c.noteReadFailure(unavailable: true);
+    c.resetNativeTimeline();
+    expect(c.failedSeekTarget, isNull);
+  });
 
   test('key repeats use only the most recent unresolved seek', () {
     var time = DateTime.utc(2026);

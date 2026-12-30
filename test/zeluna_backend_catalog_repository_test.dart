@@ -613,6 +613,56 @@ void main() {
     },
   );
 
+  test('anime release formats survive a film catalogue round trip', () async {
+    final client = MockClient(
+      (_) async => _jsonResponse([
+        {'stable_id': 'tmdb:movie:21', 'title': '夜行', 'platform': 'OVA'},
+        {
+          'stable_id': 'tmdb:movie:22',
+          'title': '海边',
+          'genres': ['OAD'],
+        },
+        {
+          'stable_id': 'tmdb:movie:23',
+          'title': '舞台',
+          'platform': 'OVA',
+          'genres': ['真人版'],
+        },
+        {
+          'stable_id': 'tmdb:movie:24',
+          'title': 'SP',
+          'tags': ['ONA'],
+        },
+        {
+          'stable_id': 'tmdb:movie:25',
+          'title': '短篇',
+          'platform': 'OVA',
+          'genre_ids': [18],
+        },
+        {
+          'stable_id': 'bangumi:26',
+          'title': '剧场',
+          'platform': '剧场版',
+          'bangumi_type': 6,
+          'genres': ['OVA'],
+        },
+      ]),
+    );
+    addTearDown(client.close);
+    final repo = ZelunaBackendCatalogRepository(
+      baseUrl: 'https://backend.example',
+      client: client,
+    );
+    final rows = await repo.home(SubjectContentType.movie);
+    for (final row in rows) {
+      expect(subjectContentTypeOf(row), SubjectContentType.movie);
+    }
+    expect(
+      rows.map((s) => usesAnimationSources(AnimeSubject.fromJson(s.toJson()))),
+      [true, true, false, false, false, false],
+    );
+  });
+
   test(
     'genre evidence outranks tags and source defaults on older cards',
     () async {

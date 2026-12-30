@@ -39,11 +39,12 @@ class _ProbeMediaMetadata {
     String? startupProfile,
     int? sizeBytes,
     bool? sizeEstimated,
+    bool replaceSize = false,
   }) {
     return _ProbeMediaMetadata(
       format: format,
       startupProfile: startupProfile ?? this.startupProfile,
-      sizeBytes: sizeBytes ?? this.sizeBytes,
+      sizeBytes: replaceSize ? sizeBytes : sizeBytes ?? this.sizeBytes,
       sizeEstimated: sizeEstimated ?? this.sizeEstimated,
       videoWidth: videoWidth,
       videoHeight: videoHeight,
@@ -487,7 +488,7 @@ List<_DashProbeResource> _dashProbeResources(
         ? null
         : _safeHttpPlaylistReference(baseUri, media);
     if (initializationUri != null) {
-      resources.add(_DashProbeResource(initializationUri, '初始化分片'));
+      resources.add(_DashProbeResource.initialization(initializationUri));
     }
     if (mediaUri != null && mediaUri != initializationUri) {
       resources.add(_DashProbeResource(mediaUri, '媒体分片'));
@@ -503,7 +504,7 @@ List<_DashProbeResource> _dashProbeResources(
           ? null
           : _safeHttpPlaylistReference(baseUri, initializationSource);
       if (initializationUri != null) {
-        resources.add(_DashProbeResource(initializationUri, '初始化分片'));
+        resources.add(_DashProbeResource.initialization(initializationUri));
       }
       final firstSegment = _firstOrNull(
         _xmlDirectChildren(segmentList, 'SegmentURL'),
@@ -677,10 +678,14 @@ class _HlsProbeSegment {
 }
 
 class _DashProbeResource {
-  const _DashProbeResource(this.uri, this.label);
+  const _DashProbeResource(this.uri, this.label) : isInitialization = false;
+  const _DashProbeResource.initialization(this.uri)
+    : label = '初始化分片',
+      isInitialization = true;
 
   final Uri uri;
   final String label;
+  final bool isInitialization;
 }
 
 class _ResolutionDimensions {

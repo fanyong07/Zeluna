@@ -151,6 +151,8 @@ final class AccountController {
     'sourceEnabled',
     'syncState.v1',
     'playbackLineMemory.v1',
+    'animeRoutePreferences.v1',
+    'animePlaybackHistory.v1',
   ];
   static const _accountLibraryKeys = [
     'favorites',

@@ -305,6 +305,7 @@ class _ResumeTile extends StatelessWidget {
                       fit: StackFit.expand,
                       children: [
                         PosterArt(
+                          animeKey: animeArtworkKey(subject),
                           coverUrl: subject.coverUrl,
                           fallbackCoverUrl: subject.bannerUrl,
                           title: subject.title,

@@ -464,6 +464,8 @@ class PlaybackLine {
     this.clientResolver,
     this.headers = const {},
     this.latency,
+    this.probeResponseTime,
+    this.probeFirstChunkTime,
     this.sizeLabel,
     this.sizeBytes,
     this.sizeEstimated = false,
@@ -491,6 +493,9 @@ class PlaybackLine {
     this.sourceName = '',
     this.sourceInventoryId = '',
     this.animeMirror = false,
+    this.animeEpisodeMirror = false,
+    this.animeFeatureMirror = false,
+    this.animeStationPromotion = false,
     this.clientQuerySupported = false,
     this.queryLocation = '',
     this.sourceAddress = '',
@@ -522,6 +527,11 @@ class PlaybackLine {
   final ClientMediaResolverDescriptor? clientResolver;
   final Map<String, String> headers;
   final Duration? latency;
+
+  /// Client-only elapsed time from a media probe to its root response
+  /// headers and first verified media payload. Neither records decoding.
+  final Duration? probeResponseTime;
+  final Duration? probeFirstChunkTime;
   final String? sizeLabel;
   final int? sizeBytes;
   final bool sizeEstimated;
@@ -579,8 +589,59 @@ class PlaybackLine {
   /// family hint must never replace a tag, URL, verification or request key.
   final bool animeMirror;
 
+  /// Only episodic entries use episode voting and series-specific labels.
+  final bool animeEpisodeMirror;
+
+  /// A movie with animation evidence keeps its own runtime and edition rules.
+  final bool animeFeatureMirror;
+
+  bool get animePlaybackMirror => animeEpisodeMirror || animeFeatureMirror;
+
+  /// A reviewed station credit only breaks ties between comparable streams.
+  /// It cannot downgrade a stronger caption finding or a viewer report.
+  final bool animeStationPromotion;
+
+  // Append families without renumbering earlier ones. An episode may omit a
+  // family or return its mirrors in a different order. A-D belong to the relay.
+  static const _animeFamilies = {
+    'mk': 'E',
+    'mi': 'F',
+    'mh': 'G',
+    'ec': 'H',
+    'ek': 'I',
+    'es': 'J',
+    'fok': 'K',
+    'fs': 'L',
+    'ji': 'M',
+    'jk': 'N',
+    'wi': 'O',
+    'wk': 'P',
+    'ws': 'Q',
+    'xi': 'R',
+    'xk': 'S',
+    'xs': 'T',
+    'yhi': 'U',
+    'yhk': 'V',
+    'yhs': 'W',
+    'yhw': 'X',
+    'yi': 'Y',
+    'yk': 'Z',
+    'ys': 'AA',
+    'yw': 'AB',
+  };
+  static final _expandedAnimeTag = RegExp(r'^([a-z]{2,3})((?:-\d{1,6}){0,4})$');
+
+  static String? expandedAnimeLabel(String tag) {
+    final match = _expandedAnimeTag.firstMatch(tag);
+    if (match == null) return null;
+    final family = _animeFamilies[match[1]];
+    return family == null ? null : '源$family${match[2]}';
+  }
+
   // A display name is never evidence for admitting or prioritising a route.
-  static final _publicTag = RegExp(r'^源[A-Za-z](?:-\d+)*$');
+  static final _publicTag = RegExp(
+    r'^源(?:[A-Za-z]|AA|AB|[A-Z]{2}-\d+)(?:-\d+)*$',
+  );
   static bool isPublicRouteTag(String value) => _publicTag.hasMatch(value);
 
   final bool clientQuerySupported;
@@ -623,7 +684,10 @@ class PlaybackLine {
     String? quality,
     String? format,
     Duration? latency,
+    Duration? probeResponseTime,
+    Duration? probeFirstChunkTime,
     bool replaceRendition = false,
+    bool clearEstimate = false,
     String? sizeLabel,
     int? sizeBytes,
     bool? sizeEstimated,
@@ -663,6 +727,8 @@ class PlaybackLine {
     final rejected = outcome == ClientProbeOutcome.rejected;
     final passed = outcome == ClientProbeOutcome.passed;
     final live = isLive || this.isLive;
+    final resetSize = replaceRendition || clearEstimate && this.sizeEstimated;
+    final keepTimings = outcome == null && !replaceRendition;
     final result = PlaybackLine(
       id: id,
       episodeId: episodeId,
@@ -677,9 +743,14 @@ class PlaybackLine {
           ? _ProbeHeaders(headers)
           : headers,
       latency: latency ?? this.latency,
-      sizeLabel: sizeLabel ?? (replaceRendition ? null : this.sizeLabel),
-      sizeBytes: sizeBytes ?? (replaceRendition ? null : this.sizeBytes),
-      sizeEstimated: sizeEstimated ?? (!replaceRendition && this.sizeEstimated),
+      probeResponseTime:
+          probeResponseTime ?? (keepTimings ? this.probeResponseTime : null),
+      probeFirstChunkTime:
+          probeFirstChunkTime ??
+          (keepTimings ? this.probeFirstChunkTime : null),
+      sizeLabel: sizeLabel ?? (resetSize ? null : this.sizeLabel),
+      sizeBytes: sizeBytes ?? (resetSize ? null : this.sizeBytes),
+      sizeEstimated: sizeEstimated ?? (!resetSize && this.sizeEstimated),
       videoWidth: videoWidth ?? (replaceRendition ? null : this.videoWidth),
       videoHeight: videoHeight ?? (replaceRendition ? null : this.videoHeight),
       bitrate: bitrate ?? (replaceRendition ? null : this.bitrate),
@@ -713,6 +784,22 @@ class PlaybackLine {
       sourceName: sourceName,
       sourceInventoryId: sourceInventoryId,
       animeMirror: animeMirror,
+      animeEpisodeMirror: animeEpisodeMirror,
+      animeFeatureMirror: animeFeatureMirror,
+      animeStationPromotion:
+          animeStationPromotion &&
+          !live &&
+          !rejected &&
+          !replaceRendition &&
+          (format ?? this.format).toLowerCase() == 'mp4' &&
+          sizeEstimated != true &&
+          (sizeBytes == null || sizeBytes == this.sizeBytes) &&
+          (vodSeconds == null ||
+              RouteAdRisk.retainsAnimePromotion(
+                this.sizeBytes,
+                this.vodSeconds,
+                vodSeconds,
+              )),
       clientQuerySupported: clientQuerySupported || this.clientQuerySupported,
       queryLocation: queryLocation,
       sourceAddress: sourceAddress ?? this.sourceAddress,
@@ -1383,25 +1470,30 @@ class HomePreferences {
   const HomePreferences({
     this.defaultTab = AnimeHomeTab.recommended,
     this.personalizedRecommendations = true,
+    this.preloadAnimeCovers = true,
   });
 
   final AnimeHomeTab defaultTab;
   final bool personalizedRecommendations;
+  final bool preloadAnimeCovers;
 
   HomePreferences copyWith({
     AnimeHomeTab? defaultTab,
     bool? personalizedRecommendations,
+    bool? preloadAnimeCovers,
   }) {
     return HomePreferences(
       defaultTab: defaultTab ?? this.defaultTab,
       personalizedRecommendations:
           personalizedRecommendations ?? this.personalizedRecommendations,
+      preloadAnimeCovers: preloadAnimeCovers ?? this.preloadAnimeCovers,
     );
   }
 
   Map<String, dynamic> toJson() => {
     'defaultTab': defaultTab.name,
     'personalizedRecommendations': personalizedRecommendations,
+    if (!preloadAnimeCovers) 'preloadAnimeCovers': false,
   };
 
   factory HomePreferences.fromJson(Map<String, dynamic> json) {
@@ -1411,6 +1503,7 @@ class HomePreferences {
           .where((item) => item.name == tabName)
           .firstOrNull,
       personalizedRecommendations: json['personalizedRecommendations'] as bool?,
+      preloadAnimeCovers: json['preloadAnimeCovers'] != false,
     );
   }
 }

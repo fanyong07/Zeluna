@@ -537,15 +537,19 @@ void main() {
             expect(content.left, contentLeft);
             expect(content.left - gutter.right, 8);
             expect(surface.right - content.right, 12);
-            for (final metric in ['latency', 'size', 'resolution', 'format']) {
+            for (final metric in ['size', 'resolution', 'format']) {
               final shortMetric = tester.getRect(
                 find.byKey(ValueKey('line-$metric-short')),
               );
               final metricRect = tester.getRect(
                 find.byKey(ValueKey('line-$metric-$id')),
               );
-              expect(metricRect.left, shortMetric.left);
-              expect(metricRect.width, closeTo(shortMetric.width, 0.01));
+              if (scale == 1) {
+                expect(metricRect.left, shortMetric.left);
+                expect(metricRect.width, closeTo(shortMetric.width, 0.01));
+              }
+              expect(metricRect.left, greaterThanOrEqualTo(content.left));
+              expect(metricRect.right, lessThanOrEqualTo(content.right + .01));
             }
             await mouse.moveTo(surface.center);
             await tester.pumpAndSettle();

@@ -334,11 +334,18 @@ class PortraitPlaybackLineList extends StatelessWidget {
       visible,
       selectedLine,
       failedRequests,
+      order: context.getInheritedWidgetOfExactType<AnimeLineScope>()?.order,
       onSelected: onSelected,
       onReportAd: onReportAd,
     );
     return SizedBox(
-      height: math.min(visible.length * 168.0, 420),
+      height: math.min(
+        visible.length * 168.0 +
+            (context.getInheritedWidgetOfExactType<AnimeLineScope>() == null
+                ? 0
+                : 88),
+        420,
+      ),
       child: rows.compactList(portrait: true),
     );
   }

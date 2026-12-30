@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:anime/src/accounts/local_account_repository.dart';
+import 'package:anime/src/catalog/catalog_page.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/data/bangumi_credential_store.dart';
 import 'package:anime/src/data/credential_backend.dart';
@@ -10,6 +11,10 @@ import 'package:anime/src/data/tmdb_credential_store.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/recommendations/recommendations.dart';
 import 'package:anime/src/rules/bundled_community_subscriptions.dart';
+import 'package:anime/src/shared_ui/poster_card.dart';
+import 'package:anime/src/sources/source_catalog_repository.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PlatformAssetBundle;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
@@ -22,6 +27,118 @@ const _faces = {'anime': 'anime', 'series': 'tv', 'movie': 'movie'};
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  for (final retry in [false, true]) {
+    testWidgets(
+      'home paints anime while movie is five seconds late, retry=$retry',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(412, 825);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        final movie = Completer<void>();
+        final anime = Completer<void>();
+        final calls = <String, int>{};
+        final client = MockClient((request) async {
+          final type = request.url.pathSegments.last;
+          if (!request.url.path.contains('/catalog/home/') ||
+              !_faces.containsValue(type)) {
+            return http.Response('', 503);
+          }
+          calls[type] = (calls[type] ?? 0) + 1;
+          if (type == 'movie') await movie.future;
+          if (type == 'anime') {
+            if (retry && calls[type] == 1) return http.Response('[]', 200);
+            await anime.future;
+          }
+          return http.Response(
+            jsonEncode(_chart(type, 24)),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        });
+        addTearDown(client.close);
+        for (final name in [
+          LocalAccountRepository.boxName,
+          'anime.library.v2',
+          'anime.settings.v2',
+        ]) {
+          await Hive.openBox<dynamic>(name, bytes: Uint8List(0));
+        }
+        await Hive.box<dynamic>(
+          'anime.settings.v2',
+        ).put('services', _services.toJson());
+        final container = _guest(client, () => DateTime(2026, 12, 27, 8));
+        try {
+          container.read(animeControllerProvider);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(
+            container.read(animeControllerProvider),
+            isA<AsyncData<AnimeState>>(),
+          );
+          final controller = container.read(animeControllerProvider.notifier);
+          var complete = false;
+          unawaited(
+            controller.openRecommendations().whenComplete(
+              () => complete = true,
+            ),
+          );
+          await tester.pumpWidget(
+            UncontrolledProviderScope(
+              container: container,
+              child: const MaterialApp(home: CatalogPage()),
+            ),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+          await tester.tap(find.text('最近更新').first);
+          await tester.pump(const Duration(milliseconds: 50));
+          final button = find.byKey(const ValueKey('retry-anime-home'));
+          if (retry) {
+            expect(button, findsOneWidget);
+            await tester.tap(button);
+            await tester.pump();
+            await tester.tap(button);
+            await tester.pump();
+            expect(find.text('正在更新番剧…'), findsOneWidget);
+          }
+          expect(calls['movie'], 1);
+          expect(calls['tv'], 1);
+          expect(calls['anime'], retry ? 2 : 1);
+          anime.complete();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 16));
+          await tester.pump(const Duration(milliseconds: 16));
+          expect(button, findsNothing);
+          final cards = find.byWidgetPredicate(
+            (w) => w is PosterCard && w.subject.title.startsWith('Title 1'),
+          );
+          expect(cards, findsWidgets);
+          final position = Scrollable.of(tester.element(cards.first)).position;
+          position.jumpTo(350);
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 5));
+          expect(position.pixels, 350);
+          movie.complete();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(complete, isTrue);
+          expect(
+            Scrollable.of(tester.element(cards.first)).position.pixels,
+            350,
+          );
+          expect(calls['movie'], 1);
+          expect(calls['tv'], 1);
+          expect(tester.takeException(), isNull);
+        } finally {
+          await tester.pumpWidget(const SizedBox());
+          container.dispose();
+          await tester.pump(const Duration(seconds: 1));
+          await Hive.close();
+        }
+      },
+    );
+  }
 
   for (final mode in [
     'all',
@@ -95,29 +212,7 @@ void main() {
       final settings = await memory('anime.settings.v2');
       await settings.put('services', _services.toJson());
 
-      final container = ProviderContainer(
-        overrides: [
-          recommendationClockProvider.overrideWithValue(() => now),
-          cloudAccountServiceProvider.overrideWithValue(
-            FakeCloudAccountService(),
-          ),
-          bangumiCredentialStoreProvider.overrideWithValue(
-            BangumiCredentialStore(backend: _NoCredentials()),
-          ),
-          tmdbCredentialStoreProvider.overrideWithValue(
-            TmdbCredentialStore(backend: _NoCredentials()),
-          ),
-          bangumiBuiltInAccessTokenProvider.overrideWithValue(null),
-          tmdbBuiltInAccessTokenProvider.overrideWithValue(null),
-          bundledCommunitySubscriptionRepositoryProvider.overrideWithValue(
-            EmptyBundledCommunitySubscriptionRepository(),
-          ),
-          selfHostedBackendHttpClientProvider(false).overrideWithValue(client),
-          zelunaBackendHttpClientProvider.overrideWithValue(client),
-          externalServiceHttpClientProvider.overrideWithValue(client),
-          bangumiMetadataHttpClientProvider.overrideWithValue(client),
-        ],
-      );
+      final container = _guest(client, () => now);
       addTearDown(container.dispose);
       final controller = container.read(animeControllerProvider.notifier);
       AnimeState state() =>
@@ -283,6 +378,35 @@ void main() {
     });
   }
 }
+
+ProviderContainer _guest(
+  http.Client client,
+  DateTime Function() clock,
+) => ProviderContainer(
+  overrides: [
+    // Do not share a cached asset Future between separate widget clocks.
+    sourceCatalogRepositoryProvider.overrideWithValue(
+      SourceCatalogRepository(bundle: PlatformAssetBundle()),
+    ),
+    recommendationClockProvider.overrideWithValue(clock),
+    cloudAccountServiceProvider.overrideWithValue(FakeCloudAccountService()),
+    bangumiCredentialStoreProvider.overrideWithValue(
+      BangumiCredentialStore(backend: _NoCredentials()),
+    ),
+    tmdbCredentialStoreProvider.overrideWithValue(
+      TmdbCredentialStore(backend: _NoCredentials()),
+    ),
+    bangumiBuiltInAccessTokenProvider.overrideWithValue(null),
+    tmdbBuiltInAccessTokenProvider.overrideWithValue(null),
+    bundledCommunitySubscriptionRepositoryProvider.overrideWithValue(
+      EmptyBundledCommunitySubscriptionRepository(),
+    ),
+    selfHostedBackendHttpClientProvider(false).overrideWithValue(client),
+    zelunaBackendHttpClientProvider.overrideWithValue(client),
+    externalServiceHttpClientProvider.overrideWithValue(client),
+    bangumiMetadataHttpClientProvider.overrideWithValue(client),
+  ],
+);
 
 List<Map<String, Object>> _chart(String type, int count) {
   final first = const {'anime': 100000, 'tv': 200000, 'movie': 300000}[type]!;

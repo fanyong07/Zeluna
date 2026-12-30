@@ -6,6 +6,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
 import '../../playback/verified_vod_manifests.dart';
+import '../lines/playback_recovery_controller.dart' show NativeSlowPacketWindow;
 import '../playback_budget.dart';
 import '../playback_line_display.dart';
 import '../local_media.dart';
@@ -478,10 +479,14 @@ final class NativeStartupTimeoutEvent {
   const NativeStartupTimeoutEvent({
     required this.phase,
     required this.hasAlternative,
+    this.slowPackets = false,
+    this.silentRecovery = false,
   });
 
   final NativeStartupTimeoutPhase phase;
   final bool hasAlternative;
+  final bool slowPackets;
+  final bool silentRecovery;
 }
 
 // Count only time when a surface can present a frame. Repeatedly hiding the
@@ -520,9 +525,17 @@ final class NativeFirstFrameWatchdog {
   _StartupTimer? _reserve;
   void Function()? _recheckSilent;
   var _suspended = false;
+  final _slowStart = NativeSlowPacketWindow();
+  var _slowStartEpoch = 0;
+
+  void clearSlowStart() {
+    _slowStartEpoch++;
+    _slowStart.clear();
+  }
 
   void setSuspended(bool value) {
     if (_disposed || _suspended == value) return;
+    clearSlowStart();
     _suspended = value;
     for (final timer in [_timer, _hardDeadline, _reserve]) {
       if (value) {
@@ -558,6 +571,10 @@ final class NativeFirstFrameWatchdog {
     void Function()? onNeedsBackup,
     Future<void>? Function()? onSlowIndex,
     bool prepareSilentOpen = false,
+    bool watchSlowStart = false,
+    bool Function()? canSwitchSlow,
+    Duration? recoveryTarget,
+    Future<String> Function()? readCache,
     void Function(NativePlaybackStartupSnapshot snapshot)? onFirstFrame,
     int Function()? pendingIndexKiB,
     Duration softTimeout = const Duration(seconds: 7),
@@ -583,6 +600,54 @@ final class NativeFirstFrameWatchdog {
     var noProgress = Duration.zero;
     var clockWithoutVideo = Duration.zero;
     var hadClock = false;
+    bool starving(NativePlaybackStartupSnapshot snapshot) =>
+        snapshot.matchesCurrentOpen &&
+        snapshot.playing &&
+        snapshot.buffering &&
+        snapshot.hasVideoMetadata &&
+        !snapshot.decodedFrame &&
+        snapshot.position == Duration.zero &&
+        snapshot.buffer > Duration.zero &&
+        snapshot.buffer < const Duration(seconds: 2) &&
+        snapshot.hasAlternative &&
+        snapshot.hasVerifiedAlternative &&
+        (canSwitchSlow?.call() ?? true);
+
+    // Poll only after the ordinary soft deadline. Do not delay the next
+    // watchdog tick, the decoder, or the independently armed hard deadline.
+    Future<void> sampleSlowStart(Duration at) async {
+      final epoch = ++_slowStartEpoch;
+      final state = await NativeSlowPacketWindow.read(readCache!);
+      if (_disposed ||
+          _suspended ||
+          generation != _generation ||
+          epoch != _slowStartEpoch ||
+          !isCurrent()) {
+        return;
+      }
+      final current = readSnapshot();
+      if (!starving(current)) {
+        clearSlowStart();
+        return;
+      }
+      if (!_slowStart.observe(
+        at: at,
+        position: current.position,
+        buffer: current.buffer,
+        state: state,
+      )) {
+        return;
+      }
+      cancel();
+      onTimeout(
+        const NativeStartupTimeoutEvent(
+          phase: NativeStartupTimeoutPhase.soft,
+          hasAlternative: true,
+          slowPackets: true,
+        ),
+      );
+    }
+
     void check({required bool hardTimedOut, Duration? waited}) {
       if (_disposed || generation != _generation) return;
       if (!isCurrent()) {
@@ -680,6 +745,13 @@ final class NativeFirstFrameWatchdog {
             buffering: snapshot.buffering,
             hasAlternative: snapshot.hasAlternative,
           )) {
+        if (watchSlowStart && prepareSilentOpen && readCache != null) {
+          if (starving(snapshot)) {
+            unawaited(sampleSlowStart(elapsed));
+          } else {
+            clearSlowStart();
+          }
+        }
         // With no second route the soft deadline used to be a no-op until
         // the hard timeout. Prepare one alternative, without interrupting a
         // buffering stream or resetting the original startup deadline. Audio
@@ -760,6 +832,54 @@ final class NativeFirstFrameWatchdog {
       );
     }
 
+    if (!prepareSilentOpen &&
+        recoveryTarget != null &&
+        recoveryTarget > Duration.zero &&
+        canSwitchSlow != null) {
+      // A failed automatic replacement may echo the pending resume point
+      // without having received any media. A single sign of life keeps the
+      // ordinary decoder/seek deadlines in charge. Never start another probe.
+      final epoch = _slowStartEpoch;
+      Duration? echo;
+      bool stillEmpty() {
+        if (_disposed ||
+            generation != _generation ||
+            _suspended ||
+            epoch != _slowStartEpoch ||
+            !isCurrent()) {
+          return false;
+        }
+        final state = readSnapshot();
+        echo ??= state.position;
+        return state.matchesCurrentOpen &&
+            state.playing &&
+            state.buffering &&
+            !state.receivingMedia &&
+            !state.hasVideoMetadata &&
+            !state.decodedFrame &&
+            state.buffer == Duration.zero &&
+            state.position == echo &&
+            (state.position == Duration.zero ||
+                state.position == recoveryTarget) &&
+            state.hasVerifiedAlternative &&
+            canSwitchSlow();
+      }
+
+      _reserve = _schedule(_prepareAfter, () {
+        if (!stillEmpty()) return;
+        _reserve = _schedule(silentOpenGrace - _prepareAfter, () {
+          if (!stillEmpty()) return;
+          cancel();
+          onTimeout(
+            const NativeStartupTimeoutEvent(
+              phase: NativeStartupTimeoutPhase.soft,
+              hasAlternative: true,
+              silentRecovery: true,
+            ),
+          );
+        });
+      });
+    }
     if (prepareSilentOpen) {
       // Only an owned public open with no evidence of delivery may leave
       // early. A resume, a single byte in flight, or a changing session
@@ -845,6 +965,7 @@ final class NativeFirstFrameWatchdog {
 
   void cancel() {
     _generation++;
+    clearSlowStart();
     _timer?.cancel();
     _timer = null;
     _hardDeadline?.cancel();
@@ -1871,6 +1992,7 @@ final class NativeVideoController {
   bool get isDisposed => _disposed;
   bool get awaitingFirstFrame => _firstFrameWatchdog.isActive;
   void reserveReady() => _firstFrameWatchdog.reserveReady();
+  void clearSlowStart() => _firstFrameWatchdog.clearSlowStart();
 
   void track(StreamSubscription<dynamic> subscription) {
     if (_disposed) {
@@ -1887,6 +2009,9 @@ final class NativeVideoController {
     void Function()? onNeedsBackup,
     Future<void>? Function()? onSlowIndex,
     bool prepareSilentOpen = false,
+    bool watchSlowStart = false,
+    bool Function()? canSwitchSlow,
+    bool watchSilentRecovery = false,
     Duration resumePosition = Duration.zero,
     required void Function(NativePlaybackStartupSnapshot snapshot) onFirstFrame,
   }) {
@@ -1932,6 +2057,27 @@ final class NativeVideoController {
       onSlowIndex: onSlowIndex,
       pendingIndexKiB: () => _mediaTransport.pendingIndexKiB,
       prepareSilentOpen: prepareSilentOpen,
+      watchSlowStart: watchSlowStart && resumePosition == Duration.zero,
+      recoveryTarget: watchSilentRecovery ? resumePosition : null,
+      canSwitchSlow: () =>
+          (canSwitchSlow?.call() ?? false) &&
+          (!watchSilentRecovery ||
+              (_mediaTransport.usesPublicWorker &&
+                  // Do not infer a silent HLS open from the absence of decoded
+                  // bytes while a first segment is being fetched or prepared.
+                  _mediaTransport.firstSegmentRanged == null &&
+                  _mediaTransport.segmentsPrepared == 0 &&
+                  _mediaTransport.segmentsServed == 0 &&
+                  _mediaTransport.openingBytes == 0 &&
+                  _mediaTransport.deliveredKiB == 0)),
+      readCache: () async {
+        final native = player.platform as dynamic;
+        return (await native.getProperty(
+              'demuxer-cache-state',
+              waitForInitialization: false,
+            ))
+            as String;
+      },
       readSnapshot: readSnapshot,
       onTimeout: (event) {
         _decodedFrames.cancel();

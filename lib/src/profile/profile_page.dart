@@ -24,6 +24,8 @@ import '../shared_ui/app_interactions.dart';
 import '../shared_ui/app_navigation.dart';
 import '../shared_ui/settings_navigation.dart';
 import '../shared_ui/poster_card.dart';
+import '../shared_ui/poster_image_provider.dart'
+    show animeCoverUsage, clearAnimeCovers;
 import '../shared_ui/settings_ui.dart';
 import '../shared_ui/danmaku_display_controls.dart';
 import '../sync/sync_controller.dart';
@@ -1923,7 +1925,15 @@ Widget _preferences<T>(
 );
 
 class HomeSettingsPage extends ConsumerWidget {
-  const HomeSettingsPage({super.key, this.onResetRecommendationPreferences});
+  const HomeSettingsPage({
+    super.key,
+    this.onResetRecommendationPreferences,
+    this.readCoverUsage = animeCoverUsage,
+    this.clearCovers = clearAnimeCovers,
+  });
+
+  final Future<({int count, int bytes})> Function() readCoverUsage;
+  final Future<void> Function() clearCovers;
 
   final ResetRecommendationPreferencesCallback?
   onResetRecommendationPreferences;
@@ -1963,6 +1973,32 @@ class HomeSettingsPage extends ConsumerWidget {
           ),
         ],
       ),
+      if (!kIsWeb) ...[
+        const SizedBox(height: 12),
+        SettingsCard(
+          children: [
+            SettingsSwitchRow(
+              title: '预加载番剧封面',
+              subtitle: '停下滚动后，提前加载下一屏。关闭可节省流量。',
+              value: prefs.preloadAnimeCovers,
+              onChanged: (value) {
+                final live = account.current?.homePreferences;
+                if (live != null) {
+                  account.controller.updateHomePreferences(
+                    live.copyWith(preloadAnimeCovers: value),
+                  );
+                }
+              },
+            ),
+            _AnimeCoverStorage(
+              key: account.key,
+              account: account,
+              read: readCoverUsage,
+              clear: clearCovers,
+            ),
+          ],
+        ),
+      ],
     ],
   );
 
@@ -1983,6 +2019,86 @@ class HomeSettingsPage extends ConsumerWidget {
       _showToast(context, '推荐偏好已重置');
     }
   }
+}
+
+class _AnimeCoverStorage extends StatefulWidget {
+  const _AnimeCoverStorage({
+    super.key,
+    required this.account,
+    required this.read,
+    required this.clear,
+  });
+  final PageAccount account;
+  final Future<({int count, int bytes})> Function() read;
+  final Future<void> Function() clear;
+
+  @override
+  State<_AnimeCoverStorage> createState() => _AnimeCoverStorageState();
+}
+
+class _AnimeCoverStorageState extends State<_AnimeCoverStorage> {
+  late var _usage = widget.read();
+  bool _busy = false;
+
+  Future<void> _confirm() async {
+    if (_busy) return;
+    final owner = widget.account;
+    setState(() => _busy = true);
+    try {
+      final confirmed = await confirmAction(
+        context,
+        title: '清理番剧封面缓存？',
+        message: '本机各账号共用的番剧封面将按需重新下载。观看记录、追番、下载的视频和其他图片都会保留。',
+        confirm: '清理封面',
+        confirmKey: const ValueKey('confirm-clear-anime-covers'),
+      );
+      if (!mounted || !confirmed || owner.current == null) return;
+      await widget.clear();
+      if (mounted && owner.current != null) {
+        _usage = widget.read();
+        _showToast(context, '已清理番剧封面缓存');
+      }
+    } on Exception {
+      if (mounted && owner.current != null) {
+        _usage = widget.read();
+        _showToast(context, '未能清理全部封面，请稍后重试');
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder(
+    future: _usage,
+    builder: (context, result) {
+      final usage = result.data;
+      final ready = result.connectionState == ConnectionState.done;
+      final size = usage == null || usage.bytes == 0
+          ? ''
+          : usage.bytes < 10000
+          ? '不到 0.01 MB'
+          : '${(usage.bytes / 1000000).toStringAsFixed(2)} MB';
+      return SettingsActionRow(
+        icon: Icons.image_outlined,
+        title: '番剧封面缓存',
+        subtitle: result.hasError
+            ? '暂时无法读取，点击重试'
+            : !ready || usage == null
+            ? '正在统计…'
+            : usage.count == 0
+            ? '暂无缓存'
+            : '${usage.count} 张 · $size · 点击清理',
+        onTap: _busy || !ready
+            ? null
+            : result.hasError
+            ? () => setState(() => _usage = widget.read())
+            : usage != null && usage.count > 0
+            ? _confirm
+            : null,
+      );
+    },
+  );
 }
 
 class AppearanceSettingsPage extends ConsumerWidget {

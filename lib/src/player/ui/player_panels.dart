@@ -845,6 +845,7 @@ class _LinePanelBodyState extends State<_LinePanelBody> {
       cards,
       panel.selected,
       panel.failedRequests,
+      order: context.getInheritedWidgetOfExactType<AnimeLineScope>()?.order,
       onSelected: panel.onSelected,
       onReportAd: panel.onReportAd,
     );
@@ -880,81 +881,83 @@ class _LinePanelBodyState extends State<_LinePanelBody> {
         (_, index) => _buildCardRow(rows, items, index),
       ),
     );
-    return CustomScrollView(
-      slivers: [
-        SliverPadding(
-          padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
-          sliver: SliverToBoxAdapter(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (panel.scanning || displayLines.isNotEmpty) ...[
-                  _PanelInlineStatus(
-                    loading: panel.scanning,
-                    playable: playableCount > 0,
-                    text: panel.scanning
-                        ? '正在查找线路$progress · 已找到 $routeCount 条'
-                        : '共 $routeCount 条线路，$playableCount 条可以播放'
-                              '${unresolvedCount > 0 ? ' · $unresolvedCount 项待解析或暂无线路' : ''}',
-                  ),
-                  if (unresolvedCount > 0 && panel.ruleCoverage == null) ...[
-                    const SizedBox(height: 6),
-                    Text(
-                      '来源状态：共 ${sourceSummary.totalSources} 个来源，已检查 ${sourceSummary.queriedSources} 个',
+    return AnimeProbePanel(
+      child: CustomScrollView(
+        slivers: [
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+            sliver: SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (panel.scanning || displayLines.isNotEmpty) ...[
+                    _PanelInlineStatus(
+                      loading: panel.scanning,
+                      playable: playableCount > 0,
+                      text: panel.scanning
+                          ? '正在查找线路$progress · 已找到 $routeCount 条'
+                          : '共 $routeCount 条线路，$playableCount 条可以播放'
+                                '${unresolvedCount > 0 ? ' · $unresolvedCount 项待解析或暂无线路' : ''}',
+                    ),
+                    if (unresolvedCount > 0 && panel.ruleCoverage == null) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        '来源状态：共 ${sourceSummary.totalSources} 个来源，已检查 ${sourceSummary.queriedSources} 个',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: AppColors.theaterMuted,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                  ],
+                  if (displayLines.isEmpty && panel.scanning)
+                    const Center(child: CircularProgressIndicator())
+                  else if (displayLines.isEmpty)
+                    const _PanelEmpty(
+                      title: '当前没有可播放线路',
+                      message: '也可重新查找，或播放本地视频、直链。',
+                    ),
+                ],
+              ),
+            ),
+          ),
+          if (activeCards.isNotEmpty) group(activeCards),
+          if (passivePlaceholders.isNotEmpty) ...[
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(
+                12,
+                activeCards.isNotEmpty ? 10 : 0,
+                12,
+                0,
+              ),
+              sliver: SliverToBoxAdapter(
+                child: Theme(
+                  data: Theme.of(
+                    context,
+                  ).copyWith(dividerColor: Colors.transparent),
+                  child: ExpansionTile(
+                    tilePadding: const EdgeInsets.symmetric(horizontal: 8),
+                    collapsedIconColor: AppColors.theaterMuted,
+                    iconColor: AppColors.theaterMuted,
+                    initiallyExpanded: _showPassive,
+                    onExpansionChanged: (expanded) =>
+                        setState(() => _showPassive = expanded),
+                    title: Text(
+                      '未查询 / 未启用来源（${passivePlaceholders.length}）',
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
                         color: AppColors.theaterMuted,
                       ),
                     ),
-                  ],
-                  const SizedBox(height: 12),
-                ],
-                if (displayLines.isEmpty && panel.scanning)
-                  const Center(child: CircularProgressIndicator())
-                else if (displayLines.isEmpty)
-                  const _PanelEmpty(
-                    title: '当前没有可播放线路',
-                    message: '也可重新查找，或播放本地视频、直链。',
+                    children: const [],
                   ),
-              ],
-            ),
-          ),
-        ),
-        if (activeCards.isNotEmpty) group(activeCards),
-        if (passivePlaceholders.isNotEmpty) ...[
-          SliverPadding(
-            padding: EdgeInsets.fromLTRB(
-              12,
-              activeCards.isNotEmpty ? 10 : 0,
-              12,
-              0,
-            ),
-            sliver: SliverToBoxAdapter(
-              child: Theme(
-                data: Theme.of(
-                  context,
-                ).copyWith(dividerColor: Colors.transparent),
-                child: ExpansionTile(
-                  tilePadding: const EdgeInsets.symmetric(horizontal: 8),
-                  collapsedIconColor: AppColors.theaterMuted,
-                  iconColor: AppColors.theaterMuted,
-                  initiallyExpanded: _showPassive,
-                  onExpansionChanged: (expanded) =>
-                      setState(() => _showPassive = expanded),
-                  title: Text(
-                    '未查询 / 未启用来源（${passivePlaceholders.length}）',
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: AppColors.theaterMuted,
-                    ),
-                  ),
-                  children: const [],
                 ),
               ),
             ),
-          ),
-          if (_showPassive) group(passivePlaceholders),
+            if (_showPassive) group(passivePlaceholders),
+          ],
+          const SliverPadding(padding: EdgeInsets.only(bottom: 110)),
         ],
-        const SliverPadding(padding: EdgeInsets.only(bottom: 110)),
-      ],
+      ),
     );
   }
 }
@@ -1476,6 +1479,7 @@ final class _PlaybackRows {
     Iterable<PlaybackLine> lines,
     this.selected,
     this.failedRequests, {
+    AnimePanelOrder? order,
     required this.onSelected,
     required this.onReportAd,
   }) {
@@ -1498,6 +1502,7 @@ final class _PlaybackRows {
     }
     readyCount = items.length;
     items.addAll(other);
+    order?.stabilize(items, selected: selected);
   }
 
   final items = <PlaybackLine>[];
@@ -1528,35 +1533,42 @@ final class _PlaybackRows {
     );
   }
 
-  Widget compactList({bool portrait = false}) => CustomScrollView(
-    primary: false,
-    slivers: [
-      SliverPadding(
-        padding: portrait
-            ? EdgeInsets.zero
-            : const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-        sliver: sliver(
-          items,
-          (_, index) => Column(
-            children: [
-              tile(items[index], portrait: portrait),
-              if (index + 1 < items.length)
-                const Divider(height: 1, color: AppColors.theaterBorder),
-            ],
+  Widget compactList({bool portrait = false}) => AnimeProbePanel(
+    preview: portrait,
+    child: CustomScrollView(
+      primary: false,
+      slivers: [
+        SliverPadding(
+          padding: portrait
+              ? EdgeInsets.zero
+              : const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          sliver: sliver(
+            items,
+            (_, index) => Column(
+              children: [
+                tile(
+                  items[index],
+                  index: index,
+                  portrait: portrait,
+                  compact: true,
+                ),
+                if (index + 1 < items.length)
+                  const Divider(height: 1, color: AppColors.theaterBorder),
+              ],
+            ),
           ),
         ),
-      ),
-    ],
+      ],
+    ),
   );
 
   PlaybackLineTile tile(
     PlaybackLine line, {
-    int? index,
+    required int index,
     bool portrait = false,
-    bool summaryOnly = false,
+    bool compact = false,
   }) {
     final current = samePlaybackRoute(selected, line);
-    final compact = index == null;
     return PlaybackLineTile(
       key: _ambiguous.contains(line.id)
           ? _RouteKey(line)
@@ -1565,7 +1577,6 @@ final class _PlaybackRows {
       index: index,
       selected: current,
       compact: compact,
-      summaryOnly: summaryOnly,
       runtimeFailed: playbackRequestFailed(line, failedRequests),
       onTap: _canSelectPlaybackLine(line) ? () => onSelected(line) : null,
       onReportAd: line.available && (!compact || current) && onReportAd != null

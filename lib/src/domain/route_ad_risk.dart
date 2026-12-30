@@ -19,6 +19,51 @@ enum RouteAdRisk {
         unknown || promotion => false,
       };
 
+  // Visually reviewed station promotions. Different public labels and CDNs
+  // can carry the same edit. Never apply this signal to a whole host, tag,
+  // series, estimated size or rounded episode runtime.
+  // Two editions have a 46 ms difference between the movie header and
+  // decoded track. Accept only the measured clocks for those files.
+  static const _animePromotions = <(String, int, int), List<int>>{
+    ('bangumi:554779', 1, 238399702): [1420132],
+    ('bangumi:554779', 1, 456877219): [1420132],
+    ('bangumi:400602', 1, 407450571): [1560056, 1560102],
+    ('bangumi:400602', 1, 98290498): [1560055],
+    ('bangumi:400602', 1, 298638390): [1560021],
+    ('bangumi:400602', 3, 340766963): [1470055],
+    ('bangumi:400602', 3, 381335212): [1470101, 1470147],
+    ('bangumi:400602', 3, 102916117): [1470100],
+  };
+
+  static bool _matchesClock(List<int> clocks, int ms) =>
+      clocks.any((clock) => (ms - clock).abs() <= 2);
+
+  static bool isReviewedAnimePromotion({
+    required String subject,
+    required int episode,
+    required int? bytes,
+    required double? seconds,
+  }) {
+    final ms = _clock(seconds);
+    if (bytes == null || ms == null) return false;
+    final reviewed = _animePromotions[(subject, episode, bytes)];
+    return reviewed != null && _matchesClock(reviewed, ms);
+  }
+
+  // Only recheck a previously identified edition when a probe updates it.
+  // Avoid accumulating drift by comparing both readings to the reference.
+  static bool retainsAnimePromotion(int? bytes, double? before, double after) {
+    final oldMs = _clock(before);
+    final newMs = _clock(after);
+    if (bytes == null || oldMs == null || newMs == null) return false;
+    return _animePromotions.entries.any(
+      (entry) =>
+          entry.key.$3 == bytes &&
+          _matchesClock(entry.value, oldMs) &&
+          _matchesClock(entry.value, newMs),
+    );
+  }
+
   static const _reviewed = {
     2502291: 'b32fd0f926163f00f5f24275308ea33cc224acf2cf4ffcd23d4ef1da027a69de',
     2769821: 'f9fd69a1a36a1e0da6b5545c109cd42ee800b26f568cbb5a0fe31cc2f8d4b624',

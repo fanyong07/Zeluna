@@ -17,19 +17,93 @@ final _client = IOClient(
     ..connectionTimeout = const Duration(seconds: 10)
     ..maxConnectionsPerHost = 8,
 );
+final _memory = PosterMemory(24 * 1024 * 1024);
 final _cache = PosterByteCache(
   client: _client,
   root: getApplicationCacheDirectory,
-  memoryLimit: 24 * 1024 * 1024,
+  memory: _memory,
 );
+final _animeCache = PosterByteCache(
+  client: _client,
+  root: getApplicationCacheDirectory,
+  memory: _memory,
+  anime: true,
+  entryLimit: const int.fromEnvironment(
+    'ZELUNA_ANIME_COVERS',
+    defaultValue: 2500,
+  ).clamp(2000, 3000),
+  byteLimit:
+      const int.fromEnvironment(
+        'ZELUNA_ANIME_COVER_MB',
+        defaultValue: 250,
+      ).clamp(200, 300) *
+      1000000,
+);
+
+final _decoded = <Object, String>{};
+int _visibleLoads = 0;
+bool get visiblePostersBusy => _visibleLoads > 0 || _cache.busy;
+Future<({int count, int bytes})> animeCoverUsage() => _animeCache.usage();
+
+Future<void> clearAnimeCovers() async {
+  for (final key in _decoded.keys.toList()) {
+    PaintingBinding.instance.imageCache.evict(key);
+  }
+  _decoded.clear();
+  await _animeCache.clearAnimeCovers();
+}
+
+/// Evict only our own resize keys. Decoded images must not bypass an expired
+/// HTTP lifetime, and clearing covers must not clear unrelated Flutter images.
+void trackAnimeCover(ImageProvider<Object> image, String url) {
+  image.obtainKey(ImageConfiguration.empty).then((key) {
+    final cache = PaintingBinding.instance.imageCache;
+    if (!_animeCache.fresh(url) && cache.statusForKey(key).keepAlive) {
+      cache.evict(key);
+    }
+    _decoded.remove(key);
+    _decoded[key] = url;
+    if (_decoded.length > 512) {
+      final oldest = _decoded.keys.first;
+      _decoded.remove(oldest);
+      cache.evict(oldest, includeLive: false);
+    }
+  });
+}
+
+bool canWarmAnimePoster(String url) {
+  final uri = Uri.tryParse(url);
+  if (uri == null || !_publicArtwork(uri)) return false;
+  final original = _publicCdn(uri)
+      ? uri
+      : Uri.tryParse(uri.queryParameters['url'] ?? '');
+  if (original == null) return false;
+  return switch (original.host) {
+    'lain.bgm.tv' => RegExp(
+      r'^/(?:r/\d+/)?pic/cover/[lcmsg]/',
+    ).hasMatch(original.path),
+    'api.bgm.tv' => true,
+    's4.anilist.co' =>
+      original.path.contains('/anime/cover/') ||
+          original.path.contains('/anime/banner/'),
+    'media.kitsu.app' => original.path.startsWith('/anime/'),
+    'image.tmdb.org' => original.path.startsWith('/t/p/'),
+    _ => false,
+  };
+}
+
+Future<void> warmAnimePoster(String url) async {
+  if (canWarmAnimePoster(url)) await _animeCache.load(url);
+}
 
 ImageProvider<Object> createPosterImageProvider(
   String url, {
   required bool allowHtmlFallback,
+  bool anime = false,
 }) {
   final uri = Uri.tryParse(url);
-  return uri != null && _publicArtwork(uri)
-      ? PosterImageProvider(url)
+  return uri != null && (anime ? canWarmAnimePoster(url) : _publicArtwork(uri))
+      ? PosterImageProvider(url, anime: anime)
       : NetworkImage(url);
 }
 
@@ -77,8 +151,9 @@ bool _publicCdn(Uri uri) =>
             uri.query == 'type=common'));
 
 class PosterImageProvider extends ImageProvider<PosterImageProvider> {
-  const PosterImageProvider(this.url);
+  const PosterImageProvider(this.url, {this.anime = false});
   final String url;
+  final bool anime;
   @override
   Future<PosterImageProvider> obtainKey(ImageConfiguration configuration) =>
       SynchronousFuture(this);
@@ -88,23 +163,27 @@ class PosterImageProvider extends ImageProvider<PosterImageProvider> {
     ImageDecoderCallback decode,
   ) => MultiFrameImageStreamCompleter(codec: _load(decode), scale: 1);
   Future<ui.Codec> _load(ImageDecoderCallback decode) async {
+    final store = anime ? _animeCache : _cache;
+    if (anime) _visibleLoads++;
     try {
-      final bytes = await _cache.load(url);
+      final bytes = await store.load(url);
       try {
         return await decode(await ui.ImmutableBuffer.fromUint8List(bytes));
       } catch (_) {
-        await _cache.invalidate(url);
+        await store.invalidate(url);
         rethrow;
       }
     } catch (_) {
       scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(this));
       rethrow;
+    } finally {
+      if (anime) _visibleLoads--;
     }
   }
 
   @override
   bool operator ==(Object other) =>
-      other is PosterImageProvider && other.url == url;
+      other is PosterImageProvider && other.url == url && other.anime == anime;
   @override
-  int get hashCode => url.hashCode;
+  int get hashCode => Object.hash(url, anime);
 }

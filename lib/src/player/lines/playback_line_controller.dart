@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import '../../domain/anime_models.dart';
+import '../../playback/anime_route_order.dart';
+import '../../playback/anime_route_preferences.dart';
 import '../../playback/catalog_short_clip.dart';
 import '../../playback/local_route_ranker.dart';
 import '../../playback/playback_request_identity.dart';
@@ -14,25 +16,63 @@ final class PlaybackLineController {
     this.catalogMovie = false,
     this.onlineCatalog = true,
     this.catalogKey = '',
+    this.animeOrder,
   });
   final String catalogKey;
   final bool onlineCatalog;
   final bool catalogMovie;
+
+  /// Resolve against the current episode and account for each decision.
+  /// Background changes never trigger a switch on their own.
+  final AnimeRouteOrder? Function()? animeOrder;
+
+  AnimeRouteOrder? get _catalogOrder {
+    if (!onlineCatalog || allowBurnedInFallback || _disposed) {
+      return null;
+    }
+    final order = animeOrder?.call();
+    return order?.catalogMovie == catalogMovie ? order : null;
+  }
+
+  AnimeRouteOrder? _orderFor(List<PlaybackLine> lines) {
+    final order = _catalogOrder;
+    if (order == null ||
+        (catalogKey.isNotEmpty && catalogKey != order.catalogKey) ||
+        !order.activeFor(lines)) {
+      return null;
+    }
+    return order;
+  }
 
   /// When true (live action only), burned-in MacCMS mirrors may be
   /// used as a last-resort automatic fallback if no cleaner route can play.
   /// Anime always keeps this false so gambling mirrors never pollute anime.
   final bool allowBurnedInFallback;
 
+  bool _animationMirror(PlaybackLine line) =>
+      onlineCatalog &&
+      !allowBurnedInFallback &&
+      line.animeMirror &&
+      line.animePlaybackMirror &&
+      line.animeFeatureMirror == catalogMovie &&
+      !line.isLive &&
+      !line.managedLiveAction &&
+      line.acceptsPublicProbe;
+
   final _failures = <PlaybackRequestKey, int>{};
   // Do not bounce straight back to the film the viewer just rejected if
   // their replacement fails. This does not mark a working route as broken.
   final _reportedMedia = <PlaybackRequestKey>{};
   final _differentEdits = <PlaybackRequestKey>{};
+  final _animeDurations = <PlaybackRequestKey, double>{};
+  // Scoped to this episode and network. A failure is not proof against
+  // another file on the same CDN, so this never vetoes a media request.
+  final _failedAnimeHosts = <(int, String)>{};
   final _rejectedReserves = <PlaybackRequestKey>{};
   Timer? _startupWait;
   void Function()? _pendingStartup;
   PlaybackRequestKey? _observationKey;
+  bool _observingAnime = false;
   Duration _observedPosition = Duration.zero;
   Duration _watched = Duration.zero;
   // A measured fallback is a final tie-break, never a preferred provider.
@@ -56,7 +96,23 @@ final class PlaybackLineController {
     _preferredProviderId = id;
   }
 
-  void rememberDecodedLine(PlaybackLine line) {
+  void rememberDecodedLine(
+    PlaybackLine line, {
+    Duration? duration,
+    bool rememberProvider = true,
+  }) {
+    if (line.animePlaybackMirror &&
+        !line.isLive &&
+        duration != null &&
+        duration >= const Duration(minutes: 10)) {
+      final key = playbackMediaRequestKey(line);
+      _animeDurations.remove(key);
+      _animeDurations[key] = duration.inMilliseconds / 1000;
+      if (_animeDurations.length > 32) {
+        _animeDurations.remove(_animeDurations.keys.first);
+      }
+    }
+    if (!rememberProvider) return;
     preferredProviderId =
         hasEditionConflict(line) ||
             LocalRouteRanker.instance.avoidForAutoplay(line)
@@ -73,11 +129,47 @@ final class PlaybackLineController {
 
   bool get isDisposed => _disposed;
 
+  void noteAnimeHostFailure(PlaybackLine line) {
+    if (_disposed ||
+        !_animationMirror(line) ||
+        !line.availableWithUrl ||
+        !(line.clientVerified || line.serverVerified) ||
+        line.expiresAt?.isAfter(DateTime.now()) == false) {
+      return;
+    }
+    final host = AnimeRouteOrder.deliveryHost(line);
+    if (host.isEmpty) return;
+    final key = (line.episodeId, host);
+    _failedAnimeHosts.remove(key);
+    _failedAnimeHosts.add(key);
+    if (_failedAnimeHosts.length > 32) {
+      _failedAnimeHosts.remove(_failedAnimeHosts.first);
+    }
+  }
+
+  void clearAnimeHostFailures() => _failedAnimeHosts.clear();
+
+  int _backupHostPenalty(
+    PlaybackLine line,
+    String currentHost, {
+    required bool limited,
+  }) {
+    final host = AnimeRouteOrder.deliveryHost(line);
+    final same = host.isEmpty || currentHost.isEmpty || host == currentHost;
+    final failed = _failedAnimeHosts.contains((line.episodeId, host));
+    // Spend a fresh host before returning to one that already failed.
+    // Within each tier keep seek-friendly copies ahead on a long resume.
+    final tier = (failed ? 2 : 0) + (limited ? 1 : 0);
+    return tier * 2 + (same ? 1 : 0);
+  }
+
   void clearFailures() {
     cancelRiskyStartup();
     _failures.clear();
+    clearAnimeHostFailures();
     _reportedMedia.clear();
     _differentEdits.clear();
+    _animeDurations.clear();
     clearReserveRejections();
     _observationKey = null;
   }
@@ -125,6 +217,10 @@ final class PlaybackLineController {
     if (preferredProviderId == line.providerId) preferredProviderId = null;
   }
 
+  void undoAdReport(PlaybackLine line) {
+    _reportedMedia.remove(playbackMediaRequestKey(line));
+  }
+
   bool _wasReported(PlaybackLine line) =>
       _reportedMedia.isNotEmpty &&
       _reportedMedia.contains(playbackMediaRequestKey(line));
@@ -161,14 +257,19 @@ final class PlaybackLineController {
     bool rememberFallback = true,
   }) {
     _observationKey = null;
+    _observingAnime =
+        _animationMirror(line) &&
+        line.available &&
+        (line.serverVerified || line.clientVerified);
     final observe =
         rememberFallback &&
         allowBurnedInFallback &&
         line.clientVerified &&
         LocalRouteRanker.instance.selectionRisk(line) == RouteAdRisk.burnedIn;
-    if (_failures.isEmpty && !observe) return;
+    if (_failures.isEmpty && !observe && !_observingAnime) return;
     final key = playbackMediaRequestKey(line);
-    if (_failures[key] == 1 || (observe && !_failures.containsKey(key))) {
+    if (_failures[key] == 1 ||
+        ((observe || _observingAnime) && !_failures.containsKey(key))) {
       _observationKey = key;
       _observedPosition = position;
       _watched = Duration.zero;
@@ -183,15 +284,37 @@ final class PlaybackLineController {
     final delta = position - _observedPosition;
     _observedPosition = position;
     // A large seek (including the initial resume) is not watched time.
-    if (delta <= Duration.zero || delta > const Duration(seconds: 3)) return;
+    if (delta <= Duration.zero || delta > const Duration(seconds: 3)) {
+      if (_observingAnime && delta != Duration.zero) _watched = Duration.zero;
+      return;
+    }
     _watched += delta;
-    if (!_failures.containsKey(key) && _watched >= const Duration(seconds: 2)) {
+    if (!_observingAnime &&
+        !_failures.containsKey(key) &&
+        _watched >= const Duration(seconds: 2)) {
       _provenFallback = _route(line);
       _observationKey = null;
     } else if (_watched >= const Duration(seconds: 10)) {
+      if (_observingAnime) {
+        if (_failedAnimeHosts.isNotEmpty) {
+          _failedAnimeHosts.remove((
+            line.episodeId,
+            AnimeRouteOrder.deliveryHost(line),
+          ));
+        }
+        LocalRouteRanker.instance.recordAnimeRun(line, stalled: false);
+      }
       _observationKey = null;
       _failures.remove(key);
     }
+  }
+
+  void onAnimeStall(PlaybackLine line) {
+    if (!_animationMirror(line)) return;
+    if (_observationKey == playbackMediaRequestKey(line)) {
+      _observationKey = null;
+    }
+    LocalRouteRanker.instance.recordAnimeRun(line, stalled: true);
   }
 
   bool markFailure(PlaybackLine line, {bool definitive = false}) {
@@ -224,8 +347,21 @@ final class PlaybackLineController {
     return true;
   }
 
-  List<PlaybackLine> reviewedLines(List<PlaybackLine> rows) =>
-      onlineCatalog ? ReviewedRequests.view(rows, catalogKey) : rows;
+  List<PlaybackLine> reviewedLines(List<PlaybackLine> rows) {
+    if (!onlineCatalog) return rows;
+    final reviewed = ReviewedRequests.view(rows, catalogKey);
+    final order = _catalogOrder;
+    if (order == null) return reviewed;
+    if (!order.isCurrent ||
+        (catalogKey.isNotEmpty && catalogKey != order.catalogKey)) {
+      return const [];
+    }
+    // Disablement and mismatched episode evidence always apply, including
+    // for an account that has never customized the automatic order.
+    return reviewed.every(order.admits)
+        ? reviewed
+        : reviewed.where(order.admits).toList();
+  }
 
   bool differentWork(PlaybackLine? line) =>
       onlineCatalog && line?.reviewedHls?.conflictsWith(catalogKey) == true;
@@ -366,9 +502,17 @@ final class PlaybackLineController {
     int episodeId, {
     PlaybackLine? recentlyDecoded,
   }) {
-    final ready = reviewedLines(
-      rows,
-    ).where((line) => line.episodeId == episodeId && _canAttempt(line));
+    final order = _orderFor(rows);
+    final eligible = reviewedLines(rows).where(
+      (line) =>
+          line.episodeId == episodeId &&
+          _canAttempt(line) &&
+          (!_animationMirror(line) ||
+              ((line.clientVerified || line.serverVerified) &&
+                  !AnimeRoutePreferences.sourceBlocked(line) &&
+                  playbackLineCanStartImmediately(line))),
+    );
+    final ready = order?.bestReadyGroup(eligible) ?? eligible;
     final ranker = LocalRouteRanker.instance;
     final healthy = ranker.firstReady(ready);
     final primary =
@@ -381,14 +525,36 @@ final class PlaybackLineController {
         ? recentlyDecoded
         : healthy;
     if (primary == null) return const [];
+    final alternates = eligible.where(
+      (line) => !playbackRepeatsMediaRequest(primary, line),
+    );
+    if (_animationMirror(primary)) {
+      final backup = nextPlayableLine(
+        currentLine: primary,
+        starting: true,
+        automaticReserve: true,
+        lines: [
+          for (final line in alternates)
+            if (!ranker.avoidForAutoplay(line) &&
+                (line.clientVerified || line.serverVerified) &&
+                playbackLineCanStartImmediately(line))
+              line,
+        ],
+      );
+      return [primary, ?backup];
+    }
     final backup = ranker.firstReady(
-      ready.where((line) => !playbackRepeatsMediaRequest(primary, line)),
+      order?.bestReadyGroup(alternates) ?? alternates,
     );
     return [primary, ?backup];
   }
 
   PlaybackLine? preferredPlayableLine(List<PlaybackLine> lines) {
     lines = reviewedLines(lines);
+    final order = _orderFor(lines);
+    if (order != null) {
+      lines = order.bestReadyGroup(lines.where(_canAttempt));
+    }
     final ranker = LocalRouteRanker.instance;
     final provider = preferredProviderId;
     var compareRenditions = false;
@@ -444,6 +610,7 @@ final class PlaybackLineController {
             ? 1
             : 2,
         ranker.needsStartupReserve(line) ? 1 : 0,
+        ranker.continuityOrder(line),
         if (_provenFallback != null) _route(line) == _provenFallback ? 0 : 1,
         (latency?.inMilliseconds ?? 30000).clamp(0, 30000),
         if (compareRenditions) -(line.videoHeight ?? 0),
@@ -495,7 +662,7 @@ final class PlaybackLineController {
           identical(current.probeReceipt, submitted.probeReceipt)) &&
       !current.isLive &&
       _canAttempt(current) &&
-      !differentEdit(duration, current) &&
+      !differentPlaybackEdit(duration, current) &&
       !LocalRouteRanker.instance.hasAdRisk(current);
 
   // A limited backup must not shorten the waiting window of a healthy open.
@@ -509,19 +676,59 @@ final class PlaybackLineController {
 
   // A duration mismatch is evidence of a different edit, not a safe seek
   // offset. Never rescale the viewer's time using the ratio of durations.
-  static int _editRank(double? seconds, PlaybackLine candidate) {
-    final other = candidate.vodSeconds;
+  static int _editRank(
+    double? seconds,
+    PlaybackLine candidate, {
+    bool resuming = false,
+    double? measured,
+  }) {
+    final other = measured ?? candidate.vodSeconds;
     if (seconds == null || !seconds.isFinite || seconds < 600) return 0;
     if (candidate.isLive || other == null || !other.isFinite || other <= 0) {
       return 1;
     }
     final delta = (seconds - other).abs();
+    // A short credit sequence can shift the rest of a TV episode. Use the
+    // same two-second match as the supplement check when resuming. Keep
+    // manual access and the existing thresholds for films and cold starts.
+    if (resuming && candidate.animeEpisodeMirror) {
+      if (delta <= 2) return 0;
+      return delta > 15 ? 2 : 1;
+    }
     if (delta <= 15) return 0;
     return delta >= 90 && delta >= seconds * 0.03 ? 2 : 1;
   }
 
   static bool differentEdit(Duration duration, PlaybackLine candidate) =>
-      _editRank(duration.inMilliseconds / 1000, candidate) == 2;
+      _editRank(duration.inMilliseconds / 1000, candidate, resuming: true) == 2;
+
+  double? _decodedDuration(PlaybackLine line) =>
+      _animeDurations.isEmpty || !line.animePlaybackMirror
+      ? null
+      : _animeDurations[playbackMediaRequestKey(line)];
+
+  /// A slow stream may still recover. Interrupt only for a known matching
+  /// runtime, even if a less precise edit could be tried after a hard error.
+  bool sameAnimeCut(Duration duration, PlaybackLine candidate) {
+    final seconds = _decodedDuration(candidate) ?? candidate.vodSeconds;
+    return duration > Duration.zero &&
+        seconds != null &&
+        seconds.isFinite &&
+        seconds > 0 &&
+        (seconds - duration.inMilliseconds / 1000).abs() <= 2;
+  }
+
+  bool differentPlaybackEdit(Duration duration, PlaybackLine candidate) {
+    final measured = _decodedDuration(candidate);
+    if (measured == null) return differentEdit(duration, candidate);
+    return _editRank(
+          duration.inMilliseconds / 1000,
+          candidate,
+          resuming: true,
+          measured: measured,
+        ) ==
+        2;
+  }
 
   // A cold scan can reject the exact request that its own fallback is
   // still checking. A withdrawn row or a changed URL is not a rejection.
@@ -571,14 +778,35 @@ final class PlaybackLineController {
     bool automaticReserve = false,
   }) {
     lines = reviewedLines(lines);
+    final order = _orderFor(lines);
     final seconds = currentDuration > Duration.zero
         ? currentDuration.inMilliseconds / 1000
         : currentLine?.vodSeconds;
     final ranker = LocalRouteRanker.instance;
+    final oldHost = currentLine != null && _animationMirror(currentLine)
+        ? AnimeRouteOrder.deliveryHost(currentLine)
+        : null;
+    final animeResume =
+        oldHost != null &&
+        !starting &&
+        currentDuration >= const Duration(minutes: 10);
     return _bestAutomaticLine(lines, (line) {
+      if (order != null && !order.isReady(line)) return null;
       if (currentLine != null &&
           (currentLine.episodeId != line.episodeId ||
               playbackRepeatsMediaRequest(currentLine, line))) {
+        return null;
+      }
+      if (oldHost != null &&
+          (line.isLive ||
+              line.isChapterResolution ||
+              line.managedLiveAction ||
+              line.animeMirror && !_animationMirror(line) ||
+              AnimeRoutePreferences.sourceBlocked(line) ||
+              line.expiresAt?.isAfter(
+                    DateTime.now().add(const Duration(seconds: 15)),
+                  ) ==
+                  false)) {
         return null;
       }
       // Reporting an ad explicitly requests a clean replacement. An
@@ -589,7 +817,18 @@ final class PlaybackLineController {
       if ((excludeAds || automaticReserve) && risk != RouteAdRisk.unknown) {
         return null;
       }
-      final edit = _editRank(seconds, line);
+      if (excludeAds && line.animeStationPromotion) return null;
+      final edit = _editRank(
+        seconds,
+        line,
+        resuming: !starting,
+        measured: starting ? null : _decodedDuration(line),
+      );
+      if (oldHost != null && automaticReserve && edit == 2) return null;
+      final fast = animeResume && edit == 0 && ranker.isFastAnimeMirror(line);
+      final hostPenalty = oldHost != null
+          ? _backupHostPenalty(line, oldHost, limited: animeResume && !fast)
+          : null;
       // Before playback starts a reported runtime is a hint. A new server
       // row with matching metadata must not displace a usable device check.
       // Still avoid known different cuts, and compare exact edits on resume.
@@ -598,11 +837,17 @@ final class PlaybackLineController {
         playbackLineCanStartImmediately(line) ? 0 : 1,
         if (starting) edit < 2 && canInterruptFor(line) ? 0 : 1,
         edit,
-        ranker.autoplayPenalty(line),
-        ranker.networkOrder(line),
-        line.clientVerified ? 0 : 1,
+        if (order == null) ...[
+          ranker.autoplayPenalty(line),
+          ranker.networkOrder(line),
+          line.clientVerified ? 0 : 1,
+          ?hostPenalty,
+        ] else
+          ...order.priority(line, backupHostPenalty: hostPenalty),
+        ranker.continuityOrder(line),
+        if (animeResume) fast ? line.latency!.inMilliseconds : 0,
       ];
-    }, zeroIsOptimal: true);
+    }, zeroIsOptimal: order == null);
   }
 
   List<PlaybackLine> preserveLoadedLineIfProbeDisagrees({

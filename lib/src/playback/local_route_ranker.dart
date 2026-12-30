@@ -10,6 +10,7 @@ import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
 import '../domain/subject_content_type.dart';
 import '../domain/route_ad_risk.dart';
+import '../rules/rule_playback_cancellation.dart';
 import '../sources/media_library_adapter.dart';
 
 export '../domain/route_ad_risk.dart';
@@ -24,7 +25,7 @@ export '../domain/route_ad_risk.dart';
 enum RouteCleanlinessTier { clean, cleanable, adHeavy }
 
 typedef _MirrorTarget = ({int episode, String resource});
-typedef _Interruption = ({DateTime until, _MirrorTarget? target});
+typedef _Interruption = ({DateTime until, _MirrorTarget? target, bool anime});
 typedef _RouteTraits = ({int network, RouteCleanlinessTier cleanliness});
 
 /// Drivers supply the fields that matter for their policy. Equal tiers may
@@ -36,9 +37,16 @@ final class PlaybackTier {
     required this.cleanliness,
     this.risk = 0,
     this.verification = 0,
+    this.continuity = 0,
     this.profile = 0,
   });
-  final int availability, risk, network, verification, cleanliness, profile;
+  final int availability,
+      risk,
+      network,
+      verification,
+      cleanliness,
+      continuity,
+      profile;
 
   int compareTo(PlaybackTier other) {
     if (availability != other.availability) {
@@ -51,6 +59,9 @@ final class PlaybackTier {
     }
     if (cleanliness != other.cleanliness) {
       return cleanliness.compareTo(other.cleanliness);
+    }
+    if (continuity != other.continuity) {
+      return continuity.compareTo(other.continuity);
     }
     return profile.compareTo(other.profile);
   }
@@ -122,6 +133,9 @@ final class LocalRouteRanker {
   // A failed transfer on the current network is a short-lived hint. Never
   // persist this as a user report or attach an ad badge to the route.
   final _interrupted = <String, _Interruption>{};
+  // Recent playback is specific to one episode and request. Aliases of
+  // identical media share feedback. Neither URLs nor observations go to disk.
+  final _animeRuns = <String, ({DateTime until, bool stalled})>{};
   Box<dynamic>? _settings;
 
   static const _cleanProviderTokens = <String>[
@@ -333,6 +347,29 @@ final class LocalRouteRanker {
   bool isAnimationPrimary(PlaybackLine line) =>
       _domesticAnimation(line) && !avoidForAutoplay(line);
 
+  /// A fresh animation mirror can race a stale one in its existing device
+  /// check. Eligibility alone never grants client verification.
+  bool canJoinAnimeStartup(PlaybackLine line) =>
+      !line.clientVerified && isFastAnimeMirror(line);
+
+  bool isFastAnimeMirror(PlaybackLine line) =>
+      line.animePlaybackMirror &&
+      line.serverVerified &&
+      (line.clientVerified || line.cacheState != 'stale') &&
+      line.startupProfile == PlaybackStartupProfile.mp4FastStart &&
+      line.format.toLowerCase() == 'mp4' &&
+      line.headers.isEmpty &&
+      !line.sizeEstimated &&
+      (line.sizeBytes ?? 0) >= 30 * 1024 * 1024 &&
+      (line.vodSeconds ?? 0) >= 180 &&
+      line.latency != null &&
+      line.latency! > Duration.zero &&
+      line.latency! <= const Duration(milliseconds: 800) &&
+      _definitionOrder(line) < 0 &&
+      isAnimationPrimary(line) &&
+      !recentlyInterrupted(line) &&
+      canRace(line);
+
   /// The caller supplies verified, unexpired rows in freshness or startup
   /// order. Remembered providers only break ties within their own group.
   PlaybackLine? firstReady(
@@ -342,6 +379,7 @@ final class LocalRouteRanker {
     final preferred = preferredProviderId?.trim();
     PlaybackLine? best;
     var bestOrder = 6;
+    var bestContinuity = 0;
     for (final line in lines) {
       if (avoidForAutoplay(line)) continue;
       final tier = _traitsOf(line).network == 0
@@ -354,9 +392,12 @@ final class LocalRouteRanker {
           preferred.isNotEmpty &&
           line.providerId == preferred;
       final order = 2 * tier + (remembered ? 0 : 1);
-      if (order < bestOrder) {
+      final continuity = continuityOrder(line);
+      if (order < bestOrder ||
+          order == bestOrder && continuity < bestContinuity) {
         best = line;
         bestOrder = order;
+        bestContinuity = continuity;
       }
     }
     return best;
@@ -518,6 +559,7 @@ final class LocalRouteRanker {
     _captionedRequests.clear();
     _captionAddresses = null;
     _interrupted.clear();
+    _animeRuns.clear();
     final saved = settings.get(_settingsKey);
     if (saved is! Map) return;
     if (saved['hostLatencyMs'] case final Map hosts) {
@@ -662,6 +704,21 @@ final class LocalRouteRanker {
     _persist();
   }
 
+  /// Reverses this user's demotion only. Independently observed risks (for
+  /// example a recurring overlay) are still handled by selectionRisk.
+  void undoAdReport(PlaybackLine line) {
+    final keys = _routeKeys(line).toList();
+    final expiry = keys.reversed
+        .map((key) => _adReportedKeys[key])
+        .nonNulls
+        .firstOrNull;
+    if (expiry == null) return;
+    for (final key in keys) {
+      if (_adReportedKeys[key] == expiry) _adReportedKeys.remove(key);
+    }
+    _persist();
+  }
+
   bool _active(Map<String, DateTime> entries, String key) {
     final expiry = entries[key];
     if (expiry == null) return false;
@@ -720,16 +777,31 @@ final class LocalRouteRanker {
     );
   }
 
-  void recordInterruption(PlaybackLine line) {
+  /// Drop both good and bad hints from the previous network. Reports,
+  /// verified content risks and other media keep their own lifetimes.
+  void invalidateAnimeNetwork() {
+    _animeRuns.clear();
+    _interrupted.removeWhere((_, hit) => hit.anime);
+  }
+
+  void recordInterruption(PlaybackLine line, {bool? anime}) {
     if (line is MediaLibraryPlaybackLine || line.isLive) return;
     final uri = Uri.tryParse(line.url?.trim() ?? '');
     if (uri == null || !uri.isScheme('http') && !uri.isScheme('https')) return;
     final expiry = _now().add(const Duration(minutes: 5));
+    if (_animeRuns.isNotEmpty && line.animeMirror) {
+      _animeRuns.remove(_animeRunKey(line));
+    }
     final target = _mirrorTarget(line, uri);
+    final animation = anime ?? line.animePlaybackMirror;
     for (final key in _routeKeys(line, interruption: true)) {
       final previous = _interruption(key);
+      // A custom rule can serve both kinds of content. A later anime
+      // observation must not take ownership of an existing movie cooldown.
+      if (animation && previous != null && !previous.anime) continue;
       _interrupted.remove(key);
       _interrupted[key] = (
+        anime: animation,
         until: expiry,
         target: previous == null || previous.target == target ? target : null,
       );
@@ -739,12 +811,79 @@ final class LocalRouteRanker {
     }
   }
 
+  String? _animeRunKey(PlaybackLine line) {
+    if (!line.animeMirror ||
+        !line.animePlaybackMirror ||
+        line.isLive ||
+        line.episodeId == 0 ||
+        line is MediaLibraryPlaybackLine ||
+        line.clientResolver != null) {
+      return null;
+    }
+    final url = line.url?.trim() ?? '';
+    if (url.isEmpty) return null;
+    final digest = _requestUrls[line] ??= stableDigest(
+      Uri.tryParse(url)?.toString() ?? url,
+    );
+    final kind = line.animeFeatureMirror ? 'movie' : 'episode';
+    return '$kind:${line.episodeId}:${line.publicHttpOnly}:$digest:${_requestHeaders(line)}';
+  }
+
+  bool? _animeStalled(PlaybackLine line) {
+    if (_animeRuns.isEmpty) return null;
+    final key = _animeRunKey(line);
+    final hit = _animeRuns[key];
+    if (hit == null) return null;
+    if (hit.until.isAfter(_now())) return hit.stalled;
+    _animeRuns.remove(key);
+    return null;
+  }
+
+  void recordAnimeRun(PlaybackLine line, {required bool stalled}) {
+    final key = _animeRunKey(line);
+    if (key == null || (!stalled && recentlyInterrupted(line))) return;
+    _animeRuns.remove(key);
+    _animeRuns[key] = (
+      until: _now().add(const Duration(minutes: 5)),
+      stalled: stalled,
+    );
+    while (_animeRuns.length > 128) {
+      _animeRuns.remove(_animeRuns.keys.first);
+    }
+  }
+
+  // Prefer a measured height to a catalogue hint. A larger 4K file does
+  // not automatically displace a quicker 1080p version.
+  static int _definitionOrder(PlaybackLine line) {
+    final height = line.videoHeight;
+    if (height != null && height > 0) return height >= 1080 ? -1 : 1;
+    return switch (line.quality.trim().toLowerCase()) {
+      '1080p' || '1440p' || '2160p' || '2k' || '4k' => -1,
+      '360p' || '480p' || '540p' || '720p' => 1,
+      _ => 0,
+    };
+  }
+
+  /// Sort by observed stability, then definition, then station credit.
+  /// The six possible tie-breaks cannot cross a stability boundary.
+  int continuityOrder(PlaybackLine line) {
+    if (!line.animeMirror || !line.animePlaybackMirror || line.isLive) return 0;
+    final credit = line.animeStationPromotion ? 1 : 0;
+    final continuity = switch (_animeStalled(line)) {
+      false => -1,
+      true => 1,
+      null => 0,
+    };
+    return 6 * continuity + 2 * _definitionOrder(line) + credit;
+  }
+
   bool recentlyInterrupted(PlaybackLine line) =>
+      _animeStalled(line) == true ||
       _interrupted.isNotEmpty &&
-      _routeKeys(
-        line,
-        interruption: true,
-      ).any((key) => _interruption(key) != null);
+          _routeKeys(
+            line,
+            interruption: true,
+          ).any((key) => _interruption(key) != null);
 
   String? preferredProvider(String? providerId) {
     final id = providerId?.trim();
@@ -1100,6 +1239,7 @@ final class LocalRouteRanker {
     _captionedRequests.clear();
     _captionAddresses = null;
     _interrupted.clear();
+    _animeRuns.clear();
   }
 
   RouteCleanlinessTier cleanlinessTierOf(PlaybackLine line) => hasAdRisk(line)
@@ -1111,6 +1251,7 @@ final class LocalRouteRanker {
   Future<PlaybackLine?> raceFastestPlayable(
     Iterable<PlaybackLine> lines, {
     required http.Client client,
+    RulePlaybackCancellationToken? cancellationToken,
     int maxCandidates = 4,
     Duration timeout = const Duration(milliseconds: 2500),
   }) async {
@@ -1118,12 +1259,22 @@ final class LocalRouteRanker {
         .where(canRace)
         .take(maxCandidates)
         .toList(growable: false);
-    if (candidates.length < 2) return null;
+    if (candidates.length < 2 || cancellationToken?.isCancelled == true) {
+      return null;
+    }
 
     final winner = Completer<PlaybackLine?>();
+    final budget = cancellationToken?.probeBudget;
+    final epoch = budget?.generation;
+    final race = cancellationToken?.fork();
+    final unlink = cancellationToken?.register(() {
+      race?.cancel();
+      if (!winner.isCompleted) winner.complete(null);
+    });
     var remaining = candidates.length;
 
-    Future<void> probe(PlaybackLine candidate) async {
+    Future<void> readPayload(PlaybackLine candidate) async {
+      if (winner.isCompleted || budget?.generation != epoch) return;
       final watch = Stopwatch()..start();
       try {
         final request = http.Request('GET', Uri.parse(candidate.url!.trim()))
@@ -1152,7 +1303,9 @@ final class LocalRouteRanker {
             body.moveNext(),
             winner.future.then((_) => false),
           ]);
-          if (!hasData || winner.isCompleted) return;
+          if (!hasData || winner.isCompleted || budget?.generation != epoch) {
+            return;
+          }
           watch.stop();
           recordHostLatency(candidate.url, watch.elapsed);
           winner.complete(candidate);
@@ -1161,6 +1314,24 @@ final class LocalRouteRanker {
         }
       } catch (_) {
         // Ignore individual probe failure; fastest valid peer wins.
+      }
+    }
+
+    Future<void> probe(PlaybackLine candidate) async {
+      try {
+        if (budget == null || race == null) {
+          await readPayload(candidate);
+        } else {
+          await budget.run(
+            Uri.parse(candidate.url!.trim()).host,
+            race,
+            () async {
+              await readPayload(candidate);
+              return true;
+            },
+            foreground: true,
+          );
+        }
       } finally {
         remaining--;
         if (remaining == 0 && !winner.isCompleted) {
@@ -1172,13 +1343,18 @@ final class LocalRouteRanker {
     for (final candidate in candidates) {
       unawaited(probe(candidate));
     }
-    return winner.future.timeout(
-      timeout,
-      onTimeout: () {
-        if (!winner.isCompleted) winner.complete(null);
-        return null;
-      },
-    );
+    try {
+      return await winner.future.timeout(
+        timeout,
+        onTimeout: () {
+          if (!winner.isCompleted) winner.complete(null);
+          return null;
+        },
+      );
+    } finally {
+      unlink?.call();
+      race?.cancel();
+    }
   }
 
   static bool canRace(PlaybackLine line) {

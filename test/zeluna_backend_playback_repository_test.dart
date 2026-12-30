@@ -1621,6 +1621,13 @@ void main() {
             lines.map(playbackLineProviderLabel),
             unorderedEquals([if (expected) '源A-3', '独立来源']),
           );
+          for (final line in lines) {
+            final mirror = expected && line.providerId == '源A-3';
+            expect(line.animePlaybackMirror, mirror);
+            expect(line.animeFeatureMirror, mirror && platform != 'TV');
+            expect(line.animeEpisodeMirror, mirror && platform == 'TV');
+            expect(line.episodeId, episode.id);
+          }
         }
       },
     );

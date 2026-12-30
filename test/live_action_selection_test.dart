@@ -4,6 +4,7 @@ import 'package:anime/src/core/identity/stable_identity.dart';
 import 'package:anime/src/data/playback_source_repository.dart';
 import 'package:anime/src/data/zeluna_backend_playback_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
+import 'package:anime/src/domain/subject_content_type.dart';
 import 'package:anime/src/playback/catalog_short_clip.dart';
 import 'package:anime/src/playback/live_action_routes.dart';
 import 'package:anime/src/playback/local_route_ranker.dart';
@@ -1021,6 +1022,131 @@ void main() {
       expect(await episodes([run(18)], managed: false), hasLength(1));
       // The existing animation policy rejects this series-only catalogue.
       expect(await episodes([run(18)], animated: true), isEmpty);
+    },
+  );
+
+  test(
+    'animated films use enabled anime rules but keep film matching',
+    () async {
+      final film = _title(film: true, animated: false);
+      final cartoon = _title(film: true, animated: true);
+      final series = _title(film: false, animated: false);
+      final rules = [
+        for (final type in RuleContentType.values)
+          feed.copyWith(
+            id: 'test:${type.name}',
+            name: type.name,
+            contentType: type,
+            managedInternal: false,
+            baseUrl: 'https://${type.name}.example.org/api.php/provide/vod',
+            searchUrl: 'https://${type.name}.example.org/api.php/provide/vod',
+          ),
+      ];
+      final seen = <String>{};
+      final resolver = RulePlaybackResolver(
+        client: MockClient((request) async {
+          if (request.url.host == 'media.example.org') {
+            if (request.url.path.endsWith('.m3u8')) {
+              return http.Response(
+                '#EXTM3U\n#EXTINF:10,\nsegment.ts\n#EXT-X-ENDLIST\n',
+                200,
+                headers: {'content-type': 'application/vnd.apple.mpegurl'},
+              );
+            }
+            return http.Response.bytes(
+              List<int>.filled(376, 0)
+                ..[0] = 0x47
+                ..[188] = 0x47,
+              206,
+              headers: {'content-type': 'video/mp2t'},
+            );
+          }
+          seen.add(request.url.host);
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'list': [
+                  for (final (category, year, label, file) in [
+                    ('动漫', '2023', '第1集', 'series'),
+                    ('动画片', '2015', '正片', 'older'),
+                    ('动画电影', '2023', '正片', 'feature'),
+                  ])
+                    {
+                      'vod_name': '北岸',
+                      'vod_year': year,
+                      'type_name': category,
+                      'vod_play_from': 'first',
+                      'vod_play_url':
+                          '$label\$https://media.example.org/$file.m3u8',
+                    },
+                ],
+              }),
+            ),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }),
+      );
+      addTearDown(resolver.clearCaches);
+      addTearDown(RulePlaybackSourceRepository.clearRuntimeCaches);
+      RulePlaybackSourceRepository repository({bool animeEnabled = true}) =>
+          RulePlaybackSourceRepository(
+            repository: RulePluginRepository(extraRules: rules),
+            ruleState: RulePluginState(
+              installedIds: {for (final rule in rules) rule.id},
+              enabledIds: {
+                for (final rule in rules)
+                  if (animeEnabled || rule.contentType != RuleContentType.anime)
+                    rule.id,
+              },
+              approvedPermissionDigests: {
+                for (final rule in rules)
+                  rule.id: rule.effectiveManifest.permissionDigest,
+              },
+              customRules: rules,
+            ),
+            resolver: resolver,
+          );
+      final repo = repository();
+      expect(subjectContentTypeOf(cartoon), SubjectContentType.movie);
+      for (final (subject, expected) in [
+        (cartoon, RuleContentType.anime),
+        (film, RuleContentType.movie),
+        (series, RuleContentType.series),
+      ]) {
+        for (final rule in rules) {
+          expect(
+            repo.canResolveProvider(subject, providerId: rule.id),
+            rule.contentType == expected,
+            reason: '$expected ${rule.id}',
+          );
+        }
+      }
+      final quick = await repo.linesForEpisodeWithPreferredProvider(
+        cartoon,
+        _episode,
+        preferredProviderId: 'test:movie',
+      );
+      expect(quick.single.providerId, 'test:anime');
+      expect(quick.single.url, endsWith('/feature.m3u8'));
+      expect(seen, {'anime.example.org'});
+      seen.clear();
+      final full = await repo.linesForEpisodeMode(
+        cartoon,
+        _episode,
+        expandAll: true,
+        forceRefresh: true,
+      );
+      expect(full.single.url, quick.single.url);
+      expect(seen, {'anime.example.org'});
+      seen.clear();
+      await repository(animeEnabled: false).linesForEpisodeMode(
+        cartoon,
+        _episode,
+        expandAll: true,
+        forceRefresh: true,
+      );
+      expect(seen, isEmpty);
     },
   );
 

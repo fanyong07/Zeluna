@@ -93,6 +93,26 @@ void main() {
     );
   });
 
+  test(
+    'resetting a series preserves the other series and rejects stale owners',
+    () async {
+      final store = PlaybackLineMemoryStore(settings);
+      store.loadForAccount(accountId: 'owner', contextVersion: 3);
+      for (final name in ['one', 'two']) {
+        await store.rememberSuccessfulProvider(
+          subject: _subject(name),
+          line: _line('source-$name'),
+          expectedContextVersion: 3,
+        );
+      }
+      await store.forgetSubject(_subject('one'), expectedContextVersion: 3);
+      await store.forgetSubject(_subject('two'), expectedContextVersion: 2);
+      store.loadForAccount(accountId: 'owner', contextVersion: 4);
+      expect(store.preferredProviderFor(_subject('one')), isNull);
+      expect(store.preferredProviderFor(_subject('two')), 'source-two');
+    },
+  );
+
   test('clearing the setting removes the current account memory', () async {
     final store = PlaybackLineMemoryStore(settings);
     store.loadForAccount(accountId: 'account-a', contextVersion: 1);

@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../domain/anime_models.dart';
+import '../domain/subject_content_type.dart';
 import 'app_design.dart';
 import 'poster_image_provider.dart';
 import 'windows_poster_grid.dart';
@@ -16,11 +17,37 @@ bool shouldShowPosterRating({double? score, int? ratingTotal}) {
   return true;
 }
 
+String? animeArtworkKey(AnimeSubject subject) =>
+    !kIsWeb &&
+        (subject.id > 0 || (subject.stableKey?.trim().isNotEmpty ?? false)) &&
+        subjectContentTypeOf(subject) == SubjectContentType.anime &&
+        usesAnimationSources(subject)
+    ? subject.identityKey
+    : null;
+
+/// One tap transfers the exact size already decoded by that card. No global
+/// title map or second network lookup is needed for the transition.
+final class PosterPreview {
+  const PosterPreview._(
+    this.work,
+    this.cover,
+    this.relay,
+    this.image,
+    this.tag,
+  );
+  final String work;
+  final String cover;
+  final Uri? relay;
+  final ImageProvider<Object> image;
+  final Object? tag;
+}
+
 class PosterCard extends StatefulWidget {
   const PosterCard({
     super.key,
     required this.subject,
     required this.onTap,
+    this.onOpenWithPoster,
     this.trailing,
     this.badge,
     this.landscape = false,
@@ -28,6 +55,7 @@ class PosterCard extends StatefulWidget {
 
   final AnimeSubject subject;
   final VoidCallback onTap;
+  final ValueChanged<PosterPreview>? onOpenWithPoster;
   final Widget? trailing;
   final String? badge;
   final bool landscape;
@@ -41,9 +69,34 @@ class _PosterCardState extends State<PosterCard> {
   bool _pressed = false;
   Record? _inputs;
   Widget? _card;
+  PosterPreview? _preview;
+  Object _tag = Object();
+
+  @override
+  void didUpdateWidget(covariant PosterCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.subject.identityKey != oldWidget.subject.identityKey ||
+        widget.subject.coverUrl != oldWidget.subject.coverUrl ||
+        widget.landscape != oldWidget.landscape) {
+      _preview = null;
+      _tag = Object();
+    }
+  }
 
   // A parent may replace the action without changing anything visible.
-  void _tap() => widget.onTap();
+  void _tap() {
+    final shown = _preview;
+    final open = widget.onOpenWithPoster;
+    if (shown != null &&
+        open != null &&
+        shown.work == animeArtworkKey(widget.subject) &&
+        shown.cover == widget.subject.coverUrl?.trim() &&
+        shown.relay == PosterNetworkScope.catalogBaseOf(context)) {
+      open(shown);
+    } else {
+      widget.onTap();
+    }
+  }
 
   void _setPressed(bool value) {
     if (_pressed == value || !mounted) return;
@@ -54,11 +107,18 @@ class _PosterCardState extends State<PosterCard> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final reduceMotion =
+        MediaQuery.disableAnimationsOf(context) ||
+        PosterNetworkScope.reduceMotionOf(context);
     final desktop = !widget.landscape && AppLayout.isWindows(context);
     // Public catalog metadata is remapped to a new subject on each build.
     // Compare the visible values, retaining no previous subject or tap closure.
     final subject = widget.subject;
+    final animeKey = animeArtworkKey(subject);
+    final transfer =
+        animeKey != null &&
+        !widget.landscape &&
+        widget.onOpenWithPoster != null;
     final title = subject.title;
     final subtitle = subject.subtitle;
     final status = widget.badge ?? subject.status;
@@ -74,6 +134,9 @@ class _PosterCardState extends State<PosterCard> {
         : subject.coverUrl;
     final secondary = widget.landscape ? _networkUrl(subject.coverUrl) : null;
     final inputs = (
+      animeKey,
+      transfer,
+      desktop,
       title,
       subtitle,
       status,
@@ -100,6 +163,17 @@ class _PosterCardState extends State<PosterCard> {
           ? scheme.primary.withValues(alpha: 0.72)
           : scheme.outlineVariant.withValues(alpha: 0.45),
       width: _hovered || _pressed ? 1.2 : 0.6,
+    );
+    final share = transfer && !desktop && !reduceMotion;
+    final art = PosterArt(
+      coverUrl: primary,
+      fallbackCoverUrl: secondary,
+      title: title,
+      allowHtmlFallback: !widget.landscape,
+      retainOnResize: desktop,
+      animeKey: animeKey,
+      onPreview: transfer ? (value) => _preview = value : null,
+      heroTag: share ? _tag : null,
     );
     return _card = Semantics(
       button: true,
@@ -161,13 +235,7 @@ class _PosterCardState extends State<PosterCard> {
                           child: Stack(
                             fit: StackFit.expand,
                             children: [
-                              PosterArt(
-                                coverUrl: primary,
-                                fallbackCoverUrl: secondary,
-                                title: title,
-                                allowHtmlFallback: !widget.landscape,
-                                retainOnResize: desktop,
-                              ),
+                              if (share) Hero(tag: _tag, child: art) else art,
                               const DecoratedBox(
                                 decoration: BoxDecoration(
                                   gradient: AppGradients.mediaScrim,
@@ -353,15 +421,23 @@ class PosterNetworkScope extends InheritedWidget {
   const PosterNetworkScope({
     super.key,
     required this.catalogBase,
+    this.reduceMotion = false,
     required super.child,
   });
   final Uri? catalogBase;
+  final bool reduceMotion;
+  static bool reduceMotionOf(BuildContext context) =>
+      context
+          .dependOnInheritedWidgetOfExactType<PosterNetworkScope>()
+          ?.reduceMotion ??
+      false;
   static Uri? catalogBaseOf(BuildContext context) => context
       .dependOnInheritedWidgetOfExactType<PosterNetworkScope>()
       ?.catalogBase;
   @override
   bool updateShouldNotify(PosterNetworkScope oldWidget) =>
-      catalogBase != oldWidget.catalogBase;
+      catalogBase != oldWidget.catalogBase ||
+      reduceMotion != oldWidget.reduceMotion;
 }
 
 class PosterArt extends StatefulWidget {
@@ -374,7 +450,16 @@ class PosterArt extends StatefulWidget {
     this.alignment = Alignment.center,
     this.allowHtmlFallback = true,
     this.retainOnResize = false,
+    this.animeKey,
+    this.preview,
+    this.heroTag,
+    this.onPreview,
   });
+
+  final String? animeKey;
+  final PosterPreview? preview;
+  final Object? heroTag;
+  final ValueChanged<PosterPreview>? onPreview;
 
   final String? coverUrl;
   final String? fallbackCoverUrl;
@@ -424,6 +509,9 @@ class _PosterArtState extends State<PosterArt> {
       widget.alignment,
       widget.allowHtmlFallback,
       widget.retainOnResize,
+      widget.animeKey,
+      widget.preview,
+      widget.heroTag,
       kIsWeb ? Uri.base : null,
     );
     if (_art != null && _inputs == inputs) return _art!;
@@ -477,44 +565,86 @@ class _PosterArtState extends State<PosterArt> {
         final hasFallback = index < urls.length - 1;
         // Keep the frame across resolution changes only. A different title's
         // artwork, fallback or catalog must never inherit the previous frame.
+        final id = widget.animeKey;
         final key = retain
-            ? ValueKey((primary, secondary, relay))
-            : ValueKey(url);
+            ? ValueKey((id, primary, secondary, relay))
+            : id == null
+            ? ValueKey(url)
+            : ValueKey((id, url));
         if (key != _painted) _painted = null;
+        final source = createPosterImageProvider(
+          url,
+          allowHtmlFallback: widget.allowHtmlFallback,
+          anime: id != null,
+        );
+        final sized = ResizeImage.resizeIfNeeded(width, height, source);
+        final transferable = id != null && canWarmAnimePoster(url);
+        if (transferable) trackAnimeCover(sized, url);
+        final preview = widget.preview;
+        final sameCover =
+            preview != null &&
+            id == preview.work &&
+            preview.relay == relay &&
+            (preview.cover == primary || preview.cover == secondary);
+        Widget waiting(bool loading) => sameCover
+            ? Image(
+                image: preview.image,
+                fit: widget.fit,
+                alignment: widget.alignment,
+                filterQuality: FilterQuality.low,
+                excludeFromSemantics: true,
+                errorBuilder: (_, _, _) => placeholder(loading: loading),
+              )
+            : placeholder(loading: loading);
         return Image(
-          image: ResizeImage.resizeIfNeeded(
-            width,
-            height,
-            createPosterImageProvider(
-              url,
-              allowHtmlFallback: widget.allowHtmlFallback,
-            ),
-          ),
+          image: sized,
           key: key,
           gaplessPlayback: retain,
           fit: widget.fit,
           alignment: widget.alignment,
           filterQuality: FilterQuality.low,
           frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+            if (frame != null &&
+                transferable &&
+                identical(_urls, urls) &&
+                _index == index &&
+                widget.animeKey == id) {
+              widget.onPreview?.call(
+                PosterPreview._(id, primary, relay, sized, widget.heroTag),
+              );
+            }
             if (retain && _painted == key) return child;
             if (retain && frame != null) _painted = key;
             if (wasSynchronouslyLoaded) return child;
             if (frame == null) {
-              return placeholder(loading: true);
+              return waiting(true);
             }
-            if (MediaQuery.disableAnimationsOf(context)) return child;
+            // Never insert a transparent frame in front of a ready card.
+            // A detail upgrade still blends over the existing small image.
+            if ((transferable && !sameCover) ||
+                MediaQuery.disableAnimationsOf(context) ||
+                PosterNetworkScope.reduceMotionOf(context)) {
+              return child;
+            }
             return TweenAnimationBuilder<double>(
               tween: Tween(begin: 0, end: 1),
               duration: AppMotion.standard,
               curve: Curves.easeOut,
               child: child,
-              builder: (context, opacity, child) =>
-                  Opacity(opacity: opacity, child: child),
+              builder: (context, opacity, child) {
+                final image = Opacity(opacity: opacity, child: child);
+                return sameCover && opacity < 1
+                    ? Stack(
+                        fit: StackFit.expand,
+                        children: [waiting(false), image],
+                      )
+                    : image;
+              },
             );
           },
           errorBuilder: (context, error, stackTrace) {
             if (hasFallback) _tryNext(urls, index);
-            return placeholder(loading: hasFallback);
+            return waiting(hasFallback);
           },
         );
       },
@@ -527,7 +657,12 @@ class BackdropArt extends StatelessWidget {
     super.key,
     required this.bannerUrl,
     required this.posterUrl,
+    this.animeKey,
+    this.preview,
   });
+
+  final String? animeKey;
+  final PosterPreview? preview;
 
   final String? bannerUrl;
   final String? posterUrl;
@@ -540,6 +675,8 @@ class BackdropArt extends StatelessWidget {
       return PosterArt(
         coverUrl: banner,
         fallbackCoverUrl: poster,
+        animeKey: animeKey,
+        preview: preview,
         allowHtmlFallback: false,
       );
     }
@@ -552,7 +689,12 @@ class BackdropArt extends StatelessWidget {
             defaultTargetPlatform == TargetPlatform.iOS);
     final background = Transform.scale(
       scale: isMobile ? 1.08 : 1.16,
-      child: PosterArt(coverUrl: poster, allowHtmlFallback: false),
+      child: PosterArt(
+        coverUrl: poster,
+        allowHtmlFallback: false,
+        animeKey: animeKey,
+        preview: preview,
+      ),
     );
     return Stack(
       fit: StackFit.expand,
@@ -567,17 +709,20 @@ class BackdropArt extends StatelessWidget {
         ColoredBox(
           color: isMobile ? const Color(0xA6000000) : const Color(0x70000000),
         ),
-        Center(
-          child: FractionallySizedBox(
-            widthFactor: 0.72,
-            heightFactor: 0.86,
-            child: PosterArt(
-              coverUrl: poster,
-              fit: BoxFit.contain,
-              allowHtmlFallback: false,
+        if (!isMobile || animeKey == null)
+          Center(
+            child: FractionallySizedBox(
+              widthFactor: 0.72,
+              heightFactor: 0.86,
+              child: PosterArt(
+                coverUrl: poster,
+                animeKey: animeKey,
+                preview: preview,
+                fit: BoxFit.contain,
+                allowHtmlFallback: false,
+              ),
             ),
           ),
-        ),
       ],
     );
   }
@@ -806,6 +951,25 @@ int? _decodeDimension(double logicalPixels, double pixelRatio) {
     return null;
   }
   return (logicalPixels * pixelRatio).ceil().clamp(1, 2048);
+}
+
+String? nextAnimeCover(
+  AnimeSubject subject, {
+  required double width,
+  required double pixelRatio,
+  required bool desktop,
+  required Uri? relay,
+}) {
+  if (animeArtworkKey(subject) == null) return null;
+  final requested = _decodeDimension(width, pixelRatio);
+  if (requested == null) return null;
+  final urls = posterImageCandidates(
+    subject.coverUrl ?? '',
+    targetPixelWidth: desktop ? _desktopDecodeWidth(requested) : requested,
+    catalogProxyBase: relay,
+  );
+  // A speculative request never skips the configured relay or tries fallbacks.
+  return urls.isNotEmpty && canWarmAnimePoster(urls.first) ? urls.first : null;
 }
 
 @visibleForTesting

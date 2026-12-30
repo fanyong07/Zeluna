@@ -104,6 +104,7 @@ class _DesktopTheaterLayoutState extends State<_DesktopTheaterLayout> {
       displayLines,
       _layout.line,
       _layout.failedRequests,
+      order: context.getInheritedWidgetOfExactType<AnimeLineScope>()?.order,
       onSelected: _layout.onLineSelected,
       onReportAd: _layout.onReportAd,
     );

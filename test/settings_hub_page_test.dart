@@ -462,6 +462,48 @@ void main() {
     },
   );
 
+  testWidgets(
+    'anime cover controls show device usage and require confirmation',
+    (tester) async {
+      var clears = 0;
+      final controller = await form(
+        tester,
+        HomeSettingsPage(
+          readCoverUsage: () async =>
+              clears == 0 ? (count: 42, bytes: 2510000) : (count: 0, bytes: 0),
+          clearCovers: () async {
+            clears++;
+          },
+        ),
+      );
+      expect(find.textContaining('42 张'), findsOneWidget);
+      expect(find.textContaining('2.51 MB'), findsOneWidget);
+      final toggle = find.byKey(const ValueKey('setting_switch_预加载番剧封面'));
+      await tester.ensureVisible(toggle);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(controller.updated?.preloadAnimeCovers, isFalse);
+      expect(controller.updated?.personalizedRecommendations, isTrue);
+      final row = find.text('番剧封面缓存');
+      await tester.ensureVisible(row);
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(clears, 0);
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('confirm-clear-anime-covers')),
+      );
+      await tester.pumpAndSettle();
+      expect(clears, 1);
+      expect(find.text('暂无缓存'), findsOneWidget);
+      expect(controller.playbackWrites, 0);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('home settings route delegates recommendation reset', (
     tester,
   ) async {

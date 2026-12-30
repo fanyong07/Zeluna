@@ -48,6 +48,7 @@ export 'rule_http_policy.dart'
 part 'playback_resolver/anime_site_apis.dart';
 part 'playback_resolver/animeko.dart';
 part 'playback_resolver/candidate_search.dart';
+part 'playback_resolver/hls_size.dart';
 part 'playback_resolver/media_metadata.dart';
 part 'playback_resolver/media_probe.dart';
 part 'playback_resolver/page_sources.dart';
@@ -258,6 +259,13 @@ class RulePlaybackResolver {
     final request = line.hasFrozenHeaders
         ? line
         : line.withEvidence(freezeHeaders: true);
+    final budget = cancellationToken?.probeBudget;
+    final epoch = budget?.generation;
+    bool retired() =>
+        cancellationToken?.isCancelled == true ||
+        budget?.disposed == true ||
+        budget?.generation != epoch;
+    if (retired()) return line;
     final injectedClient = line.publicHttpOnly
         ? _drpyPublicClient ?? _client
         : _client;
@@ -281,6 +289,7 @@ class RulePlaybackResolver {
       if (line.publicHttpOnly) {
         await _drpyRuntime.ensurePublicUri(target);
       }
+      if (retired()) return line;
       final generation = _cacheGeneration;
       final handoff =
           catalogHls ||
@@ -302,13 +311,31 @@ class RulePlaybackResolver {
           )._probePlayableUrl(
             rawUrl,
             headers,
+            rendition: cancellationToken?.probeCacheScope == null
+                ? null
+                : stableDigest(
+                    jsonEncode([
+                      line.episodeId,
+                      line.quality,
+                      line.videoWidth,
+                      line.videoHeight,
+                      line.bitrate,
+                      line.expiresAt?.millisecondsSinceEpoch,
+                    ]),
+                  ),
             catalog: line.sourceInventoryId.isNotEmpty,
             handoff: handoff,
             live: line.isLive,
             enrichMetadata: enrichMetadata,
             forceRefresh: forceRefresh,
           );
-      final result = _copyPlaybackLineWithProbe(request, probe);
+      if (retired()) return line;
+      final result = _copyPlaybackLineWithProbe(
+        request,
+        probe,
+        measuredAnimeSize:
+            enrichMetadata && cancellationToken?.measureAnimeSize == true,
+      );
       if (generation == _cacheGeneration &&
           cancellationToken?.isCancelled != true) {
         if (forceRefresh &&
@@ -322,7 +349,7 @@ class RulePlaybackResolver {
       }
       return result;
     } catch (error) {
-      if (cancellationToken?.isCancelled ?? false) return line;
+      if (retired()) return line;
       return _copyPlaybackLineWithProbe(
         request,
         _PlayableProbeResult(
@@ -380,7 +407,7 @@ class RulePlaybackResolver {
     final injected = _rulePublicClient ?? _client;
     final client =
         injected ?? createUntrustedSourceHttpClient(timeout: timeout);
-    final child = RulePlaybackCancellationToken();
+    final child = cancellationToken?.fork() ?? RulePlaybackCancellationToken();
     final unlink = cancellationToken?.register(child.cancel);
     final timer = Timer(timeout, child.cancel);
     final watch = Stopwatch()..start();
@@ -437,6 +464,8 @@ class RulePlaybackResolver {
         cacheState: line.cacheState,
         sourceName: line.sourceName,
         animeMirror: line.animeMirror,
+        animeEpisodeMirror: line.animeEpisodeMirror,
+        animeFeatureMirror: line.animeFeatureMirror,
         sourceInventoryId: line.sourceInventoryId,
         clientQuerySupported: line.clientQuerySupported,
         queryLocation: line.queryLocation == 'hybrid' ? 'hybrid' : 'local',
@@ -721,6 +750,8 @@ final class _RuleLookup extends _MediaRequest {
       url: rejected ? null : normalized,
       headers: headers,
       latency: probe.latency,
+      probeResponseTime: media?.responseTime,
+      probeFirstChunkTime: media?.firstChunkTime,
       sizeLabel: media == null ? null : _probeSizeLabel(media),
       sizeBytes: media?.sizeBytes,
       sizeEstimated: media?.sizeEstimated ?? false,
@@ -798,8 +829,9 @@ bool _isTerminalProbeFailure(String category) => const {
 
 PlaybackLine _copyPlaybackLineWithProbe(
   PlaybackLine line,
-  _PlayableProbeResult probe,
-) {
+  _PlayableProbeResult probe, {
+  bool measuredAnimeSize = false,
+}) {
   if (probe.available &&
       !line.isLive &&
       !probe.isLive &&
@@ -821,7 +853,18 @@ PlaybackLine _copyPlaybackLineWithProbe(
       line.clientResolver == null &&
       (line.url?.trim().isNotEmpty ?? false);
   final selected = probe.available && probe.adaptive && detectedFormat == 'HLS';
-  return line.withEvidence(
+  final measured =
+      measuredAnimeSize && probe.available && detectedFormat == 'HLS';
+  // A verified master may have moved to a different rendition. Only the
+  // same direct playlist can keep a known size in preference to a new guess.
+  final keepActual =
+      measured &&
+      !selected &&
+      !line.adaptive &&
+      !line.sizeEstimated &&
+      (line.sizeBytes ?? 0) > 0 &&
+      (probe.sizeEstimated || probe.sizeBytes == null);
+  final result = line.withEvidence(
     outcome: probe.available
         ? ClientProbeOutcome.passed
         : terminalFailure
@@ -834,10 +877,15 @@ PlaybackLine _copyPlaybackLineWithProbe(
         : null,
     format: detectedFormat.isEmpty ? null : detectedFormat,
     latency: probe.latency,
+    probeResponseTime: probe.responseTime,
+    probeFirstChunkTime: probe.firstChunkTime,
     replaceRendition: selected,
-    sizeLabel: selected ? _probeSizeLabel(probe) : null,
-    sizeBytes: probe.sizeBytes,
-    sizeEstimated: selected || probe.sizeBytes != null
+    clearEstimate: measured,
+    sizeLabel: selected || measured && !keepActual
+        ? _probeSizeLabel(probe)
+        : null,
+    sizeBytes: keepActual ? null : probe.sizeBytes,
+    sizeEstimated: selected || !keepActual && probe.sizeBytes != null
         ? probe.sizeEstimated
         : null,
     videoWidth: probe.videoWidth,
@@ -876,6 +924,10 @@ PlaybackLine _copyPlaybackLineWithProbe(
               : line.message)
         : probe.message,
   );
+  if (measured && !keepActual && probe.pendingPanelSample) {
+    _pendingHlsSample[result.probeReceipt] = true;
+  }
+  return result;
 }
 
 String _friendlyError(Object error) {

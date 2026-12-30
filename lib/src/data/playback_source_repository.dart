@@ -267,6 +267,7 @@ typedef _RuleLookupScope = ({
   String namespace,
   String config,
   String media,
+  String? probeScope,
 });
 typedef _RuleLookupKey = ({
   _RuleLookupScope scope,
@@ -591,7 +592,8 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     // A producer owns its child cancellation. StreamController invokes onCancel
     // even after normal close: using the caller's token there would cancel the
     // parallel backend producer and prevent the page's final scan update.
-    final sessionToken = RulePlaybackCancellationToken();
+    final sessionToken =
+        cancellationToken?.fork() ?? RulePlaybackCancellationToken();
     void Function()? unlinkSession;
     late final StreamController<PlaybackLineLookupUpdate> controller;
     var started = false;
@@ -921,7 +923,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     bool reportTimeout = false,
     bool countFailure = true,
   }) async {
-    final token = RulePlaybackCancellationToken();
+    final token = cancellationToken.fork();
     final unlink = cancellationToken.register(token.cancel);
     try {
       final lines = await token.waitFor(
@@ -971,14 +973,19 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     if (forceRefresh) {
       _prepareForceRefresh(subject, episode, cancellationToken);
     } else if (startup != null && !expandAll) {
-      final hit = _verifiedPeerHit(rules, subject, episode);
+      final hit = _verifiedPeerHit(
+        rules,
+        subject,
+        episode,
+        cancellationToken?.probeCacheScope,
+      );
       if (hit != null) return hit;
     }
     final concurrency = expandAll
         ? _expandedLookupConcurrency
         : _quickLookupConcurrency;
     final ranker = LocalRouteRanker.instance;
-    final token = RulePlaybackCancellationToken();
+    final token = cancellationToken?.fork() ?? RulePlaybackCancellationToken();
     final unlink = cancellationToken?.register(token.cancel);
     final deadline = Timer(budget, token.cancel);
     Timer? alternative;
@@ -1043,11 +1050,16 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     return expandAll ? ordered : ranker.fallbacksLast(ordered);
   }
 
-  _RuleLookupScope _cacheScope(RulePlugin rule, String media) => (
+  _RuleLookupScope _cacheScope(
+    RulePlugin rule,
+    String media,
+    String? probeScope,
+  ) => (
     resolver: _resolverKeys[_resolver] ??= Object(),
     namespace: _cacheNamespace,
     config: _ruleConfigDigest(rule),
     media: media,
+    probeScope: probeScope,
   );
 
   // A verified peer already in the quick shortlist needs no network slot.
@@ -1056,6 +1068,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     List<RulePlugin> rules,
     AnimeSubject subject,
     AnimeEpisode episode,
+    String? probeScope,
   ) {
     if (rules.length <= _quickLookupConcurrency ||
         _ruleLookupCache.isEmpty ||
@@ -1087,7 +1100,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
       }
       final hit =
           _ruleLookupCache[(
-            scope: _cacheScope(rule, media),
+            scope: _cacheScope(rule, media, probeScope),
             title: null,
             verified: false,
           )];
@@ -1137,7 +1150,12 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     required bool countFailure,
     required RulePlaybackCancellationToken cancellationToken,
   }) {
-    if (cancellationToken.isCancelled) return Future.value(const []);
+    final budget = cancellationToken.probeBudget;
+    final epoch = budget?.generation;
+    bool retired() => budget?.disposed == true || budget?.generation != epoch;
+    if (cancellationToken.isCancelled || retired()) {
+      return Future.value(const []);
+    }
     Future<List<PlaybackLine>> resolve(
       RulePlaybackCancellationToken token,
     ) async => linesMatchingEpisode(
@@ -1151,12 +1169,15 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
       episode.id,
     );
     if (_ruleContainsPrivateCredentials(rule)) {
-      return resolve(cancellationToken).onError((_, _) => const []);
+      return resolve(cancellationToken)
+          .then<List<PlaybackLine>>((lines) => retired() ? const [] : lines)
+          .onError((_, _) => const []);
     }
     final now = DateTime.now();
     final scope = _cacheScope(
       rule,
       jsonEncode(playbackLookupContext(subject, episode)),
+      cancellationToken.probeCacheScope,
     );
     // Refresh retires both modes. An ordinary lookup must only reuse a
     // response obtained with the same verification policy.
@@ -1176,7 +1197,10 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
     // a matching progressive discovery running and vice versa. The last
     // reader retires the entry before cancelling even a non-cooperative
     // transport, so a new lookup can never inherit an abandoned request.
-    final flight = _inFlightRuleLookups.putIfAbsent(key, _RuleFlight.new);
+    final flight = _inFlightRuleLookups.putIfAbsent(
+      key,
+      () => _RuleFlight(cancellationToken.fork()),
+    );
     final first = ++flight.readers == 1;
     cancellationToken.register(() {
       if (--flight.readers != 0) return;
@@ -1189,6 +1213,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
 
     bool current() =>
         !flight.token.isCancelled &&
+        !retired() &&
         identical(_inFlightRuleLookups[key], flight);
 
     Future<List<PlaybackLine>> run() async {
@@ -1196,6 +1221,7 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
       try {
         final lines = await resolve(flight.token);
         stopwatch.stop();
+        if (retired()) return const [];
         final immutable = List<PlaybackLine>.unmodifiable(
           _withFallbackLatency(lines, stopwatch.elapsed),
         );
@@ -1702,6 +1728,9 @@ class RulePlaybackSourceRepository extends PlaybackSourceRepository
   }
 
   RuleContentType _contentTypeFor(AnimeSubject subject) {
+    // Select the user's animation rules independently of release format.
+    // Resolvers still receive the original film for title/year matching.
+    if (usesAnimationSources(subject)) return RuleContentType.anime;
     return switch (subjectContentTypeOf(subject)) {
       SubjectContentType.anime => RuleContentType.anime,
       SubjectContentType.series => RuleContentType.series,
@@ -1817,7 +1846,8 @@ class _RuleResolution {
 }
 
 class _RuleFlight {
-  final token = RulePlaybackCancellationToken();
+  _RuleFlight(this.token);
+  final RulePlaybackCancellationToken token;
   final result = Completer<List<PlaybackLine>>();
   int readers = 0;
 }

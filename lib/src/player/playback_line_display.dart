@@ -518,6 +518,7 @@ PlaybackLine _mergeProbeMetadata(PlaybackLine previous, PlaybackLine incoming) {
 PlaybackLine mergePlaybackLineMediaMetadata({
   required PlaybackLine current,
   required PlaybackLine metadata,
+  bool clearStaleEstimate = false,
 }) {
   final currentUrl = current.url?.trim() ?? '';
   if (current is MediaLibraryPlaybackLine ||
@@ -553,24 +554,42 @@ PlaybackLine mergePlaybackLineMediaMetadata({
             metadata.isLive &&
             metadata.available &&
             (current.reviewedHls == null || metadata.clientVerified)
-        ? current.withEvidence(isLive: true)
+        ? current.withEvidence(isLive: true, clearEstimate: true)
         : current;
   }
   final sameDevice =
       metadata.available && metadata.clientVerified && sameRequest;
+  final forgetSize =
+      clearStaleEstimate &&
+      sameDevice &&
+      !hasMetadataBytes &&
+      !useLegacyMetadata &&
+      current.sizeEstimated &&
+      const {'hls', 'm3u8'}.contains(metadata.format.toLowerCase());
   return current.withEvidence(
+    clearEstimate: forgetSize,
+    probeResponseTime: sameDevice ? metadata.probeResponseTime : null,
+    probeFirstChunkTime: sameDevice ? metadata.probeFirstChunkTime : null,
     quality: measuredText(metadata.quality, current.quality),
     format: measuredText(metadata.format, current.format),
     latency: metadata.latency != null && metadata.latency! >= Duration.zero
         ? metadata.latency
         : current.latency,
-    sizeLabel: useLegacyMetadata
+    sizeLabel: forgetSize
+        ? null
+        : useLegacyMetadata
         ? legacyMetadata
         : useMetadataBytes
         ? metadata.sizeLabel ?? current.sizeLabel
         : current.sizeLabel,
-    sizeBytes: useMetadataBytes ? metadata.sizeBytes : current.sizeBytes,
-    sizeEstimated: useMetadataBytes || useLegacyMetadata
+    sizeBytes: forgetSize
+        ? null
+        : useMetadataBytes
+        ? metadata.sizeBytes
+        : current.sizeBytes,
+    sizeEstimated: forgetSize
+        ? false
+        : useMetadataBytes || useLegacyMetadata
         ? metadata.sizeEstimated
         : current.sizeEstimated,
     videoWidth: positive(metadata.videoWidth, current.videoWidth),
@@ -694,6 +713,7 @@ List<PlaybackLine> sortPlaybackLinesForDisplay(Iterable<PlaybackLine> lines) {
       availability: _availabilityRank(line),
       risk: line.available ? ranker.selectionRisk(line).index : 0,
       network: ranker.networkOrder(line),
+      continuity: line.available ? ranker.continuityOrder(line) : 0,
       cleanliness: line.available ? ranker.cleanlinessTierOf(line).index : 0,
     ),
   );

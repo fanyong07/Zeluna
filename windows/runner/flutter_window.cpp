@@ -1,8 +1,15 @@
+#include <winsock2.h>
+#include <ws2ipdef.h>
+#include <iphlpapi.h>
+
 #include "flutter_window.h"
 
 #include <flutter/encodable_value.h>
+#include <flutter/event_stream_handler_functions.h>
 #include <flutter_windows.h>
 #include <commctrl.h>
+#include <netlistmgr.h>
+#include <wrl/client.h>
 #include <windowsx.h>
 
 #include <cstdlib>
@@ -12,10 +19,25 @@
 
 #include "flutter/generated_plugin_registrant.h"
 
+#pragma comment(lib, "iphlpapi.lib")
+
 namespace {
 
 constexpr char kStorageChannelName[] = "app.anime.anime/storage";
 constexpr char kWindowChannelName[] = "app.anime.anime/window";
+constexpr char kNetworkChannelName[] = "app.anime.anime/network-status";
+constexpr char kNetworkEventsName[] = "app.anime.anime/download-network-changes";
+constexpr UINT kDefaultRouteChanged = WM_APP + 0x451;
+
+// Network callbacks run off the Flutter thread. Only post an invalidation,
+// never the route, interface identity, destination or gateway.
+void WINAPI DefaultRouteChanged(PVOID context, PMIB_IPFORWARD_ROW2 row,
+                                MIB_NOTIFICATION_TYPE change) {
+  if (!row || row->DestinationPrefix.PrefixLength == 0) {
+    ::PostMessage(static_cast<HWND>(context), kDefaultRouteChanged,
+                  change == MibInitialNotification ? 0 : 1, 0);
+  }
+}
 
 // Flutter draws to a child HWND. Let Windows own the outside resize handles
 // and a small strip just inside each edge, including the new top edge.
@@ -147,6 +169,77 @@ bool FlutterWindow::OnCreate() {
   }
   flutter_controller_ = std::move(controller);
   RegisterPlugins(flutter_controller_->engine());
+  network_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), kNetworkChannelName,
+          &flutter::StandardMethodCodec::GetInstance());
+  network_channel_->SetMethodCallHandler(
+      [this, costs = Microsoft::WRL::ComPtr<INetworkCostManager>()](
+          const flutter::MethodCall<flutter::EncodableValue>& call,
+          std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+              result) mutable {
+        const bool playback = call.method_name() == "playbackNetwork";
+        if (!playback && call.method_name() != "canPrefetchArtwork") {
+          result->NotImplemented();
+          return;
+        }
+        // A null destination reports the default connection. Only a plain
+        // unrestricted result permits speculative traffic (no roaming flags).
+        if (!costs) {
+          ::CoCreateInstance(__uuidof(NetworkListManager), nullptr, CLSCTX_ALL,
+                             IID_PPV_ARGS(costs.GetAddressOf()));
+        }
+        DWORD cost = NLM_CONNECTION_COST_UNKNOWN;
+        const bool known = costs && SUCCEEDED(costs->GetCost(&cost, nullptr));
+        if (!known) costs.Reset();
+        if (playback) {
+          std::string kind = "unknown";
+          Microsoft::WRL::ComPtr<INetworkListManager> manager;
+          VARIANT_BOOL connected = VARIANT_FALSE;
+          if (known && SUCCEEDED(costs.As(&manager)) &&
+              SUCCEEDED(manager->get_IsConnected(&connected))) {
+            if (connected == VARIANT_FALSE) {
+              kind = "offline";
+            } else if (cost == NLM_CONNECTION_COST_UNRESTRICTED) {
+              kind = "unmetered";
+            } else if (cost != NLM_CONNECTION_COST_UNKNOWN) {
+              kind = "metered";
+            }
+          }
+          if (network_sink_ && !route_notifications_) kind = "unknown";
+          result->Success(flutter::EncodableValue(flutter::EncodableList{
+              flutter::EncodableValue(kind),
+              flutter::EncodableValue(route_generation_),
+              flutter::EncodableValue(kind != "unmetered")}));
+          return;
+        }
+        result->Success(flutter::EncodableValue(
+            known && cost == NLM_CONNECTION_COST_UNRESTRICTED));
+      });
+  using Value = flutter::EncodableValue;
+  network_events_ = std::make_unique<flutter::EventChannel<Value>>(
+      flutter_controller_->engine()->messenger(), kNetworkEventsName,
+      &flutter::StandardMethodCodec::GetInstance());
+  network_events_->SetStreamHandler(
+      std::make_unique<flutter::StreamHandlerFunctions<Value>>(
+          [this](const Value*, std::unique_ptr<flutter::EventSink<Value>>&& sink)
+              -> std::unique_ptr<flutter::StreamHandlerError<Value>> {
+            StopRouteNotifications();
+            network_sink_ = std::move(sink);
+            // Request an initial event to cover any change between the first
+            // status read and the start of this subscription.
+            if (::NotifyRouteChange2(AF_UNSPEC, DefaultRouteChanged, GetHandle(),
+                                     TRUE, &route_notifications_) != NO_ERROR) {
+              route_notifications_ = nullptr;
+              network_sink_->Error("network_unavailable");
+            }
+            return nullptr;
+          },
+          [this](const Value*)
+              -> std::unique_ptr<flutter::StreamHandlerError<Value>> {
+            StopRouteNotifications();
+            return nullptr;
+          }));
   storage_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
           flutter_controller_->engine()->messenger(), kStorageChannelName,
@@ -265,7 +358,24 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+void FlutterWindow::StopRouteNotifications() {
+  if (route_notifications_) {
+    ::CancelMibChangeNotify2(route_notifications_);
+    route_notifications_ = nullptr;
+  }
+  network_sink_.reset();
+}
+
 void FlutterWindow::OnDestroy() {
+  StopRouteNotifications();
+  if (network_events_) {
+    network_events_->SetStreamHandler(nullptr);
+    network_events_.reset();
+  }
+  if (network_channel_) {
+    network_channel_->SetMethodCallHandler(nullptr);
+    network_channel_.reset();
+  }
   if (window_channel_) {
     window_channel_->SetMethodCallHandler(nullptr);
     window_channel_.reset();
@@ -494,6 +604,13 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == kDefaultRouteChanged) {
+    if (route_notifications_ && network_sink_) {
+      if (wparam) ++route_generation_;
+      network_sink_->Success();
+    }
+    return 0;
+  }
   if (integrated_title_bar_) {
     if (message == WM_NCCALCSIZE && wparam != 0 &&
         (::GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CAPTION)) {

@@ -20,6 +20,10 @@ const _availableProbeCacheTtl = Duration(minutes: 2);
 const _failedProbeCacheTtl = Duration(seconds: 20);
 const _maxProbeCacheEntries = 256;
 
+// A monotonic timeline lets each probe time its own validated child resource
+// across redirects, retries, and concurrent requests. Only durations leave it.
+final _mediaProbeClock = Stopwatch()..start();
+
 /// Enrichment and mandatory verification belong to one request. Carry a
 /// complete child manifest forward and the verified segment size back. These
 /// are never shared between opens, clients, credentials or cancellation scopes.
@@ -28,6 +32,7 @@ final class _HlsProbeSamples {
   _PlayableProbeResponse? root;
   ({Uri uri, _PlayableProbeResponse sample})? variant;
   ({Uri uri, int? bytes, bool direct})? segment;
+  Duration? firstMediaAt;
   bool largeOpening = false;
   bool deferredFirst = false;
   ({String host, String prefix})? opening;
@@ -36,6 +41,7 @@ final class _HlsProbeSamples {
   Set<int> rejectedLines = const {};
   (int, int)? preferred;
   VerifiedVodRoot? _fallback;
+  bool pendingPanelSample = false;
 
   _VodIdentity? selectionFor(
     int generation,
@@ -120,6 +126,7 @@ extension _MediaProbe on _MediaRequest {
     bool catalog = false,
     bool live = false,
     _HlsProbeSamples? handoff,
+    String? rendition,
   }) async {
     final target = Uri.tryParse(url);
     if (target == null || !target.hasScheme) {
@@ -144,14 +151,22 @@ extension _MediaProbe on _MediaRequest {
       target,
       requestManifest ? _manifestProbeHeaders(sourceHeaders) : sourceHeaders,
     );
+    final token = cancellationToken;
+    final budget = token?.probeBudget;
+    final epoch = budget?.generation;
+    final measuring = token?.measureAnimeSize == true;
+    final refresh = forceRefresh || token?.refreshAnimeMeasurement == true;
+    final cacheScope = token?.probeCacheScope;
+    final session = cacheScope == null ? '' : '_$cacheScope:${rendition ?? ''}';
     final requestKey = ruleRequestCacheKey(
       'PROBE${catalog ? '_CATALOG' : ''}${live ? '_LIVE' : ''}'
-      '${publicHttpOnly ? '_DRPY_PUBLIC' : ''}',
+      '${publicHttpOnly ? '_DRPY_PUBLIC' : ''}$session'
+      '${measuring ? '_MEASURE' : ''}',
       requestUri,
       requestHeaders,
     );
     final key = (requestKey, enrichMetadata);
-    if (!forceRefresh) {
+    if (!refresh) {
       final cached = resolver._probeCache[key];
       if (cached != null) {
         if (DateTime.now().isBefore(cached.expiresAt)) return cached.value;
@@ -164,7 +179,7 @@ extension _MediaProbe on _MediaRequest {
       requestKey,
       _PendingProbes.new,
     );
-    final scope = (this, enrichMetadata, forceRefresh);
+    final scope = (this, enrichMetadata, refresh);
     final existing = pending.active[scope];
     if (existing != null && existing.id >= pending.published) {
       return existing.work;
@@ -179,26 +194,48 @@ extension _MediaProbe on _MediaRequest {
       headers: headers,
       publicHttpOnly: publicHttpOnly,
     );
-    final request = limiter.run(
-      () => _performPlayableProbe(
-        generation: cacheGeneration,
-        sourceUri: target,
-        requestUri: requestUri,
-        requestManifest: requestManifest,
-        headers: requestHeaders,
-        mediaHeaders: headers,
-        sourceHeaders: sourceHeaders,
-        enrichMetadata: enrichMetadata,
-        catalog: catalog,
-        live: live,
-        handoff: handoff,
-      ),
-      cancellationToken: cancellationToken,
+    Future<_PlayableProbeResult> perform() => _performPlayableProbe(
+      generation: cacheGeneration,
+      sourceUri: target,
+      requestUri: requestUri,
+      requestManifest: requestManifest,
+      headers: requestHeaders,
+      mediaHeaders: headers,
+      sourceHeaders: sourceHeaders,
+      enrichMetadata: enrichMetadata,
+      catalog: catalog,
+      live: live,
+      handoff: handoff,
     );
+    Future<_PlayableProbeResult> submit() {
+      // The episode budget already bound these requests (including panel
+      // measurements). Do not queue them again behind unrelated lookups.
+      if (budget != null && !forceRefresh) return perform();
+      return limiter.run(perform, cancellationToken: token);
+    }
+
+    Future<_PlayableProbeResult> dispatch() async {
+      if (budget == null || token == null || token.probeReserved) {
+        return submit();
+      }
+      final checked = await budget.run(
+        target.host,
+        token,
+        submit,
+        foreground: forceRefresh || !measuring,
+      );
+      if (checked == null) throw http.RequestAbortedException(target);
+      return checked;
+    }
+
+    final request = dispatch();
     pending.active[scope] = (id: id, work: request);
     try {
       final result = await request;
       _throwIfLookupCancelled(requestUri);
+      if (budget?.disposed == true || epoch != budget?.generation) {
+        throw http.RequestAbortedException(target);
+      }
       if (cacheGeneration == resolver._cacheGeneration &&
           id > pending.published) {
         pending.published = id;
@@ -224,10 +261,12 @@ extension _MediaProbe on _MediaRequest {
             ? _availableProbeCacheTtl
             : _failedProbeCacheTtl;
         resolver._probeCache.remove(key);
-        resolver._probeCache[key] = (
-          value: result,
-          expiresAt: DateTime.now().add(ttl),
-        );
+        if (budget == null || result.available) {
+          resolver._probeCache[key] = (
+            value: result,
+            expiresAt: DateTime.now().add(ttl),
+          );
+        }
         if (resolver._probeCache.length > _maxProbeCacheEntries) {
           resolver._probeCache.remove(resolver._probeCache.keys.first);
         }
@@ -255,12 +294,10 @@ extension _MediaProbe on _MediaRequest {
     required bool live,
     required _HlsProbeSamples? handoff,
   }) async {
-    final stopwatch = Stopwatch()..start();
-
-    Duration totalLatency() {
-      if (stopwatch.isRunning) stopwatch.stop();
-      return stopwatch.elapsed;
-    }
+    final startedAt = _mediaProbeClock.elapsed;
+    Duration? verifiedAfter;
+    Duration totalLatency() =>
+        verifiedAfter ??= _mediaProbeClock.elapsed - startedAt;
 
     try {
       var sample = await _sendPlayableProbe(
@@ -269,6 +306,7 @@ extension _MediaProbe on _MediaRequest {
         manifest: requestManifest,
         timeout: _playableProbeTimeout,
       );
+      final responseTime = sample.responseAt - startedAt;
       var response = sample.response;
       if (response.statusCode >= 200 && response.statusCode < 300) {
         // Only expand a sniff. An incomplete bounded playlist is still a
@@ -364,7 +402,8 @@ extension _MediaProbe on _MediaRequest {
               latency: totalLatency(),
             );
           }
-          final single = metadata.variants.length <= 1;
+          final variants = metadata.variants;
+          final single = variants.length <= 1;
           metadata = samples.selected ?? metadata;
           final playlist = samples.variant?.sample ?? sample;
           if (!live &&
@@ -401,7 +440,25 @@ extension _MediaProbe on _MediaRequest {
               samples.segment != null) {
             handoff.root = sample;
           }
-          if (enrichMetadata &&
+          if (enrichMetadata && cancellationToken?.measureAnimeSize == true) {
+            // Sampling is optional. Neither its wait nor a failed midpoint is
+            // evidence about the time to the first playable media block.
+            totalLatency();
+            final bytes = live || metadata.isLive
+                ? null
+                : await _AnimeHlsSize(this)._estimateAnimeHlsSize(
+                    root: sample,
+                    rootUri: playlistUri,
+                    rootHeaders: moved?.headers ?? sourceHeaders,
+                    samples: samples,
+                    variants: variants,
+                  );
+            metadata = metadata.copyWith(
+              replaceSize: true,
+              sizeBytes: bytes,
+              sizeEstimated: bytes != null,
+            );
+          } else if (enrichMetadata &&
               !metadata.adaptive &&
               !metadata.isLive &&
               metadata.sizeBytes == null) {
@@ -413,6 +470,7 @@ extension _MediaProbe on _MediaRequest {
             sourceUri: sourceUri,
             sourceHeaders: sourceHeaders,
             metadata: metadata,
+            onMedia: (at) => samples.firstMediaAt ??= at,
           );
           if (dashFailure != null) {
             return _PlayableProbeResult(
@@ -423,10 +481,16 @@ extension _MediaProbe on _MediaRequest {
             );
           }
         }
+        final mediaAt = switch (metadata.format) {
+          'HLS' || 'DASH' => samples.firstMediaAt,
+          _ => sample.firstChunkAt,
+        };
         return _PlayableProbeResult(
           true,
           '',
           latency: totalLatency(),
+          responseTime: responseTime,
+          firstChunkTime: mediaAt == null ? null : mediaAt - startedAt,
           format: metadata.format,
           startupProfile: metadata.startupProfile,
           // An MP4 movie header gives the whole presentation length even
@@ -444,6 +508,7 @@ extension _MediaProbe on _MediaRequest {
                 },
           usedFallback: samples.rejectedLines.isNotEmpty,
           deferredFirst: samples.deferredFirst,
+          pendingPanelSample: samples.pendingPanelSample,
           variantIdentity: live || metadata.isLive
               ? null
               : samples.selectionFor(
@@ -696,7 +761,10 @@ extension _MediaProbe on _MediaRequest {
           segmentUri,
           encrypted: candidate.usesAes128,
         )) {
-          final bytes = _responseTotalBytes(segmentSample.response);
+          samples.firstMediaAt = segmentSample.firstChunkAt;
+          final bytes = cancellationToken?.measureAnimeSize == true
+              ? _hlsFragmentBytes(segmentSample)
+              : _responseTotalBytes(segmentSample.response);
           samples.segment = (
             uri: segmentUri,
             bytes: bytes,
@@ -762,14 +830,28 @@ extension _MediaProbe on _MediaRequest {
     Uri uri,
     Map<String, String> headers, {
     HlsByteRange? range,
+    Duration? sizeBudget,
   }) {
     final child = _videoProbeHeaders(_probeChildHeaders(source, uri, headers));
     if (range != null) {
       child['Range'] = 'bytes=${range.start}-${_probeEnd(range)}';
     }
+    final target = ruleRequestUri(uri);
+    final requestHeaders = ruleRequestHeaders(uri, child);
+    // The optional size sample must never retry without Range or consume a
+    // full binary probe when an origin ignores the requested prefix.
+    if (sizeBudget != null) {
+      return _sendPlayableProbeOnce(
+        target,
+        requestHeaders,
+        timeout: sizeBudget,
+        manifest: false,
+        sizeOnly: true,
+      );
+    }
     return _sendPlayableProbe(
-      ruleRequestUri(uri),
-      ruleRequestHeaders(uri, child),
+      target,
+      requestHeaders,
       timeout: _playlistMetadataTimeout,
     );
   }
@@ -778,6 +860,7 @@ extension _MediaProbe on _MediaRequest {
     required Uri sourceUri,
     required Map<String, String> sourceHeaders,
     required _ProbeMediaMetadata metadata,
+    required void Function(Duration?) onMedia,
   }) async {
     if (metadata.dashResources.isEmpty) {
       return 'DASH 清单没有可验证的初始化或媒体分片。';
@@ -792,6 +875,7 @@ extension _MediaProbe on _MediaRequest {
         if (!sample.isMedia(resource.uri)) {
           return 'DASH ${resource.label}无法读取。';
         }
+        if (!resource.isInitialization) onMedia(sample.firstChunkAt);
       } on TimeoutException {
         return 'DASH ${resource.label}验证超时。';
       } catch (_) {
@@ -862,6 +946,7 @@ extension _MediaProbe on _MediaRequest {
     Map<String, String> headers, {
     required Duration timeout,
     required bool manifest,
+    bool sizeOnly = false,
   }) async {
     final sandboxedRule = rule != null;
     final abortTrigger = Completer<void>();
@@ -871,7 +956,6 @@ extension _MediaProbe on _MediaRequest {
 
     final unregisterCancellation = cancellationToken?.register(abort);
     final operation = () async {
-      final stopwatch = Stopwatch()..start();
       var currentUri = requestUri;
       var currentHeaders = headers;
       var redirected = false;
@@ -926,20 +1010,23 @@ extension _MediaProbe on _MediaRequest {
         );
         currentUri = nextUri;
       }
+      final responseAt = _mediaProbeClock.elapsed;
       if (response.statusCode < 200 || response.statusCode >= 400) {
-        stopwatch.stop();
         final subscription = response.stream.listen(null);
         await subscription.cancel();
-        return _PlayableProbeResponse(response, latency: stopwatch.elapsed);
+        return _PlayableProbeResponse(response, responseAt: responseAt);
       }
       final stream = StreamIterator<List<int>>(response.stream);
       final sample = <int>[];
-      Duration? firstByteLatency;
+      Duration? firstChunkAt;
+      var firstChunkLength = 0;
       // A declared child is still a playlist when a CDN omits both the
       // extension and MIME type. Keep the usual bounded playlist allowance.
       final manifestResponse =
           manifest || _isManifestResponse(requestUri, response);
-      final sampleLimit = manifestResponse
+      final sampleLimit = sizeOnly
+          ? _initialProbeRangeEnd + 1
+          : manifestResponse
           ? _maxManifestProbeSampleBytes
           : _maxBinaryProbeSampleBytes;
       final contentLength = int.tryParse(
@@ -972,8 +1059,11 @@ extension _MediaProbe on _MediaRequest {
                 (totalBytes == null || totalBytes <= sample.length);
             break;
           }
-          firstByteLatency ??= stopwatch.elapsed;
           final chunk = stream.current;
+          if (firstChunkAt == null && chunk.isNotEmpty) {
+            firstChunkAt = _mediaProbeClock.elapsed;
+            firstChunkLength = chunk.length;
+          }
           final remaining = sampleLimit - sample.length;
           sample.addAll(
             chunk.length <= remaining ? chunk : chunk.take(remaining),
@@ -991,13 +1081,14 @@ extension _MediaProbe on _MediaRequest {
           }
         }
       } finally {
-        stopwatch.stop();
         await stream.cancel();
       }
       return _PlayableProbeResponse(
         response,
         sample: List<int>.unmodifiable(sample),
-        latency: firstByteLatency ?? stopwatch.elapsed,
+        responseAt: responseAt,
+        firstChunkAt: firstChunkAt,
+        firstChunkLength: firstChunkLength,
         sampleComplete: sampleComplete,
         redirect: redirected
             ? (uri: currentUri, headers: currentHeaders)
@@ -1024,14 +1115,18 @@ class _PlayableProbeResponse {
   _PlayableProbeResponse(
     this.response, {
     this.sample = const [],
-    this.latency,
+    required this.responseAt,
+    this.firstChunkAt,
+    this.firstChunkLength = 0,
     this.sampleComplete = false,
     this.redirect,
   });
 
   final http.StreamedResponse response;
   final List<int> sample;
-  final Duration? latency;
+  final Duration responseAt;
+  final Duration? firstChunkAt;
+  final int firstChunkLength;
   final bool sampleComplete;
   final _MediaHop? redirect;
   bool get redirected => redirect != null;
@@ -1073,6 +1168,10 @@ class _PlayableProbeResponse {
     return _PlayableProbeResponse(
       response,
       sample: sample.sublist(range.start, end.clamp(0, sample.length)),
+      responseAt: responseAt,
+      // A later requested range can begin beyond the first chunk of an
+      // ignored Range response. Its arrival time is then unknown.
+      firstChunkAt: range.start < firstChunkLength ? firstChunkAt : null,
     );
   }
 
@@ -1180,6 +1279,8 @@ class _PlayableProbeResult {
     this.available,
     this.message, {
     this.latency,
+    this.responseTime,
+    this.firstChunkTime,
     this.errorCategory = '',
     this.format,
     this.startupProfile = PlaybackStartupProfile.unknown,
@@ -1197,6 +1298,7 @@ class _PlayableProbeResult {
     this.adaptive = false,
     this.usedFallback = false,
     this.deferredFirst = false,
+    this.pendingPanelSample = false,
     this.variantIdentity,
   });
 
@@ -1204,6 +1306,8 @@ class _PlayableProbeResult {
   final bool available;
   final String message;
   final Duration? latency;
+  final Duration? responseTime;
+  final Duration? firstChunkTime;
   final String? format;
   final String startupProfile;
   final RouteAdRisk captionEvidence;
@@ -1220,6 +1324,7 @@ class _PlayableProbeResult {
   final bool adaptive;
   final bool usedFallback;
   final bool deferredFirst;
+  final bool pendingPanelSample;
   final _VodIdentity? variantIdentity;
 
   bool conflicts(_PlayableProbeResult other) {

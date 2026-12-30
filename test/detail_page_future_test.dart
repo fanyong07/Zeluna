@@ -15,6 +15,84 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  for (final width in [360.0, 1200.0]) {
+    testWidgets('stable detail tabs during both requests at $width', (
+      tester,
+    ) async {
+      tester.view.physicalSize = Size(width, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final controller = _SlowDetailController();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [animeControllerProvider.overrideWith(() => controller)],
+          child: const MaterialApp(home: DetailPage(subject: _subjectA)),
+        ),
+      );
+      await tester.pump();
+      void expectTabs(int index) {
+        final bar = tester.widget<TabBar>(find.byType(TabBar));
+        expect(bar.tabs.cast<Tab>().map((tab) => tab.text), [
+          '简介',
+          '选集',
+          '角色',
+          '职员',
+          '推荐',
+        ]);
+        expect(
+          DefaultTabController.of(tester.element(find.byType(TabBar))).index,
+          index,
+        );
+      }
+
+      expectTabs(0);
+      await tester.tap(find.widgetWithText(Tab, '角色'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expectTabs(2);
+      expect(find.text('正在加载角色资料…'), findsOneWidget);
+      controller.ready.complete();
+      await tester.pumpAndSettle();
+      expectTabs(2);
+      expect(find.text('正在加载角色资料…'), findsOneWidget);
+      expect(find.text('立即播放'), findsOneWidget);
+      controller.publishEnrichedDetail();
+      controller.extras.complete();
+      await tester.pumpAndSettle();
+      expectTabs(2);
+      expect(find.text('主角'), findsOneWidget);
+      expect(find.text('CV: 测试配音'), findsOneWidget);
+      await tester.tap(find.widgetWithText(Tab, '职员'));
+      await tester.pumpAndSettle();
+      expectTabs(3);
+      expect(find.text('暂无职员资料'), findsOneWidget);
+      expect(controller.requestedSubjectIds, [1]);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('empty metadata resolves even without a second publication', (
+    tester,
+  ) async {
+    final controller = _SlowDetailController()..ready.complete();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [animeControllerProvider.overrideWith(() => controller)],
+        child: const MaterialApp(home: DetailPage(subject: _subjectA)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(Tab, '推荐'));
+    await tester.pumpAndSettle();
+    expect(find.text('正在加载相关推荐…'), findsOneWidget);
+    controller.extras.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('暂无相关推荐'), findsOneWidget);
+    expect(controller.requestedSubjectIds, [1]);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('a slow episode request never hides the card synopsis', (
     tester,
   ) async {
@@ -231,6 +309,11 @@ class _DetailHarnessState extends State<_DetailHarness> {
 
 class _SlowDetailController extends _DetailController {
   final ready = Completer<void>();
+  final extras = Completer<void>();
+  @override
+  Future<void>? pendingDetailMetadata(AnimeSubject subject) =>
+      extras.isCompleted ? null : extras.future;
+
   @override
   Future<AnimeDetailBundle> detail(AnimeSubject subject) async {
     await ready.future;
@@ -294,7 +377,15 @@ class _DetailController extends AnimeController {
           key: AnimeDetailBundle(
             subject: _subjectA.copyWith(summary: '补充资料已到达'),
             episodes: const [_episodeA],
-            characters: const [],
+            characters: const [
+              AnimeCharacter(
+                id: 2,
+                name: '测试角色',
+                relation: '主角',
+                cv: '测试配音',
+                summary: '',
+              ),
+            ],
             staff: const [],
             recommendations: const [],
           ),

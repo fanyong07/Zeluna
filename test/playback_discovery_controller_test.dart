@@ -8,6 +8,9 @@ import 'package:anime/src/data/zeluna_backend_playback_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/domain/client_media_resolver.dart';
 import 'package:anime/src/domain/reviewed_hls.dart';
+import 'package:anime/src/domain/subject_content_type.dart';
+import 'package:anime/src/playback/anime_route_order.dart';
+import 'package:anime/src/playback/anime_route_preferences.dart';
 import 'package:anime/src/playback/local_route_ranker.dart';
 import 'package:anime/src/playback/playback_discovery_controller.dart';
 import 'package:anime/src/playback/playback_request_identity.dart'
@@ -15,6 +18,7 @@ import 'package:anime/src/playback/playback_request_identity.dart'
 import 'package:anime/src/player/lines/playback_line_controller.dart';
 import 'package:anime/src/player/playback_line_display.dart'
     show mergePlaybackLineSnapshot, mergePlaybackLineMediaMetadata;
+import 'package:anime/src/rules/media_probe_budget.dart';
 import 'package:anime/src/rules/rule_models.dart';
 import 'package:anime/src/rules/rule_playback_resolver.dart';
 import 'package:anime/src/rules/rule_plugin_repository.dart';
@@ -25,6 +29,559 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  group('anime discovery preferences', () {
+    PlaybackLine mirror(
+      String id, {
+      String source = '源A',
+      String providerId = 'crawler.anich',
+      String host = 'media.xhscdn.com',
+      bool feature = false,
+      bool pending = false,
+      bool checked = true,
+      int height = 1080,
+    }) => PlaybackLine(
+      id: id,
+      providerId: providerId,
+      providerName: source,
+      sourceName: source,
+      sourceInventoryId: 'crawler.anich',
+      episodeId: _episode.id,
+      url: 'https://$host/$id.mp4',
+      title: '第 1 集 · 简中',
+      quality: '${height}P',
+      videoHeight: height,
+      vodSeconds: 1450,
+      latency: Duration(milliseconds: source == '源A' ? 10 : 300),
+      format: 'mp4',
+      animeMirror: true,
+      animeEpisodeMirror: !feature,
+      animeFeatureMirror: feature,
+      available: !pending,
+      serverVerified: !pending,
+      clientVerified: checked && !pending,
+      requiresClientProbe: pending,
+    );
+
+    final pin = mirror('previous', source: '源B', height: 2160);
+    late AnimeRouteChoice choice;
+    setUp(() => choice = AnimeRouteChoice(pinned: pin));
+    PlaybackDiscoveryController open(
+      List<PlaybackLine> rows, {
+      PlaybackLineVerifier? verify,
+      bool race = false,
+      PlaybackSourceRepository? backend,
+    }) {
+      final controller = _controller(
+        activeVersion: () => 1,
+        backend:
+            backend ??
+            _FakePlaybackRepository(
+              load: (_, _, {required expandAll, cancellationToken}) async =>
+                  rows,
+            ),
+        animeOrder: (subject, episode) => AnimeRouteOrder(
+          episodeId: episode.id,
+          catalogKey: subject.identityKey,
+          catalogMovie:
+              subjectContentTypeOf(subject) == SubjectContentType.movie,
+          choice: choice,
+        ),
+        createStartupProbeClient: race
+            ? () => MockClient((_) async => throw StateError('unexpected HTTP'))
+            : null,
+        verify: verify,
+      );
+      addTearDown(controller.dispose);
+      _load(controller, accountId: 'guest', contextVersion: 1);
+      return controller;
+    }
+
+    test(
+      'invalidating animation choices preserves live-action series and movies',
+      () async {
+        final tv = _subject.copyWith(source: 'tmdb:tv:7', animation: false);
+        final movie = _subject.copyWith(
+          source: 'tmdb:movie:7',
+          animation: false,
+        );
+        final feature = movie.copyWith(animation: true);
+        final controller = open([
+          _line('verified', clientVerified: true, serverVerified: true),
+        ]);
+        for (final work in [_subject, tv, movie, feature]) {
+          await controller.prefetchPlaybackForEpisode(work, _episode);
+          expect(
+            controller.prefetchedWarmupBundleForEpisode(work, _episode),
+            isNotNull,
+          );
+        }
+
+        controller.invalidateWarmupsForNetwork();
+        expect(
+          controller.prefetchedWarmupBundleForEpisode(_subject, _episode),
+          isNull,
+        );
+        expect(controller.prefetchedLineForEpisode(_subject, _episode), isNull);
+        expect(controller.prefetchedLineForEpisode(feature, _episode), isNull);
+        expect(
+          controller.prefetchedWarmupBundleForEpisode(feature, _episode),
+          isNull,
+        );
+        for (final work in [tv, movie]) {
+          final bundle = controller.prefetchedWarmupBundleForEpisode(
+            work,
+            _episode,
+          );
+          expect(bundle?.primary.id, 'verified');
+          expect(
+            controller.prefetchedLineForEpisode(work, _episode)?.id,
+            'verified',
+          );
+        }
+      },
+    );
+
+    test(
+      'preference retry reads a new full inventory without retiring scans',
+      () async {
+        final quick = Completer<List<PlaybackLine>>();
+        final expanded = Completer<List<PlaybackLine>>();
+        final tokens = <RulePlaybackCancellationToken>[];
+        final budget = MediaProbeBudget(limit: 2);
+        addTearDown(budget.dispose);
+        MediaProbeBudget? received;
+        final target = mirror('target', source: '源B', height: 2160);
+        var fullCalls = 0;
+        final controller = open(
+          const [],
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async {
+              if (expandAll) fullCalls++;
+              if (expandAll && fullCalls > 1) {
+                received = cancellationToken?.probeBudget;
+                return [
+                  target,
+                  _line('other-episode', episodeId: _episode.id + 1),
+                ];
+              }
+              tokens.add(cancellationToken!);
+              return expandAll ? expanded.future : quick.future;
+            },
+          ),
+        );
+        final play = controller.linesForEpisode(_subject, _episode);
+        final panel = controller
+            .lineUpdatesForEpisode(_subject, _episode)
+            .toList();
+        await _waitUntil(() => tokens.length == 2);
+        final request = RulePlaybackCancellationToken(probeBudget: budget);
+        final refreshed = await controller.refreshAnimePreference(
+          _subject,
+          _episode,
+          cancellationToken: request,
+        );
+        expect(refreshed, [target]);
+        expect(fullCalls, 2);
+        expect(received, same(budget));
+        expect(request.isCancelled, isFalse);
+        expect(tokens.any((t) => t.isCancelled), isFalse);
+        final original = mirror('original');
+        quick.complete([original]);
+        expanded.complete([original, mirror('late')]);
+        expect((await play).first, same(original));
+        final scans = await panel;
+        expect(scans.last.isComplete, isTrue);
+        expect(scans.last.lines.map((row) => row.id), contains('late'));
+      },
+    );
+
+    test(
+      'cancelling one preference retry does not cancel another reader',
+      () async {
+        final pending = Completer<List<PlaybackLine>>();
+        final requests = <RulePlaybackCancellationToken>[];
+        final controller = open(
+          const [],
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) {
+              requests.add(cancellationToken!);
+              return pending.future;
+            },
+          ),
+        );
+        final token = RulePlaybackCancellationToken();
+        final first = controller.refreshAnimePreference(
+          _subject,
+          _episode,
+          cancellationToken: token,
+        );
+        final second = controller.refreshAnimePreference(
+          _subject,
+          _episode,
+          cancellationToken: RulePlaybackCancellationToken(),
+        );
+        await _waitUntil(() => requests.isNotEmpty);
+        token.cancel();
+        expect(await first, isEmpty);
+        expect(requests.single.isCancelled, isFalse);
+        pending.complete([pin]);
+        expect(await second, [pin]);
+      },
+    );
+
+    test(
+      'preference retry bypasses cached lists and leaves the target pending',
+      () async {
+        final old = mirror('ordinary');
+        final rows = [old];
+        var probes = 0;
+        final controller = open(
+          rows,
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) async {
+                probes++;
+                return line;
+              },
+        );
+        final initial = await controller.linesForEpisodeMode(
+          _subject,
+          _episode,
+          expandAll: true,
+        );
+        expect(initial, [old]);
+        expect(controller.cachedBackendEntries, greaterThan(0));
+        final pending = mirror(
+          'new',
+          source: '源B',
+          height: 2160,
+          pending: true,
+        );
+        rows.add(pending);
+        final result = await controller.refreshAnimePreference(
+          _subject,
+          _episode,
+          cancellationToken: RulePlaybackCancellationToken(),
+        );
+        expect(result, [old, pending]);
+        expect(result.last.requiresClientProbe, isTrue);
+        expect(probes, 0);
+        expect(
+          await controller.refreshAnimePreference(
+            _subject.copyWith(source: 'tmdb:movie:7', animation: false),
+            _episode,
+            cancellationToken: RulePlaybackCancellationToken(),
+          ),
+          isEmpty,
+        );
+      },
+    );
+
+    for (final explicit in [false, true]) {
+      test(
+        'reserve warmup prefers another host without overriding an explicit order (explicit=$explicit)',
+        () async {
+          final primary = mirror('playing', providerId: '源A');
+          final sameHost = mirror('near', providerId: '源B', source: '源B');
+          final independent = mirror(
+            'far',
+            providerId: '源C',
+            source: '源C',
+            host: 'other.xhscdn.com',
+          );
+          choice = explicit
+              ? AnimeRouteChoice(
+                  global: const AnimeRouteDefaults(
+                    sourceOrder: ['源A', '源B', '源C'],
+                  ),
+                )
+              : AnimeRouteChoice();
+          final controller = open([primary, sameHost, independent]);
+          await controller.prefetchPlaybackForEpisode(_subject, _episode);
+          final bundle = controller.prefetchedWarmupBundleForEpisode(
+            _subject,
+            _episode,
+          );
+          expect(bundle?.primary, primary);
+          expect(bundle?.fallback, explicit ? sameHost : independent);
+        },
+      );
+    }
+
+    for (final works in [true, false]) {
+      test(
+        'one backup probe starts off-host and keeps the same host available (works=$works)',
+        () async {
+          choice = AnimeRouteChoice();
+          final current = mirror('current', host: 'MEDIA.XHSCDN.COM.');
+          final sameHost = mirror('same', pending: true);
+          final other = mirror(
+            'other',
+            pending: true,
+            host: 'other.xhscdn.com',
+          );
+          final attempted = <String>[];
+          final controller = open(
+            [sameHost, other],
+            verify:
+                (
+                  line, {
+                  enrichMetadata = true,
+                  forceRefresh = false,
+                  cancellationToken,
+                }) async {
+                  attempted.add(line.id);
+                  return line.withEvidence(
+                    outcome: works || line == sameHost
+                        ? ClientProbeOutcome.passed
+                        : ClientProbeOutcome.rejected,
+                  );
+                },
+          );
+          final inventory = await controller.prepareSingleBackupForEpisode(
+            _subject,
+            _episode,
+            currentLine: current,
+          );
+          expect(attempted, ['other', if (!works) 'same']);
+          expect(
+            inventory.singleWhere((line) => line.available).id,
+            works ? 'other' : 'same',
+          );
+        },
+      );
+    }
+
+    test(
+      'animated feature checks apply to quick, warm and fresh lookups',
+      () async {
+        final movie = _subject.copyWith(
+          source: 'tmdb:movie:7',
+          animation: true,
+        );
+        final first = mirror('fast', feature: true);
+        final desired = mirror(
+          'target',
+          feature: true,
+          source: '源B',
+          height: 2160,
+        );
+        choice = AnimeRouteChoice(pinned: desired);
+        final controller = open([first, desired]);
+        expect(
+          (await controller.linesForEpisode(movie, _episode)).first,
+          desired,
+        );
+        await controller.prefetchPlaybackForEpisode(movie, _episode);
+        expect(controller.prefetchedLineForEpisode(movie, _episode), desired);
+        expect(
+          controller.prefetchedWarmupBundleForEpisode(movie, _episode)?.primary,
+          desired,
+        );
+        final refreshed = await controller.refreshAnimePreference(
+          movie,
+          _episode,
+          cancellationToken: RulePlaybackCancellationToken(),
+        );
+        expect(refreshed, contains(desired));
+        expect(
+          controller.prefetchedLineForEpisode(
+            movie.copyWith(animation: false),
+            _episode,
+          ),
+          isNull,
+        );
+      },
+    );
+
+    test(
+      'same-provider versions are ranked before both warmup limits',
+      () async {
+        final original = mirror('original');
+        final preferred = mirror('fresh', source: '源B', height: 2160);
+        final controller = open([
+          original,
+          mirror('other', source: '源C'),
+          mirror('same-label', source: '源B'),
+          preferred,
+        ]);
+        final quick = await controller.linesForEpisode(_subject, _episode);
+        expect(quick.first, same(preferred));
+        expect(
+          controller.prefetchedLineForEpisode(_subject, _episode),
+          preferred,
+        );
+        await controller.prefetchPlaybackForEpisode(_subject, _episode);
+        final bundle = controller.prefetchedWarmupBundleForEpisode(
+          _subject,
+          _episode,
+        );
+        expect(bundle?.primary, preferred);
+        expect(bundle?.allLines, hasLength(2));
+        choice = AnimeRouteChoice(pinned: original);
+        expect(
+          controller.prefetchedLineForEpisode(_subject, _episode),
+          original,
+        );
+        expect(
+          controller.prefetchedWarmupBundleForEpisode(_subject, _episode),
+          isNull,
+        );
+      },
+    );
+
+    test(
+      'a blocked pin cannot take a warmup slot or a cached launch',
+      () async {
+        final blocked = pin.withEvidence(
+          diagnosticStatus: PlaybackDiscoveryStatus.sourceDisabled,
+        );
+        final good = mirror('good');
+        final controller = open([blocked, good]);
+        await controller.prefetchPlaybackForEpisode(_subject, _episode);
+        final bundle = controller.prefetchedWarmupBundleForEpisode(
+          _subject,
+          _episode,
+        );
+        expect(bundle?.allLines, [good]);
+        expect(controller.prefetchedLineForEpisode(_subject, _episode), good);
+      },
+    );
+
+    testWidgets(
+      'pending pin starts in the first wave without delaying a ready mirror',
+      (tester) async {
+        final pending = Completer<PlaybackLine>();
+        final calls = <String>[];
+        final controller = open(
+          [
+            for (var i = 0; i < 13; i++) mirror('ordinary-$i', pending: true),
+            mirror('target', source: '源B', height: 2160, pending: true),
+            _line('exit', available: false, requiresClientProbe: true),
+          ],
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) async {
+                calls.add(line.id);
+                if (line.id == 'target') return pending.future;
+                return line.withEvidence(outcome: ClientProbeOutcome.passed);
+              },
+        );
+        addTearDown(() => pending.complete(pin));
+        List<PlaybackLine>? chosen;
+        final result = controller
+            .linesForEpisode(_subject, _episode)
+            .then((rows) => chosen = rows);
+        await tester.pump();
+        expect(calls.first, 'target');
+        expect(calls.take(4), contains('exit'));
+        expect(chosen?.first.clientVerified, isTrue);
+        expect(chosen?.first.id, startsWith('ordinary-'));
+        await result;
+      },
+    );
+
+    testWidgets(
+      'a legacy provider hint cannot stall a ready domestic alternative',
+      (tester) async {
+        final target = mirror(
+          'target',
+          source: '源B',
+          providerId: '源B',
+          pending: true,
+        );
+        choice = AnimeRouteChoice(pinned: target);
+        final waiting = Completer<PlaybackLine>();
+        final ready = mirror('ready');
+        final controller = open(
+          [target, ready],
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) => waiting.future,
+        );
+        addTearDown(() => waiting.complete(target));
+        List<PlaybackLine>? rows;
+        final result = controller
+            .linesForEpisode(
+              _subject,
+              _episode,
+              preferredProviderId: choice.preferredProviderId,
+            )
+            .then((value) => rows = value);
+        await tester.pump();
+        expect(rows, [ready]);
+        await result;
+      },
+    );
+
+    test('expansion ranks before its existing twelve-probe cap', () async {
+      final calls = <String>[];
+      final controller = open(
+        [
+          for (var i = 0; i < 13; i++) mirror('ordinary-$i', pending: true),
+          mirror('target', source: '源B', height: 2160, pending: true),
+        ],
+        verify:
+            (
+              line, {
+              enrichMetadata = true,
+              forceRefresh = false,
+              cancellationToken,
+            }) async {
+              calls.add(line.id);
+              return line.withEvidence(outcome: ClientProbeOutcome.passed);
+            },
+      );
+      await controller.lineUpdatesForEpisode(_subject, _episode).last;
+      expect(calls.first, 'target');
+      expect(calls, hasLength(12));
+    });
+
+    test(
+      'only equally preferred verified domestic versions race each other',
+      () async {
+        choice = AnimeRouteChoice(
+          global: const AnimeRouteDefaults(sourceOrder: ['源B', '源A']),
+        );
+        final probes = <String>[];
+        final controller = open(
+          [
+            for (var i = 0; i < 4; i++) mirror('other-$i', checked: false),
+            for (var i = 0; i < 2; i++)
+              mirror('target-$i', source: '源B', checked: false),
+          ],
+          race: true,
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) async {
+                probes.add(line.id);
+                return line.withEvidence(outcome: ClientProbeOutcome.passed);
+              },
+        );
+        final rows = await controller.linesForEpisode(_subject, _episode);
+        expect(probes, unorderedEquals(['target-0', 'target-1']));
+        expect(rows.first.providerName, '源B');
+        expect(rows.first.clientVerified, isTrue);
+      },
+    );
+  });
+
   test(
     'scheduled refresh cannot cancel an active foreground request',
     () async {
@@ -2679,6 +3236,124 @@ void main() {
     );
   }
 
+  for (final winner in ['A', 'HD', 'already ready']) {
+    testWidgets(
+      'fresh HD and stale anime routes share the first wave: $winner',
+      (tester) async {
+        final started = <String>[];
+        final stalled = Completer<void>();
+        final winnerReady = Completer<void>();
+        final old = [
+          for (final id in ['A', 'B', 'C', 'D'])
+            _line(
+              id,
+              provider: '源$id',
+              animeMirror: true,
+              format: 'mp4',
+              url: 'https://$id.byteimg.com/$id.mp4',
+              serverVerified: true,
+              cacheState: 'stale',
+            ),
+        ];
+        final hd = PlaybackLine(
+          id: 'HD',
+          episodeId: _episode.id,
+          providerId: 'new-hd',
+          providerName: '源K-23',
+          title: 'HD',
+          url: 'https://static.yximgs.com/episode.mp4',
+          quality: '1080P',
+          format: 'mp4',
+          startupProfile: PlaybackStartupProfile.mp4FastStart,
+          latency: const Duration(milliseconds: 88),
+          sizeBytes: 220000000,
+          vodSeconds: 1440,
+          animeMirror: true,
+          animeEpisodeMirror: true,
+          serverVerified: true,
+          available: true,
+        );
+        final controller = _controller(
+          backend: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async => [
+              ...old,
+              hd,
+              _line('spare', serverVerified: true, cacheState: 'stale'),
+            ],
+          ),
+          rule: _FakePlaybackRepository(
+            load: (_, _, {required expandAll, cancellationToken}) async {
+              await stalled.future;
+              return const [];
+            },
+          ),
+          activeVersion: () => 1,
+          verify:
+              (
+                line, {
+                enrichMetadata = true,
+                forceRefresh = false,
+                cancellationToken,
+              }) async {
+                started.add(line.id);
+                await (line.id == winner ? winnerReady.future : stalled.future);
+                return line.withEvidence(
+                  outcome: ClientProbeOutcome.passed,
+                  latency: const Duration(milliseconds: 30),
+                  cacheState: 'fresh',
+                );
+              },
+        );
+        addTearDown(() {
+          if (!winnerReady.isCompleted) winnerReady.complete();
+          if (!stalled.isCompleted) stalled.complete();
+          controller.dispose();
+        });
+        _load(
+          controller,
+          accountId: 'account-a',
+          contextVersion: 1,
+          ruleState: winner == 'already ready'
+              ? const RulePluginState()
+              : _ruleState,
+        );
+        List<PlaybackLine>? result;
+        final lookup = controller
+            .linesForEpisodeMode(_subject, _episode)
+            .then((rows) => result = rows);
+        await tester.pump();
+        expect(started, hasLength(4));
+        expect(started, containsAll(['A', 'HD', 'spare']));
+        if (winner == 'already ready') {
+          expect(
+            result,
+            isNotNull,
+            reason: 'no extra wait for optional checks',
+          );
+          expect(
+            (await lookup)
+                .where((row) => row.id == hd.id)
+                .single
+                .serverVerified,
+            isTrue,
+          );
+          return;
+        }
+        expect(result, isNull);
+        winnerReady.complete();
+        await tester.pump();
+        expect(
+          result,
+          isNotNull,
+          reason: 'a ready winner must not wait on the other three probes',
+        );
+        expect((await lookup).where((r) => r.clientVerified).map((r) => r.id), [
+          winner,
+        ]);
+      },
+    );
+  }
+
   for (final outcome in ['ready', 'hung', 'cancel', 'invalid', 'remembered']) {
     testWidgets('stale domestic probe keeps an independent exit ($outcome)', (
       tester,
@@ -5176,6 +5851,80 @@ void main() {
       },
     );
   }
+
+  testWidgets('detail hands the checked animation winner directly to Play', (
+    tester,
+  ) async {
+    PlaybackLine mirror(String id) => PlaybackLine(
+      id: id,
+      episodeId: _episode.id,
+      providerId: id,
+      providerName: id,
+      title: id,
+      quality: '1080P',
+      format: 'mp4',
+      url: 'https://$id.byteimg.com/video.mp4',
+      available: true,
+      animeMirror: true,
+      animeEpisodeMirror: true,
+      serverVerified: true,
+      startupProfile: PlaybackStartupProfile.mp4FastStart,
+      sizeBytes: 230000000,
+      latency: const Duration(milliseconds: 80),
+      vodSeconds: 1440,
+    );
+    final old = mirror('a');
+    final extra = mirror('mi-15');
+    final slow = Completer<void>();
+    final probes = <String>[];
+    final controller = _controller(
+      backend: _FakePlaybackRepository(
+        load: (_, _, {required expandAll, cancellationToken}) async => [
+          old,
+          extra,
+        ],
+      ),
+      activeVersion: () => 1,
+      createStartupProbeClient: () =>
+          MockClient((_) async => http.Response('', 404)),
+      verify:
+          (
+            line, {
+            enrichMetadata = true,
+            forceRefresh = false,
+            cancellationToken,
+          }) async {
+            probes.add(line.id);
+            if (line == old) await slow.future;
+            return line.withEvidence(outcome: ClientProbeOutcome.passed);
+          },
+    );
+    addTearDown(() {
+      slow.complete();
+      controller.dispose();
+    });
+    _load(controller, accountId: 'account-a', contextVersion: 1);
+    controller.prefetchPlayback(_subject, [_episode]);
+    await tester.pump();
+    expect(probes, unorderedEquals([old.id, extra.id]));
+    final hit = controller.prefetchedLineForEpisode(_subject, _episode);
+    expect(hit?.id, extra.id);
+    expect(hit?.clientVerified, isTrue);
+    expect(
+      controller.prefetchedLineForEpisode(_subject, _episodeFor(2)),
+      isNull,
+    );
+    expect(
+      controller
+          .prefetchedLineForEpisode(
+            _subject,
+            _episode,
+            preferredProviderId: old.providerId,
+          )
+          ?.id,
+      old.id,
+    );
+  });
 
   test(
     'a raw backend cache hit cannot downgrade an on-device warmup',
@@ -9118,6 +9867,7 @@ void main() {
 
 PlaybackDiscoveryController _controller({
   DateTime Function()? now,
+  AnimeRouteOrder? Function(AnimeSubject, AnimeEpisode)? animeOrder,
   MediaLibraryAdapter? mediaLibrary,
   required PlaybackSourceRepository backend,
   required int Function() activeVersion,
@@ -9132,6 +9882,7 @@ PlaybackDiscoveryController _controller({
   Duration backgroundProbeTimeout = const Duration(seconds: 12),
 }) => PlaybackDiscoveryController(
   backendRepository: (_) => backend,
+  animeOrder: animeOrder,
   mediaLibrary: mediaLibrary,
   now: now,
   ruleRepository: (_) => rule ?? _FakePlaybackRepository.empty(),

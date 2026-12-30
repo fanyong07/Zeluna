@@ -6,6 +6,7 @@ import '../../playback/playback_request_identity.dart'
     show PlaybackRouteFacts, samePlaybackRoute;
 import '../../shared_ui/app_design.dart';
 import '../playback_line_display.dart';
+import 'anime_probe_controls.dart';
 
 /// Semantic metric colors deliberately stay independent of the selected route.
 /// The darker light-theme shades also remain readable on a white surface.
@@ -127,17 +128,17 @@ class PlaybackLineTile extends StatelessWidget {
     this.onReportAd,
     this.index,
     this.compact = false,
-    this.summaryOnly = false,
   });
 
   final PlaybackLine line;
   final bool selected;
   final bool runtimeFailed;
   final VoidCallback? onTap;
+  // Kept for callers holding an existing route action. Cards only expose
+  // selection and address controls, never an ad report gesture.
   final VoidCallback? onReportAd;
   final int? index;
   final bool compact;
-  final bool summaryOnly;
 
   @override
   Widget build(BuildContext context) {
@@ -145,14 +146,28 @@ class PlaybackLineTile extends StatelessWidget {
     final brightness = theme.brightness;
     final muted = PlaybackLineTileColors.unknown(brightness);
     final accent = theme.colorScheme.primary;
+    final tools = AnimeLineScope.of(context);
+    final session = tools?.session;
+    final measured = session?.measurementOf(line);
+    // Only presentation may borrow a measurement from an identical alias.
+    // All labels and gestures stay bound to the original row.
+    final displayed = measured == null
+        ? line
+        : mergePlaybackLineMediaMetadata(
+            current: line,
+            metadata: measured,
+            clearStaleEstimate: true,
+          );
     final metrics = selected
-        ? PlaybackMetricScope._metricsFor(context, line)!
-        : line;
-    final source = summaryOnly
-        ? playbackLineShortLabel(line)
-        : playbackLineProviderLabel(line);
-    final provider = source.contains('://') ? '线路' : source;
-    final title = playbackLineTitleLabel(line);
+        ? PlaybackMetricScope._metricsFor(context, displayed)!
+        : displayed;
+    final source = playbackLineProviderLabel(line);
+    final provider = source.contains('://') || source.contains('@')
+        ? '线路'
+        : source;
+    final title = playbackLineTitleLabel(
+      line,
+    ).replaceFirst(RegExp(r'^[·•|]\s*'), '').trim();
     final url = playbackLineMediaUrl(line);
     final preview = url == null ? null : _urlPreview(url);
     final pendingResolver = line.isChapterResolution;
@@ -176,19 +191,39 @@ class PlaybackLineTile extends StatelessWidget {
         : !line.available
         ? playbackLineFailureLabel(line)
         : null;
+    final progress =
+        session?.statusOf(line) ??
+        (tools != null &&
+                measured == null &&
+                !line.clientVerified &&
+                line.serverVerified &&
+                line.hasRouteUrl &&
+                !failed &&
+                !pendingResolver
+            ? '未测'
+            : null);
+    final firstChunk = measured?.probeFirstChunkTime;
     final latency =
-        status != null &&
-            !pendingResolver &&
-            playbackLineLatencyBand(line) == PlaybackLineLatencyBand.unknown
-        ? '速度未知'
-        : playbackLineLatencyLabel(line);
-    final textStyle =
-        theme.textTheme.bodySmall ?? const TextStyle(fontSize: 12);
+        progress ??
+        (firstChunk != null
+            ? '${firstChunk.inMilliseconds}ms'
+            : status != null &&
+                  !pendingResolver &&
+                  playbackLineLatencyBand(displayed) ==
+                      PlaybackLineLatencyBand.unknown
+            ? '速度未知'
+            : playbackLineLatencyLabel(displayed));
+    final textStyle = (theme.textTheme.bodySmall ?? const TextStyle()).copyWith(
+      fontSize: 12,
+      height: 1.35,
+      letterSpacing: 0,
+    );
     final metricStyle = textStyle.copyWith(fontWeight: FontWeight.w700);
     final largeLabels = MediaQuery.textScalerOf(context).scale(12) > 16;
     final showTitle =
         title.isNotEmpty &&
         title != provider &&
+        title.toLowerCase() != line.quality.trim().toLowerCase() &&
         !title.contains('://') &&
         title != line.url?.trim() &&
         !RegExp(r'^(?:聚合)?线路\s*\d*$').hasMatch(title);
@@ -213,7 +248,7 @@ class PlaybackLineTile extends StatelessWidget {
         child: Padding(
           padding: EdgeInsets.symmetric(
             horizontal: compact ? 10 : 12,
-            vertical: compact ? 8 : 11,
+            vertical: compact ? 6 : 8,
           ),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -238,10 +273,21 @@ class PlaybackLineTile extends StatelessWidget {
                   key: ValueKey('line-content-${line.id}'),
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
+                    _PlaybackLineHeader(
+                      address: preview == null
+                          ? null
+                          : Text(
+                              preview,
+                              key: ValueKey('line-url-${line.id}'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              textDirection: TextDirection.ltr,
+                              style: textStyle.copyWith(
+                                color: muted,
+                                fontSize: 11.5,
+                              ),
+                              semanticsLabel: '视频 URL：$preview',
+                            ),
                       children: [
                         Text(
                           provider,
@@ -251,6 +297,8 @@ class PlaybackLineTile extends StatelessWidget {
                           style: theme.textTheme.titleSmall?.copyWith(
                             color: theme.colorScheme.onSurface,
                             fontWeight: FontWeight.w800,
+                            fontSize: 14,
+                            height: 1.3,
                           ),
                         ),
                         if (selected)
@@ -265,8 +313,8 @@ class PlaybackLineTile extends StatelessWidget {
                               ),
                             ),
                             child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 7,
+                              padding: EdgeInsets.symmetric(
+                                horizontal: largeLabels ? 4 : 7,
                                 vertical: 1.5,
                               ),
                               child: Text(
@@ -280,9 +328,29 @@ class PlaybackLineTile extends StatelessWidget {
                               ),
                             ),
                           ),
+                        Text(
+                          latency,
+                          key: ValueKey('line-latency-${line.id}'),
+                          semanticsLabel: '延迟：$latency',
+                          style: metricStyle.copyWith(
+                            fontSize: 12.5,
+                            color: PlaybackLineTileColors.latency(
+                              progress == null
+                                  ? playbackLineLatencyBand(
+                                      firstChunk == null
+                                          ? displayed
+                                          : displayed.withEvidence(
+                                              latency: firstChunk,
+                                            ),
+                                    )
+                                  : PlaybackLineLatencyBand.unknown,
+                              brightness,
+                            ),
+                          ),
+                        ),
                       ],
                     ),
-                    if (showTitle && !summaryOnly)
+                    if (showTitle)
                       Padding(
                         padding: const EdgeInsets.only(top: 2),
                         child: Text(
@@ -293,67 +361,40 @@ class PlaybackLineTile extends StatelessWidget {
                           style: textStyle.copyWith(color: muted),
                         ),
                       ),
-                    const SizedBox(height: 5),
-                    if (summaryOnly)
-                      Text(
-                        [
-                          if (status == null || status == latency) latency,
-                          if (playbackLineHasKnownResolution(metrics))
-                            playbackLineResolutionLabel(metrics),
-                          if (line.format.trim().isNotEmpty)
-                            playbackLineFormatLabel(line),
-                        ].join(' · '),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: textStyle.copyWith(color: muted),
-                      )
-                    else
-                      _PlaybackLineMetrics(
-                        children: [
-                          Text(
-                            latency,
-                            key: ValueKey('line-latency-${line.id}'),
-                            semanticsLabel: '延迟：$latency',
-                            style: metricStyle.copyWith(
-                              color: PlaybackLineTileColors.latency(
-                                playbackLineLatencyBand(line),
-                                brightness,
-                              ),
-                            ),
+                    const SizedBox(height: 4),
+                    _PlaybackLineMetrics(
+                      children: [
+                        Text(
+                          playbackLineResolutionLabel(metrics),
+                          key: ValueKey('line-resolution-${line.id}'),
+                          semanticsLabel:
+                              '分辨率：${playbackLineResolutionLabel(metrics)}',
+                          style: metricStyle.copyWith(
+                            // Keep four-digit dimensions together at larger text sizes.
+                            letterSpacing: largeLabels ? -0.5 : null,
+                            color: playbackLineHasKnownResolution(metrics)
+                                ? PlaybackLineTileColors.resolution(brightness)
+                                : muted,
                           ),
-                          Text(
-                            playbackLineSizeLabel(metrics),
-                            key: ValueKey('line-size-${line.id}'),
-                            semanticsLabel:
-                                '视频大小：${playbackLineSizeLabel(metrics)}',
-                            style: metricStyle.copyWith(
-                              color: playbackLineHasKnownSize(metrics)
-                                  ? PlaybackLineTileColors.size(brightness)
-                                  : muted,
-                            ),
+                        ),
+                        Text(
+                          playbackLineSizeLabel(metrics),
+                          key: ValueKey('line-size-${line.id}'),
+                          semanticsLabel:
+                              '视频大小：${playbackLineSizeLabel(metrics)}',
+                          style: metricStyle.copyWith(
+                            color: playbackLineHasKnownSize(metrics)
+                                ? PlaybackLineTileColors.size(brightness)
+                                : muted,
                           ),
-                          Text(
-                            playbackLineResolutionLabel(metrics),
-                            key: ValueKey('line-resolution-${line.id}'),
-                            semanticsLabel:
-                                '分辨率：${playbackLineResolutionLabel(metrics)}',
-                            style: metricStyle.copyWith(
-                              // Keep four-digit dimensions together at larger text sizes.
-                              letterSpacing: largeLabels ? -0.5 : null,
-                              color: playbackLineHasKnownResolution(metrics)
-                                  ? PlaybackLineTileColors.resolution(
-                                      brightness,
-                                    )
-                                  : muted,
-                            ),
-                          ),
-                          Text(
-                            playbackLineFormatLabel(line),
-                            key: ValueKey('line-format-${line.id}'),
-                            style: textStyle.copyWith(color: muted),
-                          ),
-                        ],
-                      ),
+                        ),
+                        Text(
+                          playbackLineFormatLabel(line),
+                          key: ValueKey('line-format-${line.id}'),
+                          style: textStyle.copyWith(color: muted),
+                        ),
+                      ],
+                    ),
                     if (status != null && status != latency)
                       Padding(
                         padding: const EdgeInsets.only(top: 4),
@@ -371,78 +412,81 @@ class PlaybackLineTile extends StatelessWidget {
                           ),
                         ),
                       ),
-                    if (url == null || preview == null) ...[
-                      if (!summaryOnly)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 4),
-                          child: Text(
-                            playbackSourceStateExplanation(line),
-                            key: ValueKey('line-explanation-${line.id}'),
-                            style: textStyle.copyWith(color: muted),
-                          ),
-                        ),
-                    ] else if (!summaryOnly) ...[
-                      const SizedBox(height: 4),
-                      Text(
-                        preview,
-                        key: ValueKey('line-url-${line.id}'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: textStyle.copyWith(color: muted),
-                        semanticsLabel: '视频 URL：$preview',
-                      ),
-                      if (preview != url)
-                        Text(
-                          '完整地址可能含私密信息',
+                    if (url == null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                          playbackSourceStateExplanation(line),
+                          key: ValueKey('line-explanation-${line.id}'),
                           style: textStyle.copyWith(color: muted),
                         ),
-                      Wrap(
-                        spacing: largeLabels ? 2 : 8,
-                        crossAxisAlignment: WrapCrossAlignment.center,
+                      )
+                    else
+                      Row(
                         children: [
-                          TextButton.icon(
-                            key: ValueKey('view-line-url-${line.id}'),
-                            onPressed: () => _showUrl(context, url),
-                            style: _urlButtonStyle(theme, muted),
-                            icon: largeLabels
-                                ? null
-                                : const Icon(Icons.link_rounded, size: 16),
-                            label: const Text('查看', semanticsLabel: '查看完整 URL'),
+                          Expanded(
+                            child: Wrap(
+                              spacing: largeLabels ? 16 : 12,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                TextButton.icon(
+                                  key: ValueKey('view-line-url-${line.id}'),
+                                  onPressed: () => _showUrl(context, url),
+                                  style: _urlButtonStyle(theme, muted),
+                                  icon: largeLabels
+                                      ? null
+                                      : const Icon(
+                                          Icons.link_rounded,
+                                          size: 16,
+                                        ),
+                                  label: const Text(
+                                    '查看',
+                                    semanticsLabel: '查看完整 URL',
+                                  ),
+                                ),
+                                TextButton.icon(
+                                  key: ValueKey('copy-line-url-${line.id}'),
+                                  onPressed: () => _copyUrl(context, url),
+                                  style: _urlButtonStyle(theme, muted),
+                                  icon: largeLabels
+                                      ? null
+                                      : const Icon(
+                                          Icons.copy_rounded,
+                                          size: 15,
+                                        ),
+                                  label: const Text(
+                                    '复制',
+                                    semanticsLabel: '复制完整 URL',
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
-                          TextButton.icon(
-                            key: ValueKey('copy-line-url-${line.id}'),
-                            onPressed: () => _copyUrl(context, url),
-                            style: _urlButtonStyle(theme, muted),
-                            icon: largeLabels
-                                ? null
-                                : const Icon(Icons.copy_rounded, size: 15),
-                            label: const Text('复制', semanticsLabel: '复制完整 URL'),
-                          ),
-                          if (onReportAd != null)
-                            TextButton.icon(
-                              key: ValueKey('report-ad-${line.id}'),
-                              onPressed: onReportAd,
-                              style: _urlButtonStyle(
-                                theme,
-                                PlaybackLineTileColors.danger(brightness),
+                          if (tools != null &&
+                              line.acceptsPublicProbe &&
+                              !pendingResolver &&
+                              !line.isLive &&
+                              (line.available || pending))
+                            IconButton(
+                              key: ValueKey('line-options-${line.id}'),
+                              tooltip: tools.pinned(line)
+                                  ? '本番优先 · 线路选项'
+                                  : '线路选项',
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints.tightFor(
+                                width: 36,
+                                height: 36,
                               ),
-                              icon: const Icon(Icons.block_outlined, size: 15),
-                              label: Text(selected ? '有广告换线' : '标记有广告'),
+                              onPressed: () => tools.options(context, line),
+                              icon: Icon(
+                                tools.pinned(line)
+                                    ? Icons.push_pin_rounded
+                                    : Icons.more_horiz_rounded,
+                                size: 19,
+                                color: tools.pinned(line) ? accent : muted,
+                              ),
                             ),
                         ],
-                      ),
-                    ],
-                    if (!summaryOnly &&
-                        line.queryLocation.isNotEmpty &&
-                        line.queried == true)
-                      Text(
-                        line.queryLocation == 'local'
-                            ? '搜索与解析：本机网络'
-                            : line.queryLocation == 'hybrid'
-                            ? '搜索：VPS · 媒体解析：本机网络'
-                            : '搜索与解析：VPS',
-                        key: ValueKey('line-query-location-${line.id}'),
-                        style: textStyle.copyWith(color: muted),
                       ),
                   ],
                 ),
@@ -458,8 +502,13 @@ class PlaybackLineTile extends StatelessWidget {
       TextButton.styleFrom(
         foregroundColor: color,
         padding: const EdgeInsets.symmetric(vertical: 4),
-        minimumSize: const Size(48, 40),
-        tapTargetSize: MaterialTapTargetSize.padded,
+        minimumSize: Size(
+          48,
+          theme.platform == TargetPlatform.windows ? 32 : 40,
+        ),
+        tapTargetSize: theme.platform == TargetPlatform.windows
+            ? MaterialTapTargetSize.shrinkWrap
+            : MaterialTapTargetSize.padded,
         textStyle: theme.textTheme.labelMedium?.copyWith(fontSize: 12),
       );
 
@@ -482,10 +531,20 @@ class PlaybackLineTile extends StatelessWidget {
         content: SizedBox(
           width: 560,
           child: SingleChildScrollView(
-            child: SelectableText(
-              url,
-              key: ValueKey('line-full-url-${line.id}'),
-              style: TextStyle(color: muted, fontSize: 13),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (_urlPreview(url) != url) ...[
+                  const Text('完整地址可能含私密信息，请谨慎分享。'),
+                  const SizedBox(height: 10),
+                ],
+                SelectableText(
+                  url,
+                  key: ValueKey('line-full-url-${line.id}'),
+                  style: TextStyle(color: muted, fontSize: 13),
+                ),
+              ],
             ),
           ),
         ),
@@ -507,8 +566,51 @@ class PlaybackLineTile extends StatelessWidget {
   }
 }
 
-/// Equal tracks keep the second metric independent of the first one's text.
-/// Each pair keeps its natural height; larger text wraps instead of clipping.
+/// A missing badge consumes no horizontal space. The address yields first
+/// when a provider name is long or the user increases text size.
+class _PlaybackLineHeader extends StatelessWidget {
+  const _PlaybackLineHeader({required this.address, required this.children});
+  final Widget? address;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final text = MediaQuery.textScalerOf(context);
+    final labels = Wrap(
+      spacing: text.scale(12) > 16 ? 5 : 7,
+      runSpacing: 3,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: children,
+    );
+    final url = address;
+    if (url == null) return labels;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth < text.scale(210)) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [labels, const SizedBox(height: 3), url],
+          );
+        }
+        return Row(
+          children: [
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: constraints.maxWidth * 0.70,
+              ),
+              child: labels,
+            ),
+            const SizedBox(width: 10),
+            Expanded(child: url),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// Keep the three measurements aligned across routes without squeezing
+/// accessibility text into a fixed-height row.
 class _PlaybackLineMetrics extends StatelessWidget {
   const _PlaybackLineMetrics({required this.children});
 
@@ -516,19 +618,20 @@ class _PlaybackLineMetrics extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scaler = MediaQuery.textScalerOf(context);
+    final text = MediaQuery.textScalerOf(context);
     return LayoutBuilder(
       builder: (context, constraints) {
-        final columns = constraints.maxWidth >= scaler.scale(4 * 112) + 3 * 12
-            ? 4
-            : 2;
-        final gap = constraints.maxWidth < scaler.scale(2 * 100) ? 8.0 : 12.0;
-        final width = (constraints.maxWidth - (columns - 1) * gap) / columns;
-        return Wrap(
-          spacing: gap,
-          runSpacing: 5,
+        if (constraints.maxWidth < text.scale(220)) {
+          return Wrap(spacing: 12, runSpacing: 3, children: children);
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            for (final child in children) SizedBox(width: width, child: child),
+            Expanded(flex: 8, child: children[0]),
+            const SizedBox(width: 5),
+            Expanded(flex: 9, child: children[1]),
+            const SizedBox(width: 5),
+            Expanded(flex: 4, child: children[2]),
           ],
         );
       },

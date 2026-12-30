@@ -282,6 +282,7 @@ class AnimeApp extends ConsumerWidget {
         scrollBehavior: const ZelunaScrollBehavior(),
         builder: (context, child) => PosterNetworkScope(
           catalogBase: services?.activeBackendUri,
+          reduceMotion: appearance.reduceMotion,
           child: AppUpdateHost(
             router: router,
             child: accountUnavailable

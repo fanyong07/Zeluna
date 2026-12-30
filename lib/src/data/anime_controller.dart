@@ -22,6 +22,10 @@ import '../domain/subject_content_type.dart';
 import '../downloads/download_controller.dart';
 import '../downloads/download_network.dart';
 import '../library/library_controller.dart';
+import '../playback/anime_playback_history.dart';
+import '../playback/anime_route_order.dart';
+import '../playback/anime_route_preferences.dart';
+import '../playback/playback_network.dart';
 import '../playback/local_route_ranker.dart';
 import '../playback/playback_discovery_controller.dart';
 import '../recommendations/recommendations.dart';
@@ -330,6 +334,7 @@ final animeControllerProvider =
 class AnimeState {
   const AnimeState({
     required this.homeFeed,
+    this.animeHomeUnavailable = false,
     this.recommendationEpoch = 0,
     this.settings = const PlaybackSettings(),
     this.selectedSubjects = const {},
@@ -352,6 +357,7 @@ class AnimeState {
   });
 
   final AnimeHomeFeed homeFeed;
+  final bool animeHomeUnavailable;
   final int recommendationEpoch;
   final PlaybackSettings settings;
   final Map<CatalogDetailKey, AnimeDetailBundle> selectedSubjects;
@@ -374,6 +380,7 @@ class AnimeState {
 
   AnimeState copyWith({
     AnimeHomeFeed? homeFeed,
+    bool? animeHomeUnavailable,
     int? recommendationEpoch,
     PlaybackSettings? settings,
     Map<CatalogDetailKey, AnimeDetailBundle>? selectedSubjects,
@@ -396,6 +403,7 @@ class AnimeState {
   }) {
     return AnimeState(
       homeFeed: homeFeed ?? this.homeFeed,
+      animeHomeUnavailable: animeHomeUnavailable ?? this.animeHomeUnavailable,
       recommendationEpoch: recommendationEpoch ?? this.recommendationEpoch,
       settings: settings ?? this.settings,
       selectedSubjects: selectedSubjects ?? this.selectedSubjects,
@@ -430,6 +438,9 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   late Box<dynamic> _settings;
   late Box<dynamic> _library;
   late PlaybackLineMemoryStore _playbackLineMemory;
+  AnimeRoutePreferences? _animeRoutes;
+  AnimePlaybackHistory? _animeHistory;
+  PlaybackNetworkMonitor? _animeNetwork;
   AccountController? _accountController;
   SettingsController? _settingsController;
   SourceController? _sourceController;
@@ -462,10 +473,22 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       _ready(_recommendationController, '推荐控制器');
   PlaybackDiscoveryController get playbackDiscovery =>
       _ready(_playbackDiscoveryController, '播放发现');
+  AnimeRoutePreferences get animeRoutePreferences =>
+      _ready(_animeRoutes, '番剧播放偏好');
+  AnimePlaybackHistory get animePlaybackHistory =>
+      _ready(_animeHistory, '番剧播放统计');
+
+  bool get hasAnimeRouting =>
+      _animeRoutes != null &&
+      _animeHistory != null &&
+      _animeRoutes!.contextVersion == accountContextVersion &&
+      _animeHistory!.contextVersion == accountContextVersion &&
+      isAccountViewCurrent;
   SyncController get _syncDomain => _ready(_syncController, '同步控制器');
 
   LocalAccount? get _activeAccount => _accountController?.activeAccount;
   int get accountContextVersion => _accountController?.contextVersion ?? 0;
+  bool get hasActivePlayback => _activePlayers.isNotEmpty;
   bool get isAccountViewCurrent => _accountController?.isViewCurrent ?? true;
 
   // Riverpod may retain the previous value alongside an error. Never merge a
@@ -483,10 +506,45 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     AnimeEpisode episode,
     PlaybackLine line,
   ) =>
-      _playbackDiscoveryController?.allowsRecentRoute(subject, episode, line) ??
-      true;
+      (_playbackDiscoveryController?.allowsRecentRoute(
+            subject,
+            episode,
+            line,
+          ) ??
+          true) &&
+      (animeChoiceFor(subject, episode)?.matchesPreferred(line) ?? true);
 
   Object? get playbackCacheScope => _playbackDiscoveryController?.cacheScope;
+
+  bool get supportsAnimeProbes =>
+      _playbackDiscoveryController != null && isAccountViewCurrent;
+
+  void invalidateAnimeWarmups() =>
+      _playbackDiscoveryController?.invalidateWarmupsForNetwork();
+
+  /// A confirmed prefetch can open directly from the detail page. Share the
+  /// same coarse network state with the player so that choice can already
+  /// use this network's history. Startup never waits for platform I/O.
+  PlaybackNetworkMonitor? watchAnimeNetwork() {
+    if (!hasAnimeRouting) return null;
+    final existing = _animeNetwork;
+    if (existing != null) return existing;
+    final monitor = _animeNetwork = PlaybackNetworkMonitor();
+    Object? previous;
+    monitor.addListener(() {
+      if (!identical(_animeNetwork, monitor)) return;
+      final changed = previous != null && previous != monitor.key;
+      previous = monitor.key;
+      if (changed) {
+        invalidateAnimeWarmups();
+        LocalRouteRanker.instance.invalidateAnimeNetwork();
+      }
+      animePlaybackHistory.setNetwork(monitor.kind, changed: changed);
+    });
+    unawaited(monitor.start());
+    return monitor;
+  }
+
   PlaybackInventoryScope get playbackInventoryScope =>
       (accountContextVersion, _playbackDiscoveryController?.inventoryScope);
 
@@ -505,6 +563,8 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     final settingsStore = HiveStore(_settings);
     final libraryStore = HiveStore(_library);
     _playbackLineMemory = PlaybackLineMemoryStore(_settings);
+    _animeRoutes = AnimeRoutePreferences(_settings);
+    _animeHistory = AnimePlaybackHistory(_settings);
     _now = ref.read(recommendationClockProvider);
     _recommendationController = RecommendationController(
       clock: _now,
@@ -622,6 +682,15 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     );
     final playbackResolver = ref.read(rulePlaybackResolverProvider);
     _playbackDiscoveryController = PlaybackDiscoveryController(
+      animeOrder: (subject, episode) => hasAnimeRouting
+          ? AnimeRouteOrder.forEpisode(
+              subject: subject,
+              episode: episode,
+              preferences: animeRoutePreferences,
+              history: animePlaybackHistory,
+              rememberLine: state.value?.settings.rememberLine ?? true,
+            )
+          : null,
       backendRepository: _backendPlaybackRepositoryFor,
       ruleRepository: _rulePlaybackRepositoryFor,
       verifyLine:
@@ -701,6 +770,12 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       enrichDetail: (bundle, _) => _enrichSparseDetail(bundle),
       prefetchPlayback: (subject, episodes) {
         if (_settingsDomain.snapshot.playback.rememberLine) {
+          if (usesAnimePlaybackPolicy(subject) &&
+              hasAnimeRouting &&
+              animePlaybackHistory.enabled &&
+              animePlaybackHistory.entryCount > 0) {
+            watchAnimeNetwork();
+          }
           playbackDiscovery.prefetchPlayback(subject, episodes);
         }
       },
@@ -724,6 +799,10 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       _catalogController?.dispose();
       _recommendationController?.dispose();
       _playbackDiscoveryController?.dispose();
+      _animeNetwork?.dispose();
+      _animeNetwork = null;
+      _animeRoutes?.dispose();
+      _animeHistory?.dispose();
       _syncController?.dispose();
     });
     final initialState = await _loadAccount(activation);
@@ -744,6 +823,11 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       }),
     );
     return initialState;
+  }
+
+  Future<void> retryAnimeHome() async {
+    if (!_currentCatalog) return;
+    await _catalogDomain.refreshAnimeHome();
   }
 
   Future<void> refreshHome() async {
@@ -887,6 +971,9 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   Future<AnimeDetailBundle> detail(AnimeSubject subject) =>
       _catalogDomain.detail(subject);
 
+  Future<void>? pendingDetailMetadata(AnimeSubject subject) =>
+      _catalogController?.pendingDetailMetadata(subject);
+
   Future<List<PlaybackLine>> linesForEpisode(
     AnimeSubject subject,
     AnimeEpisode episode, {
@@ -894,9 +981,28 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   }) => playbackDiscovery.linesForEpisode(
     subject,
     episode,
-    preferredProviderId: rememberedPlaybackProvider(subject),
+    preferredProviderId: _episodeProvider(subject, episode),
     cancellationToken: cancellationToken,
   );
+
+  /// An explicit retry must be able to replace an expired URL without
+  /// clearing the inventory or interrupting the stream that's playing.
+  Future<List<PlaybackLine>> refreshAnimePreference(
+    AnimeSubject subject,
+    AnimeEpisode episode, {
+    required RulePlaybackCancellationToken cancellationToken,
+  }) {
+    if (animeChoiceFor(subject, episode)?.hasPreference != true ||
+        episode.subjectId != subject.id) {
+      return Future.value(const []);
+    }
+    return playbackDiscovery.refreshAnimePreference(
+      subject,
+      episode,
+      preferredProviderId: _episodeProvider(subject, episode),
+      cancellationToken: cancellationToken,
+    );
+  }
 
   Future<PlaybackLine> verifyPlaybackLine(
     PlaybackLine line, {
@@ -919,7 +1025,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     subject,
     episode,
     expandAll: expandAll,
-    preferredProviderId: rememberedPlaybackProvider(subject),
+    preferredProviderId: _episodeProvider(subject, episode),
     cancellationToken: cancellationToken,
   );
 
@@ -931,15 +1037,22 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   }) {
     final rememberLine = state.value?.settings.rememberLine ?? true;
     if (!rememberLine) return null;
+    final choice = animeChoiceFor(subject, episode);
     final preferred = LocalRouteRanker.instance.preferredProvider(
-      preferredProviderId ?? _playbackLineMemory.preferredProviderFor(subject),
+      choice != null && (choice.hasPreference || choice.hasMemory)
+          ? choice.preferredProviderId
+          : preferredProviderId ??
+                _playbackLineMemory.preferredProviderFor(subject),
     );
-    return playbackDiscovery.prefetchedLineForEpisode(
+    final line = playbackDiscovery.prefetchedLineForEpisode(
       subject,
       episode,
       preferredProviderId: preferred,
       minValidity: minValidity,
     );
+    return line != null && (choice?.matchesPreferred(line) ?? true)
+        ? line
+        : null;
   }
 
   // History normally gives private libraries and the last successful source
@@ -953,7 +1066,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     }
     final line = prefetchedLineForEpisode(subject, episode);
     if (line == null || !line.clientVerified) return null;
-    final preferred = rememberedPlaybackProvider(subject);
+    final preferred = _episodeProvider(subject, episode);
     return preferred == null || line.providerId == preferred ? line : null;
   }
 
@@ -963,11 +1076,59 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     Duration minValidity = const Duration(seconds: 60),
   }) {
     if (!(state.value?.settings.rememberLine ?? true)) return null;
-    return playbackDiscovery.prefetchedWarmupBundleForEpisode(
+    final bundle = playbackDiscovery.prefetchedWarmupBundleForEpisode(
       subject,
       episode,
       minValidity: minValidity,
     );
+    if (bundle == null) return null;
+    final choice = animeChoiceFor(subject, episode);
+    return (choice?.matchesPreferred(bundle.primary) ?? true) ? bundle : null;
+  }
+
+  AnimeRouteChoice? animeChoiceFor(AnimeSubject subject, AnimeEpisode episode) {
+    if (!hasAnimeRouting || !usesAnimePlaybackPolicy(subject)) {
+      return null;
+    }
+    return animeRoutePreferences.choiceFor(
+      subject,
+      episode,
+      rememberLine: state.value?.settings.rememberLine ?? true,
+    );
+  }
+
+  String? _episodeProvider(AnimeSubject subject, AnimeEpisode episode) {
+    final choice = animeChoiceFor(subject, episode);
+    if (choice != null && (choice.hasPreference || choice.hasMemory)) {
+      // An old provider-only memory cannot narrow a new explicit search.
+      return LocalRouteRanker.instance.preferredProvider(
+        choice.preferredProviderId,
+      );
+    }
+    return rememberedPlaybackProvider(subject);
+  }
+
+  Future<void> resetAnimeRouteFor(
+    AnimeSubject subject,
+    AnimeEpisode episode, {
+    required int expectedContextVersion,
+  }) async {
+    if (!hasAnimeRouting ||
+        !isAccountContextCurrent(expectedContextVersion) ||
+        !usesAnimePlaybackPolicy(subject)) {
+      return;
+    }
+    await Future.wait([
+      animeRoutePreferences.resetForSubject(
+        subject: subject,
+        episode: episode,
+        expectedContextVersion: expectedContextVersion,
+      ),
+      _playbackLineMemory.forgetSubject(
+        subject,
+        expectedContextVersion: expectedContextVersion,
+      ),
+    ]);
   }
 
   String? rememberedPlaybackProvider(AnimeSubject subject) {
@@ -1003,10 +1164,14 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     if (!(state.value?.settings.rememberLine ?? true)) {
       return Future<void>.value();
     }
+    final choice = animeChoiceFor(subject, episode);
     return playbackDiscovery.prefetchPlaybackForEpisode(
       subject,
       episode,
-      preferredProviderId: preferredProviderId,
+      preferredProviderId:
+          choice != null && (choice.hasPreference || choice.hasMemory)
+          ? choice.preferredProviderId
+          : preferredProviderId,
       forceRefresh: forceRefresh,
       cancellationToken: cancellationToken,
     );
@@ -1200,6 +1365,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     await _playbackLineMemory.clearForCurrentAccount(
       expectedContextVersion: version,
     );
+    await _animeRoutes?.clearForCurrentAccount(expectedContextVersion: version);
     if (isAccountContextCurrent(version)) {
       _playbackDiscoveryController?.clearCaches();
     }
@@ -1457,6 +1623,9 @@ class AnimeController extends AsyncNotifier<AnimeState> {
           _activePlayers.containsValue(version)) {
         return;
       }
+      // Private player observers are gone. The shared observer still
+      // receives route changes while the detail page is visible.
+      _animeHistory?.setNetwork(_animeNetwork?.kind ?? 'unknown');
       final pending = _pendingHomeRefresh;
       if (pending != null && pending.version == version) {
         _pendingHomeRefresh = null;
@@ -1608,8 +1777,19 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       accountId: accountId,
       contextVersion: activation.contextVersion,
     );
+    animeRoutePreferences.loadForAccount(
+      accountId: accountId,
+      contextVersion: activation.contextVersion,
+    );
+    animePlaybackHistory.loadForAccount(
+      accountId: accountId,
+      contextVersion: activation.contextVersion,
+    );
     if (!settingsSnapshot.playback.rememberLine) {
       await _playbackLineMemory.clearForCurrentAccount(
+        expectedContextVersion: activation.contextVersion,
+      );
+      await animeRoutePreferences.clearForCurrentAccount(
         expectedContextVersion: activation.contextVersion,
       );
     }
@@ -1884,9 +2064,12 @@ class AnimeController extends AsyncNotifier<AnimeState> {
         !identical(current.homeFeed, snapshot.homeFeed);
     state = AsyncData(
       current.copyWith(
+        animeHomeUnavailable: _catalogDomain.animeHomeUnavailable,
         homeFeed: reset
             ? snapshot.homeFeed
-            : changed && _day.ready
+            : changed &&
+                  (_day.ready ||
+                      _catalogDomain.hasChart(SubjectContentType.anime))
             ? snapshot.homeFeed.keepPicks(current.homeFeed)
             : null,
         recommendationEpoch: reset ? current.recommendationEpoch + 1 : null,
@@ -2198,6 +2381,8 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     await _catalogController?.settleWrites();
     await _recommendationController?.settleWrites();
     await _playbackLineMemory.settleWrites();
+    await _animeRoutes?.settleWrites();
+    await _animeHistory?.settleWrites();
     await _downloadController?.quiesce();
   }
 }

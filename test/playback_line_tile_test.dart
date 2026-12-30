@@ -34,14 +34,14 @@ void main() {
         card.color!,
         theme.scaffoldBackgroundColor,
       ).computeLuminance();
-      final report = tester.widget<TextButton>(
-        find.byKey(const ValueKey('report-ad-line')),
+      final view = tester.widget<TextButton>(
+        find.byKey(const ValueKey('view-line-url-line')),
       );
       final colors = [
         _textColor(tester, 'line-resolution-line')!,
         _textColor(tester, 'line-url-line')!,
         _textColor(tester, 'line-size-line')!,
-        report.style!.foregroundColor!.resolve({})!,
+        view.style!.foregroundColor!.resolve({})!,
         for (final band in PlaybackLineLatencyBand.values)
           PlaybackLineTileColors.latency(band, theme.brightness),
       ];
@@ -98,7 +98,7 @@ void main() {
   });
 
   testWidgets(
-    'ad feedback stays separate from selecting a source on a narrow screen',
+    'route cards omit ad actions and query locations without changing selection',
     (tester) async {
       final line = _line();
       final ranker = LocalRouteRanker.instance;
@@ -117,16 +117,92 @@ void main() {
         ),
         textScale: 1.25,
       );
-      await tester.pumpWidget(host(true));
-      await tester.tap(find.text('有广告换线'));
-      await tester.pumpAndSettle();
-      expect(taps, 0);
-      expect(ranker.isAdDemoted(line), isTrue);
-      await tester.pumpWidget(host(false));
-      expect(find.text('已标记有广告'), findsNothing);
-      expect(find.byKey(ValueKey('line-ad-risk-${line.id}')), findsNothing);
-      expect(find.text('标记有广告'), findsOneWidget);
+      for (final selected in [true, false]) {
+        await tester.pumpWidget(host(selected));
+        expect(find.textContaining('广告'), findsNothing);
+        expect(find.byKey(const ValueKey('report-ad-line')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('line-query-location-line')),
+          findsNothing,
+        );
+        await tester.tap(find.byKey(const ValueKey('line-name-line')));
+        await tester.pumpAndSettle();
+      }
+      expect(taps, 2);
+      expect(ranker.isAdDemoted(line), isFalse);
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'source, current, latency and redacted address fit one header above a compact metric row',
+    (tester) async {
+      for (final width in [285.0, 320.0, 354.0, 444.0, 720.0]) {
+        await tester.pumpWidget(
+          _host(
+            SizedBox(
+              width: width,
+              child: PlaybackLineTile(
+                line: _line(
+                  providerName: '源C',
+                  title: '· 1080P',
+                  latencyMs: 82,
+                  width: null,
+                  height: null,
+                  clientVerified: true,
+                  url: 'https://media.example.test/folder/video.mp4?part=demo',
+                ),
+                selected: true,
+                index: 0,
+                compact: width < 360,
+                onReportAd: () {},
+              ),
+            ),
+          ),
+        );
+        final name = _rect(tester, 'line-name-line');
+        final current = _rect(tester, 'line-selected-line');
+        final latency = _rect(tester, 'line-latency-line');
+        final url = _rect(tester, 'line-url-line');
+        expect(name.right, lessThan(current.left));
+        expect(current.right, lessThan(latency.left));
+        expect(latency.right, lessThan(url.left));
+        expect(latency.center.dy, closeTo(name.center.dy, 1));
+        expect(url.center.dy, closeTo(latency.center.dy, 1));
+        expect(find.text('· 1080P'), findsNothing);
+        expect(find.text('源标 1080P'), findsOneWidget);
+        expect(find.textContaining('私密信息'), findsNothing);
+        expect(
+          _rect(tester, 'line-surface-line').height,
+          lessThanOrEqualTo(width < 320 ? 125 : 110),
+          reason: '$width',
+        );
+        await tester.pumpWidget(
+          _host(
+            SizedBox(
+              width: width,
+              child: PlaybackLineTile(
+                line: _line(
+                  providerName: '源D',
+                  latencyMs: 248,
+                  clientVerified: true,
+                ),
+                index: 1,
+                compact: width < 360,
+              ),
+            ),
+          ),
+        );
+        final ordinaryName = _rect(tester, 'line-name-line');
+        final ordinaryLatency = _rect(tester, 'line-latency-line');
+        expect(
+          ordinaryLatency.left - ordinaryName.right,
+          inInclusiveRange(4, 9),
+        );
+        expect(ordinaryLatency.center.dy, closeTo(ordinaryName.center.dy, 1));
+        expect(find.text('当前'), findsNothing);
+        expect(tester.takeException(), isNull);
+      }
     },
   );
 
@@ -283,7 +359,7 @@ void main() {
       title: '高清 $stream',
     );
     await tester.pumpWidget(_host(PlaybackLineTile(line: line)));
-    expect(find.textContaining('私密'), findsOneWidget);
+    expect(find.textContaining('私密'), findsNothing);
     for (final label in tester.widgetList<Text>(find.byType(Text))) {
       expect(label.data, isNot(contains('demo-')));
       expect(label.semanticsLabel, isNot(contains('demo-')));
@@ -314,7 +390,7 @@ void main() {
       expect(preview.data, isNot(contains(private)));
       expect(preview.semanticsLabel, isNot(contains(private)));
     }
-    expect(find.textContaining('私密'), findsOneWidget);
+    expect(find.textContaining('私密'), findsNothing);
   });
 
   testWidgets('copy and full selectable URL do not select the route', (
@@ -354,7 +430,7 @@ void main() {
     expect(preview.data, contains('/index.m3u8'));
     expect(preview.data, isNot(contains('unmodified')));
     expect(preview.semanticsLabel, isNot(contains('unmodified')));
-    expect(find.textContaining('私密'), findsOneWidget);
+    expect(find.textContaining('私密'), findsNothing);
     await tester.tap(find.byKey(const ValueKey('copy-line-url-line')));
     await tester.pump();
     expect(copied, [fullUrl]);
@@ -363,6 +439,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('view-line-url-line')));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('line-url-dialog-line')), findsOneWidget);
+    expect(find.textContaining('私密'), findsOneWidget);
     expect(
       tester
           .widget<SelectableText>(
@@ -515,7 +592,6 @@ void main() {
             ),
           );
           await tester.pumpAndSettle();
-          expect(find.byType(Wrap), findsAtLeastNWidgets(3));
           expect(tester.takeException(), isNull);
           final rowRect = tester.getRect(find.byType(PlaybackLineTile));
           expect(rowRect.width, width);
@@ -523,12 +599,14 @@ void main() {
           final size = _rect(tester, 'line-size-line');
           final resolution = _rect(tester, 'line-resolution-line');
           final format = _rect(tester, 'line-format-line');
-          expect(latency.left, resolution.left);
-          expect(size.left, format.left);
-          expect(latency.top, size.top);
-          expect(resolution.top, format.top);
-          expect(resolution.top, greaterThan(latency.top));
-          expect(latency.width, closeTo(size.width, 0.01));
+          expect(latency.bottom, lessThanOrEqualTo(resolution.top));
+          for (final field in [latency, size, resolution, format]) {
+            expect(field.left, greaterThanOrEqualTo(rowRect.left));
+            expect(field.right, lessThanOrEqualTo(rowRect.right));
+          }
+          expect(resolution.overlaps(size), isFalse);
+          expect(size.overlaps(format), isFalse);
+          expect(format.overlaps(resolution), isFalse);
           expect(find.text('本机重查（本集）'), findsNothing);
           expect(find.byKey(const ValueKey('local-query-line')), findsNothing);
           await tester.ensureVisible(
@@ -608,7 +686,7 @@ void main() {
             final gutterWidth = _rect(tester, 'line-gutter-short').width;
             final inset = compact ? 10.0 : 12.0;
             final metricXs = [
-              for (final metric in ['latency', 'size', 'resolution', 'format'])
+              for (final metric in ['resolution', 'size', 'format'])
                 _rect(tester, 'line-$metric-short').left,
             ];
             expect(expectedSurface.width, width);
@@ -625,13 +703,17 @@ void main() {
               expect(content.left, expectedContent.left);
               expect(content.left - gutter.right, 8);
               expect(surface.right - content.right, inset);
-              for (final part in ['name', 'title', 'url']) {
+              for (final part in ['name', 'title']) {
                 expect(_rect(tester, 'line-$part-$id').left, content.left);
               }
+              final speed = _rect(tester, 'line-latency-$id');
+              final address = _rect(tester, 'line-url-$id');
+              expect(speed.right, lessThan(address.left));
+              expect(speed.overlaps(address), isFalse);
               expect(_rect(tester, 'line-url-$id').right, content.right);
               expect(_rect(tester, 'view-line-url-$id').left, content.left);
               for (var i = 0; i < metricXs.length; i++) {
-                final metric = ['latency', 'size', 'resolution', 'format'][i];
+                final metric = ['resolution', 'size', 'format'][i];
                 expect(_rect(tester, 'line-$metric-$id').left, metricXs[i]);
               }
               final beforeHover = _rect(tester, 'line-surface-$id');
@@ -641,18 +723,13 @@ void main() {
               expect(_rect(tester, 'route-tap-$id').width, surface.width);
             }
             final metrics = [
-              for (final metric in ['latency', 'size', 'resolution', 'format'])
+              for (final metric in ['resolution', 'size', 'format'])
                 _rect(tester, 'line-$metric-short'),
             ];
-            expect(metrics.map((r) => r.width).toSet(), hasLength(1));
-            if (width == 1280) {
-              expect(metrics.map((r) => r.top).toSet(), hasLength(1));
-              expect(metrics.map((r) => r.left).toSet(), hasLength(4));
-            } else {
-              expect(metrics[0].left, metrics[2].left);
-              expect(metrics[1].left, metrics[3].left);
-              expect(metrics[2].top, greaterThan(metrics[0].top));
-            }
+            expect(metrics.map((r) => r.top).toSet(), hasLength(1));
+            expect(metrics.map((r) => r.left).toSet(), hasLength(3));
+            expect(metrics[0].right, lessThan(metrics[1].left));
+            expect(metrics[1].right, lessThan(metrics[2].left));
             expect(tester.takeException(), isNull);
           }
         }
@@ -682,7 +759,7 @@ void main() {
       final large = _rect(tester, 'line-explanation-line');
       final surface = _rect(tester, 'line-surface-line');
       expect(large.height, greaterThan(regular.height));
-      expect(large.bottom, lessThanOrEqualTo(surface.bottom - 11));
+      expect(large.bottom, lessThanOrEqualTo(surface.bottom - 8));
       final explanation = tester.widget<Text>(
         find.byKey(const ValueKey('line-explanation-line')),
       );

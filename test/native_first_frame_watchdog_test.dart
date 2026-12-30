@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+
 import 'package:media_kit/media_kit.dart';
 import 'package:anime/src/player/video/native_video_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -228,6 +230,191 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     expect(events.single.phase, NativeStartupTimeoutPhase.hard);
   });
+
+  for (final mode in [
+    'silent',
+    'echo',
+    'resume',
+    'payload',
+    'buffer',
+    'metadata',
+    'clock',
+    'unverified',
+    'different cut',
+    'suspended',
+    'retired',
+    'paused',
+  ]) {
+    testWidgets('empty automatic recovery checks its own open twice: $mode', (
+      tester,
+    ) async {
+      final watch = NativeFirstFrameWatchdog();
+      addTearDown(watch.dispose);
+      final events = <NativeStartupTimeoutEvent>[];
+      const point = Duration(seconds: 604);
+      bool lateCheck = false;
+      watch.start(
+        isCurrent: () => true,
+        recoveryTarget: mode == 'resume' ? null : point,
+        canSwitchSlow: () => !lateCheck || mode != 'different cut',
+        readSnapshot: () => NativePlaybackStartupSnapshot(
+          matchesCurrentOpen: !lateCheck || mode != 'retired',
+          playing: !lateCheck || mode != 'paused',
+          position: mode == 'echo' || (lateCheck && mode == 'clock')
+              ? point
+              : Duration.zero,
+          buffer: lateCheck && mode == 'buffer'
+              ? const Duration(milliseconds: 60)
+              : Duration.zero,
+          buffering: true,
+          hasAlternative: true,
+          receivingMedia: lateCheck && mode == 'payload',
+          hasVideoMetadata: lateCheck && mode == 'metadata',
+          hasVerifiedAlternative: !lateCheck || mode != 'unverified',
+        ),
+        onTimeout: events.add,
+      );
+      await tester.pump(const Duration(milliseconds: 1200));
+      expect(events, isEmpty);
+      lateCheck = true;
+      if (mode == 'suspended') {
+        watch.setSuspended(true);
+        watch.setSuspended(false);
+      }
+      await tester.pump(const Duration(milliseconds: 2300));
+      if (mode == 'silent' || mode == 'echo') {
+        expect(events.single.silentRecovery, isTrue);
+        expect(watch.isActive, isFalse);
+      } else {
+        expect(events, isEmpty);
+        expect(watch.isActive, isTrue);
+      }
+      watch.dispose();
+    });
+  }
+
+  for (final mode in [
+    'starving',
+    'normal growth',
+    'late burst',
+    'no native underflow',
+    'cached ending',
+    'manual open',
+    'other media',
+    'unknown ownership',
+    'unverified spare',
+    'lost spare',
+    'lost same cut',
+    'suspended',
+    'network reset',
+    'frame arrived',
+  ]) {
+    testWidgets('native startup trickle after the soft deadline: $mode', (
+      tester,
+    ) async {
+      final watchdog = NativeFirstFrameWatchdog();
+      addTearDown(watchdog.dispose);
+      final events = <NativeStartupTimeoutEvent>[];
+      var bufferMs = 400;
+      var verified = mode != 'unverified spare';
+      var matched = true;
+      var reads = 0;
+      final lastRead = Completer<void>();
+      watchdog.start(
+        isCurrent: () => true,
+        prepareSilentOpen: mode != 'manual open',
+        watchSlowStart: mode != 'other media',
+        canSwitchSlow: () => matched,
+        readSnapshot: () => NativePlaybackStartupSnapshot(
+          matchesCurrentOpen: mode != 'unknown ownership',
+          playing: true,
+          position: Duration.zero,
+          buffer: Duration(milliseconds: bufferMs),
+          buffering: true,
+          receivingMedia: true,
+          hasVideoMetadata: true,
+          hasAlternative: true,
+          hasVerifiedAlternative: verified,
+        ),
+        readCache: () async {
+          reads++;
+          if (reads == 11) await lastRead.future;
+          return jsonEncode({
+            'underrun': mode != 'no native underflow',
+            'idle': false,
+            'eof': false,
+            'eof-cached': mode == 'cached ending',
+            'fw-bytes': 2500 + reads * 1024,
+            'cache-duration': (bufferMs - 100) / 1000,
+            'total-bytes': 60000 + reads * 32768,
+            'cache-end': bufferMs / 1000,
+            'reader-pts': 0.1,
+          });
+        },
+        onTimeout: events.add,
+      );
+      await tester.pump(const Duration(seconds: 6));
+      expect(reads, 0);
+      for (var i = 0; i <= 10; i++) {
+        bufferMs += mode == 'normal growth' ? 100 : 25;
+        if (mode == 'late burst' && i == 10) bufferMs += 250;
+        await tester.pump(const Duration(seconds: 1));
+        expect(events, isEmpty);
+      }
+      if (const {
+        'manual open',
+        'other media',
+        'unknown ownership',
+        'unverified spare',
+      }.contains(mode)) {
+        expect(reads, 0);
+      } else {
+        expect(reads, 11);
+      }
+      if (mode == 'lost spare') verified = false;
+      if (mode == 'lost same cut') matched = false;
+      if (mode == 'network reset') watchdog.clearSlowStart();
+      if (mode == 'suspended') {
+        watchdog.setSuspended(true);
+        watchdog.setSuspended(false);
+      }
+      if (mode == 'frame arrived') {
+        expect(
+          watchdog.handleProgress(
+            previousPosition: Duration.zero,
+            currentPosition: const Duration(milliseconds: 125),
+            decodedFrame: true,
+          ),
+          isTrue,
+        );
+      }
+      lastRead.complete();
+      await tester.pump();
+      if (mode == 'starving') {
+        expect(events.single.phase, NativeStartupTimeoutPhase.soft);
+        expect(events.single.slowPackets, isTrue);
+        expect(watchdog.isActive, isFalse);
+      } else {
+        expect(events, isEmpty);
+      }
+      if (mode == 'suspended') {
+        watchdog.cancel();
+        return;
+      }
+      for (var i = 0; i < 8; i++) {
+        bufferMs += 25;
+        await tester.pump(const Duration(seconds: 1));
+      }
+      if (mode == 'frame arrived') {
+        expect(events, isEmpty);
+      } else if (mode == 'starving') {
+        expect(events, hasLength(1));
+      } else {
+        expect(events.single.phase, NativeStartupTimeoutPhase.hard);
+        expect(events.single.slowPackets, isFalse);
+      }
+    });
+  }
 
   for (final advancing in [false, true]) {
     testWidgets(

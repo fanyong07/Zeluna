@@ -16,6 +16,7 @@ import '../shared_ui/page_account.dart';
 import '../shared_ui/settings_ui.dart';
 import '../shared_ui/app_navigation.dart';
 import '../shared_ui/settings_navigation.dart';
+import 'anime_playback_settings.dart';
 
 final _dandanplayWebsiteUri = Uri.https('www.dandanplay.com', '/');
 
@@ -233,9 +234,32 @@ class SettingsPage extends ConsumerWidget {
           fallbackRoute: windows ? '/settings' : '/profile',
         );
         final account = PageAccount(ref);
+        Future<void> openAnimePreferences() async {
+          if (account.current == null ||
+              !account.controller.hasAnimeRouting ||
+              ModalRoute.isCurrentOf(context) != true) {
+            return;
+          }
+          final expired = await Navigator.of(context).push<bool>(
+            MaterialPageRoute(
+              builder: (_) => AnimePlaybackSettingsPage(account: account),
+            ),
+          );
+          if (expired == true && context.mounted) {
+            ScaffoldMessenger.of(context)
+              ..hideCurrentSnackBar()
+              ..showSnackBar(
+                const SnackBar(content: Text('账号已切换，已退出原账号的番剧偏好')),
+              );
+          }
+        }
+
         final view = PlaybackSettingsView(
           key: account.key,
           settings: state.settings,
+          onAnimePreferences: account.controller.hasAnimeRouting
+              ? openAnimePreferences
+              : null,
           onChanged: (settings) {
             if (account.current != null) {
               account.controller.updateSettings(settings);
@@ -263,6 +287,7 @@ class PlaybackSettingsView extends StatefulWidget {
     required this.settings,
     required this.onChanged,
     required this.onBack,
+    this.onAnimePreferences,
     this.compact = false,
     this.showHeader = true,
     this.subject,
@@ -280,6 +305,7 @@ class PlaybackSettingsView extends StatefulWidget {
   final PlaybackSettings settings;
   final ValueChanged<PlaybackSettings> onChanged;
   final VoidCallback onBack;
+  final VoidCallback? onAnimePreferences;
   final bool compact;
   final bool showHeader;
   final AnimeSubject? subject;
@@ -417,6 +443,7 @@ class _PlaybackSettingsViewState extends State<PlaybackSettingsView> {
           settings.autoNext,
           settings.autoSwitchLine,
           settings.rememberLine,
+          widget.onAnimePreferences != null,
           settings.autoFullscreen,
         ),
         () => _section(
@@ -434,7 +461,7 @@ class _PlaybackSettingsViewState extends State<PlaybackSettingsView> {
               ),
               SettingsSwitchRow(
                 title: '失败时自动换线',
-                subtitle: '起播或报错中断时自动切换备用线路（缓冲卡顿不自动换线）',
+                subtitle: '起播失败或播放中断时换线。动画长时间卡住时，会优先尝试已验证的备线',
                 value: settings.autoSwitchLine,
                 onChanged: (value) =>
                     onChanged(settings.copyWith(autoSwitchLine: value)),
@@ -446,6 +473,12 @@ class _PlaybackSettingsViewState extends State<PlaybackSettingsView> {
                 onChanged: (value) =>
                     onChanged(settings.copyWith(rememberLine: value)),
               ),
+              if (widget.onAnimePreferences != null)
+                SettingsActionRow(
+                  title: '番剧播放偏好',
+                  subtitle: '来源顺序、画质、字幕与自动学习',
+                  onTap: () => widget.onAnimePreferences?.call(),
+                ),
               SettingsSwitchRow(
                 title: '自动全屏',
                 subtitle: '首次进入播放页面时自动切换全屏',

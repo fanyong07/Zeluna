@@ -68,6 +68,17 @@ final class PlaybackLineMemoryStore {
     return _enqueueWrite(accountId, contextVersion);
   }
 
+  Future<void> forgetSubject(
+    AnimeSubject subject, {
+    required int expectedContextVersion,
+  }) {
+    if (!_isCurrent(expectedContextVersion) ||
+        _entries.remove(subject.identityKey) == null) {
+      return Future<void>.value();
+    }
+    return _enqueueWrite(_accountId, _contextVersion);
+  }
+
   Future<void> clearForCurrentAccount({required int expectedContextVersion}) {
     if (!_isCurrent(expectedContextVersion)) return Future<void>.value();
     _entries.clear();
