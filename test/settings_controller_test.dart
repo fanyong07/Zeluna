@@ -7,6 +7,67 @@ import 'package:anime/src/settings/settings_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'restricted visibility is local, opt-in, and immediately revoked',
+    () async {
+      final storage = _MemorySettingsStorage({'showRestrictedContent': 'true'});
+      final published = <bool>[];
+      final controller = SettingsController(
+        storage: storage,
+        publishSnapshot: (state) => published.add(state.showRestrictedContent),
+        applyKeepScreenOn: (_) async {},
+        onExternalServicesChanged: (_) async {},
+        syncPlayback: (_, _, _) => fail('must not sync'),
+        syncAppearance: (_, _, _) => fail('must not sync'),
+      );
+      int version = 0;
+      bool open(String? id) => controller
+          .loadForAccount(accountId: id, contextVersion: ++version)
+          .showRestrictedContent;
+      expect(open(null), isFalse);
+      expect(open('one'), isFalse);
+      final gate = storage.blockNextWrite();
+      final enabling = controller.setShowRestrictedContent(true);
+      await gate.started.future;
+      expect(controller.snapshot.showRestrictedContent, isFalse);
+      gate.release.complete();
+      await enabling;
+      expect(published, [true]);
+      expect(open('two'), isFalse);
+      expect(open('one'), isTrue);
+      final closing = controller.setShowRestrictedContent(false);
+      expect(controller.snapshot.showRestrictedContent, isFalse);
+      await closing;
+      expect(open('one'), isFalse);
+      final pending = storage.blockNextWrite();
+      final stale = controller.setShowRestrictedContent(true);
+      await pending.started.future;
+      expect(open('two'), isFalse);
+      pending.release.complete();
+      await stale;
+      expect(controller.snapshot.showRestrictedContent, isFalse);
+      expect(published, [true, false]);
+
+      final failed = storage.blockNextWrite();
+      final opening = controller.setShowRestrictedContent(true);
+      await failed.started.future;
+      failed.release.completeError(StateError('test write failed'));
+      await expectLater(opening, throwsStateError);
+      expect(controller.snapshot.showRestrictedContent, isFalse);
+      expect(published, [true, false]);
+
+      final blocked = storage.blockNextWrite();
+      final first = controller.setShowRestrictedContent(true);
+      await blocked.started.future;
+      final last = controller.setShowRestrictedContent(false);
+      blocked.release.complete();
+      await Future.wait([first, last]);
+      expect(controller.snapshot.showRestrictedContent, isFalse);
+      expect(open('two'), isFalse);
+      expect(published, [true, false, false]);
+    },
+  );
+
   for (final revert in [false, true]) {
     test(
       'service effects follow the last visible endpoint (revert=$revert)',

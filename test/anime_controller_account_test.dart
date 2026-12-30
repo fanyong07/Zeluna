@@ -28,6 +28,7 @@ import 'package:anime/src/rules/bundled_community_subscriptions.dart';
 import 'package:anime/src/rules/rule_models.dart';
 import 'package:anime/src/recommendations/recommendations.dart';
 import 'package:anime/src/sources/source_catalog_models.dart';
+import 'package:anime/src/sources/external_source_adapters.dart';
 import 'package:anime/src/sources/source_catalog_repository.dart';
 import 'package:anime/src/sync/cloud_sync_transport.dart';
 import 'package:anime/src/sync/sync_controller.dart';
@@ -49,6 +50,184 @@ class _ToggleCodec extends StandardMessageCodec {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+    'restricted library rows stay saved, offline and out of view until local opt-in',
+    () async {
+      addTearDown(Hive.close);
+      for (final name in [
+        'anime.settings.v2',
+        'anime.library.v2',
+        LocalAccountRepository.boxName,
+        SearchHistoryStore.boxName,
+      ]) {
+        await Hive.openBox<dynamic>(name, bytes: Uint8List(0));
+      }
+      final library = Hive.box<dynamic>('anime.library.v2');
+      final hidden = _subject.copyWith(
+        tags: const [AnimeTag(name: '肉番')],
+        source: 'bangumi',
+      );
+      final date = DateTime.utc(2026);
+      final rows = [
+        LibraryEntry(
+          subject: hidden,
+          updatedAt: date,
+          episode: _episode,
+        ).toJson(),
+        LibraryEntry(subject: _otherSubject, updatedAt: date).toJson(),
+      ];
+      for (final key in [
+        'favorites',
+        'history',
+        'following',
+        'imageFavorites',
+      ]) {
+        await library.put(key, rows);
+      }
+      // An older favorite may have lost the tags retained in the history.
+      await library.put('favorites', [
+        {
+          ...rows.first,
+          'subject': {
+            ...hidden.toJson(),
+            'tags': [],
+            'restrictedContent': false,
+          },
+        },
+        rows.last,
+      ]);
+      final task = MediaDownloadTask(
+        id: 'test',
+        subject: hidden,
+        episode: _episode,
+        createdAt: date,
+        updatedAt: date,
+        status: MediaDownloadTaskStatus.paused,
+      ).withScopedId();
+      await library.put('offlineTasks', [task.toJson()]);
+      final requests = <Uri>[];
+      final client = MockClient((request) async {
+        requests.add(request.url);
+        if (request.url.path.endsWith('/search')) {
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode([
+                if (request.url.queryParameters.values.contains('新分类'))
+                  {
+                    'stable_id': 'tmdb:movie:303',
+                    'title': '测试影片',
+                    'genres': ['情色'],
+                  },
+                {
+                  'stable_id': 'bangumi:101',
+                  'title': '测试项',
+                  'genres': ['肉番'],
+                },
+                {
+                  'stable_id': 'tmdb:movie:202',
+                  'title': '普通影片',
+                  'genres': ['剧情'],
+                },
+              ]),
+            ),
+            200,
+          );
+        }
+        return http.Response('', 503);
+      });
+      addTearDown(client.close);
+      final torrents = _FixtureTorrents();
+      addTearDown(torrents.close);
+      final container = ProviderContainer(
+        overrides: [
+          torrentSourceAdapterProvider.overrideWithValue(torrents),
+          cloudAccountServiceProvider.overrideWithValue(
+            FakeCloudAccountService(),
+          ),
+          bangumiCredentialStoreProvider.overrideWithValue(
+            BangumiCredentialStore(backend: _MemoryCredentialBackend()),
+          ),
+          tmdbCredentialStoreProvider.overrideWithValue(
+            TmdbCredentialStore(backend: _MemoryCredentialBackend()),
+          ),
+          sourceCatalogRepositoryProvider.overrideWithValue(
+            const _EmptySourceCatalogRepository(),
+          ),
+          bundledCommunitySubscriptionRepositoryProvider.overrideWithValue(
+            EmptyBundledCommunitySubscriptionRepository(),
+          ),
+          zelunaBackendHttpClientProvider.overrideWithValue(client),
+          externalServiceHttpClientProvider.overrideWithValue(client),
+          bangumiMetadataHttpClientProvider.overrideWithValue(client),
+        ],
+      );
+      addTearDown(container.dispose);
+      await container.read(animeControllerProvider.future);
+      final owner = container.read(animeControllerProvider.notifier);
+      AnimeState view() => container.read(animeControllerProvider).requireValue;
+      void checkHidden() {
+        final state = view();
+        expect(state.showRestrictedContent, isFalse);
+        for (final list in [
+          state.favorites,
+          state.history,
+          state.following,
+          state.imageFavorites,
+        ]) {
+          expect(list.map((row) => row.subject.title), [_otherSubject.title]);
+        }
+        expect(state.offlineTasks, isEmpty);
+      }
+
+      checkHidden();
+      expect(
+        (await owner.searchTorrentResources('影片')).items.map((e) => e.title),
+        ['蓝色情人节'],
+      );
+      final oldCard = AnimeSubject.fromJson({
+        'id': 303,
+        'source': 'tmdb:movie:303',
+        'title': '测试影片',
+      });
+      await owner.toggleFavorite(oldCard);
+      expect(view().favorites, hasLength(2));
+      expect(await owner.search('新分类'), hasLength(1));
+      expect(view().favorites, hasLength(1));
+      expect(owner.canAccessSubject(oldCard), isFalse);
+      expect(await owner.search('测试'), hasLength(1));
+      await owner.setShowRestrictedContent(true);
+      expect(view().showRestrictedContent, isTrue);
+      expect((await owner.searchTorrentResources('影片')).items, hasLength(3));
+      expect(view().history, hasLength(2));
+      expect(view().offlineTasks.single.subject.isRestricted, isTrue);
+      expect(await owner.search('测试'), hasLength(2));
+      final allowedTask = view().offlineTasks.single;
+      await owner.setShowRestrictedContent(false);
+      checkHidden();
+      expect(await owner.search('测试'), hasLength(1));
+      expect(await owner.linesForEpisode(hidden, _episode), isEmpty);
+      expect(
+        await owner.lineUpdatesForEpisode(hidden, _episode).toList(),
+        isEmpty,
+      );
+      await owner.prefetchPlaybackForEpisode(hidden, _episode);
+      expect(await owner.verifyForPlayback(allowedTask), isNull);
+      expect(
+        await owner.queueOfflineBatch(hidden, [
+          _episode,
+        ], expectedAccountContextVersion: owner.accountContextVersion),
+        0,
+      );
+      expect(requests.where((uri) => uri.path.contains('/playback/')), isEmpty);
+      expect(library.get('history'), hasLength(2));
+      expect(library.get('offlineTasks'), hasLength(1));
+      await owner.clearLibrary('history');
+      expect(view().history, isEmpty);
+      await owner.setShowRestrictedContent(true);
+      expect(view().history.single.subject.isRestricted, isTrue);
+    },
+  );
 
   testWidgets(
     'a partially loaded account blocks edits until the user can retry',
@@ -1867,6 +2046,32 @@ const _offlineServices = ExternalServiceSettings(
   dandanplayDanmakuEnabled: false,
   bilibiliDanmakuEnabled: false,
 );
+
+class _FixtureTorrents extends DmhySourceAdapter {
+  @override
+  Future<SourceAdapterBatch<TorrentResource>> search({
+    required Iterable<VideoSource> sources,
+    required String query,
+    int limit = 60,
+  }) async => SourceAdapterBatch(
+    items: [
+      for (final (title, category) in [
+        ('蓝色情人节', '剧情'),
+        ('测试影片 A', '情色片'),
+        ('测试影片 B【成人影片】', '电影'),
+      ])
+        TorrentResource(
+          id: title,
+          sourceId: 'mock',
+          sourceName: '样例',
+          title: title,
+          category: category,
+          magnetUri: Uri(),
+          infoHash: '',
+        ),
+    ],
+  );
+}
 
 const _subject = AnimeSubject(
   id: 101,

@@ -839,6 +839,7 @@ final class PlaybackDiscoveryController {
     required PlaybackLineVerifier verifyLine,
     required PlaybackContextGuard isContextCurrent,
     required void Function() clearRuleRuntimeCaches,
+    bool Function(AnimeSubject)? canAccessSubject,
     AnimeRouteOrder? Function(AnimeSubject, AnimeEpisode)? animeOrder,
     MediaLibraryAdapter? mediaLibrary,
     http.Client Function()? createStartupProbeClient,
@@ -862,6 +863,8 @@ final class PlaybackDiscoveryController {
          isContextCurrent: isContextCurrent,
        ),
        _clearRuleRuntimeCaches = clearRuleRuntimeCaches,
+       _canAccessSubject =
+           canAccessSubject ?? ((subject) => !subject.isRestricted),
        _animeOrder = animeOrder,
        _mediaLibrary = mediaLibrary,
        _createStartupProbeClient = createStartupProbeClient,
@@ -883,6 +886,7 @@ final class PlaybackDiscoveryController {
   final PlaybackLineVerifier _verifyLine;
   final AccountScopeGate<PlaybackDiscoveryController> _scope;
   final void Function() _clearRuleRuntimeCaches;
+  final bool Function(AnimeSubject) _canAccessSubject;
   final AnimeRouteOrder? Function(AnimeSubject, AnimeEpisode)? _animeOrder;
   final MediaLibraryAdapter? _mediaLibrary;
   final http.Client Function()? _createStartupProbeClient;
@@ -1021,6 +1025,11 @@ final class PlaybackDiscoveryController {
     _history = List<LibraryEntry>.unmodifiable(history);
   }
 
+  void resetVisibility(List<LibraryEntry> visibleHistory) {
+    _history = List.unmodifiable(visibleHistory);
+    _invalidateAsyncWork();
+  }
+
   Future<List<PlaybackLine>> linesForEpisode(
     AnimeSubject subject,
     AnimeEpisode episode, {
@@ -1046,6 +1055,7 @@ final class PlaybackDiscoveryController {
     String? preferredProviderId,
   }) async {
     final scope = _scope.capture();
+    if (!_canAccessSubject(subject)) return const [];
     if (cancellationToken.isCancelled || !_scope.isCurrent(scope)) {
       return const [];
     }
@@ -1114,6 +1124,7 @@ final class PlaybackDiscoveryController {
     PlaybackLookupIntent lookupIntent = PlaybackLookupIntent.interactive,
   }) async {
     final scope = _scope.capture();
+    if (!_canAccessSubject(subject)) return const [];
     if (cancellationToken?.isCancelled ?? false) return const [];
     final network = _networkFor(subject);
     final previousBundle = forceRefresh && expandAll
@@ -1335,14 +1346,16 @@ final class PlaybackDiscoveryController {
     AnimeSubject subject,
     AnimeEpisode episode, {
     RulePlaybackCancellationToken? cancellationToken,
-  }) => _LookupRace(
-    this,
-    _scope.capture(),
-    subject,
-    episode,
-    expandAll: true,
-    caller: cancellationToken,
-  ).run();
+  }) => !_canAccessSubject(subject)
+      ? Future.value(const [])
+      : _LookupRace(
+          this,
+          _scope.capture(),
+          subject,
+          episode,
+          expandAll: true,
+          caller: cancellationToken,
+        ).run();
 
   Future<List<PlaybackLine>> _rankInteractiveCandidates(
     _PlaybackDiscoveryScope scope,
@@ -1654,6 +1667,7 @@ final class PlaybackDiscoveryController {
     Duration minValidity = const Duration(seconds: 60),
   }) {
     final scope = _scope.capture();
+    if (!_canAccessSubject(subject)) return null;
     final episodeKey = _episodePrefetchKey(scope, subject, episode);
     final prefetched = _episodeWarmupCache.read(
       episodeKey,
@@ -1716,6 +1730,7 @@ final class PlaybackDiscoveryController {
     Duration minValidity = const Duration(seconds: 60),
   }) {
     final scope = _scope.capture();
+    if (!_canAccessSubject(subject)) return null;
     final bundle = _episodeWarmupCache.read(
       _episodePrefetchKey(scope, subject, episode),
       minValidity: minValidity,
@@ -1739,6 +1754,7 @@ final class PlaybackDiscoveryController {
     RulePlaybackCancellationToken? cancellationToken,
   }) async {
     final scope = _scope.capture();
+    if (!_canAccessSubject(subject)) return const [];
     if (!_scope.isCurrent(scope) || cancellationToken?.isCancelled == true) {
       return const [];
     }
@@ -1942,6 +1958,10 @@ final class PlaybackDiscoveryController {
     PlaybackRuleCoverage? continueFrom,
   ) => Stream.multi((events) {
     final scope = _scope.capture();
+    if (!_canAccessSubject(subject)) {
+      events.close();
+      return;
+    }
     final token = _lookupToken(subject, cancellationToken);
     bool active() => !token.isCancelled && _scope.isCurrent(scope);
     if (epoch != scope.epoch ||
@@ -2436,6 +2456,7 @@ final class PlaybackDiscoveryController {
 
   void prefetchPlayback(AnimeSubject subject, List<AnimeEpisode> episodes) {
     final scope = _scope.capture();
+    if (!_canAccessSubject(subject)) return;
     if (episodes.isEmpty || !_usesBackendPlayback(subject)) return;
     final history = _history
         .where((item) => sameSubjectIdentity(item.subject, subject))
@@ -2469,6 +2490,7 @@ final class PlaybackDiscoveryController {
     RulePlaybackCancellationToken? cancellationToken,
   }) async {
     final scope = _scope.capture();
+    if (!_canAccessSubject(subject)) return;
     if (cancellationToken?.isCancelled == true ||
         !isPrefetchableSubject(subject)) {
       return;

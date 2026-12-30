@@ -7,6 +7,7 @@ import 'package:anime/src/catalog/catalog_controller.dart'
     show catalogDetailKey;
 import 'package:anime/src/catalog/catalog_detail.dart';
 import 'package:anime/src/catalog/catalog_page.dart';
+import 'package:anime/src/catalog/content_visibility.dart';
 import 'package:anime/src/data/media_download_task.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/domain/anime_models.dart';
@@ -66,6 +67,13 @@ class _Controller extends AnimeController {
   final requests = <PlaySessionRequest>[];
   int version = 1;
   int loads = 0;
+  @override
+  Future<void> setShowRestrictedContent(bool value) async {
+    state = AsyncData(
+      state.requireValue.copyWith(showRestrictedContent: value),
+    );
+  }
+
   List<MediaDownloadTask> tasks = [];
   LibraryEntry? restored;
   @override
@@ -268,6 +276,63 @@ AnimeDetailBundle _confirmed(
 );
 
 void main() {
+  testWidgets('a retained detail is redacted as soon as the switch closes', (
+    tester,
+  ) async {
+    final c = _Controller();
+    final subject = _show(3).copyWith(restrictedContent: true);
+    await _pump(tester, c, home: DetailPage(subject: subject));
+    expect(find.text('当前内容不可用'), findsOneWidget);
+    await c.setShowRestrictedContent(true);
+    await tester.pumpAndSettle();
+    expect(find.textContaining(subject.title), findsWidgets);
+    await c.setShowRestrictedContent(false);
+    await tester.pumpAndSettle();
+    expect(find.textContaining(subject.title), findsNothing);
+    expect(find.text('当前内容不可用'), findsOneWidget);
+    expect(c.loads, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('restricted detail never requests or draws the original card', (
+    tester,
+  ) async {
+    final c = _Controller();
+    final subject = _show(1).copyWith(restrictedContent: true);
+    await _pump(tester, c, home: DetailPage(subject: subject));
+    expect(c.loads, 0);
+    expect(find.textContaining(subject.title), findsNothing);
+    expect(find.text('当前内容不可用'), findsOneWidget);
+  });
+
+  testWidgets('restricted detail response cannot fall back to a public card', (
+    tester,
+  ) async {
+    final c = _Controller();
+    final reply = c.pending[1] = Completer<AnimeDetailBundle>();
+    await _pump(tester, c, home: DetailPage(subject: _show(1)));
+    reply.completeError(const RestrictedContentException());
+    await tester.pumpAndSettle();
+    expect(find.textContaining(_show(1).title), findsNothing);
+    expect(find.text('当前内容不可用'), findsOneWidget);
+    expect(c.requests, isEmpty);
+  });
+
+  testWidgets('restricted detail response prevents history offline fallback', (
+    tester,
+  ) async {
+    final c = _Controller();
+    final reply = c.pending[1] = Completer<AnimeDetailBundle>();
+    await _pump(tester, c);
+    await tester.tap(find.text(_show(1).title).hitTestable().first);
+    await tester.pump();
+    expect(c.loads, 1);
+    reply.completeError(const RestrictedContentException());
+    await tester.pumpAndSettle();
+    expect(c.requests, isEmpty);
+    expect(find.text('player'), findsNothing);
+  });
+
   if (_capture.isNotEmpty) {
     setUpAll(() async {
       for (final name in ['NotoSansSC', 'Microsoft YaHei UI']) {

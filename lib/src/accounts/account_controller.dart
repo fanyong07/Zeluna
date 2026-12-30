@@ -146,6 +146,7 @@ final class AccountController {
     'appearance',
     'danmaku',
     'misc',
+    'showRestrictedContent',
     'services',
     'rulePlugins',
     'sourceEnabled',
@@ -583,7 +584,8 @@ final class AccountController {
     for (final (box, keys) in _accountBoxes) {
       final missing = <String, Object>{};
       for (final key in keys) {
-        if (key == 'profile') continue;
+        // An opt-in on the shared guest profile is not the new user's choice.
+        if (key == 'profile' || key == 'showRestrictedContent') continue;
         final target = settingsKeyFor(accountId, key);
         if (box.containsKey(target)) continue;
         final value = box.get(key);

@@ -256,10 +256,25 @@ class _WindowsBar extends StatelessWidget {
         end +
         (small ? 52 : 25) -
         (!chrome.showSearch && action != null ? 100 : 0);
+    final titleStyle = theme.textTheme.titleMedium?.copyWith(
+      fontSize: small ? 15 : 17,
+      fontWeight: FontWeight.w700,
+    );
+    final onTitleTap = chrome.showSearch ? null : chrome.onWindowsTitleTap;
+    // The host handles caption hits before Flutter receives a mouse event.
+    // Keep only the interactive label out of the draggable area.
+    final titleWidth = onTitleTap == null
+        ? 0.0
+        : TextPainter.computeWidth(
+            text: TextSpan(text: chrome.title, style: titleStyle),
+            textDirection: Directionality.of(context),
+            textScaler: MediaQuery.textScalerOf(context),
+            maxLines: 1,
+          ).ceilToDouble();
     _registerCaptionAreas(
       context,
       height: height,
-      left: left,
+      left: left + titleWidth,
       right: chrome.showSearch ? fieldStart : dragEnd,
       secondLeft: fieldStart + fieldWidth,
       secondRight: chrome.showSearch ? dragEnd : 0,
@@ -356,15 +371,22 @@ class _WindowsBar extends StatelessWidget {
                 top: 0,
                 bottom: 0,
                 child: IgnorePointer(
+                  ignoring: onTitleTap == null,
                   child: Align(
                     alignment: Alignment.centerLeft,
-                    child: Text(
-                      chrome.title ?? '',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontSize: small ? 15 : 17,
-                        fontWeight: FontWeight.w700,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      excludeFromSemantics: true,
+                      onTap: onTitleTap,
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        widthFactor: 1,
+                        child: Text(
+                          chrome.title ?? '',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: titleStyle,
+                        ),
                       ),
                     ),
                   ),

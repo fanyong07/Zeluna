@@ -11,6 +11,7 @@ import '../catalog/catalog_query.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
+import '../domain/content_classification.dart';
 import 'catalog_json.dart';
 import 'chinese_text.dart';
 
@@ -1322,6 +1323,7 @@ class BangumiMetadataRepository {
         _intValue(json['total_episodes']) ?? _intValue(json['eps']) ?? 0;
     return AnimeSubject(
       id: _intValue(json['id']) ?? 0,
+      restrictedContent: ContentClassification.metadata(json),
       title: title,
       originalTitle: originalTitle,
       summary: _cleanChineseSummary(json['summary']?.toString()),
@@ -1415,6 +1417,7 @@ class BangumiMetadataRepository {
     if (id == null) return null;
     final subject = AnimeSubject(
       id: id,
+      restrictedContent: ContentClassification.metadata(json),
       title: _bestSubjectTitle(json),
       originalTitle: json['name']?.toString() ?? '',
       summary: '',

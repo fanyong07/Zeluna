@@ -33,6 +33,7 @@ import '../shared_ui/windows_poster_grid.dart';
 import '../sources/external_source_adapters.dart';
 import 'anime_cover_grid.dart';
 import 'catalog_controller.dart';
+import 'content_visibility.dart';
 import 'subject_playability.dart';
 import 'search_ranking.dart';
 import '../shared_ui/skeleton.dart';
@@ -126,6 +127,7 @@ AnimeSubject _publicSubjectMetadata(
 
   return AnimeSubject(
     id: subject.id,
+    restrictedContent: subject.isRestricted,
     title: subject.title,
     originalTitle: subject.originalTitle,
     summary: preferChinese && isAnime && !isLikelyChineseText(subject.summary)
@@ -226,6 +228,11 @@ extension _CatalogNavigation on BuildContext {
   ).read(_resumeGate.notifier).cancel();
 
   void openDetail(AnimeSubject subject, {PosterPreview? preview}) {
+    final owner = ProviderScope.containerOf(
+      this,
+      listen: false,
+    ).read(animeControllerProvider.notifier);
+    if (!owner.canAccessSubject(subject)) return;
     _cancelResume();
     Navigator.of(this).push(_detailRoute(subject, preview));
   }
@@ -248,8 +255,13 @@ extension _CatalogNavigation on BuildContext {
 }
 
 // Progress belongs to the small history widgets, not the poster grids.
+final _visibleContentScope = animeControllerProvider.select(
+  (async) => async.value?.contentScope ?? (false, 0),
+);
+
 Object _catalogScope(AnimeState state) => (
   state.accountSession.current?.id,
+  state.contentScope,
   state.services.activeBackendUri,
   state.services.mediaMetadataEnabled,
   state.homePreferences.personalizedRecommendations,
@@ -379,7 +391,10 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
                     onVisible: ref
                         .read(animeControllerProvider.notifier)
                         .noteHomeDisplayed,
-                    key: ValueKey(state.accountSession.current?.id),
+                    key: ValueKey((
+                      state.accountSession.current?.id,
+                      state.contentScope,
+                    )),
                     feed: feed,
                     retryAnime: retryAnime,
                     hasHistory: state.history.isNotEmpty,
@@ -524,11 +539,23 @@ class _SubjectListPageState extends ConsumerState<SubjectListPage> {
   }
 
   Future<List<AnimeSubject>> _loadSubjects() {
+    if (!ref
+        .read(animeControllerProvider.notifier)
+        .canShowSearchTerm(widget.title)) {
+      return Future.value(const []);
+    }
     return Future<List<AnimeSubject>>.sync(() => widget.loader(ref));
   }
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(_visibleContentScope, (_, _) {
+      setState(() => _subjectsFuture = _loadSubjects());
+    });
+    final owner = ref.read(animeControllerProvider.notifier);
+    if (!owner.canShowSearchTerm(widget.title)) {
+      return const UnavailableContentPage();
+    }
     return AppChrome(
       active: ChromeDestination.home,
       title: widget.subtitle == null
@@ -543,7 +570,11 @@ class _SubjectListPageState extends ConsumerState<SubjectListPage> {
       child: FutureBuilder<List<AnimeSubject>>(
         future: _subjectsFuture,
         builder: (context, snapshot) {
-          final subjects = snapshot.data ?? const <AnimeSubject>[];
+          final subjects =
+              snapshot.data
+                  ?.where(owner.canAccessSubject)
+                  .toList(growable: false) ??
+              const <AnimeSubject>[];
           if (snapshot.connectionState == ConnectionState.waiting) {
             return _SubjectListLoading(
               title: widget.title,
@@ -1571,6 +1602,12 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(_visibleContentScope, (_, _) {
+      _schedule.clear();
+      setState(
+        () => _scheduleFuture = _requestSchedule(refresh: false)..ignore(),
+      );
+    });
     final desktop =
         AppLayout.isWindows(context) ||
         MediaQuery.sizeOf(context).width >= AppBreakpoints.desktop;
@@ -1605,6 +1642,7 @@ class _SchedulePageState extends ConsumerState<SchedulePage>
         builder: (context, state) => _ScheduleRightRail(state: state),
       ),
       child: FutureBuilder<Map<int, List<AnimeSubject>>>(
+        key: ValueKey(ref.watch(_visibleContentScope)),
         future: _scheduleFuture,
         builder: (context, snapshot) {
           final schedule = snapshot.data ?? const <int, List<AnimeSubject>>{};
@@ -1829,7 +1867,10 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   Widget build(BuildContext context) {
     ref.listen(
       animeControllerProvider.select(
-        (value) => value.value?.accountSession.current?.id ?? '',
+        (value) => (
+          value.value?.accountSession.current?.id ?? '',
+          value.value?.showRestrictedContent == true,
+        ),
       ),
       (_, _) {
         setState(() {
@@ -1839,6 +1880,20 @@ class _SearchPageState extends ConsumerState<SearchPage> {
           _catalog = const AsyncData([]);
           _external = const AsyncData(SourceAdapterBatch<TorrentResource>());
         });
+      },
+    );
+    ref.listen(
+      animeControllerProvider.select((s) => s.value?.contentRevision ?? 0),
+      (_, _) {
+        final owner = ref.read(animeControllerProvider.notifier);
+        final rows = _catalog.value;
+        if (rows != null) {
+          setState(
+            () => _catalog = AsyncData(
+              rows.where(owner.canAccessSubject).toList(),
+            ),
+          );
+        }
       },
     );
     return AppChrome(
@@ -2284,6 +2339,9 @@ class _DetailPageState extends ConsumerState<DetailPage> {
     _retryTimer?.cancel();
     final attempt = ++_attempt;
     final controller = ref.read(animeControllerProvider.notifier);
+    if (!controller.canAccessSubject(widget.subject)) {
+      throw const RestrictedContentException();
+    }
     final account = controller.accountContextVersion;
     final detail = await controller.detail(widget.subject);
     if (mounted &&
@@ -2370,9 +2428,28 @@ class _DetailPageState extends ConsumerState<DetailPage> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(_visibleContentScope, (before, after) {
+      final controller = ref.read(animeControllerProvider.notifier);
+      if (before?.$1 == after.$1 &&
+          controller.canAccessSubject(widget.subject)) {
+        return;
+      }
+      setState(() {
+        _preview = null;
+        // This listener runs before FutureBuilder subscribes on the next
+        // frame. A denied request may already have completed by then.
+        _detailFuture = _loadDetail()..ignore();
+      });
+    });
     return FutureBuilder<AnimeDetailBundle>(
+      key: ValueKey(ref.watch(_visibleContentScope)),
       future: _detailFuture,
       builder: (context, snapshot) {
+        final owner = ref.read(animeControllerProvider.notifier);
+        if (snapshot.error is RestrictedContentException ||
+            !owner.canAccessSubject(widget.subject)) {
+          return const UnavailableContentPage();
+        }
         final cacheKey = catalogDetailKey(widget.subject);
         final selected = ref.watch(
           animeControllerProvider.select((async) {
@@ -2400,6 +2477,9 @@ class _DetailPageState extends ConsumerState<DetailPage> {
         final waiting = snapshot.connectionState != ConnectionState.done;
         final detail =
             selected.detail ?? (waiting ? null : snapshot.data) ?? _preview;
+        if (detail != null && !owner.canAccessSubject(detail.subject)) {
+          return const UnavailableContentPage();
+        }
         final loading =
             waiting && (detail == null || detail is CatalogDetailPending);
         final bundle =
@@ -2431,7 +2511,6 @@ class _DetailPageState extends ConsumerState<DetailPage> {
         final gutter = windows ? AppLayout.windowsGutter(context) : null;
         final compact = MediaQuery.sizeOf(context).width < 760;
 
-        final owner = ref.read(animeControllerProvider.notifier);
         final accountContextVersion = owner.accountContextVersion;
         final downloadsSupported = owner.supportsOfflineDownloads;
         final live = bundle.subject.source.startsWith('m3u-channel:');
@@ -2446,6 +2525,7 @@ class _DetailPageState extends ConsumerState<DetailPage> {
         bool currentView() =>
             context.mounted &&
             owner.isAccountViewCurrent &&
+            owner.canAccessSubject(bundle.subject) &&
             owner.isAccountContextCurrent(accountContextVersion) &&
             identical(owner, ref.read(animeControllerProvider.notifier));
         void batchDownload() {
@@ -2463,7 +2543,7 @@ class _DetailPageState extends ConsumerState<DetailPage> {
             : episodeToStart(bundle.episodes, historyEntry);
 
         void play(AnimeDetailBundle source, AnimeEpisode episode) {
-          if (!currentView()) return;
+          if (!currentView() || !owner.canAccessSubject(source.subject)) return;
           ref.read(_resumeGate.notifier).cancel();
           final task = local[episode];
           if (source is CatalogOfflineDetail &&

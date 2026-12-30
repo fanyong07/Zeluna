@@ -30,6 +30,7 @@ final class SettingsSnapshot {
     this.appearance = const AppearanceSettings(),
     this.danmaku = const DanmakuSettings(),
     this.misc = const MiscSettings(),
+    this.showRestrictedContent = false,
     this.services = const ExternalServiceSettings(),
   });
 
@@ -38,6 +39,7 @@ final class SettingsSnapshot {
   final AppearanceSettings appearance;
   final DanmakuSettings danmaku;
   final MiscSettings misc;
+  final bool showRestrictedContent;
   final ExternalServiceSettings services;
 
   SettingsSnapshot copyWith({
@@ -46,6 +48,7 @@ final class SettingsSnapshot {
     AppearanceSettings? appearance,
     DanmakuSettings? danmaku,
     MiscSettings? misc,
+    bool? showRestrictedContent,
     ExternalServiceSettings? services,
   }) => SettingsSnapshot(
     playback: playback ?? this.playback,
@@ -53,6 +56,7 @@ final class SettingsSnapshot {
     appearance: appearance ?? this.appearance,
     danmaku: danmaku ?? this.danmaku,
     misc: misc ?? this.misc,
+    showRestrictedContent: showRestrictedContent ?? this.showRestrictedContent,
     services: services ?? this.services,
   );
 }
@@ -110,6 +114,7 @@ final class SettingsController {
   var _contextVersion = 0;
   var _loaded = false;
   var _miscMutation = 0;
+  var _visibilityMutation = 0;
   late ExternalServiceSettings _appliedServices;
   final _writeQueue = SerialQueue();
 
@@ -127,6 +132,7 @@ final class SettingsController {
     _accountId = accountId;
     _contextVersion = contextVersion;
     _miscMutation++;
+    _visibilityMutation++;
     Object? raw(String key) =>
         _storage.get(AccountController.settingsKeyFor(accountId, key));
     final rawServices = raw('services');
@@ -140,6 +146,7 @@ final class SettingsController {
       appearance: _read(raw('appearance'), AppearanceSettings.fromJson),
       danmaku: _read(raw('danmaku'), DanmakuSettings.fromJson),
       misc: _read(raw('misc'), MiscSettings.fromJson),
+      showRestrictedContent: raw('showRestrictedContent') == true,
       services: normalizeServices(
         _read(rawServices, ExternalServiceSettings.fromJson),
       ),
@@ -209,6 +216,21 @@ final class SettingsController {
     if (mutation == _miscMutation) {
       await _applyKeepScreenOn(value.keepScreenOn);
     }
+  }
+
+  /// A local preference, separate from synced playback and appearance.
+  /// Revocation is synchronous. Only a successful, still-current local write
+  /// can opt the current account in, including during rapid switches.
+  Future<void> setShowRestrictedContent(bool value) async {
+    final mutation = ++_visibilityMutation;
+    await _write(
+      'showRestrictedContent',
+      value,
+      next: value ? null : _snapshot.copyWith(showRestrictedContent: false),
+    );
+    if (!value || mutation != _visibilityMutation) return;
+    _snapshot = _snapshot.copyWith(showRestrictedContent: true);
+    _publishSnapshot(_snapshot);
   }
 
   Future<void> updateServices(ExternalServiceSettings value) async {

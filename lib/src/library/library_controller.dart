@@ -54,6 +54,35 @@ final class LibrarySnapshot {
   final List<LibraryEntry> imageFavorites;
   final List<LocalFeedback> feedbacks;
 
+  Iterable<AnimeSubject> get subjects sync* {
+    for (final rows in [history, favorites, following, imageFavorites]) {
+      yield* rows.map((row) => row.subject);
+    }
+    yield* feedbacks.map((row) => row.subject).whereType<AnimeSubject>();
+  }
+
+  // Filter only the published view. Keep the original lists for persistence,
+  // sync and resuming progress, and preserve unchanged list identities.
+  LibrarySnapshot visibleTo(bool Function(AnimeSubject) allows) {
+    List<T> filter<T>(List<T> rows, AnimeSubject? Function(T) subjectOf) {
+      bool visible(T row) {
+        final subject = subjectOf(row);
+        return subject == null || allows(subject);
+      }
+
+      if (rows.every(visible)) return rows;
+      return List.unmodifiable(rows.where(visible));
+    }
+
+    return LibrarySnapshot(
+      history: filter(history, (row) => row.subject),
+      favorites: filter(favorites, (row) => row.subject),
+      following: filter(following, (row) => row.subject),
+      imageFavorites: filter(imageFavorites, (row) => row.subject),
+      feedbacks: filter(feedbacks, (row) => row.subject),
+    );
+  }
+
   LibrarySnapshot copyWith({
     Iterable<LibraryEntry>? favorites,
     Iterable<LibraryEntry>? history,
@@ -396,40 +425,56 @@ final class LibraryController {
     await _commit(scope, _snapshot.copyWith(imageFavorites: next));
   });
 
-  Future<void> clear(String key, {List<LibraryEntry>? expectedHistory}) =>
-      _mutate((scope) async {
-        if (key == 'history' &&
-            expectedHistory != null &&
-            !identical(_snapshot.history, expectedHistory)) {
-          throw const AccountException('观看记录已变化，请重新确认');
+  Future<void> clear(
+    String key, {
+    List<LibraryEntry>? expectedHistory,
+    bool Function(AnimeSubject)? visible,
+  }) => _mutate((scope) async {
+    if (key == 'history' &&
+        expectedHistory != null &&
+        !identical(_snapshot.history, expectedHistory)) {
+      throw const AccountException('观看记录已变化，请重新确认');
+    }
+    bool hidden(AnimeSubject? row) =>
+        row != null && visible != null && !visible(row);
+    final next = switch (key) {
+      'history' => _snapshot.copyWith(
+        history: _snapshot.history.where((e) => hidden(e.subject)),
+      ),
+      'imageFavorites' => _snapshot.copyWith(
+        imageFavorites: _snapshot.imageFavorites.where(
+          (e) => hidden(e.subject),
+        ),
+      ),
+      'feedbacks' => _snapshot.copyWith(
+        feedbacks: _snapshot.feedbacks.where((e) => hidden(e.subject)),
+      ),
+      _ => null,
+    };
+    if (next == null) return;
+    var queued = false;
+    if (key == 'history' && scope.accountId != null) {
+      final clear = _writeHistoryClear;
+      // A full history cutoff would also delete hidden progress. When
+      // clearing a projection use only the existing per-work tombstones.
+      if (clear != null && next.history.isEmpty) {
+        queued = await _requireJournal(scope, clear, _snapshot.history);
+        if (queued) _failedFirstFrame = null;
+      } else {
+        for (final entry in _snapshot.history) {
+          if (hidden(entry.subject)) continue;
+          await _recordCloudLibrary(
+            scope,
+            CloudSyncRecordType.history,
+            entry,
+            deleted: true,
+          );
         }
-        final next = switch (key) {
-          'history' => _snapshot.copyWith(history: []),
-          'imageFavorites' => _snapshot.copyWith(imageFavorites: []),
-          'feedbacks' => _snapshot.copyWith(feedbacks: []),
-          _ => null,
-        };
-        if (next == null) return;
-        var queued = false;
-        if (key == 'history' && scope.accountId != null) {
-          final clear = _writeHistoryClear;
-          if (clear != null) {
-            queued = await _requireJournal(scope, clear, _snapshot.history);
-            if (queued) _failedFirstFrame = null;
-          } else {
-            for (final entry in _snapshot.history) {
-              await _recordCloudLibrary(
-                scope,
-                CloudSyncRecordType.history,
-                entry,
-                deleted: true,
-              );
-            }
-          }
-        }
-        await _commit(scope, next, queued: queued);
-        if (key == 'history') _failedFirstFrame = null;
-      });
+      }
+    }
+    await _commit(scope, next, queued: queued);
+    if (key == 'history') _failedFirstFrame = null;
+  });
 
   Future<void> submitFeedback({
     required String title,

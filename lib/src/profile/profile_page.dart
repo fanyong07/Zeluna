@@ -2308,15 +2308,59 @@ class MiscSettingsPage extends ConsumerWidget {
   );
 }
 
-class VersionInfoPage extends StatelessWidget {
+class VersionInfoPage extends ConsumerStatefulWidget {
   const VersionInfoPage({super.key});
 
   @override
+  ConsumerState<VersionInfoPage> createState() => _VersionInfoPageState();
+}
+
+class _VersionInfoPageState extends ConsumerState<VersionInfoPage> {
+  final _info = PackageInfo.fromPlatform();
+  Timer? _tapTimeout;
+  int _taps = 0;
+
+  void _reset() {
+    _tapTimeout?.cancel();
+    _tapTimeout = null;
+    _taps = 0;
+  }
+
+  void _tapVersion() {
+    if (ModalRoute.isCurrentOf(context) == false) return;
+    if (++_taps < 5) {
+      _tapTimeout?.cancel();
+      _tapTimeout = Timer(const Duration(milliseconds: 1200), _reset);
+      return;
+    }
+    _reset();
+    final account = PageAccount(ref);
+    if (account.current == null) return;
+    showDialog<void>(
+      context: context,
+      builder: (_) => _CatalogOptionsDialog(account: account),
+    );
+  }
+
+  @override
+  void dispose() {
+    _reset();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    ref.listen(
+      animeControllerProvider.select(
+        (v) => v.value?.accountSession.current?.id,
+      ),
+      (_, _) => _reset(),
+    );
     return _ProfileScaffold(
       title: '版本信息',
+      onTitleTap: _tapVersion,
       child: FutureBuilder<PackageInfo>(
-        future: PackageInfo.fromPlatform(),
+        future: _info,
         builder: (context, snapshot) {
           final info = snapshot.data;
           return ListView(
@@ -2328,9 +2372,14 @@ class VersionInfoPage extends StatelessWidget {
                     title: '应用',
                     value: info?.appName ?? 'Zeluna',
                   ),
-                  SettingsReadonlyRow(
-                    title: '版本',
-                    value: info == null ? '读取中…' : 'v${info.version}',
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    excludeFromSemantics: true,
+                    onTap: _tapVersion,
+                    child: SettingsReadonlyRow(
+                      title: '版本',
+                      value: info == null ? '读取中…' : 'v${info.version}',
+                    ),
                   ),
                   const SettingsReadonlyRow(
                     title: '内容资料',
@@ -2352,6 +2401,72 @@ class VersionInfoPage extends StatelessWidget {
           );
         },
       ),
+    );
+  }
+}
+
+class _CatalogOptionsDialog extends ConsumerStatefulWidget {
+  const _CatalogOptionsDialog({required this.account});
+  final PageAccount account;
+
+  @override
+  ConsumerState<_CatalogOptionsDialog> createState() =>
+      _CatalogOptionsDialogState();
+}
+
+class _CatalogOptionsDialogState extends ConsumerState<_CatalogOptionsDialog> {
+  bool _saving = false;
+
+  Future<void> _toggle(bool enabled) async {
+    final account = widget.account;
+    if (_saving || account.current == null) return;
+    setState(() => _saving = true);
+    try {
+      if (enabled) {
+        final accepted = await confirmAction(
+          context,
+          title: '开启扩展索引？',
+          message: '扩展范围包含仅限成年人观看的动画、电影和剧集。开启后，可在搜索、推荐和历史记录中查看并播放这些作品。',
+          confirm: '我已满 18 岁，确认开启',
+        );
+        if (!accepted || !mounted || account.current == null) return;
+      }
+      await account.controller.setShowRestrictedContent(enabled);
+    } catch (_) {
+      if (mounted && account.current != null) {
+        _showToast(context, enabled ? '开启失败，请重试' : '本次已关闭，设置保存失败，请重试');
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = ref.watch(
+      animeControllerProvider.select(
+        (v) => v.value?.showRestrictedContent == true,
+      ),
+    );
+    return AlertDialog(
+      scrollable: true,
+      title: const Text('资料选项'),
+      contentPadding: const EdgeInsets.fromLTRB(14, 12, 14, 0),
+      content: SizedBox(
+        width: 320,
+        child: SettingsSwitchRow(
+          title: '扩展索引',
+          subtitle: '仅对本机当前账号生效',
+          value: enabled,
+          onChanged: _saving || widget.account.current == null ? null : _toggle,
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('完成'),
+        ),
+      ],
     );
   }
 }
@@ -2476,11 +2591,13 @@ class _ProfileScaffold extends StatelessWidget {
   const _ProfileScaffold({
     required this.title,
     required this.child,
+    this.onTitleTap,
     this.action,
   });
 
   final String title;
   final Widget child;
+  final VoidCallback? onTitleTap;
   final Widget? action;
 
   @override
@@ -2489,6 +2606,7 @@ class _ProfileScaffold extends StatelessWidget {
     if (AppLayout.isWindows(context)) {
       return AppChrome(
         title: title,
+        onWindowsTitleTap: onTitleTap,
         active: ChromeDestination.settings,
         showSearch: false,
         onBack: back,
@@ -2501,21 +2619,36 @@ class _ProfileScaffold extends StatelessWidget {
         ),
       );
     }
+    final label = Text(
+      title,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: Theme.of(context).textTheme.titleLarge?.copyWith(
+        color: context.ink,
+        fontWeight: FontWeight.w700,
+      ),
+    );
     final header = SizedBox(
       height: 48,
       child: Row(
         children: [
           IconButton(onPressed: back, icon: const Icon(Icons.arrow_back)),
           Expanded(
-            child: Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                color: context.ink,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
+            child: onTitleTap == null
+                ? label
+                : Align(
+                    alignment: Alignment.centerLeft,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      excludeFromSemantics: true,
+                      onTap: onTitleTap,
+                      child: Align(
+                        widthFactor: 1,
+                        alignment: Alignment.centerLeft,
+                        child: label,
+                      ),
+                    ),
+                  ),
           ),
           ?action,
           const SizedBox(width: 8),

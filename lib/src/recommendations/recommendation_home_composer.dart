@@ -44,6 +44,7 @@ class RecommendationDailyRotationState {
     Object? raw, {
     required DateTime now,
     String? scope,
+    bool Function(AnimeSubject)? canAccessSubject,
   }) {
     final today = recommendationLocalDayKey(now);
     if (raw is! Map || raw['scope'] != scope) {
@@ -78,6 +79,9 @@ class RecommendationDailyRotationState {
               stamp > todayNumber - _sampleDays;
           if (!sameDay && !keep) continue;
           final subject = AnimeSubject.fromJson(data);
+          if (!(canAccessSubject?.call(subject) ?? !subject.isRestricted)) {
+            continue;
+          }
           if (subject.title.trim().isEmpty) continue;
           if (sameDay) rows.add(subject);
           if (keep) samples[subject.identityKey] = (subject, stamp);

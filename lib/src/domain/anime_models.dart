@@ -3,6 +3,7 @@ import 'dart:collection';
 import '../core/identity/stable_identity.dart';
 import '../player/skip/skip_segment.dart';
 import 'client_media_resolver.dart';
+import 'content_classification.dart';
 import 'reviewed_hls.dart';
 import 'route_ad_risk.dart';
 
@@ -30,6 +31,7 @@ class AnimeSubject {
     required this.title,
     required this.originalTitle,
     this.searchAliases = const [],
+    this.restrictedContent = false,
     this.animation,
     required this.summary,
     required this.coverUrl,
@@ -78,6 +80,33 @@ class AnimeSubject {
   final int? legacyId;
   final List<int> legacyIds;
 
+  /// Keep positive evidence that may disappear when translating or trimming
+  /// tags. Old local and synced records must also be checked on read.
+  final bool restrictedContent;
+  static final _classification = Expando<bool>();
+  bool get isRestricted => _classification[this] ??= _classify();
+
+  bool _classify() {
+    if (restrictedContent || ContentClassification.knownEdition(identityKey)) {
+      return true;
+    }
+    final labels = [
+      platform,
+      for (final c in categories) c.name,
+      for (final t in tags) t.name,
+    ];
+    return ContentClassification.pairedTitles(title, originalTitle, labels) ||
+        ContentClassification.labels(
+          labels,
+          titles: [
+            title,
+            if (title != originalTitle) originalTitle,
+            ...searchAliases,
+          ],
+        ) ||
+        ContentClassification.summary(summary);
+  }
+
   String get identityKey {
     return _blankToNull(stableKey) ??
         stableSubjectKey(source: source, identifier: id);
@@ -104,6 +133,7 @@ class AnimeSubject {
 
   AnimeSubject copyWith({
     String? title,
+    bool? restrictedContent,
     String? originalTitle,
     bool? animation,
     String? summary,
@@ -121,6 +151,7 @@ class AnimeSubject {
       title: title ?? this.title,
       originalTitle: originalTitle ?? this.originalTitle,
       searchAliases: searchAliases,
+      restrictedContent: isRestricted || restrictedContent == true,
       animation:
           animation ??
           (source == null || source == this.source ? this.animation : null),
@@ -149,6 +180,7 @@ class AnimeSubject {
     'id': storedMediaId(id),
     'title': title,
     'originalTitle': originalTitle,
+    if (isRestricted) 'restrictedContent': true,
     if (animation != null) 'animation': animation,
     'summary': summary,
     'coverUrl': coverUrl,
@@ -172,10 +204,22 @@ class AnimeSubject {
   };
 
   factory AnimeSubject.fromJson(Map<String, dynamic> json) {
+    // Older cache formats can use plain strings instead of named facets.
+    List<T> facets<T>(Object? values, T Function(Map<String, dynamic>) parse) =>
+        values is List
+        ? [
+            for (final value in values)
+              if (value is String)
+                parse({'name': value})
+              else if (value is Map)
+                parse(value.cast<String, dynamic>()),
+          ]
+        : const [];
     return AnimeSubject(
       id: _intFromJson(json['id']),
       title: json['title']?.toString() ?? '',
       originalTitle: json['originalTitle']?.toString() ?? '',
+      restrictedContent: ContentClassification.metadata(json),
       animation: json['animation'] is bool ? json['animation'] as bool : null,
       summary: json['summary']?.toString() ?? '',
       coverUrl: _blankToNull(json['coverUrl']),
@@ -185,8 +229,8 @@ class AnimeSubject {
       language: json['language']?.toString() ?? '日语',
       region: json['region']?.toString() ?? '日本',
       status: json['status']?.toString() ?? '',
-      categories: _listFromJson(json['categories'], AnimeCategory.fromJson),
-      tags: _listFromJson(json['tags'], AnimeTag.fromJson),
+      categories: facets(json['categories'], AnimeCategory.fromJson),
+      tags: facets(json['tags'], AnimeTag.fromJson),
       totalEpisodes: _intFromJson(json['totalEpisodes']),
       ratingScore: (json['ratingScore'] as num?)?.toDouble(),
       ratingRank: _nullableIntFromJson(json['ratingRank']),

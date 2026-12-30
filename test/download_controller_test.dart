@@ -25,6 +25,48 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  test(
+    'revoking opt-in pauses an in-flight request and keeps the hidden task',
+    () async {
+      final backend = _ControlledDownloadBackend();
+      final service = MediaDownloadService(backend: backend);
+      addTearDown(service.dispose);
+      final pending = Completer<List<PlaybackLine>>();
+      var optIn = true;
+      var lookups = 0;
+      final controller = DownloadController(
+        storage: _MemoryDownloadStorage(),
+        service: service,
+        canAccessSubject: (s) => optIn || !s.isRestricted,
+        resolveLines: (_, _) {
+          lookups++;
+          return pending.future;
+        },
+        publishSnapshot: (_) {},
+      );
+      addTearDown(controller.dispose);
+      await controller.loadForAccount(accountId: 'one', contextVersion: 1);
+      final hidden = _subject.copyWith(restrictedContent: true);
+      await controller.queueOffline(hidden, _episode);
+      await _waitUntil(() => lookups == 1);
+      final id = controller.snapshot.tasks.single.id;
+      optIn = false;
+      await controller.pauseRestrictedDownloads();
+      await controller.quiesce().timeout(const Duration(seconds: 1));
+      pending.complete(const []);
+      await _flushAsync();
+      await controller.resumeDownload(id);
+      await controller.clearDownloads();
+      expect(
+        controller.snapshot.tasks.single.status,
+        MediaDownloadTaskStatus.paused,
+      );
+      expect(controller.snapshot.tasks.single.id, id);
+      expect(backend.calls, isEmpty);
+      expect(lookups, 1);
+    },
+  );
+
   for (final mode in ['pause', 'cancel', 'shared', 'blocked', 'allowed']) {
     test('download inventory follows its own lifetime on $mode', () async {
       final firstReply = Completer<List<PlaybackLine>>();

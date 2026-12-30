@@ -14,6 +14,61 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('closing opt-in clears retained results, input and suggestions', (
+    tester,
+  ) async {
+    final controller = _SearchController();
+    final saved = _MemoryHistory(['白箱']);
+    await _mount(
+      tester,
+      const SearchPage(keyword: ''),
+      controller: controller,
+      history: saved,
+    );
+    await controller.setShowRestrictedContent(true);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '测试关键词');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    expect(find.text('影视与资料'), findsOneWidget);
+    expect(saved.added, isEmpty);
+    await _suggest(tester);
+    await controller.setShowRestrictedContent(false);
+    await tester.pumpAndSettle();
+    expect(_field(tester).controller!.text, isEmpty);
+    expect(find.textContaining('测试关键词'), findsNothing);
+    expect(find.text('影视与资料'), findsNothing);
+    expect(_suggestion('白箱'), findsNothing);
+    expect(saved.terms, ['白箱']);
+  });
+
+  testWidgets(
+    'search history hides explicit terms without erasing saved terms',
+    (tester) async {
+      final saved = _MemoryHistory(['白箱', '3D里番', '成人影片', '蓝色情人节']);
+      await _mount(
+        tester,
+        AppChrome(
+          active: ChromeDestination.home,
+          onSearch: (_) {},
+          child: const SizedBox.expand(),
+        ),
+        history: saved,
+      );
+      await tester.tap(find.byType(TextField));
+      await tester.pumpAndSettle();
+      expect(find.text('白箱'), findsOneWidget);
+      expect(find.text('蓝色情人节'), findsOneWidget);
+      expect(find.text('3D里番'), findsNothing);
+      expect(find.text('成人影片'), findsNothing);
+      await tester.enterText(find.byType(TextField), '肉番');
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pumpAndSettle();
+      expect(saved.added, isEmpty);
+      expect(saved.terms, hasLength(4));
+    },
+  );
+
   testWidgets(
     'home title suggestions appear before the network debounce and respect scope',
     (tester) async {
@@ -431,6 +486,13 @@ class _PushObserver extends NavigatorObserver {
 
 class _SearchController extends AnimeController {
   final scopes = <SubjectContentType?>[];
+  @override
+  Future<void> setShowRestrictedContent(bool value) async {
+    state = AsyncData(
+      state.requireValue.copyWith(showRestrictedContent: value),
+    );
+  }
+
   void switchAccount() {
     final other = LocalAccount(
       id: 'other',

@@ -1,6 +1,18 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
+class UnavailableContentPage extends StatelessWidget {
+  const UnavailableContentPage({super.key});
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(
+      leading: BackButton(onPressed: () => safeNavigateBack(context)),
+    ),
+    body: const Center(child: Text('当前内容不可用')),
+  );
+}
+
 void safeNavigateBack(BuildContext context, {String fallbackRoute = '/'}) {
   final navigator = Navigator.of(context);
   if (navigator.canPop()) {

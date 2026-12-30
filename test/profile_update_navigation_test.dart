@@ -4,6 +4,7 @@ import 'package:anime/src/app/anime_app.dart';
 import 'package:anime/src/app/app_theme.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/domain/anime_models.dart';
+import 'package:anime/src/player/player_page.dart';
 import 'package:anime/src/profile/profile_page.dart';
 import 'package:anime/src/settings/settings_page.dart';
 import 'package:anime/src/shared_ui/app_chrome.dart';
@@ -16,6 +17,7 @@ import 'package:anime/src/updates/app_update_platform.dart';
 import 'package:anime/src/updates/app_update_repository.dart';
 import 'package:anime/src/updates/app_update_store.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -23,6 +25,182 @@ import 'package:go_router/go_router.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 void main() {
+  testWidgets('direct offline player route blocks a restricted saved line', (
+    tester,
+  ) async {
+    final owner = ProviderContainer(
+      overrides: [animeControllerProvider.overrideWith(_ProfileController.new)],
+    );
+    addTearDown(owner.dispose);
+    await owner.read(animeControllerProvider.future);
+    final subject = AnimeSubject.fromJson({
+      'id': 202,
+      'title': '受限测试标题',
+      'adult': true,
+    });
+    final episode = AnimeEpisode.fromJson({
+      'id': 8,
+      'subjectId': 202,
+      'number': 1,
+    });
+    final router = owner.read(routerProvider)
+      ..go(
+        '/player',
+        extra: PlaySessionRequest(
+          subject: subject,
+          episodes: [episode],
+          episode: episode,
+          offlineOnly: true,
+          initialLine: const PlaybackLine(
+            id: 'offline',
+            episodeId: 8,
+            providerId: 'offline',
+            providerName: '本地',
+            title: '受限测试标题',
+            quality: '高清',
+            format: 'mp4',
+            url: 'file:///missing.mp4',
+          ),
+        ),
+      );
+    addTearDown(router.dispose);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: owner,
+        child: MaterialApp.router(routerConfig: router),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(PlayerPage), findsNothing);
+    expect(find.text('当前内容不可用'), findsOneWidget);
+    expect(find.textContaining(subject.title), findsNothing);
+  });
+
+  for (final platform in [TargetPlatform.android, TargetPlatform.windows]) {
+    testWidgets(
+      'hidden content preference needs five version taps and explicit opt-in on $platform',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = platform == TargetPlatform.android
+            ? const Size(360, 740)
+            : const Size(1280, 800);
+        addTearDown(tester.view.reset);
+        PackageInfo.setMockInitialValues(
+          appName: 'Zeluna',
+          packageName: appUpdatePackageName,
+          version: '3.5.4',
+          buildNumber: '125',
+          buildSignature: '',
+        );
+        final updates = AppUpdateController(
+          supported: true,
+          repository: _UpdateRepository(),
+          downloader: _UnexpectedDownloader(),
+          platform: _UpdatePlatform(),
+          store: _MemoryUpdateStore(),
+        );
+        addTearDown(updates.dispose);
+        final model = _ProfileController();
+        final owner = ProviderContainer(
+          overrides: [
+            animeControllerProvider.overrideWith(() => model),
+            appUpdateControllerProvider.overrideWithValue(updates),
+          ],
+        );
+        addTearDown(owner.dispose);
+        final router = owner.read(routerProvider)..go('/profile/version');
+        addTearDown(router.dispose);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: owner,
+            child: MaterialApp.router(
+              theme: AnimeTheme.light(),
+              routerConfig: router,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final version = find.text('v3.5.4');
+        final heading = find.text('版本信息');
+        final row = find.text('扩展索引');
+        final kind = platform == TargetPlatform.windows
+            ? PointerDeviceKind.mouse
+            : PointerDeviceKind.touch;
+        expect(row, findsNothing);
+        Future<void> tapRow(Finder target, int count) async {
+          for (var i = 0; i < count; i++) {
+            await tester.tap(target, kind: kind);
+            await tester.pump(const Duration(milliseconds: 130));
+          }
+        }
+
+        final player = find.text('播放器');
+        final oldGesture = await tester.startGesture(
+          tester.getCenter(find.text('内容资料')),
+          kind: kind,
+        );
+        await tester.pump(const Duration(milliseconds: 2100));
+        await oldGesture.up();
+        await tapRow(player, 5);
+        expect(find.text('显示成人内容'), findsNothing);
+        expect(row, findsNothing);
+        await tapRow(heading, 4);
+        expect(row, findsNothing);
+        await tester.pump(const Duration(seconds: 2));
+        await tapRow(heading, 4);
+        expect(row, findsNothing);
+        await tapRow(heading, 1);
+        await tester.pumpAndSettle();
+        expect(row, findsOneWidget);
+        expect(find.text('资料选项'), findsOneWidget);
+        expect(find.textContaining('成人'), findsNothing);
+        bool enabled() => owner
+            .read(animeControllerProvider)
+            .requireValue
+            .showRestrictedContent;
+        expect(enabled(), isFalse);
+        await tester.tap(row);
+        await tester.pumpAndSettle();
+        expect(enabled(), isFalse);
+        await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+        expect(enabled(), isFalse);
+        await tester.tap(row);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('我已满 18 岁，确认开启'));
+        await tester.pumpAndSettle();
+        expect(enabled(), isTrue);
+        await tester.tap(find.text('完成'));
+        await tester.pumpAndSettle();
+        expect(row, findsNothing);
+        expect(find.textContaining('成人'), findsNothing);
+        await tapRow(player, 5);
+        expect(row, findsNothing);
+        await tapRow(version, 4);
+        expect(row, findsNothing);
+        await tapRow(version, 1);
+        await tester.pumpAndSettle();
+        expect(row, findsOneWidget);
+        await tester.tap(row);
+        await tester.pumpAndSettle();
+        expect(enabled(), isFalse);
+        expect(find.text('我已满 18 岁，确认开启'), findsNothing);
+        await tester.tap(find.text('完成'));
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsNothing);
+        await tapRow(version, 3);
+        router.go('/settings');
+        await tester.pumpAndSettle();
+        router.go('/profile/version');
+        await tester.pumpAndSettle();
+        await tapRow(version, 2);
+        expect(row, findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+      variant: TargetPlatformVariant.only(platform),
+    );
+  }
+
   testWidgets(
     'Windows library and tools open immediately and return in place',
     (tester) async {
@@ -380,6 +558,13 @@ void main() {
 class _ProfileController extends AnimeController {
   _ProfileController([this.count = 0]);
   final int count;
+
+  @override
+  Future<void> setShowRestrictedContent(bool value) async {
+    state = AsyncData(
+      state.requireValue.copyWith(showRestrictedContent: value),
+    );
+  }
 
   @override
   Future<AnimeState> build() async => AnimeState(

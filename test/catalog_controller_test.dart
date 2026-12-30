@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:anime/src/accounts/local_account_repository.dart';
 import 'package:anime/src/catalog/catalog_controller.dart';
+import 'package:anime/src/catalog/content_visibility.dart';
 import 'package:anime/src/core/local_store.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/domain/subject_content_type.dart';
@@ -152,6 +153,337 @@ void main() {
     }
 
     setUp(() => storage = _MemoryCatalogStorage());
+
+    test(
+      'legacy cached hero, cover, charts and daily picks cannot reveal a restricted title',
+      () async {
+        final store = await load(loadHome: (_, _) async => [_otherSubject]);
+        await store.refreshHome();
+        await store.settleWrites();
+        final hidden = <String, dynamic>{
+          ..._subject.toJson(),
+          'coverUrl': 'cover.invalid',
+          'tags': [
+            {'name': '肉番'},
+          ],
+        };
+        const key = 'account.one.${CatalogController.homeFeedCacheKey}';
+        final saved = storage.values[key] as Map;
+        final feed = <String, dynamic>{
+          ..._otherFeed.toJson(),
+          'hero': _subject.toJson(),
+          'index': [hidden, _otherSubject.toJson()],
+          'movieHighlights': [hidden],
+          'seriesHighlights': [hidden],
+          'tags': [
+            {'name': '里番'},
+            {'name': '图', 'imageUrl': 'cover.invalid'},
+            {'name': '正常分类'},
+          ],
+        };
+        storage.values[key] = {...saved, 'feed': feed};
+        storage.values.remove(CatalogController.animeMetadataCacheKey);
+        final reopened = await load();
+        final home = reopened.snapshot.homeFeed;
+        expect(home.hero.id, _otherSubject.id);
+        expect(home.tags.map((t) => t.name), ['正常分类']);
+        expect(home.index.map((s) => s.id), [_otherSubject.id]);
+        expect(home.movieHighlights, isEmpty);
+        expect(home.seriesHighlights, isEmpty);
+        final day = RecommendationDailyRotationState.fromStorage({
+          'dayKey': recommendationLocalDayKey(clock),
+          'pages': {
+            'home': [
+              {...hidden, 'sampledOn': recommendationTurn(clock, 0)},
+              _otherSubject.toJson(),
+            ],
+          },
+        }, now: clock);
+        expect(day.pages['home']!.single.id, _otherSubject.id);
+        expect(day.samples, isEmpty);
+      },
+    );
+
+    test(
+      'search hides restricted rows without discarding ordinary matches',
+      () async {
+        final catalog = await load(
+          search: (_, _, _) async => [
+            _numberedSubject(1).copyWith(
+              title: '里约大冒险',
+              categories: const [AnimeCategory(name: '冒险')],
+            ),
+            _numberedSubject(2).copyWith(
+              title: '混合结果甲',
+              categories: const [AnimeCategory(name: '3D里番')],
+            ),
+            _numberedSubject(3).copyWith(
+              title: '混合结果乙',
+              tags: const [
+                AnimeTag(name: '卖肉'),
+                AnimeTag(name: '肉'),
+              ],
+            ),
+            _numberedSubject(4).copyWith(
+              title: '渔港的肉子酱',
+              tags: const [AnimeTag(name: '日常')],
+            ),
+          ],
+        );
+        final results = await catalog.search('里番');
+        expect(results.map((row) => row.id), [1, 4]);
+      },
+    );
+
+    test(
+      'a sparse result from another provider cannot reveal the same work',
+      () async {
+        final tagged = _numberedSubject(70).copyWith(
+          originalTitle: 'Shared Original',
+          tags: const [AnimeTag(name: 'Ecchi')],
+        );
+        final sparse = _numberedSubject(71).copyWith(
+          originalTitle: 'Shared Original',
+          source: 'tmdb:series:71',
+          stableKey: 'tmdb:tv:71',
+        );
+        final catalog = await load(
+          search: (_, _, _) async => [sparse, _subject, tagged],
+        );
+        expect(await catalog.search('Shared'), [_subject]);
+      },
+    );
+
+    test(
+      'closing visibility invalidates old searches, suggestions and details',
+      () async {
+        final late = Completer<List<AnimeSubject>>();
+        final hidden = _otherSubject.copyWith(
+          tags: const [AnimeTag(name: '肉番')],
+        );
+        final catalog = await load(
+          search: (query, _, _) async =>
+              query == 'pending' ? late.future : [hidden],
+        );
+        expect(await catalog.search('cached'), isEmpty);
+        catalog.setShowRestrictedContent(true);
+        expect(await catalog.search('cached'), [hidden]);
+        expect((await catalog.detail(hidden)).subject, hidden);
+        final pending = catalog.search('pending');
+        catalog.setShowRestrictedContent(false);
+        late.complete([hidden]);
+        await expectLater(pending, throwsA(isA<AccountException>()));
+        expect(catalog.snapshot.selectedSubjects, isEmpty);
+        expect(await catalog.search('cached'), isEmpty);
+        await expectLater(catalog.detail(hidden), throwsException);
+      },
+    );
+
+    test(
+      'related titles and links are screened on both base and enriched details',
+      () async {
+        final hidden = _numberedSubject(
+          90,
+        ).copyWith(tags: const [AnimeTag(name: '情色')]);
+        final catalog = _controller(
+          storage,
+          loadDetail: (_, _) async => _detailBundle,
+          enrichDetail: (base, _) async => AnimeDetailBundle(
+            subject: base.subject,
+            episodes: base.episodes,
+            characters: const [],
+            staff: const [],
+            recommendations: [
+              AnimeRecommendation(subject: hidden, relation: '相关'),
+              const AnimeRecommendation(subject: _otherSubject, relation: '相关'),
+            ],
+            watchLinks: const [
+              ExternalWatchLink(provider: '成人视频', title: '线路1', url: ''),
+              ExternalWatchLink(provider: '平台', title: '线路2', url: ''),
+            ],
+          ),
+        );
+        addTearDown(catalog.dispose);
+        await catalog.loadForAccount(
+          accountId: 'one',
+          contextVersion: 1,
+          services: const ExternalServiceSettings(),
+          fallbackHomeFeed: _feed,
+        );
+        await catalog.detail(_subject);
+        await catalog.pendingDetailMetadata(_subject);
+        final rich = await catalog.detail(_subject);
+        expect(rich.recommendations.single.subject, _otherSubject);
+        expect(rich.watchLinks.single.title, '线路2');
+      },
+    );
+
+    test(
+      'browse, calendar and a warm home cache all respect the boundary',
+      () async {
+        final hidden = _numberedSubject(
+          8,
+        ).copyWith(tags: const [AnimeTag(name: '肉番')]);
+        final rows = [hidden, _subject];
+        final catalog = _controller(
+          storage,
+          loadHome: (_, _) async => rows,
+          loadQuery: (_, _, _) async =>
+              CatalogPageResult(subjects: rows, nextCursor: '2'),
+          loadSchedule: () async => {1: rows},
+        );
+        addTearDown(catalog.dispose);
+        await catalog.loadForAccount(
+          accountId: 'one',
+          contextVersion: 1,
+          services: const ExternalServiceSettings(),
+          fallbackHomeFeed: _feed,
+        );
+        final page = await catalog.queryCatalog(
+          const CatalogQuery(contentType: SubjectContentType.anime),
+        );
+        expect(page.subjects, [_subject]);
+        expect(page.nextCursor, '2');
+        expect((await catalog.weeklySchedule())[1], [_subject]);
+        await catalog.refreshHome();
+        await catalog.settleWrites();
+        expect(catalog.snapshot.homeFeed.index.map((s) => s.id), [1]);
+        final reopened = await load();
+        expect(reopened.snapshot.homeFeed.index.map((s) => s.id), [1]);
+      },
+    );
+
+    test(
+      'a newly tagged search result retires a stale card and its ready detail',
+      () async {
+        final catalog = await load(
+          search: (_, _, _) async => [
+            _subject.copyWith(restrictedContent: true),
+            _otherSubject,
+          ],
+        );
+        await catalog.detail(_subject);
+        expect(catalog.snapshot.selectedSubjects, isNotEmpty);
+        expect(await catalog.search('test'), [_otherSubject]);
+        expect(catalog.snapshot.selectedSubjects, isEmpty);
+        expect(catalog.snapshot.homeFeed.hero.title, isNot(_subject.title));
+      },
+    );
+
+    test(
+      'an opt-in detail can supply evidence for a sparse card after closing',
+      () async {
+        final catalog = _controller(
+          storage,
+          loadDetail: (subject, _) async => _detailForSubject(subject),
+          enrichDetail: (_, _) async =>
+              _detailForSubject(_subject.copyWith(restrictedContent: true)),
+          search: (_, _, _) async => [_subject, _otherSubject],
+        );
+        addTearDown(catalog.dispose);
+        await catalog.loadForAccount(
+          accountId: 'one',
+          contextVersion: 1,
+          services: const ExternalServiceSettings(),
+          fallbackHomeFeed: _feed,
+          showRestrictedContent: true,
+        );
+        await catalog.detail(_subject);
+        await catalog.pendingDetailMetadata(_subject);
+        expect(
+          catalog.snapshot.selectedSubjects.values.single.subject.isRestricted,
+          isTrue,
+        );
+        catalog.setShowRestrictedContent(false);
+        expect(await catalog.search('test'), [_otherSubject]);
+        expect(catalog.snapshot.homeFeed.hero.title, isNot(_subject.title));
+        await catalog.loadForAccount(
+          accountId: 'two',
+          contextVersion: 2,
+          services: const ExternalServiceSettings(),
+          fallbackHomeFeed: _feed,
+        );
+        expect(await catalog.search('test'), [_subject, _otherSubject]);
+      },
+    );
+
+    test('unreadable cache cannot prevent closing the switch', () async {
+      final catalog = await load();
+      catalog.setShowRestrictedContent(true);
+      await catalog.detail(_subject.copyWith(restrictedContent: true));
+      storage.failReads = true;
+      final closed = catalog.setShowRestrictedContent(false);
+      expect(closed.selectedSubjects, isEmpty);
+      expect(catalog.visibility.showRestricted, isFalse);
+    });
+
+    test(
+      'late restriction removes the cached detail and stale search result',
+      () async {
+        final later = Completer<AnimeDetailBundle>();
+        final catalog = _controller(
+          storage,
+          search: (_, _, _) async => [_subject, _otherSubject],
+          loadDetail: (row, _) async => _detailForSubject(row),
+          enrichDetail: (_, _) => later.future,
+        );
+        addTearDown(catalog.dispose);
+        await catalog.loadForAccount(
+          accountId: 'one',
+          contextVersion: 1,
+          services: const ExternalServiceSettings(),
+          fallbackHomeFeed: _feed,
+        );
+        expect(await catalog.search('test'), hasLength(2));
+        await catalog.detail(_subject);
+        final pending = catalog.pendingDetailMetadata(_subject);
+        later.complete(
+          _detailForSubject(_subject.copyWith(restrictedContent: true)),
+        );
+        await pending;
+        expect(catalog.snapshot.selectedSubjects, isEmpty);
+        expect(catalog.snapshot.homeFeed.hero.title, isNot(_subject.title));
+        expect(await catalog.search('test'), [_otherSubject]);
+        await expectLater(
+          catalog.detail(_subject),
+          throwsA(isA<RestrictedContentException>()),
+        );
+        catalog.setShowRestrictedContent(true);
+        expect(await catalog.search('test'), hasLength(2));
+        catalog.setShowRestrictedContent(false);
+        expect(await catalog.search('test'), [_otherSubject]);
+      },
+    );
+
+    test(
+      'details block before lookup, after lookup and before prefetch',
+      () async {
+        final hidden = _subject.copyWith(tags: const [AnimeTag(name: '里番')]);
+        var lookups = 0;
+        var warmups = 0;
+        final catalog = _controller(
+          storage,
+          loadDetail: (_, _) async {
+            lookups++;
+            return _detailForSubject(hidden);
+          },
+          prefetchPlayback: (_, _) => warmups++,
+        );
+        addTearDown(catalog.dispose);
+        await catalog.loadForAccount(
+          accountId: 'one',
+          contextVersion: 1,
+          services: const ExternalServiceSettings(),
+          fallbackHomeFeed: _feed,
+        );
+        await expectLater(catalog.detail(hidden), throwsException);
+        expect(lookups, 0);
+        await expectLater(catalog.detail(_otherSubject), throwsException);
+        expect(lookups, 1);
+        expect(warmups, 0);
+        expect(catalog.snapshot.selectedSubjects, isEmpty);
+      },
+    );
 
     test(
       'equal pages share only pending work, including synchronous failures',
@@ -2223,12 +2555,14 @@ final class _MemoryCatalogStorage implements CacheStore {
   String? blockedKey;
 
   int reads = 0;
+  bool failReads = false;
   bool failWrites = false;
   bool failDeletes = false;
   Completer<void>? deleteGate;
   @override
   Object? get(String key) {
     reads++;
+    if (failReads) throw StateError('cache unavailable');
     return values[key];
   }
 

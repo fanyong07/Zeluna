@@ -11,6 +11,7 @@ import '../accounts/account_controller.dart';
 import '../accounts/local_account_repository.dart';
 import '../catalog/catalog_controller.dart';
 import '../catalog/catalog_sorting.dart';
+import '../catalog/content_visibility.dart';
 import '../accounts/cloud_account_repository.dart';
 import '../core/identity/local_identity_migration.dart';
 import '../core/local_store.dart';
@@ -18,6 +19,7 @@ import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../core/serial_queue.dart';
 import '../domain/anime_models.dart';
+import '../domain/content_classification.dart';
 import '../domain/subject_content_type.dart';
 import '../downloads/download_controller.dart';
 import '../downloads/download_network.dart';
@@ -351,6 +353,8 @@ class AnimeState {
     this.appearance = const AppearanceSettings(),
     this.danmaku = const DanmakuSettings(),
     this.misc = const MiscSettings(),
+    this.showRestrictedContent = false,
+    this.contentRevision = 0,
     this.services = const ExternalServiceSettings(),
     this.rulePlugins = const RulePluginState(),
     this.sourceCatalog = const SourceCatalogState(),
@@ -374,6 +378,9 @@ class AnimeState {
   final AppearanceSettings appearance;
   final DanmakuSettings danmaku;
   final MiscSettings misc;
+  final bool showRestrictedContent;
+  final int contentRevision;
+  (bool, int) get contentScope => (showRestrictedContent, contentRevision);
   final ExternalServiceSettings services;
   final RulePluginState rulePlugins;
   final SourceCatalogState sourceCatalog;
@@ -397,6 +404,8 @@ class AnimeState {
     AppearanceSettings? appearance,
     DanmakuSettings? danmaku,
     MiscSettings? misc,
+    bool? showRestrictedContent,
+    int? contentRevision,
     ExternalServiceSettings? services,
     RulePluginState? rulePlugins,
     SourceCatalogState? sourceCatalog,
@@ -420,6 +429,9 @@ class AnimeState {
       appearance: appearance ?? this.appearance,
       danmaku: danmaku ?? this.danmaku,
       misc: misc ?? this.misc,
+      showRestrictedContent:
+          showRestrictedContent ?? this.showRestrictedContent,
+      contentRevision: contentRevision ?? this.contentRevision,
       services: services ?? this.services,
       rulePlugins: rulePlugins ?? this.rulePlugins,
       sourceCatalog: sourceCatalog ?? this.sourceCatalog,
@@ -491,6 +503,16 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   int get accountContextVersion => _accountController?.contextVersion ?? 0;
   bool get hasActivePlayback => _activePlayers.isNotEmpty;
   bool get isAccountViewCurrent => _accountController?.isViewCurrent ?? true;
+
+  bool canAccessSubject(AnimeSubject subject) =>
+      _catalogController?.visibility.allows(subject) ??
+      (state.value?.showRestrictedContent == true || !subject.isRestricted);
+
+  bool canShowSearchTerm(String term) =>
+      _catalogController?.visibility.allowsTerm(term) ??
+      ContentVisibility(
+        showRestricted: state.value?.showRestrictedContent == true,
+      ).allowsTerm(term);
 
   // Riverpod may retain the previous value alongside an error. Never merge a
   // partial account, a late background result or an old page into that value.
@@ -649,6 +671,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
           _playbackBackendClient(_settingsDomain.snapshot.services),
     );
     _downloadController = DownloadController(
+      canAccessSubject: canAccessSubject,
       storage: libraryStore,
       service: ref.read(mediaDownloadServiceProvider),
       networkCheck: checksDownloadNetwork
@@ -684,6 +707,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     );
     final playbackResolver = ref.read(rulePlaybackResolverProvider);
     _playbackDiscoveryController = PlaybackDiscoveryController(
+      canAccessSubject: canAccessSubject,
       animeOrder: (subject, episode) => hasAnimeRouting
           ? AnimeRouteOrder.forEpisode(
               subject: subject,
@@ -717,6 +741,23 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       storage: libraryStore,
       now: _now,
       publishSnapshot: _publishCatalogSnapshot,
+      visibleLibrary: () sync* {
+        final current = _currentSnapshot;
+        if (current == null) return;
+        yield* current.homeFeed.visiblePicks;
+        for (final rows in [
+          current.history,
+          current.favorites,
+          current.following,
+          current.imageFavorites,
+        ]) {
+          yield* rows.map((row) => row.subject);
+        }
+        yield* current.offlineTasks.map((row) => row.subject);
+        yield* current.feedbacks
+            .map((row) => row.subject)
+            .whereType<AnimeSubject>();
+      },
       search: (query, settings, scope) async {
         final repository = _backendCatalogRepositoryFor(settings);
         if (repository == null) throw StateError('片库服务未连接');
@@ -763,6 +804,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
         final repository = _backendCatalogRepositoryFor(settings);
         return await repository?.detail(
               subject,
+              visibility: _catalogDomain.visibility,
               bangumi: settings.mediaMetadataEnabled && settings.bangumiEnabled
                   ? bangumiRepository
                   : null,
@@ -856,16 +898,33 @@ class AnimeController extends AsyncNotifier<AnimeState> {
 
   Future<SourceAdapterBatch<TorrentResource>> searchTorrentResources(
     String keyword,
-  ) {
+  ) async {
     final query = keyword.trim();
-    if (query.isEmpty) {
-      return Future.value(const SourceAdapterBatch<TorrentResource>());
+    final visibility = _catalogController?.visibility;
+    if (query.isEmpty || !canShowSearchTerm(query)) {
+      return const SourceAdapterBatch<TorrentResource>();
     }
     final sourceCatalog =
         state.value?.sourceCatalog ?? const SourceCatalogState();
-    return ref
+    final batch = await ref
         .read(torrentSourceAdapterProvider)
         .search(sources: sourceCatalog.sources, query: query, limit: 36);
+    if (!ref.mounted ||
+        !identical(visibility, _catalogController?.visibility)) {
+      return const SourceAdapterBatch<TorrentResource>();
+    }
+    if (state.value?.showRestrictedContent == true) return batch;
+    return SourceAdapterBatch(
+      items: batch.items
+          .where(
+            (item) =>
+                canShowSearchTerm(item.title) &&
+                !ContentClassification.label(item.category) &&
+                !ContentClassification.label(item.sourceName),
+          )
+          .toList(growable: false),
+      failures: batch.failures,
+    );
   }
 
   Future<List<AnimeSubject>> categorySubjects(String name) =>
@@ -943,6 +1002,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       final richSummary = rich.subject.summary.trim();
       return AnimeDetailBundle(
         subject: subject.copyWith(
+          restrictedContent: rich.subject.isRestricted,
           summary:
               (baseSummary.isEmpty || baseSummary.startsWith('暂无')) &&
                   richSummary.isNotEmpty
@@ -1481,6 +1541,9 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   Future<void> updateMisc(MiscSettings settings) =>
       _editSettings(() => _settingsDomain.updateMisc(settings));
 
+  Future<void> setShowRestrictedContent(bool value) =>
+      _editSettings(() => _settingsDomain.setShowRestrictedContent(value));
+
   Future<void> updateServices(ExternalServiceSettings settings) =>
       _editSettings(() => _settingsDomain.updateServices(settings));
 
@@ -1752,7 +1815,10 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     if (key == 'offlineTasks') return _downloadDomain.clearDownloads();
     await _libraryDomain.clear(
       key,
-      expectedHistory: key == 'history' ? state.value?.history : null,
+      expectedHistory: key == 'history'
+          ? _libraryDomain.snapshot.history
+          : null,
+      visible: _catalogDomain.visibility.allows,
     );
   }
 
@@ -1823,7 +1889,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       contextVersion: activation.contextVersion,
       deferVerification: true,
     );
-    final librarySnapshot = await _libraryDomain.loadForAccount(
+    final storedLibrary = await _libraryDomain.loadForAccount(
       accountId: accountId,
       contextVersion: activation.contextVersion,
     );
@@ -1834,20 +1900,25 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     _openingDay = null;
     _pendingHomeRefresh = null;
     _refreshShelves.clear();
+    final catalogLoad = await _catalogDomain.loadForAccount(
+      accountId: accountId,
+      contextVersion: activation.contextVersion,
+      services: settingsSnapshot.services,
+      showRestrictedContent: settingsSnapshot.showRestrictedContent,
+      savedSubjects: storedLibrary.subjects.followedBy(
+        downloadSnapshot.tasks.map((task) => task.subject),
+      ),
+      fallbackHomeFeed: ref
+          .read(bangumiMetadataRepositoryProvider)
+          .fallbackHomeFeed(),
+    );
+    final librarySnapshot = storedLibrary.visibleTo(canAccessSubject);
     playbackDiscovery.loadForAccount(
       accountId: accountId,
       contextVersion: activation.contextVersion,
       services: settingsSnapshot.services,
       ruleState: sourceSnapshot.rulePlugins,
       history: librarySnapshot.history,
-    );
-    final catalogLoad = await _catalogDomain.loadForAccount(
-      accountId: accountId,
-      contextVersion: activation.contextVersion,
-      services: settingsSnapshot.services,
-      fallbackHomeFeed: ref
-          .read(bangumiMetadataRepositoryProvider)
-          .fallbackHomeFeed(),
     );
     _lastCatalogFeed = catalogLoad.snapshot.homeFeed;
     final preferences = settingsSnapshot.homePreferences;
@@ -1856,6 +1927,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       _recommendationDomain.readDailySelection(),
       now: now,
       scope: _scopeFor(preferences),
+      canAccessSubject: canAccessSubject,
     );
     // An exit between the feedback write and the daily cache write leaves
     // a valid order with a stale pick. Repair only the dismissed works.
@@ -1892,7 +1964,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       favorites: librarySnapshot.favorites,
       history: librarySnapshot.history,
       following: librarySnapshot.following,
-      offlineTasks: downloadSnapshot.tasks,
+      offlineTasks: downloadSnapshot.visibleTasks(canAccessSubject),
       imageFavorites: librarySnapshot.imageFavorites,
       feedbacks: librarySnapshot.feedbacks,
       profile: AccountController.profileFromJson(profileJson, account),
@@ -1901,6 +1973,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       appearance: settingsSnapshot.appearance,
       danmaku: settingsSnapshot.danmaku,
       misc: settingsSnapshot.misc,
+      showRestrictedContent: settingsSnapshot.showRestrictedContent,
       services: settingsSnapshot.services,
       rulePlugins: sourceSnapshot.rulePlugins,
       sourceCatalog: sourceSnapshot.sourceCatalog,
@@ -1961,6 +2034,10 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   void _publishSettingsSnapshot(SettingsSnapshot snapshot) {
     final current = _currentSnapshot;
     if (current == null) return;
+    if (snapshot.showRestrictedContent != current.showRestrictedContent) {
+      _applyContentVisibility(current, snapshot.showRestrictedContent);
+      return;
+    }
     // Publish the new playback inventory together with the settings.
     // The page can rebuild before an asynchronous storage write settles.
     if (!identical(current.services, snapshot.services)) {
@@ -1989,6 +2066,35 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     if (recommendationModeChanged) {
       _replaceDay();
     }
+  }
+
+  void _applyContentVisibility(AnimeState current, bool enabled) {
+    final catalog = _catalogDomain.setShowRestrictedContent(enabled);
+    _openingDay = null;
+    _pendingHomeRefresh = null;
+    _refreshShelves.clear();
+    _day = RecommendationDailyRotationState.initial(_now());
+    _lastCatalogFeed = catalog.homeFeed;
+    final library = _libraryDomain.snapshot.visibleTo(canAccessSubject);
+    playbackDiscovery.resetVisibility(library.history);
+    state = AsyncData(
+      current.copyWith(
+        showRestrictedContent: enabled,
+        contentRevision: _catalogDomain.visibility.revision,
+        homeFeed: catalog.homeFeed,
+        animeHomeUnavailable: _catalogDomain.animeHomeUnavailable,
+        recommendationEpoch: current.recommendationEpoch + 1,
+        selectedSubjects: catalog.selectedSubjects,
+        history: library.history,
+        favorites: library.favorites,
+        following: library.following,
+        imageFavorites: library.imageFavorites,
+        feedbacks: library.feedbacks,
+        offlineTasks: _downloadDomain.snapshot.visibleTasks(canAccessSubject),
+      ),
+    );
+    if (!enabled) _downloadDomain.pauseRestrictedDownloads().ignore();
+    _prepareDay().ignore();
   }
 
   SyncLocalSnapshot _readSyncLocalSnapshot() => SyncLocalSnapshot(
@@ -2042,12 +2148,15 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   void _publishDownloadSnapshot(DownloadSnapshot snapshot) {
     final current = _currentSnapshot;
     if (current == null) return;
-    state = AsyncData(current.copyWith(offlineTasks: snapshot.tasks));
+    state = AsyncData(
+      current.copyWith(offlineTasks: snapshot.visibleTasks(canAccessSubject)),
+    );
   }
 
-  void _publishLibrarySnapshot(LibrarySnapshot snapshot) {
+  void _publishLibrarySnapshot(LibrarySnapshot source) {
     final current = _currentSnapshot;
     if (current == null) return;
+    final snapshot = source.visibleTo(canAccessSubject);
     final historyChanged = !identical(current.history, snapshot.history);
     if (historyChanged) {
       _playbackDiscoveryController?.updateHistory(
@@ -2074,6 +2183,10 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   void _publishCatalogSnapshot(CatalogSnapshot snapshot) {
     final current = _currentSnapshot;
     if (current == null) return;
+    if (current.contentRevision != _catalogDomain.visibility.revision) {
+      _applyContentVisibility(current, current.showRestrictedContent);
+      return;
+    }
     final changed = !identical(snapshot.homeFeed, _lastCatalogFeed);
     _lastCatalogFeed = snapshot.homeFeed;
     final reset =
@@ -2224,7 +2337,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
   RecommendationSnapshot _effectiveRecommendations(DateTime now) =>
       buildEffectiveRecommendationSnapshot(
         stored: _recommendationDomain.snapshot,
-        librarySnapshot: _libraryDomain.snapshot,
+        librarySnapshot: _libraryDomain.snapshot.visibleTo(canAccessSubject),
         now: now,
       );
 

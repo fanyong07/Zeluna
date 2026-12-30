@@ -39,6 +39,14 @@ final class DownloadSnapshot {
   const DownloadSnapshot({this.tasks = const []});
 
   final List<MediaDownloadTask> tasks;
+
+  // Hidden tasks still own their files. Only filter the list sent to the UI.
+  List<MediaDownloadTask> visibleTasks(bool Function(AnimeSubject) allows) {
+    bool visible(MediaDownloadTask row) => allows(row.subject);
+    return tasks.every(visible)
+        ? tasks
+        : List.unmodifiable(tasks.where(visible));
+  }
 }
 
 final class DownloadStorageSnapshot {
@@ -74,6 +82,7 @@ final class DownloadController {
     required MediaDownloadService service,
     required DownloadLineResolver resolveLines,
     required DownloadSnapshotPublisher publishSnapshot,
+    bool Function(AnimeSubject)? canAccessSubject,
     DateTime Function()? now,
     this.networkCheck,
     this.networkChanges,
@@ -89,6 +98,8 @@ final class DownloadController {
        _service = service,
        _resolveLines = resolveLines,
        _publishSnapshot = publishSnapshot,
+       _canAccessSubject =
+           canAccessSubject ?? ((subject) => !subject.isRestricted),
        _now = now ?? DateTime.now {
     service.locations?.attach(storage);
   }
@@ -97,6 +108,7 @@ final class DownloadController {
   final MediaDownloadService _service;
   final DownloadLineResolver _resolveLines;
   final DownloadSnapshotPublisher _publishSnapshot;
+  final bool Function(AnimeSubject) _canAccessSubject;
   final DateTime Function() _now;
   final Future<bool?> Function()? networkCheck;
   final Stream<void>? networkChanges;
@@ -210,7 +222,7 @@ final class DownloadController {
   }
 
   Future<MediaDownloadTask?> verifyForPlayback(MediaDownloadTask task) async {
-    if (!_scope.loaded) return null;
+    if (!_scope.loaded || !_canAccessSubject(task.subject)) return null;
     if (!task.verificationPending) {
       return identical(_task(task.id), task) ? task : null;
     }
@@ -221,7 +233,9 @@ final class DownloadController {
       _replaceTask(scope, checked);
       if (_needsWrite(task, checked)) await _persistVerification(scope);
     }
-    return identical(_task(task.id), checked) ? checked : null;
+    return identical(_task(task.id), checked) && _canAccessSubject(task.subject)
+        ? checked
+        : null;
   }
 
   bool _needsWrite(MediaDownloadTask old, MediaDownloadTask checked) =>
@@ -273,6 +287,7 @@ final class DownloadController {
     bool allowMobile = false,
   }) async {
     final scope = _scope.capture();
+    if (!_canAccessSubject(subject)) return '当前内容不可用';
     if (episode == null) return '当前条目没有可下载的集数';
     if (!supportsDownloads) {
       return '网页版暂不支持离线下载，请使用桌面或移动客户端';
@@ -314,7 +329,9 @@ final class DownloadController {
     bool allowMobile = false,
   }) async {
     final scope = _scope.capture();
-    if (!supportsDownloads || episodes.isEmpty) return 0;
+    if (!_canAccessSubject(subject) || !supportsDownloads || episodes.isEmpty) {
+      return 0;
+    }
     final additions = <MediaDownloadTask>[];
     // A queued edit can start after the user has already cancelled a row.
     // Only carry the exact resumable rows from the original request.
@@ -323,6 +340,7 @@ final class DownloadController {
         .toSet();
     final resume = <MediaDownloadTask>[];
     await _edit(scope, () {
+      if (!_canAccessSubject(subject)) return null;
       final key = subject.identityKey;
       final existing = {
         for (final task in snapshot.tasks)
@@ -370,6 +388,18 @@ final class DownloadController {
 
   Future<void> pauseDownload(String taskId) =>
       _pauseDownload(_scope.capture(), taskId);
+
+  Future<void> pauseRestrictedDownloads() async {
+    final scope = _scope.capture();
+    final paused = [
+      for (final task in snapshot.tasks)
+        if (task.isActive && !_canAccessSubject(task.subject))
+          _pausedTask(scope, task),
+    ];
+    if (paused.isEmpty) return;
+    _replaceTasks(scope, paused);
+    await _persistNow(scope);
+  }
 
   Future<void> resumeDownload(String taskId, {bool allowMobile = false}) async {
     await _resumeDownload(_scope.capture(), _task(taskId), allowMobile);
@@ -578,7 +608,12 @@ final class DownloadController {
     bool allowMobile,
   ) async {
     _scope.ensureCurrent(scope);
-    if (!supportsDownloads || task == null || task.isActive) return false;
+    if (!supportsDownloads ||
+        task == null ||
+        task.isActive ||
+        !_canAccessSubject(task.subject)) {
+      return false;
+    }
     final taskId = task.id;
     if (!identical(_task(taskId), task)) return false;
     final finishingRun = _run(scope, taskId);
@@ -617,7 +652,10 @@ final class DownloadController {
       message: task.downloadedBytes > 0 ? '等待继续下载' : '等待下载',
     );
     await _edit(scope, () {
-      if (!identical(_task(taskId), previous)) return null;
+      if (!identical(_task(taskId), previous) ||
+          !_canAccessSubject(previous.subject)) {
+        return null;
+      }
       return (rows) => [
         for (final row in rows) identical(row, previous) ? queued : row,
       ];
@@ -669,8 +707,11 @@ final class DownloadController {
       // Retire controls before a new task can adopt an old ID. A failed
       // deletion keeps the paused transfer and its files in their old order.
       final paused = <MediaDownloadTask>[];
+      final removed = <String>{};
       for (final task in snapshot.tasks) {
         if (id != null && task.id != id) continue;
+        if (!_canAccessSubject(task.subject)) continue;
+        removed.add(task.id);
         if (task.isActive) paused.add(_pausedTask(scope, task));
         _resumeLines.remove(task.id);
         final run = _runs.remove((scope, task.id));
@@ -682,9 +723,10 @@ final class DownloadController {
         ]);
       }
       if (paused.isNotEmpty) _replaceTasks(scope, paused);
-      return (rows) => id == null
-          ? []
-          : rows.where((task) => task.id != id).toList(growable: false);
+      if (removed.isEmpty) return null;
+      return (rows) => rows
+          .where((task) => !removed.contains(task.id))
+          .toList(growable: false);
     });
 
     if (finishing.isNotEmpty) {
@@ -704,6 +746,10 @@ final class DownloadController {
       final task = _waiting.keys.first;
       final allowMobile = _waiting.remove(task)!;
       if (!identical(_task(task.id), task)) continue;
+      if (!_canAccessSubject(task.subject)) {
+        _pauseDownload(_scope.capture(), task.id).ignore();
+        continue;
+      }
       final run = _DownloadRun(_scope.capture(), task.id, allowMobile);
       _runs[(run.scope, task.id)] = run;
       _activeSlots++;
@@ -834,7 +880,12 @@ final class DownloadController {
       try {
         final lookup = _startLookup(run, task);
         if (network == null) {
-          lines = await lookup;
+          // A legacy resolver may not accept cancellation tokens. Release
+          // the slot as soon as the task is paused, even without a network guard.
+          lines = await Future.any([
+            lookup,
+            run.stopSignal.future.then((_) => const <PlaybackLine>[]),
+          ]);
         } else {
           final result = await network.untilStopped(lookup);
           if (result is! List<PlaybackLine>) {

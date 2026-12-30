@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
+import '../domain/content_classification.dart';
 import 'catalog_json.dart';
 
 class ExternalServiceRepository {
@@ -233,6 +234,7 @@ class ExternalServiceRepository {
     final companies = catalogList(json['production_companies']);
     return AnimeSubject(
       id: id,
+      restrictedContent: ContentClassification.metadata(json),
       title: title,
       originalTitle: originalTitle,
       summary: _cleanText(json['overview']?.toString()),

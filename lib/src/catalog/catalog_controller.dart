@@ -16,6 +16,7 @@ import '../settings/settings_controller.dart';
 import 'catalog_detail.dart';
 import 'catalog_fallback.dart';
 import 'catalog_query.dart';
+import 'content_visibility.dart';
 import 'subject_playability.dart';
 export 'catalog_detail.dart';
 export 'catalog_query.dart';
@@ -217,6 +218,7 @@ final class CatalogController {
   CatalogController({
     required CacheStore storage,
     required CatalogSnapshotPublisher publishSnapshot,
+    Iterable<AnimeSubject> Function()? visibleLibrary,
     required CatalogSearchLoader search,
     required CatalogHomeLoader loadHome,
     CatalogCandidateLoader? loadCandidates,
@@ -231,6 +233,7 @@ final class CatalogController {
     DateTime Function()? now,
   }) : _storage = storage,
        _publishSnapshot = publishSnapshot,
+       _visibleLibrary = visibleLibrary,
        _search = search,
        _loadHome = loadHome,
        _loadCandidates = loadCandidates,
@@ -268,6 +271,7 @@ final class CatalogController {
 
   final CacheStore _storage;
   final CatalogSnapshotPublisher _publishSnapshot;
+  final Iterable<AnimeSubject> Function()? _visibleLibrary;
   final CatalogSearchLoader _search;
   final CatalogHomeLoader _loadHome;
   final CatalogCandidateLoader? _loadCandidates;
@@ -282,6 +286,8 @@ final class CatalogController {
   final DateTime Function() _now;
 
   late CatalogSnapshot _snapshot;
+  ContentVisibility _visibility = ContentVisibility();
+  ContentVisibility get visibility => _visibility;
   ExternalServiceSettings _services = const ExternalServiceSettings();
   final _scope = AccountScopeGate<CatalogController>(
     notLoaded: 'CatalogController has not been loaded',
@@ -333,14 +339,40 @@ final class CatalogController {
     required int contextVersion,
     required ExternalServiceSettings services,
     required AnimeHomeFeed fallbackHomeFeed,
+    bool showRestrictedContent = false,
+    Iterable<AnimeSubject> savedSubjects = const [],
   }) async {
     final scope = _scope.begin(accountId, contextVersion);
     _services = services;
+    _visibility = ContentVisibility(showRestricted: showRestrictedContent)
+      ..rememberRestricted(savedSubjects);
     _clearRequests();
     await _writeQueue.settled;
     _scope.ensureConfigured(scope);
-    final cached = _readHomeFeedCache(_servicesSignature(services));
-    var feed = cached.feed ?? fallbackHomeFeed;
+    _fallbackHome = fallbackHomeFeed;
+    _restoreCatalog();
+    _scope.ready(scope);
+    return CatalogLoadResult(snapshot: _snapshot, homeFresh: homeFresh);
+  }
+
+  // Invalidate every in-flight lookup and the short-lived suggestion cache
+  // before publishing the new mode. Never delete a library or downloaded file.
+  CatalogSnapshot setShowRestrictedContent(bool value) {
+    _scope.capture();
+    if (_visibility.showRestricted == value) return _snapshot;
+    _scope.invalidate();
+    _clearRequests();
+    _visibility = _visibility.withMode(value);
+    _restoreCatalog();
+    return _snapshot;
+  }
+
+  void _restoreCatalog() {
+    final cached = _readHomeFeedCache(_servicesSignature(_services));
+    var feed = _visibility.home(
+      cached.feed ?? _fallbackHome,
+      fallback: _fallbackHome.hero,
+    );
     for (final type in SubjectContentType.values) {
       _metadata[type] = _readSubjectCache(type);
     }
@@ -359,9 +391,6 @@ final class CatalogController {
       CatalogSnapshot(homeFeed: feed, homeCandidates: _candidatesForFeed(feed)),
     );
     _homeFetchedAt = cached.fetchedAt;
-    _fallbackHome = fallbackHomeFeed;
-    _scope.ready(scope);
-    return CatalogLoadResult(snapshot: _snapshot, homeFresh: homeFresh);
   }
 
   // The caller owns the visible batch. Samples never publish, update the
@@ -399,6 +428,7 @@ final class CatalogController {
         return result.subjects
             .where(
               (s) =>
+                  _visibility.allows(s) &&
                   s.id > 0 &&
                   s.title.trim().isNotEmpty &&
                   catalogSubjectMatchesQuery(s, query),
@@ -456,12 +486,38 @@ final class CatalogController {
     return _searchLoads.run(key, () async {
       final result = await _search(query, _services, scope);
       _scope.ensureCurrent(context);
-      final subjects = List<AnimeSubject>.unmodifiable(result);
+      final known = _visibility.knownCount;
+      final subjects = _visibility.searchResults(result);
+      if (!_visibility.showRestricted && _visibility.knownCount != known) {
+        _recentSearch = null;
+        // The newly tagged row can also be on a retained screen or in a
+        // sparse legacy favorite. Rebuild only if something visible changed.
+        for (final card in _publishedSubjects()) {
+          if (_visibility.allows(card)) continue;
+          _restrictDetail(context, card);
+          break;
+        }
+      }
       if (subjects.isNotEmpty && _latestSearch == key) {
         _recentSearch = (key, _now(), subjects);
       }
       return subjects;
     });
+  }
+
+  Iterable<AnimeSubject> _publishedSubjects() sync* {
+    for (final detail in _snapshot.selectedSubjects.values) {
+      yield detail.subject;
+      yield* detail.recommendations.map((r) => r.subject);
+    }
+    final home = _snapshot.homeFeed;
+    yield home.hero;
+    yield* home.recommended;
+    yield* home.index;
+    yield* home.recent;
+    yield* home.seriesHighlights;
+    yield* home.movieHighlights;
+    yield* _visibleLibrary?.call() ?? const <AnimeSubject>[];
   }
 
   Future<List<AnimeSubject>> categorySubjects(String name) =>
@@ -475,7 +531,7 @@ final class CatalogController {
     required bool tags,
   }) async {
     final target = name.trim();
-    if (target.isEmpty) return const [];
+    if (target.isEmpty || !_visibility.allowsTerm(target)) return const [];
     final groups = await Future.wait([
       discoverSubjects(waitForRefresh: true),
       seriesSubjects(waitForRefresh: true),
@@ -592,7 +648,9 @@ final class CatalogController {
       return CatalogPageResult(
         subjects: List.unmodifiable(
           page.subjects.where(
-            (subject) => catalogSubjectMatchesQuery(subject, query),
+            (subject) =>
+                _visibility.allows(subject) &&
+                catalogSubjectMatchesQuery(subject, query),
           ),
         ),
         nextCursor: page.nextCursor,
@@ -657,28 +715,79 @@ final class CatalogController {
   Future<void>? pendingDetailMetadata(AnimeSubject subject) =>
       _detailRecency[catalogDetailKey(subject)]?.enrichment;
 
+  // The first response can be just a title and episode list. If an
+  // authoritative detail later restricts it, retire the old card everywhere.
+  void _restrictDetail(_CatalogScope scope, AnimeSubject card) {
+    _visibility.restrictDetail(card);
+    _recentSearch = null;
+    _detailRecency.remove(catalogDetailKey(card));
+    List<CatalogCandidate> visible(List<CatalogCandidate> candidates) =>
+        candidates
+            .where((c) => _visibility.allows(c.subject))
+            .toList(growable: false);
+    _metadata.updateAll(
+      (_, old) => _SubjectCacheSnapshot(
+        candidates: visible(old.candidates),
+        fetchedAt: old.fetchedAt,
+      ),
+    );
+    _publish(
+      scope,
+      _snapshot.copyWith(
+        homeFeed: _visibility.home(
+          _snapshot.homeFeed,
+          fallback: _fallbackHome.hero,
+        ),
+        homeCandidates: _snapshot.homeCandidates.map(
+          (type, rows) => MapEntry(type, visible(rows)),
+        ),
+        selectedSubjects: {
+          for (final entry in _snapshot.selectedSubjects.entries)
+            if (entry.key != catalogDetailKey(card) &&
+                _visibility.allows(entry.value.subject))
+              entry.key: _visibility.detail(entry.value),
+        },
+      ),
+    );
+  }
+
   Future<AnimeDetailBundle> detail(AnimeSubject subject) {
     final scope = _scope.capture();
+    if (!_visibility.allows(subject)) {
+      return Future.error(const RestrictedContentException());
+    }
     final cacheKey = catalogDetailKey(subject);
     final cached = _snapshot.selectedSubjects[cacheKey];
     if (cached != null && cached is! ProvisionalCatalogDetail) {
       final token = _detailRecency.remove(cacheKey) ?? _DetailToken();
       _detailRecency[cacheKey] = token;
       // Recency is internal bookkeeping, not a new UI snapshot.
-      return Future.value(cached);
+      return Future.sync(() => _visibility.detail(cached));
     }
     late final Future<AnimeDetailBundle> request;
     return request = _detailLoads.run(cacheKey, () async {
       final services = _services;
       final card = cached is CatalogDetailPending ? cached.subject : subject;
       final saved = _readDetail(card);
-      final base = await (saved == null
-          ? _loadDetail(card, services)
-          : Future.value(saved));
+      final AnimeDetailBundle loaded;
+      try {
+        loaded = await Future.sync(() => saved ?? _loadDetail(card, services));
+      } on RestrictedContentException {
+        if (_scope.isCurrent(scope) &&
+            identical(request, _detailLoads.pending(cacheKey))) {
+          _restrictDetail(scope, card);
+        }
+        rethrow;
+      }
       _scope.ensureCurrent(scope);
       if (!identical(request, _detailLoads.pending(cacheKey))) {
         throw const AccountException('目录设置已更新，请重新打开详情');
       }
+      if (!_visibility.allows(loaded.subject) &&
+          sameSubjectIdentity(card, loaded.subject)) {
+        _restrictDetail(scope, card);
+      }
+      final base = _visibility.detail(loaded);
       // A failed retry cannot replace an explicitly empty list with guesses.
       if (cached is CatalogDetailPending && base is CatalogOfflineDetail) {
         return cached;
@@ -702,17 +811,31 @@ final class CatalogController {
       // Clearing or evicting a detail revokes its token, even if the next
       // successful load returns exactly the same base object.
       Future<void> enrich() async {
-        final enriched = await _enrichDetail(base, services);
-        if (_scope.isCurrent(scope) &&
+        bool current() =>
+            _scope.isCurrent(scope) &&
             identical(_detailRecency[cacheKey], token) &&
-            identical(_snapshot.selectedSubjects[cacheKey], base) &&
-            !identical(enriched, base)) {
+            identical(_snapshot.selectedSubjects[cacheKey], base);
+        final AnimeDetailBundle enriched;
+        try {
+          enriched = await _enrichDetail(base, services);
+        } on RestrictedContentException {
+          if (current()) _restrictDetail(scope, card);
+          return;
+        }
+        if (current() && !identical(enriched, base)) {
+          if (!_visibility.allows(enriched.subject)) {
+            if (sameSubjectIdentity(card, enriched.subject)) {
+              _saveDetail(scope, card, enriched);
+              _restrictDetail(scope, card);
+            }
+            return;
+          }
           _publish(
             scope,
             _snapshot.copyWith(
               selectedSubjects: {
                 ..._snapshot.selectedSubjects,
-                cacheKey: enriched,
+                cacheKey: _visibility.detail(enriched),
               },
             ),
           );
@@ -1015,7 +1138,12 @@ final class CatalogController {
   ({AnimeHomeFeed? feed, DateTime? fetchedAt, bool hasAnimeRows})
   _readHomeFeedCache(String signature) {
     const missing = (feed: null, fetchedAt: null, hasAnimeRows: false);
-    final value = _storage.get(_homeFeedStorageKey);
+    final Object? value;
+    try {
+      value = _storage.get(_homeFeedStorageKey);
+    } catch (_) {
+      return missing;
+    }
     if (value is! Map ||
         value['version'] != _homeFeedCacheVersion ||
         value['signature']?.toString() != signature ||
@@ -1219,7 +1347,11 @@ final class CatalogController {
 
   List<CatalogCandidate> _uniqueCandidates(
     Iterable<CatalogCandidate> candidates,
-  ) => List.unmodifiable(mergedCatalogCandidates(candidates));
+  ) => List.unmodifiable(
+    mergedCatalogCandidates(
+      candidates.where((row) => _visibility.allows(row.subject)),
+    ),
+  );
 
   Map<String, Object?> _candidateCachePayload({
     required String signature,
@@ -1628,7 +1760,8 @@ final class CatalogController {
 
   String _servicesSignature(ExternalServiceSettings services) =>
       '${SettingsController.servicesSignature(services)}|'
-      '${SettingsController.playbackBackendSignature(services)}';
+      '${SettingsController.playbackBackendSignature(services)}'
+      '${_visibility.showRestricted ? '|expanded' : ''}';
 
   Future<void> _enqueueWrite(_CatalogScope scope, String key, Object value) {
     // Cached data is disposable. A full disk cannot hide a valid response.
@@ -1663,7 +1796,7 @@ final class CatalogController {
 
   List<AnimeSubject> _uniqueSubjects(Iterable<AnimeSubject> subjects) =>
       uniqueCatalogSubjects(
-        subjects,
+        subjects.where(_visibility.allows),
         preferChinese: _services.preferBangumiChinese,
       );
 }
@@ -1837,6 +1970,7 @@ AnimeSubject _mergeSubjects(
         }.values.take(20).toList(growable: false);
   return AnimeSubject(
     id: primary.id,
+    restrictedContent: first.isRestricted || second.isRestricted,
     animation: mergedAnimation(primary, secondary),
     title: title,
     originalTitle: primary.originalTitle.trim().isNotEmpty

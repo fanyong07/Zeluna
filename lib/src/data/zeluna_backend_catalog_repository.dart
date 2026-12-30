@@ -5,10 +5,12 @@ import 'package:http/http.dart' as http;
 import '../core/identity/stable_identity.dart';
 import '../catalog/catalog_detail.dart';
 import '../catalog/catalog_query.dart';
+import '../catalog/content_visibility.dart';
 import '../core/network/connection_race.dart';
 import '../core/network/network_http_client.dart';
 import '../core/network/network_security.dart';
 import '../domain/anime_models.dart';
+import '../domain/content_classification.dart';
 import '../domain/subject_content_type.dart';
 import '../recommendations/recommendation_models.dart';
 import 'playback_backend_endpoint.dart';
@@ -79,7 +81,8 @@ class ZelunaBackendCatalogRepository {
         .map(_CatalogDecoder(search: true).subject)
         .whereType<AnimeSubject>()
         .toList(growable: false);
-    if (items.isEmpty && decoded.isNotEmpty) {
+    if (items.isEmpty &&
+        decoded.any((row) => row is! Map || !_CatalogDecoder.excluded(row))) {
       throw const FormatException('Invalid search items');
     }
     return List.unmodifiable(
@@ -211,7 +214,10 @@ class ZelunaBackendCatalogRepository {
   Future<AnimeDetailBundle?> detail(
     AnimeSubject subject, {
     BangumiMetadataRepository? bangumi,
+    ContentVisibility? visibility,
   }) async {
+    final policy = visibility ?? ContentVisibility();
+    if (!policy.allows(subject)) throw const RestrictedContentException();
     final stableId = stableSubjectId(subject);
     if (_baseUri == null || stableId == null) return null;
     final uri = _endpoint(['subject', stableId]);
@@ -221,7 +227,7 @@ class ZelunaBackendCatalogRepository {
     try {
       if (!useBackup) {
         final response = await getPublicMetadata(_client, uri, detailTimeout);
-        return _decodeDetail(subject, stableId, response);
+        return _decodeDetail(subject, stableId, response, policy);
       }
       // Fast catalogue hits need only one request. On slow connections keep
       // the relay alive until a complete, same-subject backup has arrived.
@@ -249,7 +255,7 @@ class ZelunaBackendCatalogRepository {
             if (response.statusCode >= 400 && response.statusCode < 500) {
               return pending;
             }
-            final result = _decodeDetail(subject, stableId, response);
+            final result = _decodeDetail(subject, stableId, response, policy);
             if (result is CatalogDetailPending) {
               pending = result;
             } else if (result != null) {
@@ -267,6 +273,7 @@ class ZelunaBackendCatalogRepository {
         stagger: const Duration(milliseconds: 850),
         timeout: budget,
         retryable: (error) =>
+            error is! RestrictedContentException &&
             error is! CatalogDetailFormatException &&
             error is! NetworkSecurityException,
         close: (_) {},
@@ -287,6 +294,7 @@ class ZelunaBackendCatalogRepository {
     AnimeSubject subject,
     String stableId,
     http.Response response,
+    ContentVisibility policy,
   ) {
     if (response.statusCode != 200) return CatalogDetailPending(subject);
     final Object? decoded;
@@ -312,6 +320,9 @@ class ZelunaBackendCatalogRepository {
         rowOwner != null && mismatched(json[rowOwner])) {
       throw const CatalogDetailFormatException();
     }
+    if (_CatalogDecoder.excluded(json)) {
+      throw const RestrictedContentException();
+    }
     final rawEpisodes = json['episodes'];
     if (rawEpisodes != null && rawEpisodes is! List) {
       throw const CatalogDetailFormatException();
@@ -325,8 +336,19 @@ class ZelunaBackendCatalogRepository {
           ? {...json, 'platform': subject.platform}
           : json,
     );
-    if (decodedSubject == null) throw const CatalogDetailFormatException();
+    if (decodedSubject == null) {
+      if (!policy.showRestricted && ContentClassification.metadata(json)) {
+        throw const RestrictedContentException();
+      }
+      throw const CatalogDetailFormatException();
+    }
+    // Preserve content decisions even when a missing episode list would
+    // normally trigger a backup request or an offline fallback.
+    if (!policy.allows(decodedSubject)) {
+      throw const RestrictedContentException();
+    }
     final detailed = decodedSubject.copyWith(
+      restrictedContent: subject.isRestricted,
       animation: mergedAnimation(decodedSubject, subject),
       summary:
           isMetadataPlaceholder(decodedSubject.summary) &&
@@ -348,6 +370,7 @@ class ZelunaBackendCatalogRepository {
         // starts at 1. Keep the public metadata and await explicit rows.
         return CatalogDetailPending(
           subject.copyWith(
+            restrictedContent: detailed.isRestricted,
             animation: detailed.animation,
             totalEpisodes: total,
             summary: detailed.summary.trim().isEmpty ? null : detailed.summary,
@@ -552,8 +575,12 @@ class _CatalogDecoder {
   final _tagKeys = <String, String?>{};
   final _rankingTimes = <Object?, DateTime?>{};
 
+  // Preserve the provider's existing exclusions even with local opt-in.
+  static bool excluded(Map<Object?, Object?> json) =>
+      json['adult'] == true || json['nsfw'] == true;
+
   AnimeSubject? subject(Map<Object?, Object?> json) {
-    if (json['adult'] == true || json['nsfw'] == true) return null;
+    if (excluded(json)) return null;
     final identity = _parseStableId(json['stable_id']?.toString().trim() ?? '');
     final title = json['title']?.toString().trim() ?? '';
     if (identity == null || title.isEmpty) return null;
@@ -613,6 +640,7 @@ class _CatalogDecoder {
     if (derived != null && !titles.contains(derived)) tags[derived] ??= derived;
     return AnimeSubject(
       id: identity.$2,
+      restrictedContent: ContentClassification.metadata(json),
       title: title,
       originalTitle: originalTitle,
       animation: animation,

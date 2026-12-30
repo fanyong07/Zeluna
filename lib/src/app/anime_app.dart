@@ -18,6 +18,7 @@ import '../settings/bangumi_sync_page.dart';
 import '../sources/media_library_page.dart';
 import '../shared_ui/app_chrome.dart';
 import '../shared_ui/app_interactions.dart';
+import '../shared_ui/app_navigation.dart';
 import '../theme/theme_ripple_transition.dart';
 import '../updates/app_update_host.dart';
 import 'app_theme.dart';
@@ -221,14 +222,21 @@ final routerProvider = Provider<GoRouter>((ref) {
       builder: (context, state) {
         final request = state.extra;
         if (request is! PlaySessionRequest) return const MissingPlayerPage();
-        final owner = ProviderScope.containerOf(
-          context,
-          listen: false,
-        ).read(animeControllerProvider.notifier);
-        if (!owner.isAccountViewCurrent) return const MissingPlayerPage();
-        final opening = request.forInventory(owner.playbackInventoryScope);
-        if (opening == null) return const MissingPlayerPage();
-        return PlayerPage(request: opening);
+        return Consumer(
+          builder: (context, ref, _) {
+            ref.watch(
+              animeControllerProvider.select((s) => s.value?.contentScope),
+            );
+            final owner = ref.read(animeControllerProvider.notifier);
+            if (!owner.isAccountViewCurrent) return const MissingPlayerPage();
+            if (!owner.canAccessSubject(request.subject)) {
+              return const UnavailableContentPage();
+            }
+            final opening = request.forInventory(owner.playbackInventoryScope);
+            if (opening == null) return const MissingPlayerPage();
+            return PlayerPage(request: opening);
+          },
+        );
       },
     ),
     GoRoute(

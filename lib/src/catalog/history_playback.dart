@@ -115,6 +115,7 @@ Future<AnimeDetailBundle?> _whileOnPage(
       context.mounted &&
       owner.isAccountViewCurrent &&
       owner.isAccountContextCurrent(account) &&
+      owner.canAccessSubject(entry.subject) &&
       identical(ref.read(animeControllerProvider.notifier), owner) &&
       (ref.read(animeControllerProvider).value?.history.contains(entry) ??
           false);
@@ -160,6 +161,8 @@ Future<void> _playHistoryEntry(
     }
   } on AccountException {
     return;
+  } on RestrictedContentException {
+    return;
   } on FormatException {
     episode = null;
   } on Exception {
@@ -170,6 +173,7 @@ Future<void> _playHistoryEntry(
   if (!context.mounted ||
       !latest ||
       !current() ||
+      !owner.canAccessSubject(subject) ||
       ModalRoute.isCurrentOf(context) == false ||
       !TickerMode.valuesOf(context).enabled) {
     return;
@@ -189,6 +193,7 @@ Future<void> _playHistoryEntry(
     return;
   }
   final local = downloads[episode];
+  if (local != null && !owner.canAccessSubject(local.subject)) return;
   context.push(
     '/player',
     extra: PlaySessionRequest(

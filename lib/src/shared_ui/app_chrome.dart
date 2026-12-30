@@ -44,6 +44,7 @@ class AppChrome extends StatelessWidget {
     this.onBack,
     this.onOpenSuggestion,
     this.windowsTabs,
+    this.onWindowsTitleTap,
     this.windowsHighlight = true,
   });
 
@@ -61,6 +62,7 @@ class AppChrome extends StatelessWidget {
   final bool showSearch;
   final VoidCallback? onBack;
   final Widget? windowsTabs;
+  final VoidCallback? onWindowsTitleTap;
   final bool windowsHighlight;
 
   /// Opens a suggested subject directly (usually the detail page). When null,
@@ -1209,11 +1211,14 @@ class _SearchFieldState extends ConsumerState<_SearchField> {
     List<AnimeSubject> suggestions = const [],
     List<String> history = const [],
   }) {
+    final owner = ref.read(animeControllerProvider.notifier);
     setState(() {
-      _suggestions = suggestions;
-      _history = history;
+      _suggestions = suggestions
+          .where(owner.canAccessSubject)
+          .toList(growable: false);
+      _history = history.where(owner.canShowSearchTerm).toList(growable: false);
     });
-    if (suggestions.isEmpty && history.isEmpty) {
+    if (_suggestions.isEmpty && _history.isEmpty) {
       _portal.hide();
     } else {
       _portal.show();
@@ -1227,6 +1232,13 @@ class _SearchFieldState extends ConsumerState<_SearchField> {
 
   void _record(String term) {
     _unfocus();
+    // A typed query may be an unlabelled title. Do not mix opt-in searches
+    // into the regular history, even if a suggestion hasn't loaded yet.
+    if (ref.read(animeControllerProvider).value?.showRestrictedContent ==
+            true ||
+        !ref.read(animeControllerProvider.notifier).canShowSearchTerm(term)) {
+      return;
+    }
     unawaited(ref.read(searchHistoryStoreProvider).add(_accountId, term));
   }
 
@@ -1238,6 +1250,9 @@ class _SearchFieldState extends ConsumerState<_SearchField> {
   }
 
   void _openSuggestion(AnimeSubject subject) {
+    if (!ref.read(animeControllerProvider.notifier).canAccessSubject(subject)) {
+      return;
+    }
     _record(subject.title);
     final open = widget.onOpenSuggestion;
     if (open != null) {
@@ -1260,9 +1275,21 @@ class _SearchFieldState extends ConsumerState<_SearchField> {
   Widget build(BuildContext context) {
     ref.listen(
       animeControllerProvider.select(
-        (value) => value.value?.accountSession.current?.id ?? '',
+        (value) => (
+          account: value.value?.accountSession.current?.id ?? '',
+          expanded: value.value?.showRestrictedContent == true,
+          revision: value.value?.contentRevision ?? 0,
+        ),
       ),
-      (_, _) {
+      (previous, next) {
+        if (previous != null &&
+            previous.account == next.account &&
+            previous.expanded == next.expanded) {
+          if (_portal.isShowing) {
+            _show(suggestions: _suggestions, history: _history);
+          }
+          return;
+        }
         _unfocus();
         _controller.clear();
       },
