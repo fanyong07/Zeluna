@@ -217,7 +217,19 @@ class SettingsHubPage extends ConsumerWidget {
         for (final (title, tiles) in groups) ...[
           Padding(
             padding: EdgeInsets.only(left: 2, bottom: compact ? 8 : 12),
-            child: Text(title, style: Theme.of(context).textTheme.titleSmall),
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(title, style: Theme.of(context).textTheme.titleSmall),
+                if (!kIsWeb && title == '片源与媒体库')
+                  TextButton.icon(
+                    onPressed: () => context.push('/profile/offline'),
+                    icon: const Icon(Icons.folder_outlined, size: 18),
+                    label: const Text('下载位置'),
+                  ),
+              ],
+            ),
           ),
           if (compact)
             AppPanel(

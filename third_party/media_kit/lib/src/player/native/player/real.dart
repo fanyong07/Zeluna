@@ -2696,12 +2696,25 @@ class NativePlayer extends PlatformPlayer {
     }
   }
 
+  // FFmpeg resolves the children of a local HLS playlist relative to the
+  // playlist path. Windows extended syntax (\\?\) makes it lose the drive
+  // when joining video/index.m3u8. Keep normal drive paths for these opens.
+  @visibleForTesting
+  static String nativeFileArgument(String path) {
+    if (Platform.isWindows &&
+        RegExp(r'^[a-zA-Z]:[\\/]').hasMatch(path) &&
+        path.toLowerCase().endsWith('.m3u8')) {
+      return path.replaceAll('\\', '/');
+    }
+    return addPrefix(path);
+  }
+
   String _sanitizeUri(String uri) {
     // Append \\?\ prefix on Windows to support long file paths.
     final parser = URIParser(uri);
     switch (parser.type) {
       case URIType.file:
-        return addPrefix(parser.file!.path);
+        return nativeFileArgument(parser.file!.path);
       case URIType.directory:
         return addPrefix(parser.directory!.path);
       case URIType.network:

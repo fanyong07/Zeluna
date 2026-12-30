@@ -39,6 +39,8 @@ final class HiveStore implements CacheStore, EnumerableStore, BatchStore {
   @override
   Future<void> putAll(Map<String, Object?> values) => _box.putAll(values);
 
+  Future<void> flush() => _box.flush();
+
   @override
   Future<void> delete(String key) => _box.delete(key);
 }

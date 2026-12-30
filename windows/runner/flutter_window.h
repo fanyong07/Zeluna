@@ -34,6 +34,7 @@ class FlutterWindow : public Win32Window {
   bool ExitFullscreen();
   bool IsFullscreen();
   bool RestoreWindowState();
+  void FinishPlayerResize(HWND window);
   void StopRouteNotifications();
 
   // The project to run.
@@ -61,6 +62,7 @@ class FlutterWindow : public Win32Window {
   WINDOWPLACEMENT mini_original_placement_{};
 
   bool fullscreen_state_saved_ = false;
+  bool resizing_player_ = false;
   LONG_PTR fullscreen_original_style_ = 0;
   LONG_PTR fullscreen_original_ex_style_ = 0;
   RECT fullscreen_original_rect_{};

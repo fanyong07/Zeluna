@@ -385,6 +385,11 @@ class _PlayerCanvas extends StatelessWidget {
                 }
 
                 final interactiveVideo = MouseRegion(
+                  // Follow the controls' actual visibility. Keep the pointer
+                  // local to the video so toolbars and panels own their cursors.
+                  cursor: chromeVisible || inPipMode
+                      ? MouseCursor.defer
+                      : SystemMouseCursors.none,
                   hitTestBehavior: HitTestBehavior.translucent,
                   onEnter: (event) =>
                       updateHotZone(event.localPosition, revealOnMove: true),

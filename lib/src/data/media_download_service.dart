@@ -1,3 +1,4 @@
+import 'download_locations.dart';
 import 'media_download_backend.dart';
 import 'media_download_result.dart';
 import 'media_download_service_stub.dart'
@@ -12,6 +13,11 @@ class MediaDownloadService {
   final Map<String, MediaDownloadControl> _active = {};
 
   bool get supportsDownloads => implementation.mediaDownloadsSupported;
+
+  DownloadLocations? get locations => switch (_backend) {
+    ConfigurableDownloads(:final locations) => locations,
+    _ => null,
+  };
 
   Future<MediaDownloadResult> download({
     required String taskId,

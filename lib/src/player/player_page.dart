@@ -303,6 +303,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   var _loadingLine = false;
   var _playbackFailed = false;
   var _fullscreen = false;
+  bool? _requestedWindowFullscreen;
+  bool get _switchingWindowMode => _requestedWindowFullscreen != null;
   var _initialFullscreenChecked = false;
   var _muted = false;
   var _leaving = false;
@@ -1239,6 +1241,18 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
   @override
+  void didChangeMetrics() {
+    // On Windows the new size can arrive before the native call returns.
+    // Keep the old sidebar in the old bounds until that first resize.
+    final requested = _requestedWindowFullscreen;
+    if (!mounted || requested == null || _fullscreen == requested) return;
+    setState(() {
+      _fullscreen = requested;
+      if (requested) _pipActive = false;
+    });
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // The video widget used to pause just the decoder. The pending startup
     // could still penalize this line or start a different one on return.
@@ -1364,12 +1378,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         );
         final size = MediaQuery.sizeOf(context);
         final windows = AppLayout.isWindows(context);
-        // Windows keeps the same video and sidebar elements when the sidebar
-        // is folded. The OS fullscreen transition remains independent.
+        // Keep the Windows video subtree and sidebar state mounted through
+        // fullscreen. Only their visible bounds change with the native window.
         final desktopSplit = usesDesktopTheaterSplitLayoutForSize(
           size,
           defaultTargetPlatform,
-          fullscreen: _fullscreen || _pipActive,
+          fullscreen: (!windows && _fullscreen) || _pipActive,
           theaterExpanded: !windows && _theaterMode,
         );
         final portraitPlayerLayout = usesPortraitPlayerPageLayoutForSize(
@@ -1382,7 +1396,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         // or changing the account and open generation captured here.
         final controlsSerial = _openLineSerial;
         final integrated = windows && !_fullscreen;
-        final windowsSplit = windows && desktopSplit;
+        final windowsStage = windows && desktopSplit;
+        final windowsSplit = windowsStage && !_fullscreen;
         final separateCaption = integrated && !windowsSplit;
         final miniWindow = _pipActive && _pipController.isWindows;
         final denseCaption = integrated && (miniWindow || size.width < 640);
@@ -1551,9 +1566,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                           portrait: portraitPlayerLayout && !_pipActive,
                           desktopSplit: desktopSplit,
                           offline: widget.request.offlineOnly,
-                          windowsSidebar: windowsSplit
+                          windowsSidebar: windowsStage
                               ? (
-                                  collapsed: _theaterMode,
+                                  collapsed: _fullscreen || _theaterMode,
                                   onDownload: _canDownloadEpisodes
                                       ? () => _openEpisodeDownloads(
                                           controlAccount,
@@ -4889,8 +4904,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _recoveryController.cancelNativeErrorObservation();
     final recoveryEpoch = _automaticRecoveryEpoch;
     final failedOpenSerial = _openLineSerial;
+    final localDownload =
+        widget.request.offlineOnly && line.providerId == 'offline';
     final recoverAutomatically =
-        !_isExternalLine(line) && _canRecoverAutomatically(recoveryEpoch);
+        !localDownload &&
+        !_isExternalLine(line) &&
+        _canRecoverAutomatically(recoveryEpoch);
     _finishAnimeFailure(
       line,
       recoverAutomatically,
@@ -5000,7 +5019,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _playbackFailed = true;
       _playing = false;
       _buffering = false;
-      _playerMessage = !recoverAutomatically
+      _playerMessage = localDownload
+          ? '本地视频无法播放，请在下载管理中检查文件位置和完整性。'
+          : !recoverAutomatically
           ? '当前线路播放中断，点击播放可重新尝试。'
           : shouldSwitch
           ? (_currentSettings.autoSwitchLine
@@ -6321,20 +6342,49 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   Future<void> _setFullscreen(bool enabled) async {
+    if (!mounted || _leaving || _switchingWindowMode) return;
+    final windows = _pipController.isWindows;
+    if (windows && _fullscreen != enabled) {
+      // The fullscreen button moves with the window. A stationary mouse
+      // won't send a new hover event to clear the old toolbar's hot zone.
+      _pointerInChromeHotZone = false;
+    }
     _revealPlayerControls();
     if (_fullscreen == enabled) return;
-    bool actualState;
+    final wasMini = _pipActive;
+    var actualState = _fullscreen;
+    if (windows) _requestedWindowFullscreen = enabled;
     try {
       actualState = await _appFullscreen.setEnabled(enabled);
     } catch (_) {
-      if (mounted) {
-        _showPlayerToast('系统未能切换全屏，请再次点击全屏按钮。');
-      }
-      return;
+      // Keep the previous state when the platform couldn't switch modes.
+    } finally {
+      _requestedWindowFullscreen = null;
     }
     if (!mounted) return;
     if (actualState != enabled) {
+      if (windows) {
+        setState(() {
+          _fullscreen = actualState;
+          _pipActive = wasMini;
+        });
+      }
       _showPlayerToast('系统未能切换全屏，请再次点击全屏按钮。');
+      return;
+    }
+    if (windows) {
+      // Borderless changes can leave the client size unchanged.
+      if (_fullscreen != actualState) {
+        setState(() {
+          _fullscreen = actualState;
+          if (actualState) _pipActive = false;
+        });
+      }
+      if (enabled && _panel != null) {
+        setState(() => _panel = null);
+        _scheduleControlsHide();
+      }
+      if (!_hasOpenPanel && !_danmakuInputFocus.hasFocus) _requestPlayerFocus();
       return;
     }
     if (enabled) {
@@ -6345,7 +6395,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (!mounted) return;
     setState(() {
       _fullscreen = enabled;
-      if (enabled && _pipController.isWindows) _pipActive = false;
       if (enabled) _panel = null;
     });
   }
@@ -6376,6 +6425,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   Future<void> _handleBack() async {
+    if (_switchingWindowMode) return;
     if (_hasOpenPanel) {
       _closePanels();
       return;

@@ -312,3 +312,12 @@ The native bitrate history remembers the first sample per normalized URI
 for up to 128 distinct addresses in insertion order. An evicted URI can
 receive a fresh sample on its next event. The limit does not apply to
 live playback metadata.
+
+### Local HLS on Windows
+
+For drive-letter paths ending in .m3u8, NativePlayer passes a forward-slash
+path to libmpv. The extended Windows path prefix caused the bundled demuxer
+to lose the drive when resolving a relative video or audio playlist. The
+change applies at the native open boundary, including the load hook path
+comparison. Other files, network shares and HTTP URLs keep their previous
+handling. No protocol or extension permissions change.

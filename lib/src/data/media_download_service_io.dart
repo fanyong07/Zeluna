@@ -5,6 +5,8 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 import '../core/network/network_http_client.dart';
+import 'download_locations.dart';
+import 'download_locations_io.dart';
 import 'media_download_backend.dart';
 import 'media_download_hls_io.dart';
 import 'media_download_kind.dart';
@@ -15,18 +17,23 @@ bool get mediaDownloadsSupported => true;
 
 MediaDownloadBackend createMediaDownloadBackend() => IoMediaDownloadBackend();
 
-class IoMediaDownloadBackend implements MediaDownloadBackend {
+class IoMediaDownloadBackend
+    implements MediaDownloadBackend, ConfigurableDownloads {
   IoMediaDownloadBackend({
     http.Client Function()? clientFactory,
     Future<Directory> Function()? directoryProvider,
     DownloadAvailableBytesProvider? availableBytesProvider,
   }) : _clientFactory = clientFactory ?? createMediaDownloadHttpClient,
-       _directoryProvider = directoryProvider ?? _defaultDirectory,
+       locations = IoDownloadLocations(
+         directoryProvider ?? _defaultDirectory,
+         availableBytesProvider ?? platformAvailableDownloadBytes,
+       ),
        _availableBytesProvider =
            availableBytesProvider ?? platformAvailableDownloadBytes;
 
   final http.Client Function() _clientFactory;
-  final Future<Directory> Function() _directoryProvider;
+  @override
+  final IoDownloadLocations locations;
   final DownloadAvailableBytesProvider _availableBytesProvider;
 
   @override
@@ -49,6 +56,20 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
         message: '该线路不支持离线下载',
       );
     }
+    // Freeze the root for this whole attempt, including a late switch to HLS.
+    // A resumed task owns its previous directory until it is completed.
+    final Directory directory;
+    try {
+      directory = await locations.forTransfer(
+        request.temporaryPath,
+        request.targetPath,
+      );
+    } on FileSystemException {
+      return const MediaDownloadResult(
+        outcome: MediaDownloadOutcome.failed,
+        message: '下载目录不可用，请检查磁盘或更改保存位置',
+      );
+    }
     Future<MediaDownloadResult> asHls([DownloadReply? opening]) =>
         downloadHlsMedia(
           opening: opening,
@@ -56,7 +77,7 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
           control: control,
           onProgress: onProgress,
           clientFactory: _clientFactory,
-          directoryProvider: _directoryProvider,
+          directoryProvider: () async => directory,
           availableBytesProvider: _availableBytesProvider,
         );
     final conflict = kind == DownloadMediaKind.checkMp4;
@@ -73,7 +94,6 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
     final progressClock = Stopwatch()..start();
     int? publishedBytes;
 
-    final directory = await _directoryProvider();
     await directory.create(recursive: true);
     late final replacement = File(
       '${freshDownloadStem(directory, request.taskId)}.part',
@@ -360,8 +380,7 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
 
   @override
   Future<bool> fileExists(String path) async {
-    final directory = await _directoryProvider();
-    final file = await managedDownloadFile(directory, path);
+    final file = await locations.managed(path);
     if (file == null) return false;
     return await File(file.path).exists() ||
         await Directory(file.path).exists();
@@ -372,8 +391,7 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
     String path, {
     int? expectedBytes,
   }) async {
-    final directory = await _directoryProvider();
-    final file = await managedDownloadFile(directory, path);
+    final file = await locations.managed(path);
     if (file == null) {
       return const MediaDownloadVerification(
         status: MediaDownloadFileStatus.missing,
@@ -411,12 +429,11 @@ class IoMediaDownloadBackend implements MediaDownloadBackend {
 
   @override
   Future<List<MediaDownloadStorageEntry>> listStorageEntries() async =>
-      downloadStorageEntries(await _directoryProvider());
+      locations.entries();
 
   @override
   Future<void> deleteFile(String path) async {
-    final directory = await _directoryProvider();
-    final file = await managedDownloadFile(directory, path);
+    final file = await locations.managed(path);
     if (file == null) return;
     final packageDirectory = file.parent.path.endsWith('.hls')
         ? file.parent

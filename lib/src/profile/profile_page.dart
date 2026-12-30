@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kIsWeb, listEquals, mapEquals;
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -11,6 +13,7 @@ import '../accounts/local_account_repository.dart' show AccountException;
 import '../app/async_anime_gate.dart';
 import '../catalog/catalog_page.dart';
 import '../data/anime_controller.dart';
+import '../data/download_locations.dart';
 import '../downloads/download_network_guard.dart';
 import '../data/media_download_task.dart';
 import '../domain/anime_models.dart';
@@ -33,6 +36,7 @@ import '../theme/theme_ripple_transition.dart';
 import '../updates/app_update_card.dart';
 
 part 'profile_downloads.dart';
+part 'download_location_panel.dart';
 part 'windows_profile.dart';
 
 class ProfilePage extends ConsumerStatefulWidget {

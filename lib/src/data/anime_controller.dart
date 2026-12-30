@@ -50,6 +50,7 @@ import 'chinese_metadata_repository.dart';
 import 'danmaku_repository.dart';
 import 'danmaku_cloud_controller.dart';
 import 'external_service_repository.dart';
+import 'download_locations.dart';
 import 'media_download_service.dart';
 import 'media_download_task.dart';
 import 'playback_line_memory_store.dart';
@@ -562,6 +563,7 @@ class AnimeController extends AsyncNotifier<AnimeState> {
     _library = boxes[1];
     final settingsStore = HiveStore(_settings);
     final libraryStore = HiveStore(_library);
+    ref.read(mediaDownloadServiceProvider).locations?.attach(libraryStore);
     _playbackLineMemory = PlaybackLineMemoryStore(_settings);
     _animeRoutes = AnimeRoutePreferences(_settings);
     _animeHistory = AnimePlaybackHistory(_settings);
@@ -1722,6 +1724,22 @@ class AnimeController extends AsyncNotifier<AnimeState> {
       _downloadDomain.storageSnapshot();
 
   bool get isDownloadDomainReady => _downloadController != null;
+
+  Future<DownloadLocation?> downloadLocation() =>
+      _downloadDomain.downloadLocation();
+  Future<void> revealDownload(String path) =>
+      _downloadDomain.revealDownload(path);
+  Future<DownloadLocationPlan> planDownloadLocation(String? parent) =>
+      _downloadDomain.planDownloadLocation(parent);
+  Future<DownloadLocationResult> changeDownloadLocation(
+    DownloadLocationPlan plan, {
+    required bool migrate,
+    required void Function(int done, int total) onProgress,
+  }) => _downloadDomain.changeDownloadLocation(
+    plan,
+    migrate: migrate,
+    onProgress: onProgress,
+  );
 
   Future<void> deleteConfirmedDownloadStorageEntries(Iterable<String> paths) =>
       _downloadDomain.deleteConfirmedStorageEntries(paths);

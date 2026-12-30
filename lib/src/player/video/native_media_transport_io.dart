@@ -21,6 +21,7 @@ import '../../domain/hls_playlist.dart';
 import 'hls_ad_cleaner.dart';
 import 'hls_timeline.dart';
 import 'media_transport_failure.dart';
+import 'offline_playlist_io.dart';
 import 'segment_backoff.dart';
 import 'verified_media_range.dart';
 
@@ -277,6 +278,9 @@ class NativeMediaTransport {
     final generation = ++_generation;
     await _retireCurrent();
     final uri = Uri.tryParse(resource);
+    if (uri != null && uri.isScheme('file') && !publicHttpOnly) {
+      await checkOfflinePlaylist(uri);
+    }
     final effectiveHeaders = effectiveMediaRequestHeaders(
       headers,
       catalogHls:

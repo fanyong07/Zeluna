@@ -10,6 +10,63 @@ import 'package:http/testing.dart';
 
 void main() {
   test(
+    'offline MPEG-TS uses video names even when the CDN serves PNG URLs',
+    () async {
+      final root = await Directory.systemTemp.createTemp('zeluna-hls-ext-');
+      addTearDown(() => root.delete(recursive: true));
+      final segment = List.filled(181 + 6 * 188, 0);
+      segment.setRange(0, 4, [137, 80, 78, 71]);
+      for (var i = 181; i < segment.length; i += 188) {
+        segment[i] = 0x47;
+      }
+      final service = MediaDownloadService(
+        backend: IoMediaDownloadBackend(
+          directoryProvider: () async => root,
+          clientFactory: () => MockClient((request) async {
+            if (request.url.path.endsWith('.m3u8')) {
+              return http.Response(
+                '#EXTM3U\n#EXTINF:6,\nfirst.PNG?rev=2\n#EXT-X-ENDLIST\n',
+                200,
+              );
+            }
+            expect(request.url.path, '/first.PNG');
+            return http.Response.bytes(
+              segment,
+              200,
+              headers: {'content-type': 'image/png'},
+            );
+          }),
+        ),
+      );
+      addTearDown(service.dispose);
+      final result = await service.download(
+        taskId: 'episode-1',
+        url: 'https://example.org/source.m3u8',
+        title: 'Test',
+        headers: const {},
+        format: 'HLS',
+      );
+      expect(
+        result.outcome,
+        MediaDownloadOutcome.completed,
+        reason: result.message,
+      );
+      final base = File(result.path!).parent.uri;
+      final track = File.fromUri(base.resolve('video/index.m3u8'));
+      expect(
+        await track.readAsString(),
+        contains('segments/segment_000000.ts\n'),
+      );
+      expect(
+        await File.fromUri(
+          base.resolve('video/segments/segment_000000.ts'),
+        ).readAsBytes(),
+        segment,
+      );
+    },
+  );
+
+  test(
     'HLS master selects highest variant and rewrites MAP and BYTERANGE locally',
     () async {
       final root = await Directory.systemTemp.createTemp('anime-hls-master-');

@@ -330,6 +330,7 @@ class _DownloadLibraryState extends ConsumerState<_DownloadLibrary> {
     final n = works.values.fold(0, (n, w) => n + w.tasks.length);
     return CustomScrollView(
       slivers: [
+        if (!kIsWeb) const SliverToBoxAdapter(child: _DownloadLocationPanel()),
         if (widget.networkSwitch case final value?)
           SliverToBoxAdapter(child: value),
         if (works.isEmpty)
@@ -419,6 +420,9 @@ class _DownloadTaskCard extends StatelessWidget {
     };
     final theme = Theme.of(context);
     final actions = _DownloadTaskActions(task: task);
+    final path = task.hasLocalDownload
+        ? task.localPath
+        : task.temporaryPath ?? task.localPath;
     final caption = [
       if (task.providerName?.trim().isNotEmpty == true) task.providerName!,
       _downloadSizeText(task),
@@ -489,6 +493,11 @@ class _DownloadTaskCard extends StatelessWidget {
                               color: context.inkMuted,
                             ),
                           ),
+                          if (path != null && path.isNotEmpty)
+                            _TaskPath(
+                              path: path,
+                              temporary: path == task.temporaryPath,
+                            ),
                           if (task.isActive ||
                               task.status == MediaDownloadTaskStatus.paused &&
                                   task.progress != null) ...[

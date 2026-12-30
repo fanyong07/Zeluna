@@ -8,6 +8,7 @@
 #include <flutter/event_stream_handler_functions.h>
 #include <flutter_windows.h>
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <netlistmgr.h>
 #include <wrl/client.h>
 #include <windowsx.h>
@@ -28,6 +29,12 @@ constexpr char kWindowChannelName[] = "app.anime.anime/window";
 constexpr char kNetworkChannelName[] = "app.anime.anime/network-status";
 constexpr char kNetworkEventsName[] = "app.anime.anime/download-network-changes";
 constexpr UINT kDefaultRouteChanged = WM_APP + 0x451;
+
+// Recalculate the frame and change the outer bounds in one operation. Don't
+// copy pixels from the previous player layout into the newly exposed area.
+constexpr UINT kPlayerResizeFlags = SWP_NOOWNERZORDER | SWP_FRAMECHANGED |
+                                    SWP_NOCOPYBITS | SWP_NOREDRAW |
+                                    SWP_NOSENDCHANGING;
 
 // Network callbacks run off the Flutter thread. Only post an invalidation,
 // never the route, interface identity, destination or gateway.
@@ -119,6 +126,127 @@ bool SetWindowLongPtrChecked(HWND window, int index, LONG_PTR value) {
   const LONG_PTR previous = ::SetWindowLongPtr(window, index, value);
   return previous != 0 || ::GetLastError() == ERROR_SUCCESS;
 }
+
+// The compositor can present the resized host before Flutter's new swap chain
+// is ready, centering or cropping the old sidebar for a frame. Hold just our
+// own client area at its original bounds during the synchronous resize. Never
+// read the desktop, take focus, persist pixels, or wait for a Dart callback.
+class PlayerResizeFrame final {
+ public:
+  explicit PlayerResizeFrame(HWND host) : host_(host) {
+    RECT area{};
+    POINT position{};
+    // Skip protected, hidden and oversized surfaces. The normal resize
+    // remains available even when the transition cannot be composited.
+    constexpr int64_t kMaxFramePixels = 4096LL * 2304;
+    DWORD affinity = WDA_NONE;
+    DWORD cloaked = 0;
+    if (!::IsWindowVisible(host) || ::IsIconic(host) ||
+        (::GetWindowLongPtr(host, GWL_EXSTYLE) & WS_EX_LAYERED) ||
+        !::GetWindowDisplayAffinity(host, &affinity) || affinity != WDA_NONE ||
+        FAILED(::DwmGetWindowAttribute(host, DWMWA_CLOAKED, &cloaked,
+                                       sizeof(cloaked))) ||
+        cloaked || !::GetClientRect(host, &area) ||
+        !::ClientToScreen(host, &position) || area.right <= 0 ||
+        area.bottom <= 0 ||
+        static_cast<int64_t>(area.right) * area.bottom > kMaxFramePixels) {
+      return;
+    }
+
+    HDC dc = ::CreateCompatibleDC(nullptr);
+    if (!dc) return;
+    BITMAPINFO info{};
+    auto& header = info.bmiHeader;
+    header.biSize = sizeof(header);
+    header.biWidth = area.right;
+    header.biHeight = -area.bottom;
+    header.biPlanes = 1;
+    header.biBitCount = 32;
+    void* pixels = nullptr;
+    HBITMAP image =
+        ::CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    if (image) {
+      auto previous = ::SelectObject(dc, image);
+      if (previous && previous != HGDI_ERROR) {
+        if (::PrintWindow(host, dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT) &&
+            ::GdiFlush() && HasContent(pixels, area.right * area.bottom)) {
+          ShowFrame(dc, position, SIZE{area.right, area.bottom});
+        }
+        ::SelectObject(dc, previous);
+      }
+      ::DeleteObject(image);
+    }
+    ::DeleteDC(dc);
+  }
+
+  PlayerResizeFrame(const PlayerResizeFrame&) = delete;
+  PlayerResizeFrame& operator=(const PlayerResizeFrame&) = delete;
+  ~PlayerResizeFrame() { Reveal(); }
+
+  // On entry the enlarged client extends beyond the held frame. Keep it
+  // composited but transparent until the new video surface is presented.
+  LONG_PTR PrepareExpansion(LONG_PTR style) {
+    if (!frame_) return style;
+    const auto current = ::GetWindowLongPtr(host_, GWL_EXSTYLE);
+    if (!SetWindowLongPtrChecked(host_, GWL_EXSTYLE, current | WS_EX_LAYERED)) {
+      return style;
+    }
+    // Keep a nonzero alpha so the compositor continues drawing this view.
+    if (!::SetLayeredWindowAttributes(host_, 0, 1, LWA_ALPHA)) {
+      SetWindowLongPtrChecked(host_, GWL_EXSTYLE, current);
+      return style;
+    }
+    layered_ = true;
+    return style | WS_EX_LAYERED;
+  }
+
+  void Reveal() {
+    if (!frame_) return;
+    ::DwmFlush();
+    if (layered_) {
+      ::SetLayeredWindowAttributes(host_, 0, 255, LWA_ALPHA);
+      const auto style = ::GetWindowLongPtr(host_, GWL_EXSTYLE);
+      SetWindowLongPtrChecked(host_, GWL_EXSTYLE,
+                              style & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
+    }
+    ::DestroyWindow(frame_);
+    frame_ = nullptr;
+  }
+
+ private:
+  static bool HasContent(const void* pixels, int count) {
+    // Some video drivers return a uniform bitmap even on success.
+    if (!pixels) return false;
+    const auto* rgb = static_cast<const uint32_t*>(pixels);
+    for (int i = 0; i < count; i += 997) {
+      if ((rgb[i] ^ rgb[0]) & 0xffffff) return true;
+    }
+    return false;
+  }
+
+  void ShowFrame(HDC dc, POINT position, SIZE size) {
+    HWND popup = ::CreateWindowExW(
+        WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+        L"STATIC", L"", WS_POPUP, position.x, position.y, size.cx, size.cy,
+        host_, nullptr, ::GetModuleHandle(nullptr), nullptr);
+    if (!popup) return;
+    const BOOL disable = TRUE;
+    ::DwmSetWindowAttribute(popup, DWMWA_TRANSITIONS_FORCEDISABLED, &disable,
+                            sizeof(disable));
+    POINT origin{};
+    if (!::UpdateLayeredWindow(popup, nullptr, &position, &size, dc, &origin,
+                               0, nullptr, ULW_OPAQUE)) {
+      ::DestroyWindow(popup);
+      return;
+    }
+    ::ShowWindow(popup, SW_SHOWNOACTIVATE);
+    frame_ = popup;
+  }
+
+  HWND host_;
+  HWND frame_ = nullptr;
+  bool layered_ = false;
+};
 
 std::wstring Utf16FromUtf8(const std::string& value) {
   if (value.empty()) {
@@ -466,6 +594,7 @@ bool FlutterWindow::SetMiniWindow(bool enabled) {
 }
 
 bool FlutterWindow::EnterFullscreen() {
+  if (resizing_player_) return false;
   if (mini_window_ && !SetMiniWindow(false)) return false;
   HWND window = GetHandle();
   if (window == nullptr) {
@@ -495,10 +624,15 @@ bool FlutterWindow::EnterFullscreen() {
   }
 
   fullscreen_state_saved_ = true;
-  if (::IsIconic(window) || ::IsZoomed(window)) {
+  // Keep a maximized window maximized. Restoring it here shows the old
+  // normal-size frame between the desktop and fullscreen frames.
+  if (::IsIconic(window)) {
     ::ShowWindow(window, SW_RESTORE);
   }
 
+  const RECT& monitor_rect = monitor_info.rcMonitor;
+  resizing_player_ = true;
+  PlayerResizeFrame frame(window);
   const LONG_PTR fullscreen_style =
       fullscreen_original_style_ &
       ~static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW);
@@ -506,17 +640,19 @@ bool FlutterWindow::EnterFullscreen() {
       fullscreen_original_ex_style_ &
       ~static_cast<LONG_PTR>(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE |
                              WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+  const auto resize_style = frame.PrepareExpansion(fullscreen_ex_style);
   const bool style_changed =
       SetWindowLongPtrChecked(window, GWL_STYLE, fullscreen_style);
   const bool ex_style_changed =
-      SetWindowLongPtrChecked(window, GWL_EXSTYLE, fullscreen_ex_style);
-  const RECT& monitor_rect = monitor_info.rcMonitor;
+      SetWindowLongPtrChecked(window, GWL_EXSTYLE, resize_style);
   const bool positioned =
       ::SetWindowPos(window, HWND_TOP, monitor_rect.left, monitor_rect.top,
                      monitor_rect.right - monitor_rect.left,
                      monitor_rect.bottom - monitor_rect.top,
-                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW) !=
-      FALSE;
+                     kPlayerResizeFlags) != FALSE;
+  FinishPlayerResize(window);
+  frame.Reveal();
+  resizing_player_ = false;
 
   if (!style_changed || !ex_style_changed || !positioned || !IsFullscreen()) {
     RestoreWindowState();
@@ -526,6 +662,7 @@ bool FlutterWindow::EnterFullscreen() {
 }
 
 bool FlutterWindow::ExitFullscreen() {
+  if (resizing_player_) return false;
   if (!fullscreen_state_saved_) {
     return !IsFullscreen();
   }
@@ -563,36 +700,31 @@ bool FlutterWindow::RestoreWindowState() {
     return false;
   }
 
+  resizing_player_ = true;
+  PlayerResizeFrame frame(window);
   const bool style_restored = SetWindowLongPtrChecked(
       window, GWL_STYLE, fullscreen_original_style_);
   const bool ex_style_restored = SetWindowLongPtrChecked(
       window, GWL_EXSTYLE, fullscreen_original_ex_style_);
-  const bool frame_refreshed =
-      ::SetWindowPos(window, nullptr, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
-                         SWP_NOOWNERZORDER | SWP_FRAMECHANGED) != FALSE;
-
-  WINDOWPLACEMENT placement = fullscreen_original_placement_;
-  placement.length = sizeof(WINDOWPLACEMENT);
-  const bool placement_restored =
-      ::SetWindowPlacement(window, &placement) != FALSE;
-
-  bool bounds_restored = true;
-  if (placement.showCmd != SW_SHOWMAXIMIZED &&
-      placement.showCmd != SW_SHOWMINIMIZED &&
-      placement.showCmd != SW_MINIMIZE) {
-    const RECT& rect = fullscreen_original_rect_;
-    bounds_restored =
-        ::SetWindowPos(window, nullptr, rect.left, rect.top,
-                       rect.right - rect.left, rect.bottom - rect.top,
-                       SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED) !=
-        FALSE;
-  } else if (placement.showCmd == SW_SHOWMAXIMIZED) {
-    ::ShowWindow(window, SW_MAXIMIZE);
+  // Restore frame and bounds together. A separate SWP_FRAMECHANGED at the
+  // monitor size exposes the native caption before our client layout returns.
+  const RECT& rect = fullscreen_original_rect_;
+  bool bounds_restored =
+      ::SetWindowPos(window, nullptr, rect.left, rect.top,
+                     rect.right - rect.left, rect.bottom - rect.top,
+                     kPlayerResizeFlags | SWP_NOZORDER | SWP_NOACTIVATE) !=
+      FALSE;
+  const auto& placement = fullscreen_original_placement_;
+  const bool maximized = placement.showCmd == SW_SHOWMAXIMIZED;
+  if (!bounds_restored || (!maximized && placement.showCmd != SW_SHOWNORMAL) ||
+      maximized != (::IsZoomed(window) != FALSE)) {
+    bounds_restored = ::SetWindowPlacement(window, &placement) != FALSE;
   }
+  FinishPlayerResize(window);
+  frame.Reveal();
+  resizing_player_ = false;
 
   const bool restored = style_restored && ex_style_restored &&
-                        frame_refreshed && placement_restored &&
                         bounds_restored && !IsFullscreen();
   if (restored) {
     fullscreen_state_saved_ = false;
@@ -600,10 +732,29 @@ bool FlutterWindow::RestoreWindowState() {
   return restored;
 }
 
+void FlutterWindow::FinishPlayerResize(HWND window) {
+  // Style changes can synchronously send several WM_SIZE messages. Resizing
+  // the Flutter surface at each one presents an obsolete layout and forces
+  // the renderer to recreate its surface more than once. Fit it only once
+  // to the final client area, including on a failed transition.
+  const auto view = flutter_controller_->view()->GetNativeWindow();
+  RECT frame{};
+  if (!::GetClientRect(window, &frame) ||
+      !::SetWindowPos(view, nullptr, 0, 0, frame.right, frame.bottom,
+                      SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW |
+                          SWP_NOCOPYBITS)) {
+    Win32Window::MessageHandler(window, WM_SIZE, SIZE_RESTORED, 0);
+  }
+  ::RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (resizing_player_ && (message == WM_SIZE || message == WM_NCPAINT)) {
+    return 0;
+  }
   if (message == kDefaultRouteChanged) {
     if (route_notifications_ && network_sink_) {
       if (wparam) ++route_generation_;

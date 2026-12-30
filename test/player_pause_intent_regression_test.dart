@@ -1524,6 +1524,138 @@ void main() {
     );
 
     testWidgets(
+      'Windows hides only the video cursor with idle controls and restores it on movement',
+      (tester) async {
+        const channel = MethodChannel('app.anime.anime/window');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'setFullscreen') return call.arguments;
+          return false;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        await _mount(tester);
+        final video = find.byType(PlayerGestureSurface);
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.addPointer(location: tester.getCenter(video));
+        addTearDown(mouse.removePointer);
+        MouseCursor? cursor() =>
+            tester.binding.mouseTracker.debugDeviceActiveCursor(1);
+
+        Future<void> idle() async {
+          await tester.pump(const Duration(seconds: 4));
+          await tester.pump(const Duration(milliseconds: 200));
+          expect(find.byTooltip('返回').hitTestable(), findsNothing);
+          expect(cursor(), SystemMouseCursors.none);
+        }
+
+        Future<void> moveToVideo() async {
+          await mouse.moveTo(tester.getCenter(video) + const Offset(6, 2));
+          await settle(tester);
+          expect(cursor(), isNot(SystemMouseCursors.none));
+          expect(find.byTooltip('返回').hitTestable(), findsOneWidget);
+        }
+
+        await moveToVideo();
+        await idle();
+        await mouse.moveTo(tester.getCenter(find.text('简介')));
+        await settle(tester);
+        expect(cursor(), isNot(SystemMouseCursors.none));
+        await moveToVideo();
+        final button = tester.getCenter(find.byTooltip('全屏'));
+        await mouse.moveTo(button);
+        await mouse.down(button);
+        await mouse.up();
+        // The old button position is now inside the enlarged video. No
+        // further pointer movement should be needed to start the idle timer.
+        tester.view.physicalSize = const Size(1920, 1080);
+        await settle(tester);
+        expect(find.byTooltip('退出全屏').hitTestable(), findsOneWidget);
+        await idle();
+        await moveToVideo();
+        await idle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await settle(tester);
+        expect(cursor(), isNot(SystemMouseCursors.none));
+        expect(find.byTooltip('全屏').hitTestable(), findsOneWidget);
+      },
+      skip: !Platform.isWindows,
+      variant: const TargetPlatformVariant({TargetPlatform.windows}),
+    );
+
+    testWidgets(
+      'Windows switches the same stage with the first resized frame',
+      (tester) async {
+        const channel = MethodChannel('app.anime.anime/window');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        final pending = <Completer<bool>>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method != 'setFullscreen') return false;
+          final reply = Completer<bool>();
+          pending.add(reply);
+          return reply.future;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final fixture = await _mount(tester);
+        final surface = find.byType(PlayerGestureSurface);
+        final element = tester.element(surface);
+        final overview = find.byKey(const ValueKey('windowsPlayerOverview'));
+        final originalSize = tester.view.physicalSize;
+        expect(overview, findsOneWidget);
+        await tester.tap(find.byTooltip('全屏'));
+        await tester.pump();
+        expect(pending, hasLength(1));
+        expect(overview, findsOneWidget);
+        expect(tester.element(surface), same(element));
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+        await tester.pump();
+        expect(pending, hasLength(1));
+        tester.view.physicalSize = const Size(1920, 1080);
+        await tester.pump();
+        expect(overview, findsNothing);
+        expect(tester.element(surface), same(element));
+        pending.single.complete(true);
+        await settle(tester);
+        expect(tester.element(surface), same(element));
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pump();
+        expect(overview, findsNothing);
+        tester.view.physicalSize = originalSize;
+        await tester.pump();
+        expect(overview, findsOneWidget);
+        expect(tester.element(surface), same(element));
+        pending.last.complete(false);
+        await settle(tester);
+        // A failed transition after the resize must roll back the layout.
+        await tester.tap(find.byTooltip('全屏'));
+        tester.view.physicalSize = const Size(1920, 1080);
+        await tester.pump();
+        expect(overview, findsNothing);
+        pending.last.complete(false);
+        await settle(tester);
+        expect(overview, findsOneWidget);
+        // A successful frame-only change may not emit a metrics event.
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+        await tester.pump();
+        expect(pending, hasLength(4));
+        expect(overview, findsOneWidget);
+        pending.last.complete(true);
+        await settle(tester);
+        expect(overview, findsNothing);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pump();
+        pending.last.complete(false);
+        await settle(tester);
+        expect(overview, findsOneWidget);
+        expect(tester.element(surface), same(element));
+        expect(fixture.engine.opens, hasLength(1));
+      },
+      skip: !Platform.isWindows,
+      variant: const TargetPlatformVariant({TargetPlatform.windows}),
+    );
+
+    testWidgets(
       'manual fullscreen exit survives timeline and settings rebuilds',
       (tester) async {
         const channel = MethodChannel('app.anime.anime/window');

@@ -12,6 +12,7 @@ import 'media_download_backend.dart';
 import 'media_download_kind.dart';
 import 'media_download_result.dart';
 import 'media_download_storage_io.dart';
+import 'offline_segment_io.dart';
 
 Future<MediaDownloadResult> downloadHlsMedia({
   DownloadReply? opening,
@@ -237,8 +238,16 @@ Future<MediaDownloadResult> downloadHlsMedia({
     completedCheckpoint = checkpoint;
     for (final track in tracks) {
       control.checkActive();
+      final names = <String, String>{};
+      for (final item in track.items) {
+        if (item.needsMediaName) {
+          control.checkActive();
+          names[item.originalName] = await item.prepareMediaName();
+        }
+      }
+      final lines = track.rewrittenLines.map((line) => _mediaLine(line, names));
       await track.manifest.writeAsString(
-        '${track.rewrittenLines.join('\n')}\n',
+        '${lines.join('\n')}\n',
         encoding: utf8,
         flush: true,
       );
@@ -465,6 +474,7 @@ _HlsTrack _parseMediaPlaylist(
     items.add(
       _HlsItem(
         key: '$trackName:$path',
+        needsMediaName: !offlineMediaExtensions.contains(extension),
         uri: uri,
         finalFile: File.fromUri(segments.resolve('$stem$extension')),
         range: range,
@@ -737,6 +747,19 @@ String _serializeAttributes(Map<String, String> attributes) {
       .join(',');
 }
 
+String _mediaLine(String line, Map<String, String> names) {
+  if (names.isEmpty) return line;
+  if (line.startsWith('#EXT-X-MAP:')) {
+    final attributes = hlsAttributes(line);
+    final name = names[attributes['URI']];
+    if (name != null) {
+      attributes['URI'] = name;
+      return '#EXT-X-MAP:${_serializeAttributes(attributes)}';
+    }
+  }
+  return names[line] ?? line;
+}
+
 String _extension(Uri uri, {required String fallback}) {
   final match = RegExp(r'\.[a-zA-Z0-9]{2,5}$').firstMatch(uri.path);
   return match?.group(0)?.toLowerCase() ?? fallback;
@@ -759,19 +782,44 @@ typedef _HlsTrack = ({
 class _HlsItem {
   _HlsItem({
     required this.key,
+    required this.needsMediaName,
     required this.uri,
     required this.finalFile,
     required this.range,
   });
   final String key;
+  final bool needsMediaName;
   final Uri uri;
   final HlsByteRange? range;
-  final File finalFile;
+  File finalFile;
   late final partialFile = File('${finalFile.path}.part');
   int bytes = 0;
   bool complete = false;
 
+  String get originalName => key.substring(key.indexOf(':') + 1);
+  String get _stem =>
+      finalFile.path.substring(0, finalFile.path.lastIndexOf('.'));
+
+  Future<String> prepareMediaName() async {
+    final suffix = await offlineSegmentType(finalFile);
+    if (suffix == null) throw const _HlsUnsupported('离线分片不是可识别的媒体文件');
+    finalFile = await finalFile.rename('$_stem$suffix');
+    return '${originalName.substring(0, originalName.lastIndexOf('.'))}$suffix';
+  }
+
   Future<void> restore(Map<String, int> files, bool reusable) async {
+    // A pause or process exit during finalization can leave a mix of old
+    // and normalized names. Resume with the original fingerprint and bytes.
+    if (needsMediaName && !files.containsKey(finalFile.path)) {
+      for (final suffix in const ['.ts', '.mp4', '.aac']) {
+        final saved = '$_stem$suffix';
+        if (files[saved] case final length?) {
+          await File(saved).rename(finalFile.path);
+          files[finalFile.path] = length;
+          break;
+        }
+      }
+    }
     if (files[finalFile.path] case final length?) {
       if (reusable &&
           length > 0 &&

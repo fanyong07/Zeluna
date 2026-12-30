@@ -11,6 +11,7 @@ import '../core/identity/account_scope.dart';
 import '../core/identity/stable_identity.dart';
 import '../core/local_store.dart';
 import '../core/serial_queue.dart';
+import '../data/download_locations.dart';
 import '../data/media_download_backend.dart';
 import '../data/media_download_line_selector.dart';
 import '../data/media_download_result.dart';
@@ -18,6 +19,8 @@ import '../data/media_download_service.dart';
 import '../data/media_download_task.dart';
 import '../domain/anime_models.dart';
 import '../rules/rule_playback_cancellation.dart';
+
+part 'download_location_controller.dart';
 
 typedef DownloadLineResolver =
     Future<List<PlaybackLine>> Function(
@@ -86,7 +89,9 @@ final class DownloadController {
        _service = service,
        _resolveLines = resolveLines,
        _publishSnapshot = publishSnapshot,
-       _now = now ?? DateTime.now;
+       _now = now ?? DateTime.now {
+    service.locations?.attach(storage);
+  }
 
   final EnumerableStore _storage;
   final MediaDownloadService _service;
@@ -125,6 +130,7 @@ final class DownloadController {
   final _rows = Expando<Map<String, dynamic>>();
   Timer? _persistTimer;
   bool _pendingProgress = false;
+  bool _changingLocation = false;
 
   DownloadSnapshot get snapshot => _list.snapshot;
   String? get accountId => _scope.accountId;
@@ -438,6 +444,7 @@ final class DownloadController {
   /// Deletes only paths explicitly selected by the user after reviewing
   /// [storageSnapshot]. No automatic orphan cleanup is performed.
   Future<void> deleteConfirmedStorageEntries(Iterable<String> paths) async {
+    if (_changingLocation) throw const DownloadLocationError('正在迁移下载，请稍后再清理');
     final scope = _scope.capture();
     // The dialog can stay open across downloads and account switches. Only
     // accept exact, still-unowned entries returned by the managed directory.
@@ -446,7 +453,8 @@ final class DownloadController {
     _scope.ensureCurrent(scope);
     for (final entry in entries) {
       if (!selected.contains(entry.path)) continue;
-      if (_activeSlots != 0 ||
+      if (_changingLocation ||
+          _activeSlots != 0 ||
           downloadStorageOverlaps(entry.path, _protectedStoragePaths())) {
         continue;
       }
@@ -1400,13 +1408,13 @@ final class DownloadController {
   Future<void> _persistSnapshot(_DownloadScope scope, _DownloadList owner) =>
       _writeQueue.run(() => _save(scope, owner.snapshot.tasks));
 
+  List<Map<String, dynamic>> _encodedTasks(List<MediaDownloadTask> tasks) =>
+      tasks
+          .map((task) => _rows[task] ??= task.toJson())
+          .toList(growable: false);
+
   Future<void> _save(_DownloadScope scope, List<MediaDownloadTask> tasks) =>
-      _storage.put(
-        _storageKey(scope.accountId),
-        tasks
-            .map((task) => _rows[task] ??= task.toJson())
-            .toList(growable: false),
-      );
+      _storage.put(_storageKey(scope.accountId), _encodedTasks(tasks));
 
   Duration _retryDelay(int attempt) {
     final shift = (attempt - 1).clamp(0, 5).toInt();

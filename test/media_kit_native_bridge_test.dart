@@ -443,6 +443,29 @@ void main() {
   );
 
   test(
+    'Windows local HLS keeps a usable base for relative playlists',
+    () {
+      expect(
+        NativePlayer.nativeFileArgument(r'E:\下载\第 1 集.hls\index.m3u8'),
+        'E:/下载/第 1 集.hls/index.m3u8',
+      );
+      expect(
+        NativePlayer.nativeFileArgument('D:/series #1/episode.M3U8'),
+        'D:/series #1/episode.M3U8',
+      );
+      expect(
+        NativePlayer.nativeFileArgument(r'E:\QA\episode-1.mp4'),
+        r'\\?\E:\QA\episode-1.mp4',
+      );
+      expect(
+        NativePlayer.nativeFileArgument(r'\\media-server\QA\index.m3u8'),
+        r'\\media-server\QA\index.m3u8',
+      );
+    },
+    skip: !Platform.isWindows,
+  );
+
+  test(
     'Windows native long-path prefix preserves file options',
     () async {
       final item = Media(
