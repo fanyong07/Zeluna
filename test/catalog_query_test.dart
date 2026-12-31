@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:anime/src/catalog/catalog_query.dart';
+import 'package:anime/src/catalog/animated_film_catalog.dart';
 import 'package:anime/src/data/bangumi_metadata_repository.dart';
+import 'package:anime/src/data/catalog_page_loader.dart';
 import 'package:anime/src/data/zeluna_backend_catalog_repository.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/domain/subject_content_type.dart';
@@ -34,6 +36,372 @@ Map<String, Object?> _raw(
 };
 
 void main() {
+  test(
+    'a legacy provider rejecting a newer genre offers an actionable reset',
+    () async {
+      final client = MockClient((_) async => http.Response('unsupported', 400));
+      addTearDown(client.close);
+      final repo = ZelunaBackendCatalogRepository(
+        baseUrl: 'https://catalog.example',
+        client: client,
+      );
+      await expectLater(
+        repo.queryCatalog(
+          const CatalogQuery(
+            contentType: SubjectContentType.movie,
+            genre: '悬疑',
+          ),
+        ),
+        throwsA(
+          isA<UnsupportedCatalogFacets>().having(
+            (e) => e.genreRejected,
+            'genre',
+            true,
+          ),
+        ),
+      );
+    },
+  );
+
+  test(
+    'catalogue dispatch confines the relay to anime and preserves rate limits',
+    () async {
+      var direct = 0;
+      var relay = 0;
+      var movies = 0;
+      var code = 200;
+      final bangumi = BangumiMetadataRepository(
+        client: MockClient((request) async {
+          direct++;
+          return _response({
+            'total': 1,
+            'data': [_raw(812, platform: '剧场版')],
+          });
+        }),
+      );
+      addTearDown(bangumi.close);
+      final client = MockClient((request) async {
+        if (request.url.path.endsWith('/discover/movie')) {
+          movies++;
+          return _response({
+            'subjects': [
+              {
+                'stable_id': 'tmdb:movie:17',
+                'genres': ['动画'],
+                'title': '剧场动画',
+              },
+              {
+                'stable_id': 'tmdb:movie:18',
+                'genres': ['喜剧'],
+                'title': '普通电影',
+              },
+            ],
+          });
+        }
+        relay++;
+        expect(request.url.path, '/api/v3/catalog/bangumi/v0/search/subjects');
+        expect(request.headers.containsKey('authorization'), isFalse);
+        if (code != 200) return http.Response('{}', code);
+        return _response({
+          'total': 1,
+          'data': [_raw(801)],
+        });
+      });
+      addTearDown(client.close);
+      final backend = ZelunaBackendCatalogRepository(
+        baseUrl: 'https://catalog.example',
+        client: client,
+      );
+      Future<CatalogPageResult> load(CatalogQuery q) =>
+          loadCatalogPage(q, bangumi: bangumi, backend: backend);
+      final ordinary = await load(
+        const CatalogQuery(
+          contentType: SubjectContentType.movie,
+          movieScope: CatalogMovieScope.regular,
+        ),
+      );
+      expect(ordinary.subjects.single.id, 18);
+      expect((movies, relay, direct), (1, 0, 0));
+      const anime = CatalogQuery(
+        contentType: SubjectContentType.anime,
+        tags: ['青春'],
+      );
+      expect((await load(anime)).subjects.single.id, 801);
+      expect((movies, relay, direct), (1, 1, 0));
+      code = 429;
+      await expectLater(load(anime), throwsA(isA<BangumiRateLimitException>()));
+      expect((movies, relay, direct), (1, 2, 0));
+      code = 503;
+      final films = await load(
+        const CatalogQuery(
+          contentType: SubjectContentType.movie,
+          movieScope: CatalogMovieScope.animation,
+        ),
+      );
+      expect(films.subjects.map((s) => s.id), [17, 812]);
+      expect((movies, relay, direct), (2, 3, 1));
+    },
+  );
+
+  test(
+    'exact film classification is retained on a saved sparse movie card',
+    () async {
+      final client = MockClient(
+        (request) async => _response({
+          'facet_version': 1,
+          'subjects': [
+            {'stable_id': 'tmdb:movie:101', 'title': '作品'},
+          ],
+        }),
+      );
+      addTearDown(client.close);
+      final repo = ZelunaBackendCatalogRepository(
+        baseUrl: 'https://catalog.example',
+        client: client,
+      );
+      for (final tag in ['情色', '青春']) {
+        final page = await repo.queryCatalog(
+          CatalogQuery(contentType: SubjectContentType.movie, tags: [tag]),
+        );
+        expect(
+          AnimeSubject.fromJson(page.subjects.single.toJson()).isRestricted,
+          tag == '情色',
+        );
+      }
+    },
+  );
+
+  test(
+    'theatrical animation pages each provider independently and keeps OVA out',
+    () async {
+      final requests = <List>[];
+      final bgm = BangumiMetadataRepository(
+        client: MockClient((request) async {
+          requests.add(jsonDecode(request.body)['filter']['tag'] as List);
+          return _response({
+            'total': 3,
+            'data': [
+              _raw(51, platform: '剧场版'),
+              _raw(52, platform: 'OVA'),
+              _raw(53),
+            ],
+          });
+        }),
+      );
+      addTearDown(bgm.close);
+      const query = CatalogQuery(
+        contentType: SubjectContentType.movie,
+        movieScope: CatalogMovieScope.animation,
+        genre: '科幻',
+        region: '日本',
+      );
+      final seen = <String?>[];
+      Future<CatalogPageResult> page([String? cursor]) => queryAnimatedFilms(
+        query,
+        cursor: cursor,
+        films: (q, c) async {
+          seen.add(c);
+          expect(q, same(query));
+          return CatalogPageResult(
+            subjects: const [],
+            nextCursor: c == null ? '2' : null,
+          );
+        },
+        bangumi: (q, c) => bgm.queryCatalog(q, cursor: c),
+      );
+      final first = await page();
+      expect(first.subjects.single.id, 51);
+      expect(usesAnimePlaybackPolicy(first.subjects.single), isTrue);
+      expect(first.hasMore, isTrue);
+      final second = await page(first.nextCursor);
+      expect(second.hasMore, isFalse);
+      expect(seen, [null, '2']);
+      expect(requests.single, containsAll(['科幻', '日本', '剧场版']));
+      await expectLater(page('not-a-cursor'), throwsFormatException);
+    },
+  );
+
+  test(
+    'a missing supplemental provider never blocks a film page or loses filters',
+    () async {
+      int bgm = 0;
+      Future<CatalogPageResult> load(List<String> tags) => queryAnimatedFilms(
+        CatalogQuery(
+          contentType: SubjectContentType.movie,
+          movieScope: CatalogMovieScope.animation,
+          tags: tags,
+        ),
+        films: (query, cursor) async =>
+            const CatalogPageResult(subjects: [], nextCursor: '3'),
+        bangumi: (query, cursor) async {
+          bgm++;
+          throw StateError('unavailable');
+        },
+      );
+      expect((await load([])).hasMore, isTrue);
+      expect((await load(['连环杀手'])).hasMore, isTrue);
+      expect(bgm, 1);
+    },
+  );
+
+  test(
+    'strong indexed labels survive short cards without flagging ambiguous works',
+    () async {
+      final repo = BangumiMetadataRepository(
+        client: MockClient(
+          (request) async => _response({
+            'total': 1,
+            'data': [_raw(550)],
+          }),
+        ),
+      );
+      addTearDown(repo.close);
+      for (final tag in ['里番', '肉番', '青春', '卖肉']) {
+        final page = await repo.queryCatalog(
+          CatalogQuery(contentType: SubjectContentType.anime, tags: [tag]),
+        );
+        expect(page.subjects.single.isRestricted, ['里番', '肉番'].contains(tag));
+      }
+    },
+  );
+
+  test(
+    'movie shelves share stable film IDs, with independent facets',
+    () async {
+      final seen = <Map<String, String>>[];
+      final client = MockClient((request) async {
+        seen.add(request.url.queryParameters);
+        return _response({
+          'facet_version': 1,
+          'subjects': [
+            {
+              'stable_id': 'tmdb:movie:1',
+              'title': '真人剧场版',
+              'genres': ['悬疑'],
+            },
+            {
+              'stable_id': 'tmdb:movie:2',
+              'title': 'A',
+              'genres': ['动画', '悬疑'],
+            },
+            {
+              'stable_id': 'tmdb:tv:3',
+              'title': 'B',
+              'genres': ['动画'],
+            },
+          ],
+          'next_cursor': '4',
+        });
+      });
+      addTearDown(client.close);
+      final repo = ZelunaBackendCatalogRepository(
+        baseUrl: 'https://catalog.example',
+        client: client,
+      );
+      final page = await repo.queryCatalog(
+        const CatalogQuery(
+          contentType: SubjectContentType.movie,
+          movieScope: CatalogMovieScope.animation,
+          genre: '悬疑',
+          tags: ['时间循环', '友情'],
+          region: '日本',
+          year: 2026,
+          quarter: 2,
+        ),
+        cursor: '3',
+      );
+      expect(seen.single, {
+        'sort': 'recommended',
+        'genre': '悬疑',
+        'animation': 'only',
+        'tags': '时间循环,友情',
+        'region': 'JP',
+        'year': '2026',
+        'quarter': '2',
+        'page': '3',
+      });
+      expect(page.nextCursor, '4');
+      expect(page.subjects.single.id, 2);
+      expect(
+        subjectContentTypeOf(page.subjects.single),
+        SubjectContentType.movie,
+      );
+      expect(usesAnimePlaybackPolicy(page.subjects.single), isTrue);
+      final regular = await repo.queryCatalog(
+        const CatalogQuery(
+          contentType: SubjectContentType.movie,
+          movieScope: CatalogMovieScope.regular,
+        ),
+      );
+      expect(seen.last['animation'], 'exclude');
+      expect(regular.subjects.single.id, 1);
+      expect(usesAnimePlaybackPolicy(regular.subjects.single), isFalse);
+    },
+  );
+
+  test(
+    'an older server cannot silently return unfiltered keyword results',
+    () async {
+      final client = MockClient(
+        (request) async => _response({
+          'subjects': [
+            {'stable_id': 'tmdb:movie:1', 'title': '无关作品'},
+          ],
+        }),
+      );
+      addTearDown(client.close);
+      final repo = ZelunaBackendCatalogRepository(
+        baseUrl: 'https://catalog.example',
+        client: client,
+      );
+      await expectLater(
+        repo.queryCatalog(
+          const CatalogQuery(
+            contentType: SubjectContentType.movie,
+            tags: ['侦探'],
+          ),
+        ),
+        throwsStateError,
+      );
+    },
+  );
+
+  test('Bangumi combines exact tags with format, region and quarter', () async {
+    final calls = <Map>[];
+    final repo = BangumiMetadataRepository(
+      client: MockClient((request) async {
+        expect(request.url.path, '/v0/search/subjects');
+        expect(request.headers.containsKey('authorization'), isFalse);
+        calls.add(jsonDecode(request.body)['filter'] as Map);
+        return _response({
+          'total': 3,
+          'data': [
+            _raw(1, date: '2023-04-02'),
+            _raw(2, date: '2023-08-03'),
+            _raw(3, date: '2023-04-02', platform: '剧场版'),
+          ],
+        });
+      }),
+    );
+    addTearDown(repo.close);
+    final page = await repo.queryCatalog(
+      const CatalogQuery(
+        contentType: SubjectContentType.anime,
+        genre: '音乐',
+        tags: ['校园', '乐队', 'TV', '校园'],
+        region: '日本',
+        year: 2023,
+        quarter: 2,
+      ),
+    );
+    expect(calls.single['type'], [2]);
+    expect(calls.single['tag'], ['音乐', '校园', '乐队', 'TV', '日本']);
+    expect(calls.single['air_date'], ['>=2023-04-01', '<2023-07-01']);
+    expect(calls.single['nsfw'], isFalse);
+    // Indexed tags need not be present on a short summary card.
+    expect(page.subjects.map((s) => s.id), [1]);
+  });
+
   const taggedComedy = CatalogQuery(
     contentType: SubjectContentType.anime,
     genre: '喜剧',

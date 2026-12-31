@@ -17,9 +17,7 @@ Object storedMediaId(int value) =>
 enum AnimeHomeTab {
   recent('最近更新'),
   recommended('推荐'),
-  browse('索引'),
-  category('分类'),
-  tag('标签');
+  browse('片库');
 
   const AnimeHomeTab(this.label);
   final String label;
@@ -1543,9 +1541,11 @@ class HomePreferences {
   factory HomePreferences.fromJson(Map<String, dynamic> json) {
     final tabName = json['defaultTab']?.toString();
     return const HomePreferences().copyWith(
-      defaultTab: AnimeHomeTab.values
-          .where((item) => item.name == tabName)
-          .firstOrNull,
+      defaultTab: const {'tag', 'category'}.contains(tabName)
+          ? AnimeHomeTab.browse
+          : AnimeHomeTab.values
+                .where((item) => item.name == tabName)
+                .firstOrNull,
       personalizedRecommendations: json['personalizedRecommendations'] as bool?,
       preloadAnimeCovers: json['preloadAnimeCovers'] != false,
     );

@@ -7,6 +7,7 @@ List<AnimeSubject> previewSearchSubjects(
   String keyword,
   AnimeHomeFeed? feed, {
   SubjectContentType? scope,
+  CatalogMovieScope movieScope = CatalogMovieScope.all,
 }) {
   final query = _fold(keyword);
   if (feed == null || query.isEmpty) return const [];
@@ -33,6 +34,7 @@ List<AnimeSubject> previewSearchSubjects(
   return rankSearchSubjects(
     keyword,
     matches.values,
+    movieScope: movieScope,
   ).take(6).toList(growable: false);
 }
 
@@ -45,11 +47,14 @@ List<AnimeSubject> rankSearchSubjects(
   String keyword,
   Iterable<AnimeSubject> subjects, {
   SubjectContentType? scope,
+  CatalogMovieScope movieScope = CatalogMovieScope.all,
 }) {
   final query = _fold(keyword);
-  final filtered = scope == null
-      ? subjects
-      : subjects.where((subject) => subjectContentTypeOf(subject) == scope);
+  final filtered = subjects.where(
+    (subject) =>
+        (scope == null || subjectContentTypeOf(subject) == scope) &&
+        movieScope.accepts(subject),
+  );
   if (query.isEmpty) return List.unmodifiable(filtered);
 
   // Score once per row rather than folding both titles at every comparison.

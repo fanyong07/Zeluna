@@ -19,6 +19,7 @@ import 'package:anime/src/rules/rule_plugin_repository.dart';
 import 'package:anime/src/sources/external_source_adapters.dart';
 import 'package:anime/src/sources/source_catalog_models.dart';
 import 'package:anime/src/shared_ui/poster_card.dart';
+import 'package:anime/src/shared_ui/app_chrome.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -49,6 +50,264 @@ void _expectInternalMetadataProvidersHidden() {
 }
 
 void main() {
+  testWidgets(
+    'switching between opted-in accounts never repeats a private catalogue query',
+    (tester) async {
+      _QueryTrackingController.requests.clear();
+      final c = await _mountCatalogView(
+        tester,
+        const MetadataHubPage(kind: MetadataHubKind.anime),
+        create: _QueryTrackingController.new,
+      );
+      c.contentMode(true);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('更多标签'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('catalog-tag-search')),
+        '肉番',
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('catalog-choice-肉番')));
+      await tester.tap(find.text('应用'));
+      await tester.pumpAndSettle();
+      expect(_QueryTrackingController.requests.last.$1.tags, ['肉番']);
+      c.switchFixtureAccount();
+      await tester.pumpAndSettle();
+      expect(find.textContaining('肉番'), findsNothing);
+      expect(
+        _QueryTrackingController.requests.where(
+          (req) => req.$1.tags.contains('肉番'),
+        ),
+        hasLength(1),
+      );
+    },
+  );
+
+  testWidgets(
+    'phone section picker supports the full group list, quarter, and reset',
+    (tester) async {
+      _QueryTrackingController.requests.clear();
+      await _mountQueryHub(tester, width: 390);
+      await tester.tap(find.text('更多标签'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('全部分组'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('动画制作'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('catalog-choice-京阿尼')));
+      await tester.tap(find.text('应用'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('更多筛选'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilterChip, '4–6月'));
+      await tester.pumpAndSettle();
+      final q = _QueryTrackingController.requests.last.$1;
+      expect(q.year, DateTime.now().year);
+      expect(q.quarter, 2);
+      expect(q.tags, ['京阿尼']);
+      await tester.tap(find.byTooltip('重置筛选'));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('重置筛选'), findsNothing);
+      expect(find.textContaining('京阿尼'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'the animated shelf favors a saved matching edition and keeps different years',
+    (tester) async {
+      final other = _savedAnimatedFilm.copyWith(
+        source: 'tmdb:movie:477',
+        stableKey: 'tmdb:movie:477',
+        animation: true,
+      );
+      final remake = AnimeSubject.fromJson({
+        ...other.toJson(),
+        'id': 478,
+        'date': '2020-01-02',
+        'stableKey': 'tmdb:movie:478',
+        'source': 'tmdb:movie:478',
+      });
+      _QueryTrackingController.loader = (q, cursor) async => cursor == null
+          ? CatalogPageResult(
+              subjects: [other, _movieSubject],
+              nextCursor: 'more',
+            )
+          : CatalogPageResult(subjects: [_savedAnimatedFilm, remake]);
+      addTearDown(() => _QueryTrackingController.loader = null);
+      final controller = await _mountCatalogView(
+        tester,
+        const MetadataHubPage(kind: MetadataHubKind.animatedFilm),
+        create: _SavedFilmController.new,
+      );
+      final cards = tester
+          .widgetList<PosterCard>(find.byType(PosterCard))
+          .map((w) => w.subject.identityKey);
+      expect(
+        cards,
+        unorderedEquals([_savedAnimatedFilm.identityKey, remake.identityKey]),
+      );
+      expect(
+        (controller as _SavedFilmController).saved.first.subject,
+        same(_savedAnimatedFilm),
+      );
+      expect(controller.saved.first.positionSeconds, 310);
+    },
+  );
+
+  testWidgets(
+    'unsupported facets explain how to recover while keeping the working genre',
+    (tester) async {
+      _QueryTrackingController.requests.clear();
+      _QueryTrackingController.loader = (q, cursor) async {
+        if (q.tags.isNotEmpty) throw UnsupportedCatalogFacets();
+        return const CatalogPageResult(subjects: [_movieSubject]);
+      };
+      addTearDown(() => _QueryTrackingController.loader = null);
+      await _mountQueryHub(tester, kind: MetadataHubKind.movie);
+      await tester.tap(find.widgetWithText(FilterChip, '科幻'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilterChip, '友情'));
+      await tester.pumpAndSettle();
+      expect(find.text('当前片库暂不支持这组筛选'), findsOneWidget);
+      await tester.tap(find.text('清除暂不支持的条件'));
+      await tester.pumpAndSettle();
+      final query = _QueryTrackingController.requests.last.$1;
+      expect(query.tags, isEmpty);
+      expect(query.genre, '科幻');
+      expect(find.text('Inception'), findsWidgets);
+    },
+  );
+  testWidgets(
+    'a public film card keeps animation evidence and hides only weak tags',
+    (tester) async {
+      final item = _movieSubject.copyWith(
+        title: '普通喜剧',
+        animation: true,
+        stableKey: 'tmdb:movie:627',
+        tags: const [
+          AnimeTag(name: '卖肉'),
+          AnimeTag(name: '成长'),
+        ],
+      );
+      _QueryTrackingController.loader = (_, _) async =>
+          CatalogPageResult(subjects: [item]);
+      addTearDown(() => _QueryTrackingController.loader = null);
+      final c = await _mountCatalogView(
+        tester,
+        const MetadataHubPage(kind: MetadataHubKind.animatedFilm),
+        create: _QueryTrackingController.new,
+      );
+      AnimeSubject shown() =>
+          tester.widget<PosterCard>(find.byType(PosterCard).first).subject;
+      expect(shown().tags.map((t) => t.name), ['成长']);
+      expect(shown().identityKey, item.identityKey);
+      expect(usesAnimationSources(shown()), isTrue);
+      c.contentMode(true);
+      await tester.pumpAndSettle();
+      expect(shown().tags.map((t) => t.name), ['卖肉', '成长']);
+    },
+  );
+
+  testWidgets('movie search and its animated tab do not mix adaptations', (
+    tester,
+  ) async {
+    await _mountCatalogView(
+      tester,
+      const SearchPage(keyword: '同名', scope: SubjectContentType.movie),
+      create: _FilmSearch.new,
+      width: 430,
+    );
+    Finder film(String title) => find.byWidgetPredicate(
+      (w) => w is PosterCard && w.subject.title == title,
+    );
+    expect(film('同名 真人剧场版'), findsOneWidget);
+    expect(film('同名 动画电影'), findsNothing);
+    await tester.tap(find.widgetWithText(FilterChip, '动画电影'));
+    await tester.pumpAndSettle();
+    expect(film('同名 动画电影'), findsOneWidget);
+    expect(film('同名 真人剧场版'), findsNothing);
+    expect(
+      tester.widget<AppChrome>(find.byType(AppChrome)).active,
+      ChromeDestination.animatedFilm,
+    );
+    await tester.tap(find.widgetWithText(FilterChip, '全部'));
+    await tester.pumpAndSettle();
+    expect(film('同名 真人剧场版'), findsOneWidget);
+    expect(film('同名 动画电影'), findsOneWidget);
+  });
+
+  test('legacy category and tag preferences lead to the single library', () {
+    for (final value in ['category', 'tag', 'browse']) {
+      expect(
+        HomePreferences.fromJson({'defaultTab': value}).defaultTab,
+        AnimeHomeTab.browse,
+      );
+    }
+    expect(AnimeHomeTab.values.map((tab) => tab.label), ['最近更新', '推荐', '片库']);
+  });
+
+  testWidgets(
+    'home library queries the selected section and preserves its own navigation',
+    (tester) async {
+      _QueryTrackingController.requests.clear();
+      await _mountCatalogView(
+        tester,
+        const CatalogPage(),
+        create: _QueryTrackingController.new,
+      );
+      await tester.tap(find.text('片库'));
+      await tester.pumpAndSettle();
+      expect(
+        _QueryTrackingController.requests.single.$1.contentType,
+        SubjectContentType.anime,
+      );
+      expect(find.byType(AppChrome), findsOneWidget);
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('library-sections')),
+          matching: find.text('动画电影'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final query = _QueryTrackingController.requests.last.$1;
+      expect(query.contentType, SubjectContentType.movie);
+      expect(query.movieScope, CatalogMovieScope.animation);
+      expect(
+        tester.widget<AppChrome>(find.byType(AppChrome)).active,
+        ChromeDestination.home,
+      );
+      expect(find.text('Inception'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('mobile film tabs route through the single movie destination', (
+    tester,
+  ) async {
+    _setCatalogViewport(tester, const Size(390, 850));
+    _QueryTrackingController.requests.clear();
+    await tester.pumpWidget(
+      _catalogFixture(const AnimeApp(), create: _QueryTrackingController.new),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('番剧').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('动画电影'));
+    await tester.pumpAndSettle();
+    expect(
+      _QueryTrackingController.requests.last.$1.movieScope,
+      CatalogMovieScope.animation,
+    );
+    expect(find.byTooltip('我的'), findsOneWidget);
+    expect(find.byTooltip('电影'), findsOneWidget);
+    expect(find.byTooltip('动画电影'), findsNothing);
+    await tester.tap(find.text('常规电影'));
+    await tester.pumpAndSettle();
+    expect(find.text('Inception'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
   for (final width in [320.0, 360.0, 430.0, 820.0]) {
     testWidgets('mobile calendar $width has one home action and no arrows', (
       tester,
@@ -64,7 +323,7 @@ void main() {
       );
       await tester.drag(tabs.first, const Offset(-400, 0));
       await tester.pumpAndSettle();
-      expect(find.text('标签').hitTestable(), findsOneWidget);
+      expect(find.text('片库').hitTestable(), findsOneWidget);
       expect(find.text('新番时间表'), findsNothing);
       expect(find.byIcon(Icons.calendar_today_rounded), findsNothing);
       await tester.tap(entry);
@@ -275,6 +534,13 @@ void main() {
             );
         addTearDown(() => _QueryTrackingController.loader = null);
         await _mountQueryHub(tester, kind: kind, width: width);
+        if (kind == MetadataHubKind.animatedFilm) {
+          expect(
+            _QueryTrackingController.requests.single.$1.movieScope,
+            CatalogMovieScope.animation,
+          );
+          _QueryTrackingController.requests.clear();
+        }
         final countLabel = find.textContaining(RegExp(r'^\d+\s*部$'));
         expect(countLabel, findsNothing);
         if (width < 760) {
@@ -1015,9 +1281,10 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('最近更新'), findsWidgets);
     expect(find.text('推荐'), findsOneWidget);
-    expect(find.text('索引'), findsOneWidget);
-    expect(find.text('分类'), findsOneWidget);
-    expect(find.text('标签'), findsOneWidget);
+    expect(find.text('片库'), findsOneWidget);
+    expect(find.text('索引'), findsNothing);
+    expect(find.text('分类'), findsNothing);
+    expect(find.text('标签'), findsNothing);
     expect(find.text('为你推荐'), findsOneWidget);
     expect(find.text('我的'), findsOneWidget);
     expect(find.text('画廊'), findsNothing);
@@ -1339,29 +1606,92 @@ void main() {
     expect(find.byType(DetailPage), findsOneWidget);
   });
 
-  testWidgets('category and tag tiles open result lists', (tester) async {
-    _setCatalogViewport(tester, const Size(1200, 800));
+  testWidgets(
+    'library combines a genre, quick tag and searchable tag beyond the home feed',
+    (tester) async {
+      _QueryTrackingController.requests.clear();
+      await _mountCatalogView(
+        tester,
+        const CatalogPage(),
+        create: _QueryTrackingController.new,
+      );
+      await tester.tap(find.text('片库'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilterChip, '音乐'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilterChip, '校园'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('更多标签'));
+      await tester.pumpAndSettle();
+      expect(find.text('原作'), findsOneWidget);
+      expect(find.text('动画制作'), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const ValueKey('catalog-tag-search')),
+        '室内乐社',
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('catalog-choice-室内乐社')));
+      await tester.tap(find.text('应用'));
+      await tester.pumpAndSettle();
+      final q = _QueryTrackingController.requests.last.$1;
+      expect(q.genre, '音乐');
+      expect(q.tags, ['校园', '室内乐社']);
+      expect(find.byType(SubjectListPage), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
-    await tester.pumpWidget(_catalogFixture(const AnimeApp()));
-    await tester.pump();
+  testWidgets(
+    'mobile tag picker drops gated tags on close, including typed and pending filters',
+    (tester) async {
+      _QueryTrackingController.requests.clear();
+      final c = await _mountCatalogView(
+        tester,
+        const MetadataHubPage(kind: MetadataHubKind.anime),
+        width: 360,
+        create: _QueryTrackingController.new,
+      );
+      Future<void> search() async {
+        await tester.tap(find.text('更多标签'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('catalog-tag-search')),
+          '里番',
+        );
+        await tester.pumpAndSettle();
+      }
 
-    await tester.tap(find.text('分类'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('动画(2)').last);
-    await tester.pumpAndSettle();
-
-    expect(find.text('分类：动画'), findsOneWidget);
-    expect(find.text('孤独摇滚！'), findsWidgets);
-
-    await tester.tap(find.byIcon(Icons.arrow_back));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('标签'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('TV(1)').last);
-    await tester.pumpAndSettle();
-
-    expect(find.text('标签：TV'), findsOneWidget);
-  });
+      final option = find.byKey(const ValueKey('catalog-choice-里番'));
+      await search();
+      expect(option, findsNothing);
+      expect(find.text('其他标签'), findsNothing);
+      await tester.tap(find.byTooltip('关闭标签选择'));
+      await tester.pumpAndSettle();
+      c.contentMode(true);
+      await tester.pumpAndSettle();
+      await search();
+      expect(option, findsOneWidget);
+      await tester.tap(option);
+      await tester.tap(find.text('应用'));
+      await tester.pumpAndSettle();
+      expect(_QueryTrackingController.requests.last.$1.tags, ['里番']);
+      await tester.tap(find.text('更多标签'));
+      await tester.pumpAndSettle();
+      c.contentMode(false);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('里番'), findsNothing);
+      expect(find.byKey(const ValueKey('catalog-tag-search')), findsNothing);
+      await search();
+      expect(option, findsNothing);
+      expect(
+        _QueryTrackingController.requests.where(
+          (r) => r.$1.tags.contains('里番'),
+        ),
+        hasLength(1),
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('side navigation opens metadata pages', (tester) async {
     _setCatalogViewport(tester, const Size(1200, 800));
@@ -1422,9 +1752,11 @@ void main() {
     expect(find.text('更多筛选'), findsNothing);
     expect(find.text('可播放'), findsWidgets);
     expect(find.text('规则查源'), findsNothing);
+    expect(find.text('常规电影'), findsOneWidget);
+    await tester.tap(find.bySemanticsLabel('更多年份').first);
+    await tester.pumpAndSettle();
     expect(find.text('2013年'), findsOneWidget);
-
-    await tester.tap(find.text('电影').last);
+    await tester.tap(find.text('取消').last);
     await tester.pumpAndSettle();
     expect(find.text('本地化电影'), findsWidgets);
 
@@ -1433,7 +1765,12 @@ void main() {
     expect(find.text('公版测试短片'), findsWidgets);
     expect(find.text('Inception'), findsNothing);
 
-    await tester.tap(find.widgetWithText(FilterChip, '全部').last);
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const ValueKey('catalog-filter-播放')),
+        matching: find.widgetWithText(FilterChip, '全部'),
+      ),
+    );
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('科幻').last);
@@ -2284,7 +2621,9 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
 
     expect(find.byKey(const ValueKey('mobileMetadataFilters')), findsOneWidget);
-    expect(find.widgetWithText(FilterChip, '电影'), findsOneWidget);
+    expect(find.text('常规电影'), findsOneWidget);
+    expect(find.text('动画电影'), findsOneWidget);
+    expect(find.text('更多标签'), findsOneWidget);
     expect(find.byKey(const ValueKey('mobileFilter-年份')), findsNothing);
 
     await tester.tap(find.text('更多筛选'));
@@ -2366,6 +2705,10 @@ List<AnimeSubject> _queryPageSubjects(
     MetadataHubKind.anime => _subject,
     MetadataHubKind.series => _seriesSubject,
     MetadataHubKind.movie => _movieSubject,
+    MetadataHubKind.animatedFilm => AnimeSubject.fromJson({
+      ..._movieSubject.toJson(),
+      'animation': true,
+    }),
   };
   return AnimeSubject.fromJson({
     ...template.toJson(),
@@ -2403,6 +2746,42 @@ class _QueryTrackingController extends _FakeAnimeController {
     return loader?.call(query, cursor) ??
         super.queryCatalog(query, cursor: cursor);
   }
+}
+
+final _savedAnimatedFilm = _movieSubject.copyWith(
+  source: 'bangumi',
+  stableKey: 'bangumi:2875',
+  animation: true,
+);
+
+class _SavedFilmController extends _QueryTrackingController {
+  List<LibraryEntry> get saved => state.requireValue.history;
+  @override
+  Future<AnimeState> build() async => (await super.build()).copyWith(
+    history: [
+      LibraryEntry(
+        subject: _savedAnimatedFilm,
+        updatedAt: DateTime(2026),
+        positionSeconds: 310,
+      ),
+    ],
+  );
+}
+
+class _FilmSearch extends _FakeAnimeController {
+  @override
+  Future<List<AnimeSubject>> search(
+    String keyword, {
+    SubjectContentType? scope,
+  }) async => [
+    _movieSubject.copyWith(title: '同名 真人剧场版', animation: false),
+    _movieSubject.copyWith(
+      title: '同名 动画电影',
+      source: 'tmdb:movie:1190',
+      stableKey: 'tmdb:movie:1190',
+      animation: true,
+    ),
+  ];
 }
 
 class _RaceSearch extends _SlowResourceSearch {
@@ -2487,6 +2866,12 @@ class _SlowResourceSearch extends _FakeAnimeController {
 }
 
 class _FakeAnimeController extends AnimeController {
+  void contentMode(bool enabled) {
+    state = AsyncData(
+      state.requireValue.copyWith(showRestrictedContent: enabled),
+    );
+  }
+
   void switchFixtureAccount() {
     final stamp = DateTime.utc(2026, 8, 2);
     final account = LocalAccount(

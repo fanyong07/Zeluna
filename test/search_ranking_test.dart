@@ -30,6 +30,43 @@ AnimeSubject _subject(
 }
 
 void main() {
+  test(
+    'film previews filter before the top six and preserve the all-media search',
+    () {
+      final live = List.generate(
+        8,
+        (i) => _subject(i + 1, '相同片名 $i', source: 'tmdb:movie', platform: '电影'),
+      );
+      final animated = _subject(93, '相同片名 动画电影', platform: '剧场版');
+      final items = [...live, animated];
+      final feed = AnimeHomeFeed(
+        hero: live.first,
+        recent: items,
+        recommended: const [],
+        index: const [],
+        categories: const [],
+        tags: const [],
+      );
+      final preview = previewSearchSubjects(
+        '相同片名',
+        feed,
+        scope: SubjectContentType.movie,
+        movieScope: CatalogMovieScope.animation,
+      );
+      expect(preview.single.id, 93);
+      expect(
+        rankSearchSubjects(
+          '相同片名',
+          items,
+          scope: SubjectContentType.movie,
+          movieScope: CatalogMovieScope.regular,
+        ),
+        live,
+      );
+      expect(rankSearchSubjects('相同片名', items), hasLength(9));
+    },
+  );
+
   test('精确命中排在前缀与包含之前', () {
     final ranked = rankSearchSubjects('孤独摇滚', [
       _subject(1, '不孤独摇滚的日常'),

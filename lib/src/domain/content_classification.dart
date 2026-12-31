@@ -105,6 +105,32 @@ abstract final class ContentClassification {
 
   static bool label(String value) => labels([value]);
 
+  // A discovery shortcut is a deliberate invitation to browse this topic.
+  // Weak community labels alone still do not classify an entire work.
+  static bool restrictedFacet(String value) {
+    if (label(value)) return true;
+    final key = _normalize(value).replaceAll(_separators, '');
+    return const {
+      '卖肉',
+      '賣肉',
+      '肉',
+      '工口',
+      '色气',
+      '色氣',
+      '擦边',
+      '擦邊',
+      '福利向',
+      '成人',
+      '成人动画',
+      '成人動畫',
+      '成人向动画',
+      '成人向動畫',
+      '成人作品',
+      '限制级动画',
+      '限制級動畫',
+    }.contains(key);
+  }
+
   static bool labels(
     Iterable<String> values, {
     Iterable<String> titles = const [],

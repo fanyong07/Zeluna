@@ -91,12 +91,23 @@ void main() {
       for (final item in ChromeDestination.values) {
         router.go(item.route);
         await tester.pumpAndSettle();
-        final label = find.text(item.label);
+        final sharedFilmTab =
+            width < 960 && item == ChromeDestination.animatedFilm;
+        final label = find.text(
+          sharedFilmTab ? ChromeDestination.movie.label : item.label,
+        );
+        if (sharedFilmTab) {
+          expect(find.text(item.label), findsNothing);
+          expect(find.text(ChromeDestination.favorite.label), findsOneWidget);
+        }
         expect(tester.widget<Text>(label).style?.fontWeight, FontWeight.w700);
         final visible = ChromeDestination.values.where(
           (d) => find.text(d.label).evaluate().isNotEmpty,
         );
-        expect(visible, hasLength(width < 960 ? 5 : 9));
+        expect(
+          visible,
+          hasLength(width < 960 ? 5 : ChromeDestination.values.length),
+        );
         var reselected = 0;
         void onReselect() => reselected++;
         TabReselectBus.register(item.route, onReselect);

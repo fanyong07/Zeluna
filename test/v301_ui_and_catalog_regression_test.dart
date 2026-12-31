@@ -41,7 +41,7 @@ void main() {
 
     expect(activeDestination(), ChromeDestination.home);
 
-    for (final tabLabel in const ['最近更新', '推荐', '索引', '分类', '标签']) {
+    for (final tabLabel in const ['最近更新', '推荐', '片库']) {
       await tester.tap(find.text(tabLabel).first);
       await tester.pumpAndSettle();
       expect(
@@ -301,6 +301,12 @@ class _MemoryCatalogStorage implements CacheStore {
 }
 
 class _HomeSubTabController extends AnimeController {
+  @override
+  Future<CatalogPageResult> queryCatalog(
+    CatalogQuery query, {
+    String? cursor,
+  }) async => const CatalogPageResult(subjects: []);
+
   @override
   Future<AnimeState> build() async => AnimeState(homeFeed: _fallbackFeed);
 

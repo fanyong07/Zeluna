@@ -635,7 +635,7 @@ class BangumiMetadataRepository {
     final latest = query.sort == CatalogSortMode.latest;
     // Bangumi has no language field in search. Country tags are useful index
     // hints, followed by an untagged scan so hints never limit completeness.
-    final languageTags = switch (query.language) {
+    final languageTags = switch (query.region == '全部' ? query.language : '全部') {
       '日语' => const ['日本'],
       '国语' => const ['中国', '国产', '国创', '台湾', '香港'],
       '英语' => const ['美国', '英国'],
@@ -700,6 +700,12 @@ class BangumiMetadataRepository {
         (String?, String?) pair,
       ) async {
         final (genre, languageTag) = pair;
+        final tags = <String>{
+          ?genre,
+          ...query.tags,
+          if (query.region != '全部') query.region,
+          ?languageTag,
+        };
         final search = latest
             ? null
             : <String, Object?>{
@@ -710,13 +716,8 @@ class BangumiMetadataRepository {
                 'filter': {
                   'type': [2],
                   'nsfw': false,
-                  if (genre != null || languageTag != null)
-                    'tag': [?genre, ?languageTag],
-                  if (query.year != null)
-                    'air_date': [
-                      '>=${query.year}-01-01',
-                      '<${query.year! + 1}-01-01',
-                    ],
+                  if (tags.isNotEmpty) 'tag': tags.toList(),
+                  if (query.year != null) 'air_date': query.airDates,
                 },
               };
         final response = await _request(
@@ -776,21 +777,41 @@ class BangumiMetadataRepository {
         }
         // Search has already matched the complete tag index. For date-browse,
         // use all raw tags, not the shortened labels shown on poster cards.
-        if (latest && query.genre != '全部' && query.genre != '动画') {
-          final labels = [
+        if (latest) {
+          final labels = <String>[
             ..._stringList(raw['meta_tags']),
+            if (raw['platform'] is String) raw['platform'] as String,
             if (raw['tags'] is List)
               ...(raw['tags'] as List).whereType<Map>().map(
                 (tag) => '${tag['name'] ?? ''}',
               ),
-          ].join(' ').toLowerCase();
-          if (!catalogGenreAliases(
-            query.genre,
-          ).any((tag) => labels.contains(tag.toLowerCase()))) {
+          ].map((e) => e.trim().toLowerCase()).toSet();
+          if (query.genre != '全部' &&
+              query.genre != '动画' &&
+              !catalogGenreAliases(
+                query.genre,
+              ).any((tag) => labels.contains(tag.toLowerCase()))) {
+            continue;
+          }
+          if (query.tags.any((tag) => !labels.contains(tag.toLowerCase())) ||
+              (query.region != '全部' &&
+                  !labels.contains(query.region.toLowerCase()))) {
             continue;
           }
         }
-        result.add(subject);
+        // Short cards omit all but the top labels. Keep explicit classification
+        // from the exact index match so a saved card stays protected later.
+        final restricted =
+            query.tags.isNotEmpty &&
+            ContentClassification.labels([
+              ...query.tags,
+              ..._stringList(raw['meta_tags']),
+              for (final tag in catalogRows(raw['tags']))
+                '${tag['name'] ?? ''}',
+            ]);
+        result.add(
+          restricted ? subject.copyWith(restrictedContent: true) : subject,
+        );
       }
       if (pages.any((page) => page.hasMore)) {
         offset += pageSize;

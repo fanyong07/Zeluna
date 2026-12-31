@@ -85,6 +85,15 @@ final routerProvider = Provider<GoRouter>((ref) {
             ),
           ],
         ),
+        StatefulShellBranch(
+          routes: [
+            GoRoute(
+              path: '/animated-movies',
+              builder: (context, state) =>
+                  const MetadataHubPage(kind: MetadataHubKind.animatedFilm),
+            ),
+          ],
+        ),
       ],
     ),
     GoRoute(

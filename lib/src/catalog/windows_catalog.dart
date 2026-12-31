@@ -92,6 +92,7 @@ class _WindowsTabs extends StatelessWidget {
 class _WindowsCatalogHeader extends StatelessWidget {
   const _WindowsCatalogHeader({
     required this.kind,
+    this.sections,
     required this.selected,
     required this.onSort,
     required this.filters,
@@ -101,6 +102,7 @@ class _WindowsCatalogHeader extends StatelessWidget {
   });
 
   final MetadataHubKind kind;
+  final Widget? sections;
   final CatalogSortMode selected;
   final ValueChanged<CatalogSortMode> onSort;
   final _FilterSelection filters;
@@ -111,28 +113,32 @@ class _WindowsCatalogHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final current = [
-      if (filters.type != '全部') filters.type,
-      if (filters.language != '全部') filters.language,
-      if (filters.year != '全部') filters.year,
-      if (filters.playback != _PlaybackFilter.all) filters.playback.label,
-    ];
+    final current = filters.summary;
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact = constraints.maxWidth < 540;
+        final wrapSections =
+            constraints.maxWidth <
+            690 * math.max(1, MediaQuery.textScalerOf(context).scale(15) / 15);
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (sections != null && wrapSections) sections!,
             Row(
               children: [
-                Text(
-                  kind.destination.label,
-                  style: theme.textTheme.titleLarge?.copyWith(
-                    fontSize: compact ? 17 : 20,
-                    fontWeight: FontWeight.w800,
+                if (sections != null && !wrapSections) ...[
+                  sections!,
+                  const SizedBox(height: 20, child: VerticalDivider(width: 36)),
+                ],
+                if (sections == null)
+                  Text(
+                    kind.destination.label,
+                    style: theme.textTheme.titleLarge?.copyWith(
+                      fontSize: compact ? 17 : 20,
+                      fontWeight: FontWeight.w800,
+                    ),
                   ),
-                ),
-                SizedBox(width: compact ? 10 : 20),
+                if (sections == null) SizedBox(width: compact ? 10 : 20),
                 Expanded(
                   child: _WindowsTabs(
                     labels: [
@@ -185,7 +191,7 @@ class _WindowsFilterRow extends StatelessWidget {
   });
   final String title;
   final List<String> values;
-  final String selected;
+  final Set<String> selected;
   final ValueChanged<String> onChanged;
 
   @override
@@ -198,7 +204,7 @@ class _WindowsFilterRow extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SizedBox(
-            width: 54,
+            width: 44,
             child: Padding(
               padding: const EdgeInsets.symmetric(vertical: 6),
               child: Text(
@@ -216,36 +222,36 @@ class _WindowsFilterRow extends StatelessWidget {
               children: [
                 for (final value in values)
                   Semantics(
-                    selected: selected == value,
+                    selected: selected.contains(value),
                     button: true,
                     child: Material(
-                      color: selected == value
-                          ? scheme.primary.withValues(
-                              alpha: context.isDarkMode ? .16 : .10,
-                            )
+                      color: selected.contains(value)
+                          ? scheme.primary
                           : Colors.transparent,
                       borderRadius: BorderRadius.circular(8),
                       clipBehavior: Clip.antiAlias,
                       child: InkWell(
                         onTap: () {
-                          if (value != selected) onChanged(value);
+                          onChanged(value);
                         },
                         child: Padding(
                           padding: EdgeInsets.symmetric(
-                            horizontal: value.endsWith('年') ? 8 : 10,
+                            horizontal: title == '年份' && value.endsWith('年')
+                                ? 8
+                                : 10,
                             vertical: 6,
                           ),
                           child: Text(
-                            value.endsWith('年')
+                            title == '年份' && value.endsWith('年')
                                 ? value.substring(0, value.length - 1)
                                 : value,
                             semanticsLabel: value,
                             style: theme.textTheme.bodyMedium?.copyWith(
-                              color: selected == value
-                                  ? scheme.primary
+                              color: selected.contains(value)
+                                  ? scheme.onPrimary
                                   : scheme.onSurface,
                               fontSize: 13,
-                              fontWeight: selected == value
+                              fontWeight: selected.contains(value)
                                   ? FontWeight.w700
                                   : FontWeight.w500,
                             ),

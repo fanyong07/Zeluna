@@ -1,6 +1,24 @@
 import '../domain/anime_models.dart';
 import '../domain/subject_content_type.dart';
 
+const catalogRegions = {
+  '中国大陆': 'CN',
+  '中国香港': 'HK',
+  '中国台湾': 'TW',
+  '日本': 'JP',
+  '韩国': 'KR',
+  '美国': 'US',
+  '英国': 'GB',
+  '法国': 'FR',
+  '德国': 'DE',
+  '印度': 'IN',
+  '意大利': 'IT',
+  '西班牙': 'ES',
+  '泰国': 'TH',
+  '澳大利亚': 'AU',
+  '加拿大': 'CA',
+};
+
 enum CatalogSortMode {
   recommended('推荐'),
   popular('热门'),
@@ -15,27 +33,66 @@ enum CatalogSortMode {
 class CatalogQuery {
   const CatalogQuery({
     required this.contentType,
+    this.movieScope = CatalogMovieScope.all,
     this.sort = CatalogSortMode.recommended,
     this.genre = '全部',
+    this.tags = const [],
+    this.region = '全部',
     this.language = '全部',
     this.year,
-  });
+    this.quarter,
+  }) : assert(
+         quarter == null || (year != null && quarter >= 1 && quarter <= 4),
+       ),
+       assert(
+         movieScope == CatalogMovieScope.all ||
+             contentType == SubjectContentType.movie,
+       );
   final SubjectContentType contentType;
+  final CatalogMovieScope movieScope;
   final CatalogSortMode sort;
   final String genre;
+  final List<String> tags;
+  final String region;
   final String language;
   final int? year;
+  final int? quarter;
+
+  List<String> get airDates {
+    final y = year;
+    if (y == null) return const [];
+    final month = ((quarter ?? 1) - 1) * 3 + 1;
+    final end = DateTime.utc(y, month + (quarter == null ? 12 : 3));
+    String format(int m) => m.toString().padLeft(2, '0');
+    return ['>=$y-${format(month)}-01', '<${end.year}-${format(end.month)}-01'];
+  }
 
   Map<String, String> get parameters => {
     'sort': sort.name,
     if (genre != '全部') 'genre': genre,
+    if (movieScope == CatalogMovieScope.animation) ...{
+      'animation': 'only',
+      if (genre == '全部') 'genre': '动画',
+    },
+    if (movieScope == CatalogMovieScope.regular) 'animation': 'exclude',
+    if (tags.isNotEmpty) 'tags': tags.join(','),
+    if (region != '全部') 'region': catalogRegions[region] ?? region,
+    if (quarter != null) 'quarter': '$quarter',
     if (language != '全部') 'language': language,
     if (year != null) 'year': '$year',
   };
 
+  bool matchesType(AnimeSubject subject) =>
+      subjectMatchesContentType(subject, contentType) &&
+      movieScope.accepts(subject);
+
   bool matches(AnimeSubject subject, {DateTime? now, bool matchGenre = true}) {
-    if (!subjectMatchesContentType(subject, contentType)) return false;
+    if (!matchesType(subject)) return false;
     if (year != null && subject.year != '$year') return false;
+    if (quarter != null) {
+      final date = DateTime.tryParse(subject.date ?? '');
+      if (date == null || (date.month - 1) ~/ 3 + 1 != quarter) return false;
+    }
     if (sort == CatalogSortMode.latest) {
       final date = DateTime.tryParse(subject.date ?? '');
       final today = now ?? DateTime.now();
@@ -75,6 +132,12 @@ class CatalogQuery {
       genre,
     ).any((value) => labels.contains(value.toLowerCase()));
   }
+}
+
+final class UnsupportedCatalogFacets extends StateError {
+  UnsupportedCatalogFacets({this.genreRejected = false})
+    : super('当前片库暂不支持这组筛选');
+  final bool genreRejected;
 }
 
 class CatalogPageResult {

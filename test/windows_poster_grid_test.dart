@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:anime/src/catalog/catalog_page.dart';
+import 'package:anime/src/catalog/catalog_query.dart';
 import 'package:anime/src/data/anime_controller.dart';
 import 'package:anime/src/domain/anime_models.dart';
 import 'package:anime/src/shared_ui/poster_card.dart';
@@ -44,13 +45,24 @@ class _CatalogController extends AnimeController {
     ),
   );
 
+  CatalogQuery? query;
   @override
-  Future<List<AnimeSubject>> categorySubjects(String name) async =>
-      name == '题材0' ? const [_subject] : const [];
-
-  @override
-  Future<List<AnimeSubject>> tagSubjects(String name) async =>
-      name == '风格0' ? const [_subject] : const [];
+  Future<CatalogPageResult> queryCatalog(
+    CatalogQuery q, {
+    String? cursor,
+  }) async {
+    query = q;
+    return CatalogPageResult(
+      subjects: List.generate(
+        30,
+        (i) => AnimeSubject.fromJson({
+          ..._subject.toJson(),
+          'id': 200 + i,
+          'stableKey': 'bangumi:${200 + i}',
+        }),
+      ),
+    );
+  }
 }
 
 Widget _desktop(Widget page, {double textScale = 1}) => MaterialApp(
@@ -220,24 +232,34 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('categories and tags fit their grid and link to subject lists', (
-    tester,
-  ) async {
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(955, 820);
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          animeControllerProvider.overrideWith(_CatalogController.new),
-        ],
-        child: _desktop(const CatalogPage()),
-      ),
-    );
-    await tester.pumpAndSettle();
-    for (final (tab, name) in [('分类', '题材0'), ('标签', '风格0')]) {
-      await tester.tap(find.text(tab));
+  testWidgets(
+    'library filters preserve the full poster grid at changing Windows widths',
+    (tester) async {
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(955, 820);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            animeControllerProvider.overrideWith(_CatalogController.new),
+          ],
+          child: _desktop(const CatalogPage()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('片库'));
+      await tester.pumpAndSettle();
+      final controller =
+          ProviderScope.containerOf(
+                tester.element(find.byType(CatalogPage)),
+                listen: false,
+              ).read(animeControllerProvider.notifier)
+              as _CatalogController;
+      expect(find.byType(SubjectListPage), findsNothing);
+      await tester.tap(find.text('奇幻'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('校园'));
       await tester.pumpAndSettle();
       for (final width in [
         430.0,
@@ -251,29 +273,18 @@ void main() {
       ]) {
         tester.view.physicalSize = Size(width, 820);
         await tester.pumpAndSettle();
-        final grid = find.ancestor(
-          of: find.text(name),
-          matching: find.byType(GridView),
-        );
-        final bounds = tester.getRect(grid);
-        final art = find.descendant(of: grid, matching: find.byType(PosterArt));
+        final art = find.byType(PosterArt);
+        final grid = tester.getRect(find.byType(CustomScrollView));
         final first = tester.getRect(art.first);
-        final columns = ((bounds.width + 12) / (first.width + 12)).round();
+        final columns = WindowsPosterGrid.columns(grid.width);
         final last = tester.getRect(art.at(columns - 1));
-        expect(first.width, inInclusiveRange(150, 320));
-        expect(first.left, closeTo(bounds.left, 1e-6));
-        expect(last.right, closeTo(bounds.right, 1e-6));
-        if (width == 955 || width == 966) expect(columns, 4);
-        if (width >= 2048) expect(columns, greaterThan(6));
+        expect(first.width / first.height, closeTo(2 / 3, 1e-6));
+        expect(first.left, closeTo(grid.left, 1e-6));
+        expect(last.right, closeTo(grid.right, 1e-6));
+        expect(controller.query?.genre, '奇幻');
+        expect(controller.query?.tags, ['校园']);
         expect(tester.takeException(), isNull);
       }
-      await tester.tapAt(tester.getCenter(find.text(name)));
-      await tester.pumpAndSettle();
-      expect(find.byType(SubjectListPage), findsOneWidget);
-      expect(find.byType(PosterCard), findsOneWidget);
-      Navigator.of(tester.element(find.byType(SubjectListPage))).pop();
-      await tester.pumpAndSettle();
-      expect(find.text(name), findsOneWidget);
-    }
-  });
+    },
+  );
 }

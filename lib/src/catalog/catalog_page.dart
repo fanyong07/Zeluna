@@ -23,6 +23,7 @@ import '../domain/anime_models.dart';
 import '../domain/episode_matching.dart';
 import '../domain/episode_schedule.dart';
 import '../domain/subject_content_type.dart';
+import 'animated_film_catalog.dart';
 import '../library/following_update_tracker.dart';
 import '../accounts/local_account_repository.dart' show AccountException;
 import '../shared_ui/app_chrome.dart';
@@ -33,6 +34,7 @@ import '../shared_ui/windows_poster_grid.dart';
 import '../sources/external_source_adapters.dart';
 import 'anime_cover_grid.dart';
 import 'catalog_controller.dart';
+import 'catalog_facets.dart';
 import 'content_visibility.dart';
 import 'subject_playability.dart';
 import 'search_ranking.dart';
@@ -41,6 +43,8 @@ import '../shared_ui/skeleton.dart';
 part 'history_playback.dart';
 part 'windows_detail.dart';
 part 'windows_catalog.dart';
+part 'catalog_filters.dart';
+part 'catalog_tag_picker.dart';
 
 const _internalMetadataProviderNames = <String>[
   'Internet Archive',
@@ -109,6 +113,10 @@ AnimeSubject _publicSubjectMetadata(
   final contentType = subjectContentTypeOf(subject);
   final isAnime = contentType == SubjectContentType.anime;
   final preferChinese = _preferChineseMetadata(context);
+  final owner = ProviderScope.containerOf(
+    context,
+    listen: false,
+  ).read(animeControllerProvider.notifier);
   final platformFallback = switch (contentType) {
     SubjectContentType.anime => '番剧',
     SubjectContentType.series => '剧集',
@@ -121,12 +129,17 @@ AnimeSubject _publicSubjectMetadata(
   String? publicGenre(String raw) {
     final label = tmdbGenreLabel(raw);
     if (label.isEmpty || _isInternalMetadataLabel(label)) return null;
+    if (!owner.canShowCatalogTag(label)) return null;
     if (preferChinese && isAnime && !isLikelyChineseTitle(label)) return null;
     return label;
   }
 
   return AnimeSubject(
     id: subject.id,
+    stableKey: subject.stableKey,
+    legacyId: subject.legacyId,
+    legacyIds: subject.legacyIds,
+    animation: subject.animation,
     restrictedContent: subject.isRestricted,
     title: subject.title,
     originalTitle: subject.originalTitle,
@@ -242,13 +255,21 @@ extension _CatalogNavigation on BuildContext {
     push(path);
   }
 
-  void openSearch(String keyword, [SubjectContentType? scope]) {
+  void openSearch(
+    String keyword, [
+    SubjectContentType? scope,
+    bool animatedFilms = false,
+  ]) {
     final query = keyword.trim();
     if (query.isEmpty) return;
     _cancelResume();
     Navigator.of(this).push(
       MaterialPageRoute(
-        builder: (_) => SearchPage(keyword: query, scope: scope),
+        builder: (_) => SearchPage(
+          keyword: query,
+          scope: scope,
+          animatedFilms: animatedFilms,
+        ),
       ),
     );
   }
@@ -287,8 +308,6 @@ class CatalogPage extends ConsumerStatefulWidget {
 
 class _CatalogPageState extends ConsumerState<CatalogPage> {
   AnimeHomeTab _tab = AnimeHomeTab.recommended;
-  bool _showFilters = false;
-  final _filters = _FilterSelection();
   final _searchController = TextEditingController();
 
   @override
@@ -366,6 +385,12 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
           Expanded(
             child: Consumer(
               builder: (context, ref, _) {
+                if (_tab == AnimeHomeTab.browse) {
+                  return const MetadataHubPage(
+                    kind: MetadataHubKind.anime,
+                    embedded: true,
+                  );
+                }
                 final feed = ref.watch(
                   animeControllerProvider.select(
                     (state) => state.value?.homeFeed,
@@ -377,46 +402,39 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
                     (s) => s.value?.animeHomeUnavailable == true,
                   ),
                 );
-                if (retryAnime &&
-                    (_tab == AnimeHomeTab.recent ||
-                        _tab == AnimeHomeTab.browse)) {
+                if (retryAnime && _tab == AnimeHomeTab.recent) {
                   return const Center(child: _RetryAnimeHome());
                 }
-                return switch (_tab) {
-                  AnimeHomeTab.recent => RefreshIndicator(
+                if (_tab == AnimeHomeTab.recent) {
+                  return RefreshIndicator(
                     onRefresh: _refreshHome,
                     child: _SubjectGrid(subjects: feed.recent),
-                  ),
-                  AnimeHomeTab.recommended => _RecommendTab(
-                    onVisible: ref
+                  );
+                }
+                return _RecommendTab(
+                  onVisible: ref
+                      .read(animeControllerProvider.notifier)
+                      .noteHomeDisplayed,
+                  key: ValueKey((
+                    state.accountSession.current?.id,
+                    state.contentScope,
+                  )),
+                  feed: feed,
+                  retryAnime: retryAnime,
+                  hasHistory: state.history.isNotEmpty,
+                  personalizedRecommendations:
+                      state.homePreferences.personalizedRecommendations,
+                  onRefresh: _refreshHome,
+                  onRotate: () {
+                    zelunaSelectionHaptic();
+                    ref
                         .read(animeControllerProvider.notifier)
-                        .noteHomeDisplayed,
-                    key: ValueKey((
-                      state.accountSession.current?.id,
-                      state.contentScope,
-                    )),
-                    feed: feed,
-                    retryAnime: retryAnime,
-                    hasHistory: state.history.isNotEmpty,
-                    personalizedRecommendations:
-                        state.homePreferences.personalizedRecommendations,
-                    onRefresh: _refreshHome,
-                    onRotate: () {
-                      zelunaSelectionHaptic();
-                      ref
-                          .read(animeControllerProvider.notifier)
-                          .rotateRecommendations();
-                    },
-                    onNotInterested: (subject) => ref
-                        .read(animeControllerProvider.notifier)
-                        .markRecommendationNotInterested(subject),
-                  ),
-                  AnimeHomeTab.browse => _indexTab(feed.index),
-                  AnimeHomeTab.category || AnimeHomeTab.tag => _TileCloud(
-                    feed: feed,
-                    tags: _tab == AnimeHomeTab.tag,
-                  ),
-                };
+                        .rotateRecommendations();
+                  },
+                  onNotInterested: (subject) => ref
+                      .read(animeControllerProvider.notifier)
+                      .markRecommendationNotInterested(subject),
+                );
               },
             ),
           ),
@@ -427,79 +445,6 @@ class _CatalogPageState extends ConsumerState<CatalogPage> {
 
   Future<void> _refreshHome() async {
     await ref.read(animeControllerProvider.notifier).refreshHome();
-  }
-
-  Widget _indexTab(List<AnimeSubject> subjects) {
-    final scheme = Theme.of(context).colorScheme;
-    final year = _filters.yearNumber?.toString();
-    final filtered = _filters.active
-        ? subjects
-              .where((subject) {
-                // 剧场版 is a content type, not a genre, so an exact categories match
-                // would never hit it -- the same reason 正篇/特别篇 were dropped from the
-                // filter row entirely.
-                final typeOk = switch (_filters.type) {
-                  '全部' => true,
-                  '剧场版' => subjectMatchesContentType(
-                    subject,
-                    SubjectContentType.movie,
-                  ),
-                  _ => subject.categories.any(
-                    (item) => item.name == _filters.type,
-                  ),
-                };
-                final languageOk =
-                    _filters.language == '全部' ||
-                    subject.language == _filters.language;
-                final yearOk = year == null || subject.year == year;
-                return typeOk && languageOk && yearOk;
-              })
-              .toList(growable: false)
-        : subjects;
-    return CustomScrollView(
-      slivers: [
-        SliverToBoxAdapter(
-          child: AppPanel(
-            padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
-            child: Column(
-              children: [
-                InkWell(
-                  onTap: () => setState(() => _showFilters = !_showFilters),
-                  borderRadius: BorderRadius.circular(8),
-                  child: Row(
-                    children: [
-                      Icon(Icons.tune, color: scheme.onSurface, size: 18),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          '类型 · 语言 · 年份',
-                          style: Theme.of(context).textTheme.titleMedium
-                              ?.copyWith(
-                                color: scheme.onSurface,
-                                fontWeight: FontWeight.w800,
-                              ),
-                        ),
-                      ),
-                      Icon(
-                        _showFilters
-                            ? Icons.keyboard_arrow_up
-                            : Icons.keyboard_arrow_down,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ],
-                  ),
-                ),
-                if (_showFilters)
-                  _FilterPanel(selection: _filters, update: setState),
-              ],
-            ),
-          ),
-        ),
-        const SliverToBoxAdapter(child: SizedBox(height: 14)),
-        _SubjectGridSliver(subjects: filtered),
-        const SliverToBoxAdapter(child: SizedBox(height: 120)),
-      ],
-    );
   }
 }
 
@@ -643,7 +588,14 @@ class _SubjectListLoading extends StatelessWidget {
 enum MetadataHubKind {
   anime(ChromeDestination.anime, SubjectContentType.anime),
   series(ChromeDestination.series, SubjectContentType.series),
-  movie(ChromeDestination.movie, SubjectContentType.movie);
+  movie(ChromeDestination.movie, SubjectContentType.movie),
+  animatedFilm(ChromeDestination.animatedFilm, SubjectContentType.movie);
+
+  CatalogMovieScope get movieScope => switch (this) {
+    movie => CatalogMovieScope.regular,
+    animatedFilm => CatalogMovieScope.animation,
+    _ => CatalogMovieScope.all,
+  };
 
   const MetadataHubKind(this.destination, this.contentType);
   final ChromeDestination destination;
@@ -662,7 +614,15 @@ enum _PlaybackFilter {
 // A new listing owns every cursor, row and pending request for one query.
 // Changing filters replaces the listing, so stale completions cannot mutate it.
 class _CatalogListing {
-  _CatalogListing(this.query, this.playable, this.scope, this.epoch);
+  _CatalogListing(
+    this.query,
+    this.playable,
+    this.scope,
+    this.epoch, {
+    this.library = false,
+    this.savedFilmIds = const {},
+  });
+  final bool library;
   final int epoch;
 
   final CatalogQuery query;
@@ -670,6 +630,8 @@ class _CatalogListing {
   final Object scope;
   final _consumed = <String>{};
   final _rows = <String, AnimeSubject>{};
+  final Set<String> savedFilmIds;
+  int _visibleCount = 0;
   final _downranked = <String>{};
   late Future<List<AnimeSubject>> result;
   String? next;
@@ -680,6 +642,11 @@ class _CatalogListing {
   bool get needsAction => retry || stagnantPages >= 3;
 
   bool get paged =>
+      library ||
+      query.movieScope == CatalogMovieScope.animation ||
+      query.tags.isNotEmpty ||
+      query.quarter != null ||
+      query.region != '全部' ||
       playable ||
       query.sort != CatalogSortMode.recommended ||
       query.genre != '全部' ||
@@ -691,7 +658,6 @@ class _CatalogListing {
       (!playable || hasCatalogPlaybackCandidate(subject));
 
   List<AnimeSubject> append(CatalogPageResult page, [String? cursor]) {
-    final previousCount = _rows.length;
     for (final subject in page.subjects) {
       if (accepts(subject)) {
         _rows[subject.identityKey] = subject;
@@ -700,18 +666,27 @@ class _CatalogListing {
       }
     }
     // Cursors can advance indefinitely without adding a visible result.
-    stagnantPages = _rows.length > previousCount ? 0 : stagnantPages + 1;
+    final visible = _ordered();
+    stagnantPages = visible.length > _visibleCount ? 0 : stagnantPages + 1;
+    _visibleCount = visible.length;
     if (cursor != null) _consumed.add(cursor);
     next = _consumed.contains(page.nextCursor) ? null : page.nextCursor;
-    return _ordered();
+    return visible;
   }
 
   List<AnimeSubject> _ordered() {
-    if (_downranked.isEmpty) return _rows.values.toList(growable: false);
+    final rows = query.movieScope == CatalogMovieScope.animation
+        ? distinctAnimatedFilms(_rows.values, savedFilmIds)
+        : _rows.values.toList(growable: false);
+    if (_downranked.isEmpty) return rows;
+    final later = {
+      for (final row in rows)
+        if (_downranked.contains(row.identityKey)) row.identityKey: row,
+    };
     return [
-      for (final entry in _rows.entries)
-        if (!_downranked.contains(entry.key)) entry.value,
-      for (final key in _downranked) ?_rows[key],
+      for (final row in rows)
+        if (!later.containsKey(row.identityKey)) row,
+      for (final key in _downranked) ?later[key],
     ];
   }
 
@@ -726,7 +701,9 @@ class _CatalogListing {
 }
 
 class MetadataHubPage extends ConsumerStatefulWidget {
-  const MetadataHubPage({super.key, required this.kind});
+  const MetadataHubPage({super.key, required this.kind, this.embedded = false});
+
+  final bool embedded;
 
   final MetadataHubKind kind;
 
@@ -735,6 +712,8 @@ class MetadataHubPage extends ConsumerStatefulWidget {
 }
 
 class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
+  late MetadataHubKind _kind;
+  String? _filterOwner;
   var _filters = _FilterSelection();
   bool? _showWindowsFilters;
   CatalogSortMode _sortMode = CatalogSortMode.recommended;
@@ -746,8 +725,9 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
   @override
   void initState() {
     super.initState();
+    _kind = widget.kind;
     _scrollController.addListener(_scheduleLoadMoreCheck);
-    TabReselectBus.register(_active.route, _scrollToTop);
+    if (!widget.embedded) TabReselectBus.register(_active.route, _scrollToTop);
   }
 
   bool _visible(BuildContext context) =>
@@ -757,9 +737,15 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
   @override
   void didUpdateWidget(covariant MetadataHubPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.kind == widget.kind) return;
-    TabReselectBus.unregister(oldWidget.kind.destination.route, _scrollToTop);
-    TabReselectBus.register(_active.route, _scrollToTop);
+    if (oldWidget.kind == widget.kind &&
+        oldWidget.embedded == widget.embedded) {
+      return;
+    }
+    if (!oldWidget.embedded) {
+      TabReselectBus.unregister(oldWidget.kind.destination.route, _scrollToTop);
+    }
+    _kind = widget.kind;
+    if (!widget.embedded) TabReselectBus.register(_active.route, _scrollToTop);
     _listing = null;
     _sortMode = CatalogSortMode.recommended;
     _filters = _FilterSelection();
@@ -767,7 +753,9 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
 
   @override
   void dispose() {
-    TabReselectBus.unregister(_active.route, _scrollToTop);
+    if (!widget.embedded) {
+      TabReselectBus.unregister(_active.route, _scrollToTop);
+    }
     _scrollController.dispose();
     _searchController.dispose();
     super.dispose();
@@ -798,6 +786,17 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
                 onPressed: _reloadSubjects,
               );
         final scope = _catalogScope(state);
+        final owner = state.accountSession.current?.id;
+        if (_filterOwner != owner) {
+          _filterOwner = owner;
+          _filters = _FilterSelection();
+          _sortMode = CatalogSortMode.recommended;
+        } else if (_listing?.scope != scope) {
+          final controller = ref.read(animeControllerProvider.notifier);
+          _filters.tags = _filters.tags
+              .where(controller.canShowCatalogTag)
+              .toList();
+        }
         final listing =
             _listing != null &&
                 _listing!.scope == scope &&
@@ -805,199 +804,234 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
                     _listing!.epoch == state.recommendationEpoch)
             ? _listing!
             : _startListing(background: true);
+        final body = FutureBuilder<List<AnimeSubject>>(
+          key: ValueKey(listing.scope),
+          future: listing.result,
+          builder: (context, snapshot) {
+            final subjects = snapshot.data ?? const <AnimeSubject>[];
+            final loading = snapshot.connectionState == ConnectionState.waiting;
+            final compact = MediaQuery.sizeOf(context).width < 760;
+            final windows = AppLayout.isWindows(context);
+            final showFilters =
+                _showWindowsFilters ??
+                (!compact && MediaQuery.sizeOf(context).height >= 600);
+            if (!loading && listing.next != null && _visible(context)) {
+              _scheduleLoadMoreCheck();
+            }
+            return NotificationListener<ScrollMetricsNotification>(
+              onNotification: (notification) {
+                if (notification.depth == 0 &&
+                    notification.metrics.axis == Axis.vertical) {
+                  _scheduleLoadMoreCheck();
+                }
+                return false;
+              },
+              child: Padding(
+                padding: widget.embedded
+                    ? EdgeInsets.zero
+                    : windows
+                    ? _windowsListInsets(context, top: 6, bottom: 0)
+                    : EdgeInsets.fromLTRB(
+                        compact ? 14 : 24,
+                        compact ? 0 : 2,
+                        compact ? 14 : 24,
+                        24,
+                      ),
+                child: RefreshIndicator(
+                  onRefresh: _reloadSubjects,
+                  child: CustomScrollView(
+                    controller: _scrollController,
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    slivers: [
+                      if (widget.embedded && !windows)
+                        SliverToBoxAdapter(child: _sections()),
+                      if (windows) ...[
+                        SliverToBoxAdapter(
+                          child: _WindowsCatalogHeader(
+                            kind: _kind,
+                            sections: widget.embedded ? _sections() : null,
+                            selected: _sortMode,
+                            onSort: _selectSortMode,
+                            filters: _filters,
+                            expanded: showFilters,
+                            onToggle: () => setState(
+                              () => _showWindowsFilters = !showFilters,
+                            ),
+                            onReset: () => _changeFilters(
+                              () => _filters = _FilterSelection(),
+                            ),
+                          ),
+                        ),
+                        if (showFilters)
+                          SliverToBoxAdapter(
+                            child: _FilterPanel(
+                              selection: _filters,
+                              subjects: loading ? const [] : subjects,
+                              kind: _kind,
+                              onAnimatedFilms: _openAnimatedFilms,
+                              update: _changeFilters,
+                            ),
+                          ),
+                        const SliverToBoxAdapter(child: SizedBox(height: 12)),
+                      ] else ...[
+                        if (!widget.embedded)
+                          SliverToBoxAdapter(
+                            child: _MetadataHeader(kind: _kind),
+                          ),
+                        SliverToBoxAdapter(
+                          child: SizedBox(height: compact ? 10 : 14),
+                        ),
+                        SliverToBoxAdapter(
+                          child: _CatalogSortControl(
+                            selected: _sortMode,
+                            onChanged: _selectSortMode,
+                          ),
+                        ),
+                        SliverToBoxAdapter(
+                          child: SizedBox(height: compact ? 10 : 14),
+                        ),
+                        SliverToBoxAdapter(
+                          child: _FilterPanel(
+                            selection: _filters,
+                            subjects: loading ? const [] : subjects,
+                            kind: _kind,
+                            onAnimatedFilms: _openAnimatedFilms,
+                            update: _changeFilters,
+                          ),
+                        ),
+                        SliverToBoxAdapter(
+                          child: SizedBox(height: compact ? 10 : 14),
+                        ),
+                      ],
+                      if (loading)
+                        const SliverToBoxAdapter(
+                          child: SizedBox(
+                            height: 360,
+                            child: PosterGridSkeleton(count: 8),
+                          ),
+                        )
+                      else if (snapshot.hasError)
+                        SliverToBoxAdapter(
+                          child: _filterFailure(snapshot.error),
+                        )
+                      else if (subjects.isEmpty)
+                        SliverFillRemaining(
+                          hasScrollBody: false,
+                          child: EmptyState(
+                            icon: _active.icon,
+                            title: listing.next != null
+                                ? '继续查找匹配作品'
+                                : '${_active.label} 暂无结果',
+                            message: listing.needsAction && listing.next != null
+                                ? '本次没有找到新作品，可以继续查找或调整筛选。'
+                                : listing.next != null
+                                ? '正在自动查找后面的结果，请稍候。'
+                                : _emptyMessage,
+                            action: listing.next != null && listing.needsAction
+                                ? _moreAction(listing)
+                                : null,
+                          ),
+                        )
+                      else
+                        _SubjectGridSliver(
+                          subjects: subjects,
+                          showPlaybackAvailability: true,
+                          onDismiss:
+                              _sortMode == CatalogSortMode.recommended &&
+                                  state
+                                      .homePreferences
+                                      .personalizedRecommendations
+                              ? (subject) => _markMetadataNotInterested(
+                                  listing,
+                                  subject,
+                                  subjects,
+                                )
+                              : null,
+                        ),
+                      if (!loading &&
+                          !snapshot.hasError &&
+                          subjects.isNotEmpty &&
+                          listing.next != null)
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.all(20),
+                            child: Center(
+                              child: listing.needsAction
+                                  ? _moreAction(listing)
+                                  : listing.loadingMore
+                                  ? const Row(
+                                      key: ValueKey('catalog-loading-more'),
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        SizedBox(
+                                          width: 16,
+                                          height: 16,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                          ),
+                                        ),
+                                        SizedBox(width: 10),
+                                        Text('正在加载'),
+                                      ],
+                                    )
+                                  : const SizedBox(height: 16),
+                            ),
+                          ),
+                        ),
+                      SliverToBoxAdapter(
+                        child: SizedBox(height: windows ? 24 : 120),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+        if (widget.embedded) return body;
         return AppChrome(
           active: _active,
           searchController: _searchController,
-          searchScope: widget.kind.contentType,
-          onSearch: (query) =>
-              context.openSearch(query, widget.kind.contentType),
+          searchScope: _kind.contentType,
+          onSearch: (query) => context.openSearch(
+            query,
+            _kind.contentType,
+            _kind == MetadataHubKind.animatedFilm,
+          ),
           onOpenSuggestion: context.openDetail,
           trailing: refresh,
           compactAction: refresh,
           bottomPlayer: state.history.isEmpty ? null : const _MiniNowPlaying(),
-          child: FutureBuilder<List<AnimeSubject>>(
-            key: ValueKey(listing.scope),
-            future: listing.result,
-            builder: (context, snapshot) {
-              final subjects = snapshot.data ?? const <AnimeSubject>[];
-              final loading =
-                  snapshot.connectionState == ConnectionState.waiting;
-              final compact = MediaQuery.sizeOf(context).width < 760;
-              final windows = AppLayout.isWindows(context);
-              final showFilters =
-                  _showWindowsFilters ??
-                  (!compact && MediaQuery.sizeOf(context).height >= 600);
-              if (!loading && listing.next != null && _visible(context)) {
-                _scheduleLoadMoreCheck();
-              }
-              return NotificationListener<ScrollMetricsNotification>(
-                onNotification: (notification) {
-                  if (notification.depth == 0 &&
-                      notification.metrics.axis == Axis.vertical) {
-                    _scheduleLoadMoreCheck();
-                  }
-                  return false;
-                },
-                child: Padding(
-                  padding: windows
-                      ? _windowsListInsets(context, top: 6, bottom: 0)
-                      : EdgeInsets.fromLTRB(
-                          compact ? 14 : 24,
-                          compact ? 0 : 2,
-                          compact ? 14 : 24,
-                          24,
-                        ),
-                  child: RefreshIndicator(
-                    onRefresh: _reloadSubjects,
-                    child: CustomScrollView(
-                      controller: _scrollController,
-                      physics: const AlwaysScrollableScrollPhysics(),
-                      slivers: [
-                        if (windows) ...[
-                          SliverToBoxAdapter(
-                            child: _WindowsCatalogHeader(
-                              kind: widget.kind,
-                              selected: _sortMode,
-                              onSort: _selectSortMode,
-                              filters: _filters,
-                              expanded: showFilters,
-                              onToggle: () => setState(
-                                () => _showWindowsFilters = !showFilters,
-                              ),
-                              onReset: () => _changeFilters(
-                                () => _filters = _FilterSelection(),
-                              ),
-                            ),
-                          ),
-                          if (showFilters)
-                            SliverToBoxAdapter(
-                              child: _FilterPanel(
-                                selection: _filters,
-                                kind: widget.kind,
-                                update: _changeFilters,
-                              ),
-                            ),
-                          const SliverToBoxAdapter(child: SizedBox(height: 12)),
-                        ] else ...[
-                          SliverToBoxAdapter(
-                            child: _MetadataHeader(kind: widget.kind),
-                          ),
-                          SliverToBoxAdapter(
-                            child: SizedBox(height: compact ? 10 : 14),
-                          ),
-                          SliverToBoxAdapter(
-                            child: _CatalogSortControl(
-                              selected: _sortMode,
-                              onChanged: _selectSortMode,
-                            ),
-                          ),
-                          SliverToBoxAdapter(
-                            child: SizedBox(height: compact ? 10 : 14),
-                          ),
-                          SliverToBoxAdapter(
-                            child: _FilterPanel(
-                              selection: _filters,
-                              kind: widget.kind,
-                              update: _changeFilters,
-                            ),
-                          ),
-                          SliverToBoxAdapter(
-                            child: SizedBox(height: compact ? 10 : 14),
-                          ),
-                        ],
-                        if (loading)
-                          const SliverToBoxAdapter(
-                            child: SizedBox(
-                              height: 360,
-                              child: PosterGridSkeleton(count: 8),
-                            ),
-                          )
-                        else if (snapshot.hasError)
-                          SliverToBoxAdapter(
-                            child: _catalogLoadFailure(_reloadSubjects),
-                          )
-                        else if (subjects.isEmpty)
-                          SliverFillRemaining(
-                            hasScrollBody: false,
-                            child: EmptyState(
-                              icon: _active.icon,
-                              title: listing.next != null
-                                  ? '继续查找匹配作品'
-                                  : '${_active.label} 暂无结果',
-                              message:
-                                  listing.needsAction && listing.next != null
-                                  ? '本次没有找到新作品，可以继续查找或调整筛选。'
-                                  : listing.next != null
-                                  ? '正在自动查找后面的结果，请稍候。'
-                                  : _emptyMessage,
-                              action:
-                                  listing.next != null && listing.needsAction
-                                  ? _moreAction(listing)
-                                  : null,
-                            ),
-                          )
-                        else
-                          _SubjectGridSliver(
-                            subjects: subjects,
-                            showPlaybackAvailability: true,
-                            onDismiss:
-                                _sortMode == CatalogSortMode.recommended &&
-                                    state
-                                        .homePreferences
-                                        .personalizedRecommendations
-                                ? (subject) => _markMetadataNotInterested(
-                                    listing,
-                                    subject,
-                                    subjects,
-                                  )
-                                : null,
-                          ),
-                        if (!loading &&
-                            !snapshot.hasError &&
-                            subjects.isNotEmpty &&
-                            listing.next != null)
-                          SliverToBoxAdapter(
-                            child: Padding(
-                              padding: const EdgeInsets.all(20),
-                              child: Center(
-                                child: listing.needsAction
-                                    ? _moreAction(listing)
-                                    : listing.loadingMore
-                                    ? const Row(
-                                        key: ValueKey('catalog-loading-more'),
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          SizedBox(
-                                            width: 16,
-                                            height: 16,
-                                            child: CircularProgressIndicator(
-                                              strokeWidth: 2,
-                                            ),
-                                          ),
-                                          SizedBox(width: 10),
-                                          Text('正在加载'),
-                                        ],
-                                      )
-                                    : const SizedBox(height: 16),
-                              ),
-                            ),
-                          ),
-                        SliverToBoxAdapter(
-                          child: SizedBox(height: windows ? 24 : 120),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              );
-            },
-          ),
+          child: body,
         );
       },
     );
   }
 
-  ChromeDestination get _active => widget.kind.destination;
+  ChromeDestination get _active => _kind.destination;
+  Widget _filterFailure(Object? error) {
+    if (error is! UnsupportedCatalogFacets) {
+      return _catalogLoadFailure(_reloadSubjects);
+    }
+    return EmptyState(
+      icon: Icons.tune_rounded,
+      title: '当前片库暂不支持这组筛选',
+      message: error.genreRejected ? '当前片库没有这项题材，换一个题材试试。' : '可以先使用题材、年份和语言筛选。',
+      action: TextButton(
+        onPressed: () => _changeFilters(() {
+          if (error.genreRejected) {
+            _filters.type = '全部';
+            return;
+          }
+          _filters.tags = const [];
+          _filters.region = '全部';
+          _filters.quarter = null;
+        }),
+        child: const Text('清除暂不支持的条件'),
+      ),
+    );
+  }
+
   String get _emptyMessage {
     if (_filters.playback == _PlaybackFilter.playable) {
       return '当前筛选条件下没有可播放内容，切回“全部”能看到所有内容。';
@@ -1005,25 +1039,40 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
     if (isRegionCatalogGenre(_filters.type)) {
       return '当前片库没有识别为${_filters.type}的作品，换个分类或稍后刷新试试。';
     }
-    return switch (widget.kind) {
+    return switch (_kind) {
       MetadataHubKind.anime => '这里还没有匹配的番剧，换个筛选条件或稍后刷新试试。',
       MetadataHubKind.series => '当前剧集资料里没有匹配条目，换个分类或年份试试。',
-      MetadataHubKind.movie => '当前电影资料里没有匹配条目，换个分类或年份试试。',
+      MetadataHubKind.movie ||
+      MetadataHubKind.animatedFilm => '当前电影资料里没有匹配条目，换个分类或年份试试。',
     };
   }
 
   _CatalogListing _startListing({bool background = false}) {
+    final state = ref.read(animeControllerProvider).requireValue;
     final listing = _listing = _CatalogListing(
       CatalogQuery(
-        contentType: widget.kind.contentType,
+        contentType: _kind.contentType,
+        movieScope: _kind.movieScope,
         sort: _sortMode,
         genre: _filters.type,
+        tags: List.unmodifiable(_filters.tags),
+        region: _filters.region,
+        quarter: _filters.quarter,
         language: _filters.language,
         year: _filters.yearNumber,
       ),
       _filters.playback == _PlaybackFilter.playable,
-      _catalogScope(ref.read(animeControllerProvider).requireValue),
-      ref.read(animeControllerProvider).requireValue.recommendationEpoch,
+      _catalogScope(state),
+      state.recommendationEpoch,
+      library: widget.embedded,
+      savedFilmIds: _kind == MetadataHubKind.animatedFilm
+          ? {
+              for (final entry in state.history) entry.subject.identityKey,
+              for (final entry in state.favorites) entry.subject.identityKey,
+              for (final entry in state.following) entry.subject.identityKey,
+              for (final entry in state.offlineTasks) entry.subject.identityKey,
+            }
+          : const {},
     );
     final first = listing.result = _loadSubjects(listing)..ignore();
     if (background && !listing.paged) {
@@ -1056,16 +1105,45 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
       final query = catalogQueryForProvider(listing.query);
       return listing.append(await controller.queryCatalog(query));
     }
-    final load = switch (widget.kind) {
+    final load = switch (_kind) {
       MetadataHubKind.anime => controller.discoverSubjects,
       MetadataHubKind.series => controller.seriesSubjects,
-      MetadataHubKind.movie => controller.movieSubjects,
+      MetadataHubKind.movie ||
+      MetadataHubKind.animatedFilm => controller.movieSubjects,
     };
     final subjects = await load(
       waitForRefresh: refresh,
       sort: listing.query.sort,
     );
     return subjects.where(listing.accepts).toList(growable: false);
+  }
+
+  Widget _sections() => KeyedSubtree(
+    key: const ValueKey('library-sections'),
+    child: _WindowsTabs(
+      labels: [
+        for (final kind in MetadataHubKind.values) kind.destination.label,
+      ],
+      selected: _kind.index,
+      onChanged: (i) {
+        if (i == _kind.index) return;
+        _changeFilters(() {
+          _kind = MetadataHubKind.values[i];
+          _filters = _FilterSelection();
+        });
+      },
+    ),
+  );
+
+  void _openAnimatedFilms() {
+    if (!widget.embedded) {
+      context.go(ChromeDestination.animatedFilm.route);
+      return;
+    }
+    _changeFilters(() {
+      _kind = MetadataHubKind.animatedFilm;
+      _filters = _FilterSelection();
+    });
   }
 
   void _changeFilters(VoidCallback change) {
@@ -1139,7 +1217,7 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
       if (!previous.paged) {
         await ref
             .read(animeControllerProvider.notifier)
-            .invalidateMetadataCache(widget.kind.name);
+            .invalidateMetadataCache(_kind.name);
         if (!mounted || previous != _listing) return;
       }
       // Keep the current rows and cursors intact until their replacement is ready.
@@ -1148,6 +1226,8 @@ class _MetadataHubPageState extends ConsumerState<MetadataHubPage> {
         previous.playable,
         previous.scope,
         previous.epoch,
+        library: previous.library,
+        savedFilmIds: previous.savedFilmIds,
       );
       final fresh = await _loadSubjects(next, refresh: true);
       if (!mounted || previous != _listing) return;
@@ -1304,12 +1384,37 @@ class _MetadataHeader extends ConsumerWidget {
         spacing: 16,
         runSpacing: 6,
         children: [
-          Text(
-            kind.destination.label,
-            style: Theme.of(
-              context,
-            ).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w800),
-          ),
+          if (kind.contentType == SubjectContentType.movie)
+            _WindowsTabs(
+              labels: const ['常规电影', '动画电影'],
+              selected: kind == MetadataHubKind.animatedFilm ? 1 : 0,
+              onChanged: (index) {
+                final target = index == 0
+                    ? MetadataHubKind.movie
+                    : MetadataHubKind.animatedFilm;
+                if (target != kind) context.go(target.destination.route);
+              },
+            )
+          else
+            Wrap(
+              spacing: 12,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  kind.destination.label,
+                  style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                if (kind == MetadataHubKind.anime)
+                  TextButton.icon(
+                    onPressed: () =>
+                        context.go(ChromeDestination.animatedFilm.route),
+                    label: const Text('动画电影'),
+                    icon: const Icon(Icons.movie_filter_outlined, size: 18),
+                  ),
+              ],
+            ),
           if (subject != null)
             ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 300),
@@ -1325,196 +1430,6 @@ class _MetadataHeader extends ConsumerWidget {
             ),
         ],
       ),
-    );
-  }
-}
-
-class _FilterSelection {
-  String type = '全部';
-  String language = '全部';
-  String year = '全部';
-  _PlaybackFilter playback = _PlaybackFilter.all;
-
-  int? get yearNumber => int.tryParse(year.replaceAll('年', ''));
-  bool get active =>
-      type != '全部' ||
-      language != '全部' ||
-      year != '全部' ||
-      playback != _PlaybackFilter.all;
-}
-
-class _FilterPanel extends StatelessWidget {
-  const _FilterPanel({
-    required this.selection,
-    required this.update,
-    this.kind,
-  });
-  final _FilterSelection selection;
-  final ValueChanged<VoidCallback> update;
-  final MetadataHubKind? kind;
-
-  List<String> get _typeValues {
-    return switch (kind) {
-      // These are work genres. The local index handles 剧场版 as a film type.
-      null => const ['全部', '动画', '剧场版', '奇幻', '喜剧', '冒险'],
-      MetadataHubKind.anime => const [
-        '全部',
-        '动画',
-        '奇幻',
-        '喜剧',
-        '冒险',
-        '科幻',
-        '校园',
-        '音乐',
-      ],
-      MetadataHubKind.series => const [
-        '全部',
-        '美剧',
-        '韩剧',
-        '日剧',
-        '英剧',
-        '剧情',
-        '犯罪',
-        '动作',
-        '科幻',
-      ],
-      MetadataHubKind.movie => const [
-        '全部',
-        '电影',
-        '剧情',
-        '动作',
-        '科幻',
-        '奇幻',
-        '冒险',
-        '喜剧',
-      ],
-    };
-  }
-
-  List<String> get _languageValues {
-    return switch (kind) {
-      null ||
-      MetadataHubKind.anime => const ['全部', '日语', '国语', '英语', '韩语', '其他'],
-      MetadataHubKind.series => const ['全部', '英语', '韩语', '日语', '国语', '其他'],
-      MetadataHubKind.movie => const ['全部', '英语', '国语', '日语', '韩语', '其他'],
-    };
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final _FilterSelection(:type, :language, :year, :playback) = selection;
-    final years = [
-      '全部',
-      for (var y = DateTime.now().year; y >= 2013; y--) '$y年',
-    ];
-    final compact = MediaQuery.sizeOf(context).width < 760;
-    final scheme = Theme.of(context).colorScheme;
-    final rows = <Widget>[
-      _FilterRow(
-        label: '类型',
-        values: _typeValues,
-        selected: type,
-        onChanged: (value) => update(() => selection.type = value),
-      ),
-      _FilterRow(
-        label: '语言',
-        values: _languageValues,
-        selected: language,
-        onChanged: (value) => update(() => selection.language = value),
-      ),
-      _FilterRow(
-        label: '年份',
-        values: years,
-        selected: year,
-        onChanged: (value) => update(() => selection.year = value),
-      ),
-      if (kind != null)
-        _FilterRow(
-          label: '播放',
-          values: _PlaybackFilter.values
-              .map((value) => value.label)
-              .toList(growable: false),
-          selected: playback.label,
-          onChanged: (value) => update(() {
-            selection.playback = _PlaybackFilter.values.firstWhere(
-              (item) => item.label == value,
-            );
-          }),
-        ),
-    ];
-    if (AppLayout.isWindows(context)) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final fontScale = MediaQuery.textScalerOf(context).scale(13) / 13;
-            if (rows.length != 4 ||
-                constraints.maxWidth < 1270 * math.max(1, fontScale)) {
-              return Column(children: rows);
-            }
-            // Keep the longest option set (years) in the wider column.
-            final left = math.max(
-              824.0 * fontScale,
-              constraints.maxWidth * .56,
-            );
-            return Column(
-              children: [
-                for (final pair in [(0, 1), (2, 3)])
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      SizedBox(width: left, child: rows[pair.$1]),
-                      const SizedBox(width: 24),
-                      Expanded(child: rows[pair.$2]),
-                    ],
-                  ),
-              ],
-            );
-          },
-        ),
-      );
-    }
-    if (kind == null) {
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
-        child: Column(children: rows),
-      );
-    }
-    return Column(
-      children: [
-        if (compact) ...[
-          rows.first,
-          Theme(
-            data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
-            child: ExpansionTile(
-              key: const ValueKey('mobileMetadataFilters'),
-              dense: true,
-              visualDensity: VisualDensity.compact,
-              tilePadding: EdgeInsets.zero,
-              childrenPadding: const EdgeInsets.only(bottom: 6),
-              title: Text(
-                '更多筛选',
-                style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-              subtitle:
-                  language == '全部' &&
-                      year == '全部' &&
-                      playback == _PlaybackFilter.all
-                  ? null
-                  : Text('$language · $year · ${playback.label}'),
-              children: rows.skip(1).toList(growable: false),
-            ),
-          ),
-        ] else
-          ...rows,
-        Divider(
-          height: 1,
-          thickness: 0.75,
-          color: scheme.outlineVariant.withValues(alpha: 0.6),
-        ),
-      ],
     );
   }
 }
@@ -1741,28 +1656,37 @@ class _SubjectResultView extends StatelessWidget {
   }
 }
 
-const _searchScopeOptions = <(SubjectContentType?, String)>[
-  (null, '全部'),
-  (SubjectContentType.anime, '番剧'),
-  (SubjectContentType.series, '剧集'),
-  (SubjectContentType.movie, '电影'),
-];
+const _searchScopeOptions = <MetadataHubKind?>[null, ...MetadataHubKind.values];
 
 class SearchPage extends ConsumerStatefulWidget {
-  const SearchPage({super.key, required this.keyword, this.scope});
+  const SearchPage({
+    super.key,
+    required this.keyword,
+    this.scope,
+    this.animatedFilms = false,
+  });
 
   final String keyword;
 
   /// Restricts results to one catalogue. Null searches the whole library and
   /// additionally surfaces live channels and BT resources.
   final SubjectContentType? scope;
+  final bool animatedFilms;
+  MetadataHubKind? get kind => switch (scope) {
+    null => null,
+    SubjectContentType.anime => MetadataHubKind.anime,
+    SubjectContentType.series => MetadataHubKind.series,
+    SubjectContentType.movie =>
+      animatedFilms ? MetadataHubKind.animatedFilm : MetadataHubKind.movie,
+  };
 
   @override
   ConsumerState<SearchPage> createState() => _SearchPageState();
 }
 
 class _SearchPageState extends ConsumerState<SearchPage> {
-  SubjectContentType? _scope;
+  MetadataHubKind? _kind;
+  SubjectContentType? get _scope => _kind?.contentType;
   late final TextEditingController _queryController;
   late String _keyword;
   late AsyncValue<List<AnimeSubject>> _catalog;
@@ -1772,7 +1696,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   @override
   void initState() {
     super.initState();
-    _scope = widget.scope;
+    _kind = widget.kind;
     _keyword = widget.keyword;
     _queryController = TextEditingController(text: _keyword);
     _load();
@@ -1781,10 +1705,9 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   @override
   void didUpdateWidget(covariant SearchPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.keyword != widget.keyword ||
-        oldWidget.scope != widget.scope) {
+    if (oldWidget.keyword != widget.keyword || oldWidget.kind != widget.kind) {
       _keyword = widget.keyword;
-      _scope = widget.scope;
+      _kind = widget.kind;
       _queryController.text = _keyword;
       _load();
     }
@@ -1855,11 +1778,12 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     });
   }
 
-  void _setScope(SubjectContentType? value) {
-    if (value == _scope) return;
+  void _setScope(MetadataHubKind? value) {
+    if (value == _kind) return;
     setState(() {
-      _scope = value;
-      _load();
+      final reload = value?.contentType != _scope || _catalog.hasError;
+      _kind = value;
+      if (reload) _load();
     });
   }
 
@@ -1897,13 +1821,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       },
     );
     return AppChrome(
-      active: AppLayout.isWindows(context)
-          ? switch (_scope) {
-              SubjectContentType.movie => ChromeDestination.movie,
-              SubjectContentType.series => ChromeDestination.series,
-              _ => ChromeDestination.anime,
-            }
-          : ChromeDestination.anime,
+      active: _kind?.destination ?? ChromeDestination.anime,
       windowsHighlight: _scope != null,
       title: _keyword.isEmpty ? '搜索' : '搜索：$_keyword',
       searchController: _queryController,
@@ -1912,7 +1830,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       onOpenSuggestion: context.openDetail,
       onBack: () => safeNavigateBack(context),
       child: _SearchResultBody(
-        key: ValueKey(_request),
+        key: ValueKey((_request, _kind)),
         catalog: _catalog,
         preview: _catalog.hasValue
             ? const []
@@ -1924,10 +1842,11 @@ class _SearchPageState extends ConsumerState<SearchPage> {
                   ),
                 ),
                 scope: _scope,
+                movieScope: _kind?.movieScope ?? CatalogMovieScope.all,
               ),
         external: _external,
         keyword: _keyword,
-        scope: _scope,
+        kind: _kind,
         onRetry: () => setState(() => _load(retry: true)),
         onScopeChanged: _setScope,
         onOpenTorrent: (resource) => _openTorrentResource(context, resource),
@@ -1943,7 +1862,7 @@ class _SearchResultBody extends StatelessWidget {
     required this.preview,
     required this.external,
     required this.keyword,
-    required this.scope,
+    required this.kind,
     required this.onRetry,
     required this.onScopeChanged,
     required this.onOpenTorrent,
@@ -1953,9 +1872,10 @@ class _SearchResultBody extends StatelessWidget {
   final List<AnimeSubject> preview;
   final AsyncValue<SourceAdapterBatch<TorrentResource>> external;
   final String keyword;
-  final SubjectContentType? scope;
+  final MetadataHubKind? kind;
+  SubjectContentType? get scope => kind?.contentType;
   final VoidCallback onRetry;
-  final ValueChanged<SubjectContentType?> onScopeChanged;
+  final ValueChanged<MetadataHubKind?> onScopeChanged;
   final ValueChanged<TorrentResource> onOpenTorrent;
 
   @override
@@ -1970,6 +1890,7 @@ class _SearchResultBody extends StatelessWidget {
       keyword,
       subjects.where((item) => !item.source.startsWith('m3u-channel:')),
       scope: scope,
+      movieScope: kind?.movieScope ?? CatalogMovieScope.all,
     );
     final torrents = external.value?.items ?? const <TorrentResource>[];
     final externalError =
@@ -1986,21 +1907,22 @@ class _SearchResultBody extends StatelessWidget {
             : const EdgeInsets.fromLTRB(24, 10, 8, 2),
         child: windows
             ? _WindowsTabs(
-                labels: [for (final option in _searchScopeOptions) option.$2],
-                selected: _searchScopeOptions.indexWhere(
-                  (option) => option.$1 == scope,
-                ),
+                labels: [
+                  for (final option in _searchScopeOptions)
+                    option?.destination.label ?? '全部',
+                ],
+                selected: _searchScopeOptions.indexOf(kind),
                 onChanged: (index) =>
-                    onScopeChanged(_searchScopeOptions[index].$1),
+                    onScopeChanged(_searchScopeOptions[index]),
               )
             : Wrap(
                 spacing: 8,
                 children: [
                   for (final option in _searchScopeOptions)
                     FilterChip(
-                      label: Text(option.$2),
-                      selected: scope == option.$1,
-                      onSelected: (_) => onScopeChanged(option.$1),
+                      label: Text(option?.destination.label ?? '全部'),
+                      selected: kind == option,
+                      onSelected: (_) => onScopeChanged(option),
                     ),
                 ],
               ),
@@ -2855,7 +2777,10 @@ ChromeDestination _activeForSubject(
     SubjectContentType.anime =>
       windows ? ChromeDestination.anime : ChromeDestination.home,
     SubjectContentType.series => ChromeDestination.series,
-    SubjectContentType.movie => ChromeDestination.movie,
+    SubjectContentType.movie =>
+      usesAnimationSources(subject)
+          ? ChromeDestination.animatedFilm
+          : ChromeDestination.movie,
   };
 }
 
@@ -3504,213 +3429,6 @@ class _PosterDelegate extends SliverChildBuilderDelegate {
         grid.showPlaybackAvailability != old.showPlaybackAvailability ||
         grid.onDismiss != old.onDismiss ||
         !listEquals(grid.subjects, old.subjects);
-  }
-}
-
-class _TileCloud extends StatelessWidget {
-  const _TileCloud({required this.feed, required this.tags});
-
-  final AnimeHomeFeed feed;
-  final bool tags;
-
-  void _open(BuildContext context, String name) {
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => SubjectListPage(
-          title: name,
-          subtitle: tags ? '标签' : '分类',
-          loader: (ref) {
-            final controller = ref.read(animeControllerProvider.notifier);
-            return tags
-                ? controller.tagSubjects(name)
-                : controller.categorySubjects(name);
-          },
-        ),
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final items = [
-      if (tags) ...[
-        for (final t in feed.tags)
-          if (!_isInternalMetadataLabel(t.name)) (t.name, t.count, t.imageUrl),
-      ] else ...[
-        for (final c in feed.categories)
-          if (!_isInternalMetadataLabel(c.name)) (c.name, c.count, c.imageUrl),
-      ],
-    ];
-    if (AppLayout.isWindows(context)) {
-      return LayoutBuilder(
-        builder: (context, constraints) {
-          final width = constraints.maxWidth;
-          final target = (156 + width / 17).clamp(178.0, 266.0);
-          final columns = math.max(1, ((width + 12) / (target + 12)).round());
-          return GridView.builder(
-            padding: const EdgeInsets.only(top: 8, bottom: 24),
-            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: columns,
-              mainAxisSpacing: 12,
-              crossAxisSpacing: 12,
-              childAspectRatio: 1.95,
-            ),
-            itemCount: items.length,
-            itemBuilder: (context, index) {
-              final (name, count, imageUrl) = items[index];
-              return _WindowsCategoryTile(
-                name: name,
-                count: count,
-                imageUrl: imageUrl,
-                onTap: () => _open(context, name),
-              );
-            },
-          );
-        },
-      );
-    }
-    return GridView.builder(
-      padding: const EdgeInsets.fromLTRB(0, 8, 8, 120),
-      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: (MediaQuery.sizeOf(context).width / 160).floor().clamp(
-          2,
-          6,
-        ),
-        mainAxisSpacing: 12,
-        crossAxisSpacing: 12,
-        childAspectRatio: 2.35,
-      ),
-      itemCount: items.length,
-      itemBuilder: (context, index) {
-        final (name, count, imageUrl) = items[index];
-        final label = '$name($count)';
-        return InkWell(
-          onTap: () => _open(context, name),
-          borderRadius: BorderRadius.circular(AppRadius.md),
-          child: AppPanel(
-            padding: EdgeInsets.zero,
-            radius: AppRadius.md,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(AppRadius.md),
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  PosterArt(coverUrl: imageUrl, title: label),
-                  const DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [
-                          Color(0x14000000),
-                          Color(0x52000000),
-                          Color(0xCC090A0E),
-                        ],
-                        stops: [0.0, 0.45, 1.0],
-                      ),
-                    ),
-                  ),
-                  Align(
-                    alignment: Alignment.bottomLeft,
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                          color: AppColors.theaterInk,
-                          fontWeight: FontWeight.w700,
-                          shadows: const [
-                            Shadow(
-                              color: Color(0x99000000),
-                              blurRadius: 4,
-                              offset: Offset(0, 1),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-class _WindowsCategoryTile extends StatelessWidget {
-  const _WindowsCategoryTile({
-    required this.name,
-    required this.count,
-    required this.imageUrl,
-    required this.onTap,
-  });
-
-  final String name;
-  final int count;
-  final String? imageUrl;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Semantics(
-      button: true,
-      label: '$name，$count 部',
-      onTap: onTap,
-      excludeSemantics: true,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(AppRadius.md),
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            PosterArt(coverUrl: imageUrl),
-            const DecoratedBox(
-              decoration: BoxDecoration(gradient: AppOverlays.categoryCard),
-            ),
-            Align(
-              alignment: Alignment.bottomLeft,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(14, 8, 14, 12),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      '$count 部',
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        color: Colors.white.withValues(alpha: 0.88),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            Material(
-              color: Colors.transparent,
-              child: InkWell(
-                hoverColor: Colors.white.withValues(alpha: 0.10),
-                onTap: onTap,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
   }
 }
 
@@ -4645,112 +4363,6 @@ class _HeroBannerSlideState extends State<_HeroBannerSlide> {
             ],
           ),
         ),
-      ),
-    );
-  }
-}
-
-class _FilterRow extends StatelessWidget {
-  const _FilterRow({
-    required this.label,
-    required this.values,
-    required this.selected,
-    required this.onChanged,
-  });
-
-  final String label;
-  final List<String> values;
-  final String selected;
-  final ValueChanged<String> onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    if (AppLayout.isWindows(context)) {
-      return _WindowsFilterRow(
-        title: label,
-        values: values,
-        selected: selected,
-        onChanged: onChanged,
-      );
-    }
-    final chips = <Widget>[
-      for (final value in values)
-        FilterChip(
-          label: Text(value),
-          selected: selected == value,
-          onSelected: (_) => onChanged(value),
-          showCheckmark: false,
-          backgroundColor: scheme.surfaceContainerHigh,
-          selectedColor: scheme.primary,
-          side: BorderSide(
-            color: selected == value ? scheme.primary : scheme.outlineVariant,
-            width: selected == value ? 1.4 : 1,
-          ),
-          labelStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
-            color: selected == value ? scheme.onPrimary : scheme.onSurface,
-            fontWeight: selected == value ? FontWeight.w900 : FontWeight.w700,
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        ),
-    ];
-    final options = Wrap(spacing: 8, runSpacing: 8, children: chips);
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 7),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final labelChip = Container(
-            constraints: const BoxConstraints(minWidth: 48, minHeight: 32),
-            alignment: Alignment.center,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            decoration: BoxDecoration(
-              color: scheme.primary.withValues(
-                alpha: context.isDarkMode ? 0.14 : 0.10,
-              ),
-              borderRadius: BorderRadius.circular(AppRadius.pill),
-            ),
-            child: Text(
-              label,
-              style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                color: scheme.primary,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-          );
-          if (constraints.maxWidth < 620) {
-            return Row(
-              children: [
-                labelChip,
-                const SizedBox(width: 10),
-                Expanded(
-                  child: SingleChildScrollView(
-                    key: ValueKey('mobileFilter-$label'),
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        for (var index = 0; index < chips.length; index++) ...[
-                          chips[index],
-                          if (index != chips.length - 1)
-                            const SizedBox(width: 8),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            );
-          }
-          return Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              labelChip,
-              const SizedBox(width: 12),
-              Expanded(child: options),
-            ],
-          );
-        },
       ),
     );
   }

@@ -486,6 +486,99 @@ void main() {
     );
 
     test(
+      'both editions of an explicit film stay hidden while a live adaptation remains',
+      () async {
+        AnimeSubject film(
+          String source,
+          bool animation, {
+          bool restricted = false,
+        }) => AnimeSubject.fromJson({
+          ..._subject.toJson(),
+          'title': '同名电影',
+          'originalTitle': 'Original Feature',
+          'platform': '电影',
+          'date': '2024-01-02',
+          'source': source,
+          'stableKey': source,
+          'animation': animation,
+          'restrictedContent': restricted,
+        });
+        final short = film('tmdb:movie:700', true);
+        final known = film('bangumi:97102', true, restricted: true);
+        final live = film('tmdb:movie:701', false);
+        final catalog = await load(
+          query: (_, _, _) async =>
+              CatalogPageResult(subjects: [short, live, known]),
+        );
+        const query = CatalogQuery(contentType: SubjectContentType.movie);
+        expect((await catalog.queryCatalog(query)).subjects, [live]);
+        catalog.setShowRestrictedContent(true);
+        final items = (await catalog.queryCatalog(query)).subjects;
+        expect(items, hasLength(3));
+        expect(items.first.isRestricted, isTrue);
+        expect(items[1].isRestricted, isFalse);
+      },
+    );
+
+    test(
+      'tag gates precede the request and independent filters never coalesce',
+      () async {
+        final calls = <Completer<CatalogPageResult>>[];
+        final catalog = await load(
+          query: (_, _, _) {
+            final next = Completer<CatalogPageResult>();
+            calls.add(next);
+            return next.future;
+          },
+        );
+        Future<CatalogPageResult> tagged(
+          String tag, {
+          String region = '全部',
+          int? quarter,
+        }) => catalog.queryCatalog(
+          CatalogQuery(
+            contentType: SubjectContentType.anime,
+            tags: [tag],
+            year: 2024,
+            quarter: quarter,
+            region: region,
+          ),
+        );
+        final blocked = [
+          tagged('里番'),
+          tagged('肉番'),
+          tagged('Ｒ１８'),
+          tagged('卖肉'),
+        ];
+        expect(calls, isEmpty);
+        for (final result in await Future.wait(blocked)) {
+          expect(result.subjects, isEmpty);
+          expect(result.hasMore, isFalse);
+        }
+        final plain = [
+          tagged('校园'),
+          tagged('校园'),
+          tagged('青春'),
+          tagged('青春', region: '日本'),
+          tagged('青春', quarter: 1),
+        ];
+        expect(calls, hasLength(4));
+        for (final c in calls) {
+          c.complete(const CatalogPageResult(subjects: []));
+        }
+        await Future.wait(plain);
+        catalog.setShowRestrictedContent(true);
+        final privatePage = tagged('里番');
+        expect(calls, hasLength(5));
+        catalog.setShowRestrictedContent(false);
+        calls.last.complete(const CatalogPageResult(subjects: [_subject]));
+        await expectLater(privatePage, throwsA(isA<AccountException>()));
+        expect((await tagged('里番')).subjects, isEmpty);
+        expect(calls, hasLength(5));
+      },
+    );
+
+    test(
       'equal pages share only pending work, including synchronous failures',
       () async {
         final calls = <Completer<CatalogPageResult>>[];

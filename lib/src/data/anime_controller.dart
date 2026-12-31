@@ -48,6 +48,7 @@ import '../sync/cloud_sync_transport.dart';
 import '../sync/sync_controller.dart';
 import 'bangumi_credential_store.dart';
 import 'bangumi_metadata_repository.dart';
+import 'catalog_page_loader.dart';
 import 'chinese_metadata_repository.dart';
 import 'danmaku_repository.dart';
 import 'danmaku_cloud_controller.dart';
@@ -514,6 +515,12 @@ class AnimeController extends AsyncNotifier<AnimeState> {
         showRestricted: state.value?.showRestrictedContent == true,
       ).allowsTerm(term);
 
+  bool canShowCatalogTag(String tag) =>
+      _catalogController?.visibility.allowsFacet(tag) ??
+      ContentVisibility(
+        showRestricted: state.value?.showRestrictedContent == true,
+      ).allowsFacet(tag);
+
   // Riverpod may retain the previous value alongside an error. Never merge a
   // partial account, a late background result or an old page into that value.
   int _snapshotVersion = 0;
@@ -785,21 +792,12 @@ class AnimeController extends AsyncNotifier<AnimeState> {
             settings,
           )?.queryRecommendationPage(query, cursor: cursor) ??
           const CatalogPageResult(subjects: []),
-      loadQuery: (query, settings, cursor) async {
-        if (query.contentType == SubjectContentType.anime) {
-          final backend = _backendCatalogRepositoryFor(settings);
-          return bangumiRepository.withPublicCatalogFallback(
-            () => bangumiRepository.queryCatalog(query, cursor: cursor),
-            backend == null
-                ? null
-                : () => backend.queryAnimeCatalog(query, cursor: cursor),
-            preferRelay: true,
-          );
-        }
-        final repository = _backendCatalogRepositoryFor(settings);
-        if (repository == null) throw StateError('片库服务未连接');
-        return repository.queryCatalog(query, cursor: cursor);
-      },
+      loadQuery: (query, settings, cursor) => loadCatalogPage(
+        query,
+        cursor: cursor,
+        bangumi: bangumiRepository,
+        backend: _backendCatalogRepositoryFor(settings),
+      ),
       loadDetail: (subject, settings) async {
         final repository = _backendCatalogRepositoryFor(settings);
         return await repository?.detail(

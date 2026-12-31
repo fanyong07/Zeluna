@@ -74,7 +74,7 @@ CatalogQuery catalogQueryForProvider(CatalogQuery query) {
 /// This keeps the category meaning stable across Bangumi, TMDB and fallback
 /// data with different region representations.
 bool catalogSubjectMatchesQuery(AnimeSubject subject, CatalogQuery query) {
-  if (!subjectMatchesContentType(subject, query.contentType)) return false;
+  if (!query.matchesType(subject)) return false;
   if (!_regionCatalogGenres.contains(query.genre)) {
     // Genre, language, year and sort are applied by the provider for ordinary
     // catalogue pages. Keep this client-side boundary limited to the media
@@ -309,11 +309,7 @@ final class CatalogController {
       AsyncSingleFlight<SubjectContentType, List<CatalogCandidate>>();
   final _detailLoads = AsyncSingleFlight<CatalogDetailKey, AnimeDetailBundle>();
   final _searchLoads = AsyncSingleFlight<_SearchKey, List<AnimeSubject>>();
-  final _pageLoads =
-      AsyncSingleFlight<
-        (SubjectContentType, CatalogSortMode, String, String, int?, String?),
-        CatalogPageResult
-      >();
+  final _pageLoads = AsyncSingleFlight<(String, String?), CatalogPageResult>();
   _SearchKey? _latestSearch;
   (_SearchKey, DateTime, List<AnimeSubject>)? _recentSearch;
   final _scheduleLoads =
@@ -531,7 +527,7 @@ final class CatalogController {
     required bool tags,
   }) async {
     final target = name.trim();
-    if (target.isEmpty || !_visibility.allowsTerm(target)) return const [];
+    if (target.isEmpty || !_visibility.allowsFacet(target)) return const [];
     final groups = await Future.wait([
       discoverSubjects(waitForRefresh: true),
       seriesSubjects(waitForRefresh: true),
@@ -628,14 +624,23 @@ final class CatalogController {
     String? cursor,
   }) async {
     final scope = _scope.capture();
+    if (![
+      query.genre,
+      query.region,
+      ...query.tags,
+    ].every(_visibility.allowsFacet)) {
+      return const CatalogPageResult(subjects: []);
+    }
     final loader = _loadQuery;
     if (loader == null) throw StateError('片库查询暂不可用');
     final key = (
-      query.contentType,
-      query.sort,
-      query.genre,
-      query.language,
-      query.year,
+      jsonEncode([
+        query.contentType.name,
+        query.parameters,
+        query.tags,
+        query.region,
+        query.quarter,
+      ]),
       cursor,
     );
     return _pageLoads.run(key, () async {
@@ -647,11 +652,9 @@ final class CatalogController {
       _scope.ensureCurrent(scope);
       return CatalogPageResult(
         subjects: List.unmodifiable(
-          page.subjects.where(
-            (subject) =>
-                _visibility.allows(subject) &&
-                catalogSubjectMatchesQuery(subject, query),
-          ),
+          _visibility
+              .searchResults(page.subjects)
+              .where((subject) => catalogSubjectMatchesQuery(subject, query)),
         ),
         nextCursor: page.nextCursor,
       );

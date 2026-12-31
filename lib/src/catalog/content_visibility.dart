@@ -65,6 +65,10 @@ final class ContentVisibility {
       (!ContentClassification.searchTerm(term) &&
           !_restrictedTitles.contains(term.trim().toLowerCase()));
 
+  bool allowsFacet(String label) =>
+      showRestricted ||
+      (!ContentClassification.restrictedFacet(label) && allowsTerm(label));
+
   // Inspect a batch before displaying any row. A saved hero or favorite can
   // be a sparse copy of a later, fully tagged record with the same stable ID.
   void rememberRestricted(Iterable<AnimeSubject> subjects) {
@@ -176,18 +180,10 @@ final class ContentVisibility {
     final movies = feed.movieHighlights.where(visible).toList();
     final pinned = feed.pinnedPicks?.where(visible).toList();
     final categories = feed.categories
-        .where(
-          (c) =>
-              !ContentClassification.label(c.name) &&
-              !excluded.contains(c.imageUrl),
-        )
+        .where((c) => allowsFacet(c.name) && !excluded.contains(c.imageUrl))
         .toList();
     final tags = feed.tags
-        .where(
-          (t) =>
-              !ContentClassification.label(t.name) &&
-              !excluded.contains(t.imageUrl),
-        )
+        .where((t) => allowsFacet(t.name) && !excluded.contains(t.imageUrl))
         .toList();
     if (keepHero &&
         recent.length == feed.recent.length &&

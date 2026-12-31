@@ -285,7 +285,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(
       tester.getTopLeft(find.text('语言')).dy,
-      tester.getTopLeft(find.text('类型')).dy,
+      tester.getTopLeft(find.text('题材')).dy,
     );
     expect(
       tester.getTopLeft(find.text('播放')).dy,

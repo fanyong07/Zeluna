@@ -52,6 +52,11 @@ class AppChrome extends StatelessWidget {
   final Widget child;
   final TextEditingController? searchController;
   final SubjectContentType? searchScope;
+  CatalogMovieScope get _movieScope => searchScope != SubjectContentType.movie
+      ? CatalogMovieScope.all
+      : active == ChromeDestination.animatedFilm
+      ? CatalogMovieScope.animation
+      : CatalogMovieScope.regular;
   final ValueChanged<String>? onSearch;
   final Widget? trailing;
   final Widget? compactAction;
@@ -160,7 +165,9 @@ class AppChrome extends StatelessWidget {
       ChromeDestination.series,
       ChromeDestination.movie,
     ];
-    final last = pinned.contains(active) ? ChromeDestination.favorite : active;
+    final last = pinned.contains(_bottomActive)
+        ? ChromeDestination.favorite
+        : _bottomActive;
     final scheme = Theme.of(context).colorScheme;
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -181,14 +188,19 @@ class AppChrome extends StatelessWidget {
     );
   }
 
+  ChromeDestination get _bottomActive =>
+      active == ChromeDestination.animatedFilm
+      ? ChromeDestination.movie
+      : active;
+
   Widget _bottomItem(BuildContext context, ChromeDestination item) {
-    final selected = item == active;
+    final selected = item == _bottomActive;
     final scheme = Theme.of(context).colorScheme;
     final color = selected ? scheme.primary : scheme.onSurfaceVariant;
     return Tooltip(
       message: item.label,
       child: InkWell(
-        onTap: () => _go(context, item),
+        onTap: () => _go(context, selected ? active : item),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
@@ -249,9 +261,10 @@ class AppChrome extends StatelessWidget {
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 680),
                     child: _SearchField(
-                      key: ValueKey(searchScope),
+                      key: ValueKey((searchScope, _movieScope)),
                       controller: searchController,
                       scope: searchScope,
+                      movieScope: _movieScope,
                       onSearch: onSearch,
                       onOpenSuggestion: onOpenSuggestion,
                     ),
@@ -326,6 +339,7 @@ enum ChromeDestination {
   schedule(Icons.calendar_month_outlined, '新番时间表', '/schedule'),
   series(Icons.live_tv_outlined, '剧集', '/series'),
   movie(Icons.movie_outlined, '电影', '/movies'),
+  animatedFilm(Icons.movie_filter_outlined, '动画电影', '/animated-movies'),
   favorite(Icons.person_outline_rounded, '我的', '/profile'),
   download(Icons.download_for_offline_outlined, '下载', '/profile/offline'),
   history(Icons.history_rounded, '历史', '/history'),
@@ -1054,6 +1068,7 @@ const _discoverDestinations = <ChromeDestination>[
   ChromeDestination.schedule,
   ChromeDestination.series,
   ChromeDestination.movie,
+  ChromeDestination.animatedFilm,
 ];
 
 const _libraryDestinations = <ChromeDestination>[
@@ -1067,12 +1082,14 @@ class _SearchField extends ConsumerStatefulWidget {
     super.key,
     required this.controller,
     required this.scope,
+    required this.movieScope,
     required this.onSearch,
     required this.onOpenSuggestion,
   });
 
   final TextEditingController? controller;
   final SubjectContentType? scope;
+  final CatalogMovieScope movieScope;
   final ValueChanged<String>? onSearch;
   final ValueChanged<AnimeSubject>? onOpenSuggestion;
 
@@ -1188,6 +1205,7 @@ class _SearchFieldState extends ConsumerState<_SearchField> {
       text,
       ref.read(animeControllerProvider).value?.homeFeed,
       scope: widget.scope,
+      movieScope: widget.movieScope,
     );
     if (preview.isNotEmpty) _show(suggestions: preview);
     _debounceTimer = Timer(_debounce, () async {
@@ -1196,10 +1214,16 @@ class _SearchFieldState extends ConsumerState<_SearchField> {
             .read(animeControllerProvider.notifier)
             .search(text, scope: widget.scope);
         if (!current()) return;
-        final ranked = rankSearchSubjects(text, results, scope: widget.scope)
-            .where((item) => !item.source.startsWith('m3u-channel:'))
-            .take(6)
-            .toList(growable: false);
+        final ranked =
+            rankSearchSubjects(
+                  text,
+                  results,
+                  scope: widget.scope,
+                  movieScope: widget.movieScope,
+                )
+                .where((item) => !item.source.startsWith('m3u-channel:'))
+                .take(6)
+                .toList(growable: false);
         _show(suggestions: ranked);
       } catch (_) {
         // _dismiss cleared the previous query. Keep any current local preview.
@@ -1470,7 +1494,8 @@ class _SearchFieldState extends ConsumerState<_SearchField> {
                     label: switch (subjectContentTypeOf(subject)) {
                       SubjectContentType.anime => '番剧',
                       SubjectContentType.series => '剧集',
-                      SubjectContentType.movie => '电影',
+                      SubjectContentType.movie =>
+                        usesAnimationSources(subject) ? '动画电影' : '电影',
                     },
                   ),
                 ),

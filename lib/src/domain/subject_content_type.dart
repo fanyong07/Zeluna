@@ -9,6 +9,18 @@ enum SubjectContentType {
   final String apiName;
 }
 
+/// A view of the movie catalogue. Never part of the stable work or episode ID.
+enum CatalogMovieScope {
+  all,
+  regular,
+  animation;
+
+  bool accepts(AnimeSubject subject) =>
+      this == all ||
+      (subjectContentTypeOf(subject) == SubjectContentType.movie &&
+          usesAnimationSources(subject) == (this == animation));
+}
+
 /// A film stays a film for catalogue, episode and resume purposes. Playback
 /// can use animation evidence. A title, region, language or
 /// CDN hostname cannot classify a work.

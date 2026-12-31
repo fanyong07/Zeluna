@@ -178,7 +178,7 @@ class ZelunaBackendCatalogRepository {
   Future<CatalogPageResult> queryCatalog(
     CatalogQuery query, {
     String? cursor,
-  }) => _discover(query, cursor, _get);
+  }) => _discover(query, cursor, (uri) => _get(uri, forwardStatus: true));
 
   Future<CatalogPageResult> _discover(
     CatalogQuery query,
@@ -192,6 +192,9 @@ class ZelunaBackendCatalogRepository {
       query: {...query.parameters, 'page': cursor ?? '1'},
     );
     final response = await load(uri);
+    if (response?.statusCode == 400 && query.genre != '全部') {
+      throw UnsupportedCatalogFacets(genreRejected: true);
+    }
     if (response == null || response.statusCode != 200) {
       throw StateError('片库查询暂不可用');
     }
@@ -199,11 +202,24 @@ class ZelunaBackendCatalogRepository {
     if (json is! Map || json['subjects'] is! List) {
       throw const FormatException('Invalid catalogue page');
     }
+    // Older servers can split film types locally, but their summary cards
+    // don't carry the keyword index or trustworthy country/quarter evidence.
+    if ((query.tags.isNotEmpty ||
+            query.region != '全部' ||
+            query.quarter != null) &&
+        json['facet_version'] != 1) {
+      throw UnsupportedCatalogFacets();
+    }
     final subjects = (json['subjects'] as List)
         .whereType<Map>()
         .map(_CatalogDecoder().subject)
         .whereType<AnimeSubject>()
-        .where((item) => subjectMatchesContentType(item, query.contentType))
+        .where(query.matchesType)
+        .map(
+          (subject) => query.tags.contains('情色')
+              ? subject.copyWith(restrictedContent: true)
+              : subject,
+        )
         .toList(growable: false);
     return CatalogPageResult(
       subjects: subjects,
@@ -504,10 +520,10 @@ class ZelunaBackendCatalogRepository {
     );
   }
 
-  Future<http.Response?> _get(Uri uri) async {
+  Future<http.Response?> _get(Uri uri, {bool forwardStatus = false}) async {
     try {
       final response = await getPublicMetadata(_client, uri, requestTimeout);
-      return response.statusCode == 200 ? response : null;
+      return forwardStatus || response.statusCode == 200 ? response : null;
     } on TimeoutException {
       return null;
     } on http.ClientException {

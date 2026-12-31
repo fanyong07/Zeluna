@@ -357,9 +357,10 @@ class _WindowsBar extends StatelessWidget {
                 top: (height - 36) / 2,
                 height: 36,
                 child: _SearchField(
-                  key: ValueKey(chrome.searchScope),
+                  key: ValueKey((chrome.searchScope, chrome._movieScope)),
                   controller: chrome.searchController,
                   scope: chrome.searchScope,
+                  movieScope: chrome._movieScope,
                   onSearch: chrome.onSearch,
                   onOpenSuggestion: chrome.onOpenSuggestion,
                 ),
